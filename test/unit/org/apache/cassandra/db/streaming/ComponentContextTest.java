@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.db.streaming;
 
+import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.util.Collections;
 import java.util.List;
 
@@ -37,7 +39,9 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ComponentContextTest
 {
@@ -71,6 +75,50 @@ public class ComponentContextTest
     }
 
     @Test
+    public void matchingSizeReturnsChannel() throws IOException
+    {
+        try (ComponentContext context = ComponentContext.create(sstable))
+        {
+            Component component = firstStreamableComponent(context);
+            long advertised = context.manifest().sizeOf(component);
+            try (FileChannel channel = context.channel(sstable.descriptor, component, advertised))
+            {
+                assertEquals("advertised size must match the streamed channel size", advertised, channel.size());
+            }
+        }
+    }
+
+    @Test
+    public void sizeMismatchThrowsIllegalStateExceptionNotAssertionError() throws IOException
+    {
+        try (ComponentContext context = ComponentContext.create(sstable))
+        {
+            Component component = firstStreamableComponent(context);
+            long advertised = context.manifest().sizeOf(component);
+            long wrongSize = advertised + 1; // pretend the on-disk file no longer matches the advertised manifest
+
+            try
+            {
+                context.channel(sstable.descriptor, component, wrongSize);
+                fail("Expected an IllegalStateException when the advertised size does not match the on-disk size");
+            }
+            catch (AssertionError e)
+            {
+                // The whole point of the hardening: this must NOT be an AssertionError, since assertions are
+                // disabled in production and the corrupt bytes would otherwise be shipped silently.
+                throw new AssertionError("size mismatch must fail via IllegalStateException, not AssertionError", e);
+            }
+            catch (IllegalStateException e)
+            {
+                assertTrue("exception message should describe the size mismatch",
+                           e.getMessage().contains("file size to be"));
+                assertTrue("exception message should include the actual on-disk size",
+                           e.getMessage().contains(String.valueOf(advertised)));
+            }
+        }
+    }
+
+    @Test
     public void unregisteredComponentIsNotStreamed()
     {
         List<Component> announced = ComponentManifest.create(sstable).components();
@@ -86,5 +134,10 @@ public class ComponentContextTest
         {
             sstable.registerComponents(Collections.singleton(Components.DIGEST), Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_STANDARD).getTracker());
         }
+    }
+
+    private static Component firstStreamableComponent(ComponentContext context)
+    {
+        return context.manifest().components().iterator().next();
     }
 }
