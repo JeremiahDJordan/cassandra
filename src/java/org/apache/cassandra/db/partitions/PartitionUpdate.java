@@ -511,7 +511,7 @@ public interface PartitionUpdate extends Partition
                 if (update instanceof TriePartitionUpdate)
                 {
                     out.writeByte(1);
-                    TriePartitionUpdateSerializer.serialize(update, out, version);
+                    TriePartitionUpdateSerializer.serialize((TriePartitionUpdate) update, out, version);
                     return;
                 }
                 out.writeByte(0);
@@ -519,6 +519,8 @@ public interface PartitionUpdate extends Partition
 
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
+                assert !iter.isReverseOrder();
+
                 UnfilteredRowIteratorSerializer.serializer.serialize(iter, null, out, version, update.rowCount());
             }
         }
@@ -575,8 +577,7 @@ public interface PartitionUpdate extends Partition
                 throw new EOFException();
 
             int format = 0;
-            // VERSION_DSE_68 is numerically above the DS versions but has no format byte.
-            if (version >= MessagingService.VERSION_DS_21 && version != MessagingService.VERSION_DSE_68)
+            if (hasFormatByte(version))
             {
                 format = in.get(position++);
                 if (format != 0 && format != 1)
@@ -613,7 +614,7 @@ public interface PartitionUpdate extends Partition
             if (hasFormatByte(version))
             {
                 if (update instanceof TriePartitionUpdate)
-                    return size + 1L + TriePartitionUpdateSerializer.serializedSize(update, version);
+                    return size + 1L + TriePartitionUpdateSerializer.serializedSize((TriePartitionUpdate) update, version);
 
                 size += 1L; // format byte (0 = BTree)
             }
