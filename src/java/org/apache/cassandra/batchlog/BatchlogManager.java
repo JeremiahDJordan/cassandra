@@ -218,8 +218,8 @@ public class BatchlogManager implements BatchlogManagerMBean
         int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         List<ByteBuffer> mutations = new ArrayList<>(batch.encodedMutations.size() + batch.decodedMutations.size());
         // The mutations of a received batch are already at the storage version: Batch.deserialize keeps the bytes of
-        // those that serialize the same at the version they arrived at, and serializes the others again, but for those
-        // of a table or column this node doesn't know yet, kept as they arrived
+        // those that serialize the same at the version they arrived at, and decodes or serializes again the others, but
+        // for those of a table or column this node doesn't know yet, kept as they arrived
         mutations.addAll(batch.encodedMutations);
 
         for (Mutation mutation : batch.decodedMutations)

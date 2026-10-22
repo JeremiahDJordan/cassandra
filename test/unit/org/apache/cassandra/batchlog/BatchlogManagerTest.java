@@ -72,6 +72,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -102,6 +103,7 @@ public class BatchlogManagerTest
     private static final String CF_STANDARD7 = "Standard7";
     private static final String CF_DSE68 = "Dse68";
     private static final String CF_STANDARD8 = "Standard8";
+    private static final String CF_STANDARD9 = "Standard9";
     private static final String CF_DROPPED = "Dropped";
 
     static PartitionerSwitcher sw;
@@ -124,6 +126,7 @@ public class BatchlogManagerTest
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_DSE68, 1, BytesType.instance)
                                                 .id(TableId.fromString("397cb220-bedc-11ee-a2a7-39f39072efe4")),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD8, 1, BytesType.instance),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD9, 1, BytesType.instance),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_DROPPED, 1, BytesType.instance));
         SchemaLoader.createKeyspace(KEYSPACE_RF2,
                                     KeyspaceParams.simple(2),
@@ -250,6 +253,42 @@ public class BatchlogManagerTest
         UntypedResultSet result = executeInternal(String.format("SELECT count(*) FROM \"%s\".\"%s\"", KEYSPACE1, CF_STANDARD1));
         assertNotNull(result);
         assertEquals(500, result.one().getLong("count"));
+    }
+
+    @Test
+    public void testReplayBatchReceivedAtCurrentVersion() throws Exception
+    {
+        // A batch arrives at the version of the connection, which a storage compatibility mode can keep above the
+        // version the batchlog stores mutations at. Replay decodes the mutations at the version they were stored with.
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD9).metadata();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
+
+        List<Mutation> mutations = new ArrayList<>(10);
+        for (int i = 0; i < 10; i++)
+        {
+            mutations.add(new RowUpdateBuilder(cfm, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(i))
+                          .clustering("name" + i)
+                          .add("val", "val" + i)
+                          .build());
+        }
+
+        Batch received;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Batch.serializer.serialize(Batch.createLocal(atUnixMillis(timestamp, 0), timestamp * 1000, mutations), out, MessagingService.current_version);
+            received = Batch.serializer.deserialize(new DataInputBuffer(out.buffer(), false), MessagingService.current_version);
+        }
+        BatchlogManager.store(received);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(0, BatchlogManager.instance.countAllBatches());
+        for (int i = 0; i < 10; i++)
+        {
+            UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE1, CF_STANDARD9, i));
+            assertEquals("name" + i, result.one().getString("name"));
+            assertEquals("val" + i, result.one().getString("val"));
+        }
     }
 
     @Test

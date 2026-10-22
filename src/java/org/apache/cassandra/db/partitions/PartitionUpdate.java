@@ -486,8 +486,15 @@ public interface PartitionUpdate extends Partition
             this.tableMetadataResolver = tableMetadataResolver;
         }
 
-        /// From [MessagingService#VERSION_DS_21] on (but not at [MessagingService#VERSION_DS_22], which is serialized as
-        /// [MessagingService#VERSION_DS_20]), a format byte after the table id says which encoding follows:
+        /// Whether a partition update serialized at this version carries the format byte [#serialize] describes.
+        /// [MessagingService#VERSION_DS_22] is serialized as [MessagingService#VERSION_DS_20], and
+        /// [MessagingService#VERSION_DSE_68] is numerically above the DS versions but has no format byte.
+        public static boolean hasFormatByte(int version)
+        {
+            return MessagingService.serializationVersion(version) >= MessagingService.VERSION_DS_21 && version != MessagingService.VERSION_DSE_68;
+        }
+
+        /// From [MessagingService#VERSION_DS_21] on, a format byte after the table id says which encoding follows:
         /// 1 for the trie encoding, which a [TriePartitionUpdate] is always written in, and 0 for the BTree encoding,
         /// which every other update is written in. The encoding is a property of the update's class, not of its
         /// content, so [#serialize] and [#serializedSize] reach the same answer whichever of them runs first, and two
@@ -499,7 +506,7 @@ public interface PartitionUpdate extends Partition
                                         "Can't serialize to version " + version);
             update.metadata().id.serialize(out);
 
-            if (MessagingService.serializationVersion(version) >= MessagingService.VERSION_DS_21)
+            if (hasFormatByte(version))
             {
                 if (update instanceof TriePartitionUpdate)
                 {
@@ -519,8 +526,7 @@ public interface PartitionUpdate extends Partition
         public PartitionUpdate deserialize(DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
             TableMetadata metadata = tableMetadataResolver.apply(TableId.deserialize(in));
-            // VERSION_DSE_68 is numerically above the DS versions but has no format byte.
-            if (MessagingService.serializationVersion(version) >= MessagingService.VERSION_DS_21 && version != MessagingService.VERSION_DSE_68)
+            if (hasFormatByte(version))
             {
                 int format = in.readByte();
                 if (format == 1)
@@ -604,8 +610,7 @@ public interface PartitionUpdate extends Partition
         {
             long size = update.metadata().id.serializedSize();
 
-            // VERSION_DSE_68 is numerically above the DS versions but has no format byte.
-            if (MessagingService.serializationVersion(version) >= MessagingService.VERSION_DS_21 && version != MessagingService.VERSION_DSE_68)
+            if (hasFormatByte(version))
             {
                 if (update instanceof TriePartitionUpdate)
                     return size + 1L + TriePartitionUpdateSerializer.serializedSize(update, version);

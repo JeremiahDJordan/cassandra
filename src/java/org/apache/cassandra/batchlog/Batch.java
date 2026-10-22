@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.UUID;
 
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.SerializationHelper;
 import org.apache.cassandra.exceptions.IncompatibleSchemaException;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -161,13 +162,15 @@ public final class Batch
              * The encoded mutations are stored verbatim, tagged with the storage version, so if the version doesn't
              * serialize as the storage one, we decode them instead, to deal with compatibility. From 4.0 on, except
              * DSE 6.8's partition updates, mutations serialize differently only in the form of a LIVE deletion, so
-             * only those that can hold one in another form are decoded. In a DSE 6 mode, whose batches DSE 6 reads
-             * after a rollback, they are all decoded unless they arrived at the storage version.
+             * only those that can hold one in another form are decoded, unless only one of the versions has the format
+             * byte of partition updates. In a DSE 6 mode, whose batches DSE 6 reads after a rollback, they are all
+             * decoded unless they arrived at the storage version.
              */
             int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             if (MessagingService.serializationVersion(version) == storageVersion)
                 return createRemote(id, creationTime, readEncodedMutations(in));
-            if (version < MessagingService.VERSION_40 || version == MessagingService.VERSION_DSE_68 || DseCompat.isDse6())
+            if (version < MessagingService.VERSION_40 || version == MessagingService.VERSION_DSE_68 || DseCompat.isDse6()
+                || PartitionUpdate.PartitionUpdateSerializer.hasFormatByte(version) != PartitionUpdate.PartitionUpdateSerializer.hasFormatByte(storageVersion))
                 return createLocal(id, creationTime, decodeMutations(in, version));
             return readMutations(id, creationTime, in, version, storageVersion);
         }
