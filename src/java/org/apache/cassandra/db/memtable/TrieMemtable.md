@@ -127,7 +127,8 @@ if the row should be listed as live even if all cells that it contains have been
 liveness info as a `LivenessInfo` object at the root of a row and use it as a marker to list rows within
 a partition.
 
-[^2]: Provided that the metadata does not change, which we can be guaranteed for the lifetime of a memtable.
+[^2]: The ids are those of the metadata the memtable was created with, which can differ from those of the metadata
+an update was made with; see [Column numbering and schema changes](#column-numbering-and-schema-changes).
 
 Rows can have a row deletion, which is represented as a branch deletion over the root of the row in the
 deletion branch of the trie. Like complex columns, it is also possible for rows to exist in the deletion
@@ -661,6 +662,27 @@ tombstones that may be between it and the current position of the iterator.
 This currently only works for partitions that are present only in a memtable, because the deletions need
 to be applied to data from other sources. This should be improved with later work on on-disk tries and query
 interfaces.
+
+### Column numbering and schema changes
+
+The column id in a cell's key is the column's index among the static or regular columns of the table's metadata
+(see [Row](#row)), so the keys only mean something together with the metadata that numbered them. A memtable keys,
+reads and flushes its content with the metadata it was created with, `actualMetadata`, which its `metadata()`
+returns. It also has the dropped columns that are not columns of the table any more, so that late writes of data
+newer than the drop have an id. The table's current metadata, `metadata.get()`, can be newer, and reads and flushes
+take the dropped columns from it, leaving out the data of a column that is not newer than the drop.
+
+A schema change switches the memtable (see `shouldSwitch`), and the new memtable numbers the columns as the new
+metadata does.
+
+An update's trie numbers the columns as the metadata the update was made or deserialized with. When its column
+lists differ from the memtable's, for example because it was made before a schema change and is applied after it,
+the memtable rebuilds it with its own numbering before merging it, finding the columns by name.
+
+A schema change publishes the new metadata before it switches the memtable, so a write made in between with the
+new metadata can reach a memtable created with the old one, which cannot key a column that was added since.
+`CassandraKeyspaceWriteHandler.beginWrite` asks the memtable before the commit log append (`predatesColumnsOf`), and
+if necessary switches it and starts the write again in a write group that goes to the next memtable.
 
 ### Applying deletions and handling dangling markers
 
