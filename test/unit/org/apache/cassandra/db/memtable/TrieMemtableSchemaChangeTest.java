@@ -17,13 +17,23 @@
 package org.apache.cassandra.db.memtable;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -41,8 +51,11 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -54,6 +67,11 @@ import static org.junit.Assert.assertTrue;
  * Each test makes updates under one schema, changes the schema, which switches the memtable, applies the updates to the
  * new memtable, and reads them back from it and from the sstable it flushes.
  */
+@RunWith(BMUnitRunner.class)
+@BMRule(name = "Run a test's action when a schema change reaches a table, before the table switches its memtable",
+        targetClass = "ColumnFamilyStore",
+        targetMethod = "reload",
+        action = "org.apache.cassandra.db.memtable.TrieMemtableSchemaChangeTest.reloading($0)")
 public class TrieMemtableSchemaChangeTest extends CQLTester
 {
     @BeforeClass
@@ -61,6 +79,54 @@ public class TrieMemtableSchemaChangeTest extends CQLTester
     {
         // For the writes made through the coordinator, which needs the node up as a replica.
         requireNetworkWithoutDriver();
+    }
+
+    /** See {@link #reloading}. */
+    private static volatile Consumer<ColumnFamilyStore> beforeMemtableSwitch;
+
+    /**
+     * Called at the start of {@link ColumnFamilyStore#reload}, which a schema change calls after it has published the
+     * table's new metadata, and which switches the memtable if the change requires it.
+     */
+    public static void reloading(ColumnFamilyStore cfs)
+    {
+        Consumer<ColumnFamilyStore> action = beforeMemtableSwitch;
+        if (action != null)
+            action.accept(cfs);
+    }
+
+    /** See {@link #installingMemtable}. */
+    private static volatile HeldSwitch heldSwitch;
+
+    /**
+     * The next switch of a table's memtable, which {@link #installingMemtable} holds after it has created the new
+     * memtable, and before it has installed it.
+     */
+    private static class HeldSwitch
+    {
+        final String table;
+        final AtomicBoolean held = new AtomicBoolean();
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch released = new CountDownLatch(1);
+
+        HeldSwitch(String table)
+        {
+            this.table = table;
+        }
+    }
+
+    /**
+     * Called at the start of {@link org.apache.cassandra.db.lifecycle.Tracker#switchMemtable}, which a switch of a
+     * table's memtable calls with the table's lock taken, after it has created the new memtable with the table's
+     * metadata, and before it installs it.
+     */
+    public static void installingMemtable(ColumnFamilyStore cfs)
+    {
+        HeldSwitch hold = heldSwitch;
+        if (hold == null || !cfs.name.equals(hold.table) || !hold.held.compareAndSet(false, true))
+            return;
+        hold.started.countDown();
+        Uninterruptibles.awaitUninterruptibly(hold.released, 1, TimeUnit.MINUTES);
     }
 
     /** A column that sorts first moves every regular column up by one, the complex ones as well. */
@@ -237,6 +303,145 @@ public class TrieMemtableSchemaChangeTest extends CQLTester
         assertRowsOfEachPartition("SELECT c, b, v FROM %s WHERE k = ?",
                                   row(1, 1, null),
                                   row(2, 3, 4));
+    }
+
+    /**
+     * A switch for the memtable size limit has created the next memtable with the table's metadata when a schema change
+     * adding a column publishes the new metadata, and installs it while the schema change waits for the table's lock
+     * to switch the memtable. The schema change decides on the memtable that is current once it holds the lock, and
+     * switches the one installed with the old metadata, so that the writes made with the new metadata do not fail.
+     */
+    @Test
+    @BMRule(name = "Hold a switch of a table's memtable after it has created the new memtable, and before it installs it",
+            targetClass = "org.apache.cassandra.db.lifecycle.Tracker",
+            targetMethod = "switchMemtable",
+            action = "org.apache.cassandra.db.memtable.TrieMemtableSchemaChangeTest.installingMemtable($0.cfstore)")
+    public void testSchemaChangeSwitchesMemtableCreatedByConcurrentSwitch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, b int, PRIMARY KEY(k, c)) WITH memtable = 'trie'");
+
+        schemaChangeDuringConcurrentSwitch("ALTER TABLE %s ADD a int");
+
+        Memtable memtable = getCurrentColumnFamilyStore().getCurrentMemtable();
+        assertFalse("The memtable is older than the table's metadata", memtable.shouldSwitch(ColumnFamilyStore.FlushReason.SCHEMA_CHANGE));
+        assertMemtableHasCurrentColumns();
+        execute("INSERT INTO %s (k, c, a, b) VALUES (0, 1, 2, 3)");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT c, a, b FROM %s WHERE k = 0"), row(1, 2, 3)));
+    }
+
+    /**
+     * As {@link #testSchemaChangeSwitchesMemtableCreatedByConcurrentSwitch}, for a memtable that is not a trie
+     * memtable: ColumnFamilyStore decides on the memtable that is current for every memtable, and a skip list memtable
+     * created with the old metadata asks to be switched as its comparator is not the table's.
+     */
+    @Test
+    @BMRule(name = "Hold a switch of a table's memtable after it has created the new memtable, and before it installs it",
+            targetClass = "org.apache.cassandra.db.lifecycle.Tracker",
+            targetMethod = "switchMemtable",
+            action = "org.apache.cassandra.db.memtable.TrieMemtableSchemaChangeTest.installingMemtable($0.cfstore)")
+    public void testSchemaChangeSwitchesSkipListMemtableCreatedByConcurrentSwitch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, b int, PRIMARY KEY(k, c)) WITH memtable = 'skiplist'");
+
+        schemaChangeDuringConcurrentSwitch("ALTER TABLE %s ADD a int");
+
+        Memtable memtable = getCurrentColumnFamilyStore().getCurrentMemtable();
+        assertTrue(String.valueOf(memtable), memtable instanceof SkipListMemtable);
+        assertFalse("The memtable is older than the table's metadata", memtable.shouldSwitch(ColumnFamilyStore.FlushReason.SCHEMA_CHANGE));
+        execute("INSERT INTO %s (k, c, a, b) VALUES (0, 1, 2, 3)");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT c, a, b FROM %s WHERE k = 0"), row(1, 2, 3)));
+    }
+
+    /**
+     * Makes the schema change while a switch for the memtable size limit, which the memtable pool's cleaner asks the
+     * table for, holds the table's lock after it has created the next memtable with the old metadata (see
+     * {@link #installingMemtable}). The held switch goes on once the thread that makes the change waits for the
+     * table's lock to switch the memtable for the change.
+     */
+    private void schemaChangeDuringConcurrentSwitch(String schemaChange) throws Throwable
+    {
+        String table = currentTable();
+        ColumnFamilyStore store = getCurrentColumnFamilyStore();
+        Memtable memtable = store.getCurrentMemtable();
+        HeldSwitch hold = new HeldSwitch(table);
+        AtomicReference<FutureTask<Throwable>> release = new AtomicReference<>();
+        heldSwitch = hold;
+        beforeMemtableSwitch = cfs -> {
+            if (!cfs.name.equals(table))
+                return;
+            beforeMemtableSwitch = null;
+            release.set(releaseOnceBlocked(hold, Thread.currentThread(), cfs, "switchMemtableOrNotify"));
+        };
+        try
+        {
+            FutureTask<Throwable> limitSwitch = new FutureTask<>(() -> failureOf(() -> store.signalFlushRequired(memtable, ColumnFamilyStore.FlushReason.MEMTABLE_LIMIT)));
+            new Thread(limitSwitch).start();
+            assertTrue("The switch for the memtable size limit did not start", hold.started.await(1, TimeUnit.MINUTES));
+            alterTable(schemaChange);
+            assertNull(release.get().get(1, TimeUnit.MINUTES));
+            assertNull(limitSwitch.get(1, TimeUnit.MINUTES));
+        }
+        finally
+        {
+            beforeMemtableSwitch = null;
+            heldSwitch = null;
+            hold.released.countDown();
+        }
+    }
+
+    /**
+     * Lets the held switch go once the thread waits for the table's lock, which the switch holds, in the
+     * ColumnFamilyStore method {@code waitingIn}, or after a minute if it does not, in which case the task fails.
+     */
+    private static FutureTask<Throwable> releaseOnceBlocked(HeldSwitch hold, Thread thread, ColumnFamilyStore cfs, String waitingIn)
+    {
+        FutureTask<Throwable> release = new FutureTask<>(() -> {
+            try
+            {
+                return failureOf(() -> Util.spinAssertEquals("The thread did not wait for the table's lock in " + waitingIn,
+                                                             true,
+                                                             () -> isBlockedOn(thread, cfs.getTracker(), waitingIn),
+                                                             1, TimeUnit.MINUTES));
+            }
+            finally
+            {
+                hold.released.countDown();
+            }
+        });
+        new Thread(release).start();
+        return release;
+    }
+
+    /**
+     * Whether the thread is waiting to take the lock of the object with the ColumnFamilyStore method {@code method} on
+     * its stack, which a wait for the same lock elsewhere does not pass for.
+     */
+    private static boolean isBlockedOn(Thread thread, Object lock, String method)
+    {
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId(), Integer.MAX_VALUE);
+        if (info == null
+            || info.getThreadState() != Thread.State.BLOCKED
+            || info.getLockInfo().getIdentityHashCode() != System.identityHashCode(lock))
+            return false;
+        for (StackTraceElement frame : info.getStackTrace())
+        {
+            if (frame.getClassName().equals(ColumnFamilyStore.class.getName()) && frame.getMethodName().equals(method))
+                return true;
+        }
+        return false;
+    }
+
+    private static Throwable failureOf(Runnable action)
+    {
+        try
+        {
+            action.run();
+            return null;
+        }
+        catch (Throwable t)
+        {
+            return t;
+        }
     }
 
     /**
