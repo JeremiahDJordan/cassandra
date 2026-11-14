@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Use the current column definitions in the serialization header of compaction outputs (CASSANDRA-XXXXX)
  * Fix NullPointerException merging rows that hold cells of a dropped complex column newer than the drop (CASSANDRA-21607)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)
