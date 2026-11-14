@@ -594,6 +594,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                           table);
             }
 
+            // sstables can still have data of the dropped column, which is read using the name of the column
+            if (null != table.getDroppedColumn(newName.bytes))
+            {
+                throw ire("Cannot rename column %s to %s in table '%s'; a dropped column with that name exists",
+                          oldName,
+                          newName,
+                          table);
+            }
+
             if (!table.indexes.isEmpty())
                 AlterTableStatement.validateIndexesForColumnModification(table, oldName, true);
 
