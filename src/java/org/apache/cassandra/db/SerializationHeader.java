@@ -110,8 +110,12 @@ public class SerializationHeader
         // but rather on their stats stored in StatsMetadata that are fully accurate.
         EncodingStats.Collector stats = new EncodingStats.Collector();
         RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
+        Collection<SSTableReader> ordered = orderByDescendingGeneration(sstables);
+        // Even the most recent sstable's header can have an earlier type of a column (see Component.toHeader), so a
+        // merge stores each column under the schema's version of it.
+        boolean merging = ordered.size() > 1;
         // We need to order the SSTables by descending generation to be sure that we use latest column metadata.
-        for (SSTableReader sstable : orderByDescendingGeneration(sstables))
+        for (SSTableReader sstable : ordered)
         {
             stats.updateTimestamp(sstable.getMinTimestamp());
             stats.updateLocalDeletionTime(sstable.getMinLocalDeletionTime());
@@ -120,7 +124,7 @@ public class SerializationHeader
             {
                 // no cell of a deprecated system column survives a read, so the result doesn't need the column
                 if (!isDeprecatedSystemColumn(metadata, column))
-                    columns.add(column);
+                    columns.add(merging ? schemaVersion(metadata, column) : column);
             }
         }
         return new SerializationHeader(true, metadata, columns.build(), stats.get());
@@ -150,6 +154,18 @@ public class SerializationHeader
         return dropped != null && dropped.droppedTime == Long.MAX_VALUE;
     }
 
+    /**
+     * The schema's version of an sstable header column: the live column or its drop record, whose type can read every
+     * earlier one. {@code column} itself if there is none or it differs in kind or complexity.
+     */
+    private static ColumnMetadata schemaVersion(TableMetadata metadata, ColumnMetadata column)
+    {
+        ColumnMetadata current = metadata.getColumn(column.name);
+        if (current == null || current.kind != column.kind)
+            current = metadata.getDroppedColumn(column.name.bytes, column.isStatic());
+        return current != null && current.kind == column.kind && current.isComplex() == column.isComplex() ? current : column;
+    }
+
     private static Collection<SSTableReader> orderByDescendingGeneration(Collection<SSTableReader> sstables)
     {
         if (sstables.size() < 2)
@@ -176,6 +192,17 @@ public class SerializationHeader
     public RegularAndStaticColumns columns()
     {
         return columns;
+    }
+
+    /**
+     * Whether a column of this header has a drop record in {@code metadata} with a drop time at or after
+     * {@code timestamp}, so that data at or after {@code timestamp} can be data of a dropped column that the drop
+     * removes.
+     */
+    public boolean hasColumnDroppedAtOrAfter(TableMetadata metadata, long timestamp)
+    {
+        DropTimes times = dropTimes(metadata);
+        return times != null && times.latest >= timestamp;
     }
 
     /**
@@ -222,6 +249,7 @@ public class SerializationHeader
         final ColumnMetadata[] columns;
         final long[] droppedTimes;
         final long earliest;
+        final long latest;
 
         DropTimes(TableMetadata metadata, RegularAndStaticColumns columns)
         {
@@ -237,12 +265,15 @@ public class SerializationHeader
             this.columns = withDrop.toArray(new ColumnMetadata[0]);
             this.droppedTimes = new long[this.columns.length];
             long earliest = Long.MAX_VALUE;
+            long latest = Long.MIN_VALUE;
             for (int i = 0; i < this.columns.length; i++)
             {
                 droppedTimes[i] = metadata.droppedColumns.get(this.columns[i].name.bytes).droppedTime;
                 earliest = Math.min(earliest, droppedTimes[i]);
+                latest = Math.max(latest, droppedTimes[i]);
             }
             this.earliest = earliest;
+            this.latest = latest;
         }
     }
 
