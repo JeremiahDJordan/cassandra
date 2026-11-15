@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -546,6 +547,76 @@ public class UFTest extends CQLTester
         assertRows(execute("SELECT v FROM %s WHERE k = " + fOverload + "((int)?)", 3), row(1));
         // overloaded has just one overload now - so the following DROP FUNCTION is not ambigious (CASSANDRA-7812)
         execute("DROP FUNCTION " + fOverload);
+    }
+
+    @Test
+    public void testFunctionOverloadingWithListLiteral() throws Throwable
+    {
+        String fOverload = assertOverloadForLiteral("list<bigint>", "[1]", "list");
+
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Type error: [1] cannot be passed as argument 0 of function system.blob_as_text of type blob",
+                                  InvalidQueryException.class,
+                                  "UPDATE %s SET t = blob_as_text([1]) WHERE k = 0");
+
+        // a slice of a list literal passed to a blob parameter is rejected as a slice of a list
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Slice selection is only allowed on sets and maps, but [i, j] is a list",
+                                  InvalidQueryException.class,
+                                  "SELECT " + fOverload + "([i, j][0..1]) FROM %s");
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Slice selection is only allowed on sets and maps, but [i, j] is a list",
+                                  InvalidQueryException.class,
+                                  "SELECT blob_as_text([i, j][0..1]) FROM %s");
+    }
+
+    @Test
+    public void testFunctionOverloadingWithMapLiteral() throws Throwable
+    {
+        assertOverloadForLiteral("map<bigint, bigint>", "{1: 2}", "map");
+
+        String error = "Type error: {1: 2} cannot be passed as argument 0 of function system.%s of type blob";
+        String[][] rejected = { { "blob_as_int", "SELECT k FROM %s WHERE k = blob_as_int({1: 2})" },
+                                { "blob_as_int", "SELECT k FROM %s WHERE k IN (blob_as_int({1: 2}))" },
+                                { "blob_as_text", "UPDATE %s SET t = blob_as_text({1: 2}) WHERE k = 0" },
+                                { "blob_as_text", "INSERT INTO %s (k, t) VALUES (2, blob_as_text({1: 2}))" },
+                                { "blob_as_text", "UPDATE %s SET t = 'a' WHERE k = 0 IF t = blob_as_text({1: 2})" },
+                                { "blob_as_int", "DELETE FROM %s WHERE k = blob_as_int({1: 2})" } };
+        for (String[] r : rejected)
+            assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), String.format(error, r[0]),
+                                      InvalidQueryException.class, r[1]);
+    }
+
+    /**
+     * Checks that a function overloaded for {@code type} and blob is called with its {@code type} overload, which
+     * returns {@code result}, when passed {@code literal}, which isn't assignable to blob; returns the function.
+     */
+    private String assertOverloadForLiteral(String type, String literal, String result) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int, t text)");
+        execute("INSERT INTO %s (k, i, j) VALUES (0, 1, 2)");
+
+        String fOverload = createFunction(KEYSPACE, type,
+                                          "CREATE FUNCTION %s (v " + type + ") " +
+                                          "CALLED ON NULL INPUT " +
+                                          "RETURNS text " +
+                                          "LANGUAGE java " +
+                                          "AS 'return \"" + result + "\";'");
+        createFunctionOverload(fOverload,
+                               "blob",
+                               "CREATE FUNCTION %s (b blob) " +
+                               "CALLED ON NULL INPUT " +
+                               "RETURNS text " +
+                               "LANGUAGE java " +
+                               "AS 'return \"blob\";'");
+
+        assertRowsNet(executeNet("SELECT " + fOverload + "(" + literal + ") FROM %s WHERE k = 0"), row(result));
+        executeNet("UPDATE %s SET t = " + fOverload + "(" + literal + ") WHERE k = 0");
+        executeNet("INSERT INTO %s (k, t) VALUES (1, " + fOverload + "(" + literal + "))");
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 0"), row(result));
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 1"), row(result));
+        assertRowsNet(executeNet("SELECT k FROM %s WHERE k = 0 AND t = " + fOverload + "(" + literal + ") ALLOW FILTERING"), row(0));
+        return fOverload;
     }
 
     @Test
