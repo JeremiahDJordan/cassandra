@@ -102,6 +102,16 @@ public class HandshakeTest
         assertFalse(channel.isOpen());
     }
 
+    @Test
+    public void testTimeoutCancelledWhenHandlerRemoved()
+    {
+        InboundConnectionInitiator.Handler handler = new InboundConnectionInitiator.Handler(new InboundConnectionSettings());
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
+        // as the pipeline does when the channel closes; EmbeddedChannel#close cancels every scheduled task itself
+        channel.pipeline().remove(handler);
+        Assert.assertEquals(-1, channel.runScheduledPendingTasks());
+    }
+
     private Result handshake(int outMin, int outMax) throws ExecutionException, InterruptedException
     {
         return handshake(new AcceptVersions(outMin, outMax), null);

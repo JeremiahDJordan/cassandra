@@ -2012,14 +2012,23 @@ public class DseHandshakeTest
         assertThat(timedOut.openBeforeTimeout).isEqualTo(!timedOut.peerClosed);
         assertThat(timedOut.openAfterTimeout).isFalse();
         assertThat(timedOut.logBeforeTimeout).extracting(ILoggingEvent::getLevel).noneMatch(Level.ERROR::equals);
+        assertThat(timedOut.log).extracting(ILoggingEvent::getFormattedMessage)
+                                .noneMatch(m -> m.contains("no third pre-4.0 handshake message"));
+        // the timeout of a socket the peer closed is cancelled with the handler
+        if (timedOut.peerClosed)
+        {
+            assertThat(timedOut.log).hasSameSizeAs(timedOut.logBeforeTimeout);
+            return;
+        }
         assertThat(timedOut.at(Level.ERROR)).extracting(ILoggingEvent::getFormattedMessage)
                                             .singleElement(STRING)
                                             .startsWith("Timeout handshaking with " + ABANDONING_PEER + " (on ");
-        assertThat(timedOut.log).extracting(ILoggingEvent::getFormattedMessage)
-                                .noneMatch(m -> m.contains("no third pre-4.0 handshake message"));
     }
 
-    /** No answer, no warning or error, the channel closed by the timeout with one debug line. */
+    /**
+     * No answer, no warning or error, the channel closed by the timeout with one debug line, or nothing logged when
+     * the peer closed it.
+     */
     private static void assertQuietTimeoutWithoutAFirstMessage(TimedOut timedOut, String as)
     {
         assertThat(timedOut.replies).as(as).isEmpty();
@@ -2028,15 +2037,18 @@ public class DseHandshakeTest
         assertThat(timedOut.log).as(as).extracting(ILoggingEvent::getLevel)
                                 .noneMatch(l -> l.isGreaterOrEqual(Level.WARN));
         assertThat(timedOut.logBeforeTimeout).as(as).isEmpty();
-        assertThat(timedOut.log).as(as).extracting(ILoggingEvent::getFormattedMessage)
-                                .containsExactly("no handshake message from " + ABANDONING_PEER + " within " +
-                                                 HandshakeProtocol.TIMEOUT_MILLIS + " ms (on " +
-                                                 inboundSettings().bindAddress + "); closing the socket");
+        if (timedOut.peerClosed)
+            assertThat(timedOut.log).as(as).isEmpty();
+        else
+            assertThat(timedOut.log).as(as).extracting(ILoggingEvent::getFormattedMessage)
+                                    .containsExactly("no handshake message from " + ABANDONING_PEER + " within " +
+                                                     HandshakeProtocol.TIMEOUT_MILLIS + " ms (on " +
+                                                     inboundSettings().bindAddress + "); closing the socket");
     }
 
     /**
-     * No error, no warning, one answer of 11 and the channel closed by the timeout with one debug line, whether the
-     * peer left the socket open or closed it.
+     * No error, no warning, one answer of 11 and the channel closed by the timeout with one debug line, or nothing
+     * logged by the timeout when the peer closed the socket.
      */
     private static void assertQuietAbandonedSocket(TimedOut timedOut, int requested)
     {
@@ -2049,10 +2061,13 @@ public class DseHandshakeTest
         List<String> loggedByTheTimeout = timedOut.log.subList(timedOut.logBeforeTimeout.size(), timedOut.log.size())
                                                       .stream().map(ILoggingEvent::getFormattedMessage)
                                                                .collect(Collectors.toList());
-        assertThat(loggedByTheTimeout).containsExactly("no third pre-4.0 handshake message from " + ABANDONING_PEER +
-                                                       " (requested version " + requested + ") within " +
-                                                       HandshakeProtocol.TIMEOUT_MILLIS + " ms (on " +
-                                                       inboundSettings().bindAddress + "); closing the socket");
+        if (timedOut.peerClosed)
+            assertThat(loggedByTheTimeout).isEmpty();
+        else
+            assertThat(loggedByTheTimeout).containsExactly("no third pre-4.0 handshake message from " +
+                                                           ABANDONING_PEER + " (requested version " + requested +
+                                                           ") within " + HandshakeProtocol.TIMEOUT_MILLIS + " ms (on " +
+                                                           inboundSettings().bindAddress + "); closing the socket");
     }
 
     /**
@@ -2067,7 +2082,7 @@ public class DseHandshakeTest
         assertQuietAbandonedSocket(timeOutAfter(PLAIN_PRE40_AT_12), DseCompat.NET_VERSION_PUBLISHED);
     }
 
-    /** The same socket closed by DSE instead of left open (DSE's code reads a disconnect): the same debug line. */
+    /** The same socket closed by DSE instead of left open (DSE's code reads a disconnect): nothing logged. */
     @Test
     public void socketClosedByDseAfterOurDowngradeIsQuietToo()
     {
@@ -2089,7 +2104,7 @@ public class DseHandshakeTest
             assertQuietAbandonedSocket(timeOutAfter(flaggedMsg1(version)), DseCompat.DSE_VERSION_BYTE);
     }
 
-    /** The same socket closed by DSE at once, as DSE 6.8.65 does: the same debug line, no error. */
+    /** The same socket closed by DSE at once, as DSE 6.8.65 does: nothing logged. */
     @Test
     public void socketClosedByDseAfterItsFlaggedRequestIsQuiet() throws Exception
     {
@@ -2098,7 +2113,7 @@ public class DseHandshakeTest
             assertQuietAbandonedSocket(timeOutAfter(true, flaggedMsg1(version)), DseCompat.DSE_VERSION_BYTE);
     }
 
-    /** Part of a third message after our answer, then silence: the same debug line, left open or closed. */
+    /** Part of a third message after our answer, then silence: the same debug line when left open. */
     @Test
     public void partialThirdMessageAfterOurDowngradeIsQuiet()
     {
@@ -2126,8 +2141,8 @@ public class DseHandshakeTest
 
     /**
      * A plain pre-4.0 first message at 10 (a 3.0 peer) or at the version we answer (11), then silence: nothing explains
-     * it, the timeout is an error, whether the peer left the socket open or closed it (the timeout is not cancelled
-     * then, as upstream).
+     * it, the timeout is an error when the peer left the socket open; when the peer closed it, the timeout is
+     * cancelled.
      */
     @Test
     public void missingThirdMessageAfterARequestAt10Or11IsAnError()
@@ -2147,8 +2162,8 @@ public class DseHandshakeTest
     }
 
     /**
-     * No bytes or part of DSE's flagged first message, then silence or a close: we never answered and nothing was
-     * decoded, so the timeout closes the socket with a debug line, as with the mode off.
+     * No bytes or part of DSE's flagged first message, then silence: we never answered and nothing was decoded, so the
+     * timeout closes the socket with a debug line, as with the mode off. After a close, nothing is logged.
      */
     @Test
     public void timeoutWithoutAFirstMessageIsQuiet() throws Exception
@@ -2165,8 +2180,8 @@ public class DseHandshakeTest
 
     /**
      * With the mode off no bytes, a partial first message and pre-4.0 first messages are never decoded or answered: the
-     * timeout closes the socket with a debug line and nothing is logged at WARN or above, also when the peer closed the
-     * socket before it fired.
+     * timeout closes the socket with a debug line and nothing is logged at WARN or above; nothing at all when the peer
+     * closed the socket before it was due.
      */
     @Test
     public void timeoutWithoutAFirstMessageIsQuietWithTheModeOff() throws Exception
