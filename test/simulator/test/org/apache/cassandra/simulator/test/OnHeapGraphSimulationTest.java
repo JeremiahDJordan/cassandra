@@ -208,6 +208,7 @@ public class OnHeapGraphSimulationTest extends SimulationTestBase
             ExecutorPlus executor = ExecutorFactory.Global.executorFactory().pooled("removers", NUM_THREADS);
 
             // Remove half the vectors concurrently
+            VectorType<?> vectorType = VectorType.getInstance(FloatType.instance, DIMENSIONS);
             AtomicInteger removeCounter = new AtomicInteger(0);
             for (int t = 0; t < NUM_THREADS; t++)
             {
@@ -216,7 +217,7 @@ public class OnHeapGraphSimulationTest extends SimulationTestBase
                     while ((idx = removeCounter.getAndIncrement()) < insertCount)
                     {
                         if (idx % 2 == 0)
-                            graph.remove(vectors.get(idx), idx);
+                            graph.remove(vectorType.composeAsFloat(vectors.get(idx)), idx);
                     }
                 });
             }
