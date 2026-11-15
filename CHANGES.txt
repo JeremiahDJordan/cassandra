@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Make the inferred type of collection literals independent of type hash codes (CASSANDRA-XXXXX)
  * Reject list and map literals passed as an argument of another type with InvalidRequestException, and resolve function overloads for list and map literal arguments (CASSANDRA-XXXXX)
  * Fix DROP INDEX failing with "was already marked compacted" after a legacy index is re-created with the same name (CASSANDRA-XXXXX)
  * Close inbound connections that time out before a handshake initiation message is decoded (CASSANDRA-XXXXX)
