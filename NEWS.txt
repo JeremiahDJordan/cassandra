@@ -447,6 +447,10 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - The offline tools read an sstable with the column types of its header, and Cassandra 3.0 recorded frozen user
+      types there as non-frozen (CASSANDRA-15035): sstabledump, sstablemetadata -s and sstablepartitions fail with an
+      EOFException on such "ma" to "me" sstables, as on Apache Cassandra. A node reads them with the table's schema:
+      import the sstable on a node, rewrite it with nodetool upgradesstables -a, and run the tool on the result.
     - SELECT queries using the parts of the WHERE and ORDER BY clauses that only DataStax supports, or that nodes on a
       messaging version below DS 10, such as Apache Cassandra 5.0 nodes, would evaluate differently, are rejected
       with an InvalidRequestException while the query can contact such a node: the OR operator (nested
