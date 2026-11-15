@@ -55,7 +55,8 @@ import org.openjdk.jmh.infra.Blackhole;
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Warmup(iterations = 3, time = 3, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 5, time = 5, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 1)
+// 128000 vectors of dimension 1536 don't fit in the 1GiB that .build/build-bench.xml gives the forks
+@Fork(value = 1, jvmArgsAppend = "-Xmx2G")
 @Threads(1)
 @State(Scope.Benchmark)
 public class OnDiskVectorValuesBench extends SAITester
