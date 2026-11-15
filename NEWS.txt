@@ -122,6 +122,11 @@ Upgrading
       in the timestamp of their REMOVE records (CASSANDRA-18119). Earlier DataStax 4.0 builds can't verify such a log
       and don't start while one is left by a crash. Before going back to an earlier build, start the node on this
       release and let it finish its leftover transaction logs, or stop it cleanly.
+    - The offline tools read an sstable with the column types of its header, and Cassandra 3.0 recorded frozen user
+      types there as non-frozen (CASSANDRA-15035): sstabledump and sstablemetadata -s fail with an EOFException on
+      such "ma" to "me" sstables, as on Apache Cassandra. Fix the header first: with the sstable in its table's data
+      directory and the node stopped, run sstablescrub -e fix-only <keyspace> <table>, which takes the types from the
+      table's schema (SSTableHeaderFix), and run the tool on the result.
 
 4.0.20
 ======
