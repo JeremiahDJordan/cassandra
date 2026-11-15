@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix replica filtering protection applying the per-partition limit to each page of a single-partition read (CASSANDRA-XXXXX)
  * Fix filtering on collections matching deleted and expired elements (CASSANDRA-XXXXX)
  * Apply short read protection to a single replica that returns candidate rows of a non-strict SAI filter (CASSANDRA-XXXXX)
  * Document that the offline tools fail on 3.x sstables whose header doesn't mark frozen user types frozen (CASSANDRA-XXXXX)
