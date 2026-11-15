@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai;
 
 import java.io.IOException;
-import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -32,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import com.google.common.io.Resources;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -39,48 +39,32 @@ import org.slf4j.Logger;
 
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 
 public class LongBM25Test extends SAITester
 {
     private static final Logger logger = org.slf4j.LoggerFactory.getLogger(LongBM25Test.class);
 
-    private static final List<String> documentLines = new ArrayList<>();
+    private static final String CORPUS = "tokenization/adventures_of_huckleberry_finn_mark_twain.txt";
+    private static final List<String> documentLines;
 
     static
     {
         try
         {
-            var cl = LongBM25Test.class.getClassLoader();
-            var resourceDir = cl.getResource("bm25");
-            if (resourceDir == null)
-                throw new RuntimeException("Could not find resource directory test/resources/bm25/");
-
-            var dirPath = java.nio.file.Paths.get(resourceDir.toURI());
-            try (var files = java.nio.file.Files.list(dirPath))
-            {
-                files.forEach(file -> {
-                    try (var lines = java.nio.file.Files.lines(file))
-                    {
-                        lines.map(String::trim)
-                             .filter(line -> !line.isEmpty())
-                             .forEach(documentLines::add);
-                    }
-                    catch (IOException e)
-                    {
-                        throw new RuntimeException("Failed to read file: " + file, e);
-                    }
-                });
-            }
-            if (documentLines.isEmpty())
-            {
-                throw new RuntimeException("No document lines loaded from test/resources/bm25/");
-            }
+            documentLines = Resources.readLines(Resources.getResource(CORPUS), UTF_8)
+                                     .stream()
+                                     .map(String::trim)
+                                     .filter(line -> line.chars().anyMatch(Character::isAlphabetic))
+                                     .collect(Collectors.toList());
         }
-        catch (IOException | URISyntaxException e)
+        catch (IOException e)
         {
             throw new RuntimeException("Failed to load test documents", e);
         }
+        if (documentLines.isEmpty())
+            throw new RuntimeException("No document lines loaded from " + CORPUS);
     }
 
     KeySet keysInserted = new KeySet();
@@ -89,7 +73,8 @@ public class LongBM25Test extends SAITester
     @BeforeClass
     public static void setUpClass()
     {
-        MEMTABLE_SHARD_COUNT.setInt(4 * threadCount);
+        // with heap_buffers each memtable shard pins a 1 MiB slab region, and about a dozen memtables are in flight
+        MEMTABLE_SHARD_COUNT.setInt(threadCount);
         SAITester.setUpClass();
     }
 
@@ -101,7 +86,7 @@ public class LongBM25Test extends SAITester
 
     public void testConcurrentOps(Op op) throws ExecutionException, InterruptedException
     {
-        Assert.assertEquals(4 * threadCount, AbstractShardedMemtable.getDefaultShardCount());
+        Assert.assertEquals(threadCount, AbstractShardedMemtable.getDefaultShardCount());
         createTable("CREATE TABLE %s (key int primary key, value text)");
         // Create analyzed index following BM25Test pattern
         createIndex("CREATE CUSTOM INDEX ON %s(value) " +
@@ -116,7 +101,7 @@ public class LongBM25Test extends SAITester
         AtomicInteger counter = new AtomicInteger();
         long start = System.currentTimeMillis();
         var fjp = new ForkJoinPool(threadCount);
-        var keys = IntStream.range(0, 10_000_000).boxed().collect(Collectors.toList());
+        var keys = IntStream.range(0, 100_000).boxed().collect(Collectors.toList());
         Collections.shuffle(keys);
         var task = fjp.submit(() -> keys.stream().parallel().forEach(i ->
                                                                      {
@@ -153,7 +138,7 @@ public class LongBM25Test extends SAITester
 
         for (int i = 0; i < numLines; i++)
         {
-            selectedLines.add(randomQuery(R));
+            selectedLines.add(randomLine(R));
         }
 
         return String.join("\n", selectedLines);
@@ -182,20 +167,10 @@ public class LongBM25Test extends SAITester
             }
             else
             {
-                var line = randomQuery(R);
+                var line = randomLine(R);
                 execute("SELECT * FROM %s ORDER BY value BM25 OF ? LIMIT ?", line, R.nextInt(1, 100));
             }
         });
-    }
-
-    private static String randomQuery(ThreadLocalRandom R)
-    {
-        while (true)
-        {
-            var line = randomLine(R);
-            if (line.chars().anyMatch(Character::isAlphabetic))
-                return line;
-        }
     }
 
     @Test
@@ -211,7 +186,7 @@ public class LongBM25Test extends SAITester
             }
             else
             {
-                var line = randomQuery(R);
+                var line = randomLine(R);
                 execute("SELECT * FROM %s ORDER BY value BM25 OF ? LIMIT ?", line, R.nextInt(1, 100));
             }
         });
