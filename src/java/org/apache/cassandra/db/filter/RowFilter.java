@@ -837,6 +837,9 @@ public class RowFilter implements Iterable<RowFilter.Expression>
                 if (column.isComplex())
                 {
                     ComplexColumnData complexData = row.getComplexColumnData(column);
+                    // the row isn't purged when the read needs reconciliation (see RowFilter#filter)
+                    if (complexData != null)
+                        complexData = complexData.purge(DeletionPurger.PURGE_ALL, nowInSec);
                     return complexData != null && operator.isSatisfiedBy(type, complexData, value);
                 }
                 else
@@ -950,8 +953,9 @@ public class RowFilter implements Iterable<RowFilter.Expression>
             MapType<?, ?> mt = (MapType<?, ?>) column.type;
             if (column.isComplex())
             {
+                // the row isn't purged when the read needs reconciliation (see RowFilter#filter)
                 Cell<?> cell = row.getCell(column, CellPath.create(key));
-                return cell != null && operator.isSatisfiedBy(mt.getValuesType(), cell.buffer(), value);
+                return cell != null && cell.isLive(nowInSec) && operator.isSatisfiedBy(mt.getValuesType(), cell.buffer(), value);
             }
             else
             {
