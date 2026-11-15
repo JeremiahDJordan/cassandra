@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Initialize CoordinatorWarnings for each page of in-JVM dtest paged queries (CASSANDRA-XXXXX)
  * Keep the SAI vector memtable index consistent with the row when concurrent writes of the row are retried (CASSANDRA-XXXXX)
  * Remove the old vector of a row from the SAI vector memtable index when a delete leaves the row with no live data (CASSANDRA-XXXXX)
  * Fix AssertionError in an SAI vector query with another predicate or a partition restriction on an SSTable whose rows have no vectors left (CASSANDRA-XXXXX)
