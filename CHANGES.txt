@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix missing rows in single-partition queries using a legacy index on a static column with a clustering restriction or paging (CASSANDRA-21882)
  * Return only the selected columns from in-JVM dtest paged queries (CASSANDRA-XXXXX)
  * Initialize CoordinatorWarnings for each page of in-JVM dtest paged queries (CASSANDRA-XXXXX)
  * Keep the SAI vector memtable index consistent with the row when concurrent writes of the row are retried (CASSANDRA-XXXXX)
