@@ -99,6 +99,8 @@ public class QuerySelectivityBench extends CQLTester
         CQLTester.prepareServer();
         beforeTest();
         DatabaseDescriptor.setAutoSnapshot(false);
+        // rangeQuery's results exceed the test yaml's read size failure threshold
+        DatabaseDescriptor.setReadThresholdsEnabled(false);
 
         // create the schema
         String table = createTable("CREATE TABLE %s (k int, c1 int, c2 blob, v int, p blob, PRIMARY KEY (k, c1, c2))");
