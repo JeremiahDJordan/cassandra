@@ -41,21 +41,27 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
@@ -65,6 +71,7 @@ import org.mockito.Mockito;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -109,6 +116,31 @@ public class SecondaryIndexManagerTest extends CQLTester
         String indexName = createIndex("CREATE INDEX ON %s(c)");
 
         assertMarkedAsBuilt(indexName);
+    }
+
+    /**
+     * A build, write, flush or read that got an index group before its index was dropped can still use the group.
+     */
+    @Test
+    public void singletonIndexGroupRemainsUsableAfterIndexIsDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String indexName = createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Index.Group group = cfs.indexManager.getIndexGroup(cfs.indexManager.getIndexByName(indexName));
+
+        dropIndex("DROP INDEX %s." + indexName);
+        assertTrue(cfs.indexManager.listIndexGroups().isEmpty());
+
+        DecoratedKey key = cfs.decorateKey(ByteBufferUtil.bytes(0));
+        try (WriteContext ctx = cfs.keyspace.getWriteHandler().createContextForIndexing())
+        {
+            assertNotNull(group.indexerFor(i -> true, key, cfs.metadata().regularAndStaticColumns(),
+                                           FBUtilities.nowInSeconds(), ctx, IndexTransaction.Type.UPDATE, null));
+        }
+        assertNotNull(group.queryPlanFor(Util.cmd(cfs).filterOn("v", Operator.EQ, 0).build().rowFilter()));
+        group.getFlushObserver(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                               null, cfs.metadata(), 0);
     }
 
     @Test
