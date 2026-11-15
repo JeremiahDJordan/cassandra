@@ -152,11 +152,17 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Unmetered
     private final TableMetadata actualMetadata;
 
+    /// The table's metadata when this memtable was created, i.e. `actualMetadata` without the dropped columns put
+    /// back. Writes are usually built with this same object, which is how `predatesColumnsOf` recognizes them.
+    @Unmetered
+    private final TableMetadata tableMetadataAtCreation;
+
     TrieMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner, Integer shardCountOption)
     {
         super(commitLogLowerBound, metadataRef, owner, shardCountOption);
         this.metrics = TrieMemtableMetricsView.getOrCreate(metadataRef.keyspace, metadataRef.name);
-        this.actualMetadata = withDroppedColumns(metadataRef.get());
+        this.tableMetadataAtCreation = metadataRef.get();
+        this.actualMetadata = withDroppedColumns(tableMetadataAtCreation);
         this.shards = generatePartitionShards(boundaries.shardCount(), actualMetadata, metrics, owner.readOrdering());
         this.mergedTrie = makeMergedTrie(shards);
         logger.trace("Created memtable with {} shards", this.shards.length);
@@ -223,6 +229,15 @@ public class TrieMemtable extends AbstractShardedMemtable
         // Cells are keyed with the ids of this memtable's columns, so it has to be switched if the columns change
         // (super.shouldSwitch already switches for every schema change).
         return !actualMetadata.regularAndStaticColumns().equals(withDroppedColumns(metadata.get()).regularAndStaticColumns());
+    }
+
+    @Override
+    public boolean predatesColumnsOf(PartitionUpdate update)
+    {
+        // Usually one comparison: the update is built with the metadata this memtable was created with. Otherwise,
+        // once the table's metadata has changed, the update can have columns or values of types (ALTER TYPE ... ADD)
+        // this memtable can't take, and the memtable created by the switch has the current metadata.
+        return update.metadata() != tableMetadataAtCreation && metadata.get() != tableMetadataAtCreation;
     }
 
     @Override
