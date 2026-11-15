@@ -38,6 +38,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -101,7 +102,7 @@ public abstract class BaseCompactionBench extends CQLTester
         if (size < 1)
             throw new IllegalArgumentException();
 
-        prepareServer();
+        setUpClass();
 
         String keyspaceName = createKeyspace("CREATE KEYSPACE %s with replication = " +
                 "{ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }" +
@@ -151,7 +152,6 @@ public abstract class BaseCompactionBench extends CQLTester
         }
     }
 
-    // overridden by CompactionBenchmark
     public String compactionClass()
     {
         return SizeTieredCompactionStrategy.class.getSimpleName();
@@ -198,6 +198,7 @@ public abstract class BaseCompactionBench extends CQLTester
     @TearDown(Level.Trial)
     public void teardown() throws Throwable
     {
+        LifecycleTransaction.waitForDeletions();
         removeShutdownHooks();
         tearDownClass();
         cleanup();
