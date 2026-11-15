@@ -360,7 +360,8 @@ public final class SimpleRestriction implements SingleRestriction
         for (int i = 0, m = columns.size(); i < m; i++)
         {
             ColumnMetadata column = columns.get(i);
-            ByteBuffer element = elements.get(i);
+            // a tuple bound to null has no elements
+            ByteBuffer element = i < elements.size() ? elements.get(i) : null;
             if (element == null)
                 throw invalidRequest("Invalid null value for %s in %s",
                                      column.name.toCQLString(), columnsExpression);
