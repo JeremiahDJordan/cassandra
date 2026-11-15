@@ -411,6 +411,10 @@ Upgrading
       runs this version or later. Earlier versions reject 0. When one of them coordinates a schema change that
       validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table that
       sets the option to 0. Before downgrading, set the option to 1 or more on those tables. (CASSANDRA-21615)
+    - The offline tools read an sstable with the column types of its header, and Cassandra 3.0 recorded frozen user
+      types there as non-frozen (CASSANDRA-15035): sstabledump, sstablemetadata -s and sstablepartitions fail with an
+      EOFException on such "ma" to "me" sstables, as on Apache Cassandra. A node reads them with the table's schema:
+      import the sstable on a node, rewrite it with nodetool upgradesstables -a, and run the tool on the result.
     - SELECT queries using the parts of the WHERE and ORDER BY clauses that only DataStax supports, or that nodes on a
       messaging version below DS 10, such as Apache Cassandra 5.0 nodes, would evaluate differently, are rejected
       with an InvalidRequestException while the query can contact such a node: the OR operator (nested
