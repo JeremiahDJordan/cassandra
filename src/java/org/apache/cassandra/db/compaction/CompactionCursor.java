@@ -78,9 +78,9 @@ public class CompactionCursor implements SSTableCursorMerger.MergeListener, Auto
         this.type = type;
         this.mergedPartitionsHistogram = new long[readers.size()];
         this.mergedRowsHistogram = new long[readers.size()];
-        TableMetadata metadata = controller.realm.metadata();
         this.rowBuilderRegular = BTreeRow.sortedBuilder();
-        this.rowBuilderStatic = metadata.hasStaticColumns() ? BTreeRow.sortedBuilder() : null;
+        // An input can have static rows when the table has no static column any more.
+        this.rowBuilderStatic = BTreeRow.sortedBuilder();
         this.cursor = makeMergedAndPurgedCursor(readers, tokenRange, controller, limiter, nowInSec);
         this.totalBytes = cursor.bytesTotal();
         this.currentBytes = 0;
@@ -101,7 +101,7 @@ public class CompactionCursor implements SSTableCursorMerger.MergeListener, Auto
         try
         {
             for (SSTableReader reader : readers)
-                cursors.add(new SortedStringTableCursor(reader, tokenRange, limiter));
+                cursors.add(makeSSTableCursor(reader, tokenRange, limiter));
             merged = new SSTableCursorMerger(cursors, metadata(), this);
 
             if (Iterables.any(readers, SSTableReader::mayHaveTombstones))
@@ -117,6 +117,27 @@ public class CompactionCursor implements SSTableCursorMerger.MergeListener, Auto
             Throwables.close(t, merged != null ? List.of(merged) : cursors);
             throw t;
         }
+    }
+
+    /**
+     * The sstable cursor leaves out the data of a dropped column that is not newer than the drop (see
+     * DeserializationHelper.isDropped), and the static rows of a table that has no static column any more, which can
+     * leave a complex column, a row or a partition with no content. They are skipped, as the iterators skip them: the
+     * merger must not compare the versions of a column that has no data, and the writer must not get an empty
+     * partition. Only an sstable whose header names a column dropped at or after its minimum timestamp can have such
+     * data.
+     */
+    private SSTableCursor makeSSTableCursor(SSTableReader reader, Range<Token> tokenRange, RateLimiter limiter)
+    {
+        SortedStringTableCursor cursor = new SortedStringTableCursor(reader, tokenRange, limiter);
+        // read after the cursor is created: drop records are never removed and a later drop has a later time, so this
+        // sees every drop the cursor applies
+        return mayLeaveEmptyData(reader, cursor, metadata()) ? new SkipEmptyDataCursor(cursor) : cursor;
+    }
+
+    private static boolean mayLeaveEmptyData(SSTableReader reader, SortedStringTableCursor cursor, TableMetadata metadata)
+    {
+        return cursor.skipsStaticRows() || reader.header.hasColumnDroppedAtOrAfter(metadata, reader.getMinTimestamp());
     }
 
     public SSTableCursor.Type copyOne(SSTableDataSink writer) throws IOException
