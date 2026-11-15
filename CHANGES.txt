@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Apply short read protection to a single replica that returns candidate rows of a non-strict SAI filter (CASSANDRA-XXXXX)
  * Document that the offline tools fail on 3.x sstables whose header doesn't mark frozen user types frozen (CASSANDRA-XXXXX)
  * Infer the type of list, set and vector literals in the selection from the first element type that all elements are of (CASSANDRA-XXXXX)
  * Reject collection, tuple and user type literals in the selection whose elements are not of the expected type (CASSANDRA-21736)
