@@ -658,6 +658,32 @@ public class AlterTest extends CQLTester
     }
 
     @Test
+    public void testLoadSSTablesWithDroppedCollectionsNamedLikePrimaryKeyColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c list<int>, s set<int> static, v int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, c, s, v) VALUES (1, 1, [1, 2], {1, 2}, 1)");
+        flush();
+        execute("ALTER TABLE %s DROP c");
+        execute("ALTER TABLE %s DROP s");
+
+        // primary key columns renamed to the names of the dropped non-frozen collections (ALTER TABLE rejects this
+        // rename): the sstable's columns are not read as primary key columns, which can't be non-frozen collections
+        SchemaTestUtil.announceTableUpdate(currentTableMetadata().unbuild()
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("ck", false),
+                                                                                         ColumnIdentifier.getInterned("c", false))
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("pk", false),
+                                                                                         ColumnIdentifier.getInterned("s", false))
+                                                                 .build());
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.clearUnsafe();
+        assertTrue(cfs.getLiveSSTables().isEmpty());
+        cfs.loadNewSSTables();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertRows(execute("SELECT * FROM %s"), row(1, 1, 1));
+    }
+
+    @Test
     // tests CASSANDRA-9565
     public void testDoubleWith() throws Throwable
     {
