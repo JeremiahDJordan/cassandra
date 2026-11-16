@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix AssertionError in an SAI vector query with another predicate or a partition restriction on an SSTable whose rows have no vectors left (CASSANDRA-XXXXX)
  * Fix NullPointerException in multi-column relations with a tuple bound to null (CASSANDRA-XXXXX)
  * Don't make SAI indexes created while streamed or imported SSTables are added queryable without them, also at startup, and keep failed builds out of the index views (CASSANDRA-XXXXX)
  * Build SAI indexes created while a stream is received before adding the streamed SSTables (CASSANDRA-XXXXX)
