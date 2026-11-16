@@ -255,6 +255,9 @@ Upgrading
       to load durations in map keys, is no longer needed and is ignored. CREATE TABLE, ALTER TABLE ADD and ALTER TYPE
       still reject such a type for a new column, and slice restrictions and CREATE INDEX on such a column are still
       rejected.
+    - A list or map literal passed to a function parameter of another type (e.g. count([i, j]) or blobasint({1: 2}))
+      is refused with an InvalidRequestException instead of failing with a server error, and with overloads such as
+      f(list<bigint>) and f(blob), f([1]) and f({1: 2}) call the overload that fits instead of being refused.
 
 4.0.20
 ======
