@@ -71,6 +71,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -341,8 +342,15 @@ public class IndexContext
         // leave the index without a value that a later update hands back as the old value: an update that writes the
         // same value again would see no change and leave the row unindexed, and one that removes the old value would
         // remove an occurrence that was never added. An expired value in the index only costs a candidate that
-        // post-filtering rejects, the same as a value that expires after it was indexed.
-        if (isNonFrozenCollection())
+        // post-filtering rejects, the same as a value that expires after it was indexed. The vector of a regular or
+        // static column is the exception: its index moves the row to the vector of the live cell, without old values.
+        if (indexesVectorCells())
+        {
+            Cell<?> cell = vectorCell(row);
+            if (cell != null)
+                ((VectorMemtableIndex) target).updateRowVector(key, row.clustering(), vectorOf(key, cell), mt, opGroup);
+        }
+        else if (isNonFrozenCollection())
         {
             Iterator<ByteBuffer> bufferIterator = getValuesOf(row, 0);
             if (bufferIterator != null)
@@ -634,6 +642,19 @@ public class IndexContext
         if (target == null)
             return;
 
+        if (indexesVectorCells())
+        {
+            // The rows passed here only hold the cells the write changed, and the old row those it removed: a vector
+            // cell only in the old row was removed with nothing in its place, e.g. by a row deletion.
+            Cell<?> cell = vectorCell(newRow);
+            if (cell != null || vectorCell(oldRow) != null)
+            {
+                ByteBuffer vector = cell == null ? null : vectorOf(key, cell);
+                ((VectorMemtableIndex) target).updateRowVector(key, newRow.clustering(), vector, memtable, opGroup);
+            }
+            return;
+        }
+
         // Use 0 for nowInSecs to get the value(s) from the oldRow regardless of its liveness status. To get to this point,
         // C* has already determined this is the current represntation of the oldRow in the memtable, and that means
         // we need to add the newValue to the index and remove the oldValue from it, even if it has already expired via
@@ -650,6 +671,27 @@ public class IndexContext
             ByteBuffer newValue = withoutOversizedVector(key, getValueOf(key, newRow, 0));
             target.update(key, oldRow.clustering(), oldValue, newValue, memtable, opGroup);
         }
+    }
+
+    private boolean indexesVectorCells()
+    {
+        return isVector()
+               && !isNonFrozenCollection()
+               && (column.kind == ColumnMetadata.Kind.REGULAR || column.kind == ColumnMetadata.Kind.STATIC);
+    }
+
+    private Cell<?> vectorCell(Row row)
+    {
+        // the cell of a static column is only in the static row
+        return column.isStatic() == row.isStatic() ? row.getCell(column) : null;
+    }
+
+    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector
+    private ByteBuffer vectorOf(DecoratedKey key, Cell<?> cell)
+    {
+        if (!cell.isLive(FBUtilities.nowInSeconds()) || !cell.buffer().hasRemaining())
+            return null;
+        return withoutOversizedVector(key, cell.buffer());
     }
 
     public void renewMemtable(Memtable renewed)
