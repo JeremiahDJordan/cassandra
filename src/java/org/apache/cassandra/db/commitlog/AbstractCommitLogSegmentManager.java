@@ -592,7 +592,8 @@ public abstract class AbstractCommitLogSegmentManager
         try
         {
             // On heavily loaded test envs we need a longer wait
-            assert awaitTermination(5L, TimeUnit.MINUTES) : "Assert waiting for termination failed on " + FBUtilities.now().toString();
+            if (!awaitTermination(5L, TimeUnit.MINUTES))
+                throw new AssertionError("Assert waiting for termination failed on " + FBUtilities.now().toString());
         }
         catch (InterruptedException e)
         {
