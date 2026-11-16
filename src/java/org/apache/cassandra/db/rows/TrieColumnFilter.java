@@ -68,8 +68,9 @@ public class TrieColumnFilter
     /// Create a filter trie that applies the given [ColumnFilter]:
     /// - the trie is restricted to only the fetched columns
     /// - columns that are fetched but not queried have their cell values dropped, and their cells older than the
-    ///   row's primary key liveness skipped (as done by `BTreeRow.filter` and by sstable reads, see `#10657`), except,
-    ///   in the DSE modes, those of a complex column, which sstable reads and DSE keep
+    ///   row's primary key liveness skipped when `DeserializationHelper#dropsOlderNotQueriedCells` drops them (as done
+    ///   by `BTreeRow.filter` and by sstable reads, see `#10657`), except, in the DSE modes, those of a complex column,
+    ///   which sstable reads and DSE keep
     /// - complex columns are restricted to their subselections, if any are specified, preserving the complex deletion
     /// - the row deletion is preserved
     ///
@@ -77,7 +78,8 @@ public class TrieColumnFilter
     ///                 false if the regular part
     /// @param mayFilterColumns must be set to `!filter.fetchesAllColumns(isStatic()) || !filter.allFetchedColumnsAreQueried()`
     /// @param rowLivenessTimestamp the timestamp of the row's primary key liveness, after applying any active deletion
-    ///                             (i.e. [LivenessInfo#NO_TIMESTAMP] if the active deletion shadows it); cells of
+    ///                             (i.e. [LivenessInfo#NO_TIMESTAMP] if the active deletion shadows it or
+    ///                             `DeserializationHelper#dropsOlderNotQueriedCells` keeps those cells); cells of
     ///                             fetched but not queried columns older than it are skipped
     public TrieColumnFilter(Columns columns,
                             Object2IntHashMap<ColumnIdentifier> columnIds,
