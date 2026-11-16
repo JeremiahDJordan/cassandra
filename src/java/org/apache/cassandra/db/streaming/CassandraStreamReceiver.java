@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -39,8 +40,10 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.ThrottledUnfilteredIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
@@ -210,6 +213,36 @@ public class CassandraStreamReceiver implements StreamReceiver
                || (session.streamOperation().requiresViewBuild() && hasViews(cfs) && DatabaseDescriptor.isMaterializedViewsOnRepairEnabled());
     }
 
+    /**
+     * The given partition of an sstable holding data with a TTL, with stats that say that it may hold such data. Each
+     * partition reports the stats of the whole sstable, whose min TTL counts its data without TTL, so when the sstable
+     * also holds such data, a partition reports no data with a TTL, even one holding only data with a TTL, and the
+     * memtable it is written to would take it as holding none (see
+     * {@link org.apache.cassandra.db.memtable.Memtable#hasExpiringData}). Any TTL is at least 1.
+     */
+    private static UnfilteredRowIterator withExpiringDataStats(UnfilteredRowIterator partition)
+    {
+        EncodingStats stats = partition.stats();
+        if (stats.minTTL != EncodingStats.NO_STATS.minTTL)
+            return partition;
+
+        EncodingStats expiringStats = new EncodingStats(stats.minTimestamp, stats.minLocalDeletionTime, 1);
+        return new WrappingUnfilteredRowIterator()
+        {
+            @Override
+            public UnfilteredRowIterator wrapped()
+            {
+                return partition;
+            }
+
+            @Override
+            public EncodingStats stats()
+            {
+                return expiringStats;
+            }
+        };
+    }
+
     private void sendThroughWritePath(ColumnFamilyStore cfs, Collection<SSTableReader> readers)
     {
         boolean writeCDCCommitLog = cdcRequiresWriteCommitLog(cfs);
@@ -218,6 +251,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         {
             Keyspace ks = Keyspace.open(reader.getKeyspaceName());
             WriteOptions opts = WriteOptions.forStreaming(session.streamOperation(), writeCDCCommitLog);
+            boolean hasExpiringData = reader.getMaxTTL() > LivenessInfo.NO_TTL;
             // When doing mutation-based repair we split each partition into smaller batches
             // ({@link Stream MAX_ROWS_PER_BATCH}) to avoid OOMing and generating heap pressure
             try (ISSTableScanner scanner = reader.getScanner();
@@ -230,7 +264,10 @@ public class CassandraStreamReceiver implements StreamReceiver
                     //
                     // If the CFS has CDC, however, these updates need to be written to the CommitLog
                     // so they get archived into the cdc_raw folder
-                    ks.apply(new Mutation(PartitionUpdate.fromIterator(throttledPartitions.next(), filter)), opts);
+                    UnfilteredRowIterator partition = throttledPartitions.next();
+                    if (hasExpiringData)
+                        partition = withExpiringDataStats(partition);
+                    ks.apply(new Mutation(PartitionUpdate.fromIterator(partition, filter)), opts);
                 }
             }
         }
