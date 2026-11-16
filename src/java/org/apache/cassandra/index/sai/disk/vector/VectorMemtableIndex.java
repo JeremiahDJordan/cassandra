@@ -48,7 +48,15 @@ import org.agrona.collections.IntHashSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slice;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -65,7 +73,9 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyListUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -95,18 +105,26 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private volatile KeyBounds keyBounds;
 
     private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
+    private final VectorType.VectorSerializer serializer;
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt, Version version)
     {
         super(indexContext, mt, version);
         this.columnQueryMetrics = (ColumnQueryMetrics.VectorIndexMetrics) indexContext.getColumnQueryMetrics();
         this.graph = new CassandraOnHeapGraph<>(indexContext, true, mt, version);
+        this.serializer = (VectorType.VectorSerializer) indexContext.getValidator().getSerializer();
     }
 
     @Override
     public Memtable getMemtable()
     {
         return memtable;
+    }
+
+    @VisibleForTesting
+    public CassandraOnHeapGraph<PrimaryKey> getGraph()
+    {
+        return graph;
     }
 
     @Override
@@ -131,6 +149,57 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         writeCount.increment();
         primaryKeys.add(primaryKey);
         return graph.add(value, primaryKey);
+    }
+
+    /**
+     * Indexes the row of a vector on a regular or static column under the given vector, or under none if it is null,
+     * in place of the vector the graph holds for the row. The memtable delivers each applied update of a row once, in
+     * apply order (see {@link org.apache.cassandra.index.Index.Indexer#requiresAtomicUpdates}), so the row is only in
+     * the postings of that vector. A memtable that applies updates neither atomically nor atomically on request passes
+     * the update of every merge attempt, and a lost attempt can leave the row under its vector.
+     */
+    public void updateRowVector(DecoratedKey key, Clustering clustering, @Nullable ByteBuffer value, Memtable memtable,
+                                OpOrder.Group opGroup)
+    {
+        PrimaryKey primaryKey = keyFactory.create(key, clustering);
+        VectorFloat<?> oldVector = graph.vectorForKey(primaryKey);
+        VectorFloat<?> newVector = null;
+        if (value != null)
+        {
+            if (oldVector != null && oldVector.equals(vts.createFloatVector(serializer.deserializeFloatArray(value))))
+                return;
+
+            // add the new vector before removing the old one, so we don't have a window where the row is not in the
+            // index at all
+            updateKeyBounds(primaryKey);
+            primaryKeys.add(primaryKey);
+            memtable.markExtraOnHeapUsed(graph.add(value, primaryKey), opGroup);
+            if (oldVector == null)
+                writeCount.increment();
+            else
+                overwriteCount.increment();
+
+            // the graph ignores an invalid vector during commit log replay, and then keeps the old one
+            VectorFloat<?> added = graph.vectorForKey(primaryKey);
+            newVector = added == oldVector ? null : added;
+        }
+        else if (oldVector == null)
+        {
+            return;
+        }
+
+        if (oldVector != null)
+            graph.remove(oldVector, primaryKey);
+
+        // remove primary key if it's no longer indexed
+        if (newVector == null)
+        {
+            primaryKeys.remove(primaryKey);
+            if (oldVector != null)
+                removedCount.increment();
+        }
+
+        onIndexUpdated();
     }
 
     @Override
@@ -162,6 +231,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             // make the changes in this order so we don't have a window where the row is not in the index at all
             if (newRemaining > 0)
             {
+                // the row may not have had a vector before, so its key may not be in primaryKeys yet, which key
+                // restricted searches use
+                primaryKeys.add(primaryKey);
                 memtable.markExtraOnHeapUsed(graph.add(newValue, primaryKey), opGroup);
                 overwriteCount.increment();
             }
@@ -462,7 +534,30 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     /** returns true if the index is non-empty and should be flushed */
     public boolean preFlush(ToIntFunction<PrimaryKey> ordinalMapper)
     {
-        return graph.preFlush(ordinalMapper);
+        return graph.preFlush(ordinalMapper, this::flushedValue);
+    }
+
+    // The indexed value of the key's row in this memtable, or null. An expired value counts (as in
+    // IndexContext#update); shadowing deletions are not applied, so queries discard the posting when they read the row.
+    private ByteBuffer flushedValue(PrimaryKey key)
+    {
+        ColumnMetadata column = indexContext.getDefinition();
+        Slices slices = column.isStatic() ? Slices.NONE : Slices.with(indexContext.comparator(), Slice.make(key.clustering()));
+        ColumnFilter columnFilter = ColumnFilter.selection(RegularAndStaticColumns.of(column));
+        try (UnfilteredRowIterator partition = memtable.rowIterator(key.partitionKey(), slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            if (partition == null)
+                return null;
+            if (column.isStatic())
+                return indexContext.getValueOf(key.partitionKey(), partition.staticRow(), 0);
+            while (partition.hasNext())
+            {
+                Unfiltered unfiltered = partition.next();
+                if (unfiltered.isRow())
+                    return indexContext.getValueOf(key.partitionKey(), (Row) unfiltered, 0);
+            }
+            return null;
+        }
     }
 
     @Override
