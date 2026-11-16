@@ -145,6 +145,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix GROUP BY queries with a limit or paging failing, or counting deleted rows, when the limits stop in a range tombstone (CASSANDRA-16431)
  * Add Filter.db and Summary.db rebuilt when opening an sstable to its TOC and components (CASSANDRA-XXXXX)
  * Check the COMPACTION component of Statistics.db in nodetool verify (CASSANDRA-XXXXX)
  * Throw CorruptSSTableException instead of NullPointerException when the first Data.db chunk of a partition read is corrupt (CASSANDRA-XXXXX)
