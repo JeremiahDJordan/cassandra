@@ -20,9 +20,11 @@ package org.apache.cassandra.db.streaming;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -49,6 +51,7 @@ import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
@@ -88,6 +91,9 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     protected volatile boolean receivedEntireSSTable;
 
+    // The SSTable-attached indexes when this receiver is created, before its SSTable writers: the flush observers of
+    // those writers write the components of these indexes, but not those of an index created later.
+    private final Set<Index> sstableAttachedIndexesAtStart;
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, int totalFiles)
     {
@@ -97,6 +103,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         // this should be revisited at a later date, so that LifecycleTransaction manages all sstable state changes
         this.txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
         this.sstables = new ArrayList<>(totalFiles);
+        this.sstableAttachedIndexesAtStart = cfs.indexManager.listSSTableAttachedIndexes();
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -317,16 +324,23 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
-                // don't stream the entire SSTable, validation is unnecessary, as the indexes have just been written
-                // via the SSTable flush observer, and an error there would have aborted the streaming transaction.
-                if (receivedEntireSSTable)
-                    // If we do validate, any exception thrown doing so will also abort the streaming transaction:
-                    cfs.indexManager.validateSSTableAttachedIndexes(readers, true, true);
-
-                // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
-                logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
-                added = cfs.addStreamedSSTables(readers, session.createdAtNanos(), this::finishTransaction);
+                // Validate the SSTable-attached indexes of entire SSTables. Otherwise, the flush observers have
+                // written the indexes in sstableAttachedIndexesAtStart, so only the indexes created since are built.
+                // Any exception thrown doing so fails the stream.
+                Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
+                                                                                        receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
+                                                                                        receivedEntireSSTable,
+                                                                                        receivedEntireSSTable);
+                try
+                {
+                    // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
+                    logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
+                    added = cfs.addStreamedSSTables(readers, session.createdAtNanos(), this::finishTransaction);
+                }
+                finally
+                {
+                    addLock.unlock();
+                }
 
                 //invalidate row and counter cache
                 if (added && (cfs.isRowCacheEnabled() || cfs.metadata().isCounter()))
