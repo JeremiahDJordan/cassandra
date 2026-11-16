@@ -295,6 +295,12 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     /** Minimum timestamp of all stored data */
     long getMinTimestamp();
 
+    /** Whether some of the stored data may have a TTL */
+    default boolean hasExpiringData()
+    {
+        return true;
+    }
+
     /** Min partition key inserted so far. */
     DecoratedKey minPartitionKey();
 
