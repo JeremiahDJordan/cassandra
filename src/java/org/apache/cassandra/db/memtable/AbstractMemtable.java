@@ -51,6 +51,8 @@ public abstract class AbstractMemtable implements Memtable
     protected AtomicLong minTimestamp = new AtomicLong(Long.MAX_VALUE);
     // The smallest local deletion time for all partitions in this memtable
     protected AtomicLong minLocalDeletionTime = new AtomicLong(Long.MAX_VALUE);
+    // Whether some data of this memtable has a TTL
+    protected volatile boolean hasExpiringData;
     // Note: statsCollector has corresponding statistics to the two above, but starts with an epoch value which is not
     // correct for their usage.
 
@@ -117,6 +119,12 @@ public abstract class AbstractMemtable implements Memtable
     public long getMinLocalDeletionTime()
     {
         return minLocalDeletionTime.get();
+    }
+
+    @Override
+    public boolean hasExpiringData()
+    {
+        return hasExpiringData;
     }
 
     protected static void updateMin(AtomicLong minTracker, long newValue)
