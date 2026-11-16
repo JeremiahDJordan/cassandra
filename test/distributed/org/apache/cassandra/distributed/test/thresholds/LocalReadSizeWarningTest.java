@@ -19,15 +19,20 @@
 package org.apache.cassandra.distributed.test.thresholds;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.List;
 
+import com.google.common.collect.Iterators;
 import org.junit.BeforeClass;
+import org.junit.Test;
 
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class LocalReadSizeWarningTest extends AbstractClientSizeWarning
 {
@@ -46,6 +51,45 @@ public class LocalReadSizeWarningTest extends AbstractClientSizeWarning
             DatabaseDescriptor.setLocalReadSizeWarnThreshold(new DataStorageSpec.LongBytesBound(1, KIBIBYTES));
             DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(2, KIBIBYTES));
         }));
+    }
+
+    @Test
+    public void warnThresholdWithPaging()
+    {
+        // with a page size of 2, the second page reads two values of 512 bytes, over the warn threshold (1 KiB)
+        insertTwoPages(1, 512);
+
+        enable(true);
+        Iterator<Object[]> rows = CLUSTER.coordinator(1).executeWithPaging("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1", ConsistencyLevel.ALL, 2);
+        assertThat(Iterators.size(rows)).isEqualTo(4);
+        assertWarnAborts(1, 0, 0);
+    }
+
+    @Test
+    public void failThresholdWithPaging()
+    {
+        // with a page size of 2, the second page reads two values of 1200 bytes, over the fail threshold (2 KiB)
+        insertTwoPages(1, 1200);
+
+        enable(true);
+        Iterator<Object[]> rows = CLUSTER.coordinator(1).executeWithPaging("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1", ConsistencyLevel.ALL, 2);
+        assertThat(rows.next()[1]).isEqualTo(1);
+        assertThat(rows.next()[1]).isEqualTo(2);
+        assertThatThrownBy(rows::hasNext).hasMessageContaining("(see local_read_size_fail_threshold)");
+        assertWarnAborts(0, 1, 1);
+
+        // the aborted page left no warnings state behind for the next paged query
+        insertTwoPages(2, 0);
+        rows = CLUSTER.coordinator(1).executeWithPaging("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 2", ConsistencyLevel.ALL, 1);
+        assertThat(Iterators.size(rows)).isEqualTo(4);
+        assertWarnAborts(0, 1, 0);
+    }
+
+    private static void insertTwoPages(int pk, int secondPageValueSize)
+    {
+        for (int ck = 1; ck <= 4; ck++)
+            CLUSTER.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (?, ?, ?)", ConsistencyLevel.ALL,
+                                           pk, ck, bytes(ck <= 2 ? 0 : secondPageValueSize));
     }
 
     @Override
