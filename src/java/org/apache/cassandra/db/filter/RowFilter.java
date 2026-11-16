@@ -2271,6 +2271,10 @@ public class RowFilter
                     AbstractType<?> elementType = type.kind == CollectionType.Kind.SET ? type.nameComparator() : type.valueComparator();
                     for (Cell<?> cell : complexData)
                     {
+                        // the row isn't purged when the read needs reconciliation (see RowFilter#filter)
+                        if (!cell.isLive(nowInSec))
+                            continue;
+
                         ByteBuffer elementValue = type.kind == CollectionType.Kind.SET ? cell.path().get(0) : cell.buffer();
                         if (analyzer != null)
                         {
@@ -2306,6 +2310,9 @@ public class RowFilter
                 {
                     for (Cell<?> cell : row.getComplexColumnData(column))
                     {
+                        if (!cell.isLive(nowInSec))
+                            continue;
+
                         AbstractType<?> elementType = mapType.nameComparator();
                         ByteBuffer elementValue = cell.path().get(0);
                         List<ByteBuffer> elementTokens = analyzer.indexedTokens(elementValue);
@@ -2315,7 +2322,8 @@ public class RowFilter
                     }
                     return false;
                 }
-                return row.getCell(column, CellPath.create(value)) != null;
+                Cell<?> cell = row.getCell(column, CellPath.create(value));
+                return cell != null && cell.isLive(nowInSec);
             }
             else
             {
@@ -2462,7 +2470,7 @@ public class RowFilter
             if (column.isComplex())
             {
                 Cell<?> cell = row.getCell(column, CellPath.create(key));
-                if (cell == null)
+                if (cell == null || !cell.isLive(nowInSec))
                     return false;
                 comp = mt.valueComparator().compare(cell.buffer(), value);
             }
