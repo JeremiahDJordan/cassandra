@@ -29,9 +29,12 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS;
 
 public class ReadDigestConsistencyTest extends TestBaseImpl
 {
@@ -87,6 +90,24 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
             Thread.sleep(2000);
             for (int node = 1; node <= 2; node++)
                 checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_data WHERE k = 1 AND c = 1"));
+        }
+    }
+
+    @Test
+    public void testDigestConsistencyWithNotQueriedDataOlderThanRowMarkerOfReadByName() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS, 1);
+             Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.older_not_queried (k int, c int, v int, w int, x int, PRIMARY KEY (k, c)) " +
+                                              "WITH read_repair = 'NONE' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_not_queried (k, c, v, w) VALUES (1, 1, 1, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
+            // node 1 has the older cells and the newer row marker in separate sstables, node 2 in one
+            cluster.get(1).flush(KEYSPACE);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_not_queried (k, c, x) VALUES (1, 1, 1) USING TIMESTAMP 2"), ConsistencyLevel.ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            for (int node = 1; node <= 2; node++)
+                checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_not_queried WHERE k = 1 AND c = 1"));
         }
     }
 
