@@ -19,6 +19,7 @@ package org.apache.cassandra.index;
 
 import java.io.FileNotFoundException;
 import java.net.SocketException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.Sets;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -37,12 +39,19 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.RangeTombstone;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
@@ -559,6 +568,46 @@ public class SecondaryIndexManagerTest extends CQLTester
         assertNotMarkedAsBuilt(indexName);
     }
 
+    /**
+     * A write that an index fails after the memtable applied it stays in the memtable without the index. A rebuild
+     * flushes the memtable first, so that it indexes the row from the sstable.
+     */
+    @Test
+    public void rebuildIndexesRowsMissedInTheMemtable()
+    {
+        for (String memtable : new String[]{ "SkipListMemtable", "TrieMemtable" })
+        {
+            createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b)) WITH memtable = { 'class': '" + memtable + "' }");
+            String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", FailingIndex.class.getName()));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            FailingIndex index = (FailingIndex) cfs.indexManager.getIndexByName(indexName);
+
+            FailingIndex.shouldFail = true;
+            try
+            {
+                execute("INSERT INTO %s (a, b, c) VALUES (0, 0, 0)");
+                fail(memtable + ": expected the index failure");
+            }
+            catch (RuntimeException e)
+            {
+                assertTrue(memtable + ": " + e, Throwables.getStackTraceAsString(e).contains(FailingIndex.FAILURE));
+            }
+            finally
+            {
+                FailingIndex.shouldFail = false;
+            }
+            // the write is applied, and the index missed it
+            assertRows(execute("SELECT a, b, c FROM %s"), row(0, 0, 0));
+            assertEquals(memtable, 0, index.rowsInserted.size());
+            assertEquals(memtable, 0, cfs.getLiveSSTables().size());
+
+            cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(indexName));
+            assertRows(execute("SELECT a, b, c FROM %s"), row(0, 0, 0));
+            assertEquals(memtable, 1, index.rowsInserted.size());
+            assertEquals(memtable, 1, index.rowsInserted.get(0).columnCount());
+        }
+    }
+
     @Test
     public void initializingIndexNotQueryableButMaybeWritable()
     {
@@ -834,6 +883,59 @@ public class SecondaryIndexManagerTest extends CQLTester
         SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
         Index index = manager.getIndexByName(indexName);
         return manager.isIndexWritable(index);
+    }
+
+    /**
+     * An index whose indexer records the inserted rows when it finishes, or fails then if {@link #shouldFail} is set.
+     */
+    public static class FailingIndex extends StubIndex
+    {
+        static final String FAILURE = "Injected failure of FailingIndex";
+        static volatile boolean shouldFail;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  int nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            List<Row> inserted = new ArrayList<>();
+            return new Indexer()
+            {
+                @Override
+                public void insertRow(Row row)
+                {
+                    inserted.add(row);
+                }
+
+                @Override
+                public void finish()
+                {
+                    if (shouldFail)
+                        throw new RuntimeException(FAILURE);
+                    rowsInserted.addAll(inserted);
+                }
+
+                public void begin() {}
+                public void partitionDelete(DeletionTime deletionTime) {}
+                public void rangeTombstone(RangeTombstone tombstone) {}
+                public void updateRow(Row oldRowData, Row newRowData) {}
+                public void removeRow(Row row) {}
+            };
+        }
     }
 
     public static class TestingIndex extends StubIndex
