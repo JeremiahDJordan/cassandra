@@ -387,6 +387,10 @@ Upgrading
       was flushed to. If you query such columns for the empty value, rebuild those indexes on each node after
       upgrading it, with nodetool rebuild_index: the SSTables flushed before the upgrade keep missing such rows until
       then, or until compacted.
+    - nodetool rebuild_index flushes the table before it rebuilds the indexes, also when they were already writable,
+      so that the rebuild covers the writes that are still in the memtable. A custom index can miss such a write if its
+      indexer fails after the memtable applied it. If that happens while the rebuild runs, another rebuild can be
+      needed. On a memtable that doesn't flush for index builds, a rebuild may not repair such a row.
 
 4.0.20
 ======
