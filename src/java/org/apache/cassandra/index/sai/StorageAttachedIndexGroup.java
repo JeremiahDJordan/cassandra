@@ -487,6 +487,28 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
+     * Adds an SSTable whose components for the given indexes are complete on disk to the views of these indexes. The
+     * cached descriptor of the SSTable can be older than the components, for example if a compaction that was stopped
+     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it.
+     *
+     * @return the set of column indexes that were marked as non-queryable as a result of their per-SSTable index files
+     * being corrupt or being unable to successfully update their views
+     */
+    synchronized Set<StorageAttachedIndex> onSSTableBuilt(SSTableReader sstable, Set<StorageAttachedIndex> indexes, boolean validate)
+    {
+        // Nothing would remove the cached descriptor of a compacted SSTable again
+        if (sstable.isMarkedCompacted())
+            return Collections.emptySet();
+
+        Collection<SSTableReader> built = Collections.singleton(sstable);
+        IndexDescriptor cached = descriptorFor(sstable);
+        boolean outdated = !cached.perSSTableComponents().isComplete();
+        for (StorageAttachedIndex index : indexes)
+            outdated |= !cached.perIndexComponents(index.getIndexContext()).isComplete();
+        return onSSTableChanged(outdated ? built : Collections.emptyList(), built, indexes, validate);
+    }
+
+    /**
      * open index files by checking number of {@link SSTableContext} and {@link SSTableIndex},
      * so transient open files during validation and files that are still open for in-flight requests will not be tracked.
      *
