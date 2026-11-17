@@ -315,6 +315,9 @@ Upgrading
     - A null element of an IN restriction that filters rows (on a regular or static column, on a clustering column
       after an unrestricted one, or on a component of a partition key) matches no value, as in Apache Cassandra 5.0:
       v IN (1, null) returns the rows with v = 1 instead of failing with a server error or a read failure.
+    - ANN, BM25 and ORDER BY queries on storage-attached indexes that restrict the whole partition key may restrict
+      clustering columns without an index (CASSANDRA-19544), when those restrictions don't need filtering; they were
+      refused.
 
 4.0.20
 ======
