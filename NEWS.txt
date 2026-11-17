@@ -458,6 +458,9 @@ Upgrading
     - CREATE INDEX of a storage-attached index on a vector whose elements aren't floats, which only exists with
       -Dcassandra.float_only_vectors=false, is refused, as in Apache Cassandra 5.0: such indexes returned wrong results
       or failed. An index created on such a column by an earlier release stays in the schema; drop it.
+    - A table with an SAI vector index flushes each memtable to a single SSTable, also on a node with several data
+      directories or with unified_compaction.l0_shards_enabled, as in CASSANDRA-19661: such flushes failed. Until
+      compaction moves them, the data of such a table can be in another data directory than its token range's.
 
 4.0.20
 ======
