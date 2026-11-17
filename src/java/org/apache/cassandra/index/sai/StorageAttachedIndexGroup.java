@@ -54,6 +54,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexerFailures;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.IndexGroupMetrics;
@@ -443,6 +444,54 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             }
         }
         return incomplete;
+    }
+
+    /**
+     * Adds an SSTable whose components for the given indexes are complete on disk to the views of these indexes. The
+     * cached descriptor of the SSTable can be older than the components, for example if a compaction that was stopped
+     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it. Other
+     * indexes can have skipped the SSTable for lack of its per-SSTable components, so it is added to the views of the
+     * queryable ones that don't have it. An index that isn't queryable gets it from its own build.
+     *
+     * @return the set of the given column indexes that were marked as non-queryable as a result of their per-SSTable
+     * index files being corrupt or being unable to successfully update their views
+     */
+    synchronized Set<StorageAttachedIndex> onSSTableBuilt(SSTableReader sstable, Set<StorageAttachedIndex> indexes, boolean validate)
+    {
+        // Nothing would remove the cached descriptor of a compacted SSTable again
+        if (sstable.isMarkedCompacted())
+            return Collections.emptySet();
+
+        Collection<SSTableReader> built = Collections.singleton(sstable);
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : indexes)
+            contexts.add(index.getIndexContext());
+
+        IndexDescriptor cached = descriptorFor(sstable);
+        IndexDescriptor onDisk = IndexDescriptor.load(sstable, contexts);
+        boolean outdated = isOutdated(cached.perSSTableComponents(), onDisk.perSSTableComponents());
+        for (IndexContext context : contexts)
+            outdated |= isOutdated(cached.perIndexComponents(context), onDisk.perIndexComponents(context));
+
+        // Without per-SSTable components, which another rebuild can have deleted since, every index would skip the SSTable
+        outdated &= onDisk.perSSTableComponents().isComplete();
+        if (!outdated)
+            return onSSTableChanged(Collections.emptyList(), built, indexes, validate);
+
+        Set<StorageAttachedIndex> toUpdate = new HashSet<>(indexes);
+        for (StorageAttachedIndex index : indices)
+        {
+            if (baseCfs.indexManager.isIndexQueryable(index) && !index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor))
+                toUpdate.add(index);
+        }
+        Set<StorageAttachedIndex> incomplete = new HashSet<>(onSSTableChanged(built, built, toUpdate, validate));
+        incomplete.retainAll(indexes);
+        return incomplete;
+    }
+
+    private static boolean isOutdated(IndexComponents.ForRead cached, IndexComponents.ForRead onDisk)
+    {
+        return !cached.isComplete() || !cached.buildId().equals(onDisk.buildId());
     }
 
     /**
