@@ -864,10 +864,9 @@ public enum CassandraRelevantProperties
     SAI_HNSW_VECTOR_CACHE_BYTES("cassandra.sai.vector_search.vector_cache_bytes", String.valueOf(4 * 1024 * 1024)),
 
     /**
-     * If true, a non-initial SAI index build that is stopped always fails by throwing
-     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}, instead of possibly returning
-     * normally as if it had completed. Set by processes that rely on a stopped index build failing in order to retry it,
-     * such as CNDB compactors.
+     * Not read: a stopped SAI index build always fails by throwing
+     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}. Processes that set it, such as CNDB
+     * compactors, get that behaviour without it.
      */
     SAI_INDEX_BUILD_FAIL_ON_STOP("cassandra.sai.index_build.fail_on_stop", "false"),
 
