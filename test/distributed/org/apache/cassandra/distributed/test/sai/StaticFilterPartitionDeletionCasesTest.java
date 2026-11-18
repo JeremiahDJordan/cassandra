@@ -66,6 +66,9 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
         { "P1", "sr NOT CONTAINS 3", "1,2",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
+        { "P3", "sm[1] != 5", "1,2",
+          "1: INSERT INTO %s (pk, sm) VALUES ($PK, {1: 5}) USING TIMESTAMP 1", "1: " + row(1, 2),
+          "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
         // P1 with the rows the other way round: the rows of the replica with the shadowed static row are last
         { "P8", "sr NOT CONTAINS 3", "1,2",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(2, 2),
