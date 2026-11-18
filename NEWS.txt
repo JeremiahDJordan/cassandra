@@ -557,6 +557,11 @@ Upgrading
       with float elements"). An existing such index, created by an earlier DataStax version, is kept and doesn't block
       other schema changes (Apache Cassandra 5.0 checks it on every change of the table), but SAI reads the bytes of
       its vectors as floats (and fails on variable-length elements), so its results are meaningless: drop it.
+    - Creating a storage-attached index (CREATE INDEX) now also stops a running major compaction of the table, on
+      every node, as it already did for other compactions: nodetool compact fails with a
+      CompactionInterruptedException, and its work is discarded. The initial build of the index waits for the
+      compaction to stop; if it can't stop within 2 minutes, the build fails on that node, and the index needs
+      nodetool rebuild_index there.
     - On the skip-list memtables (SkipListMemtable and ShardedSkipListMemtable), the writes to one partition of a
       table with a storage-attached index (SAI) are now applied one at a time, under a lock of the partition, as the
       trie memtables apply the writes of a shard: writes racing on a partition could make SAI's in-memory index lose
