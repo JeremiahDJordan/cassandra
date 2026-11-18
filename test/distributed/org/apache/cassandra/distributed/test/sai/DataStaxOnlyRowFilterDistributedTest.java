@@ -162,6 +162,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                               "SELECT k FROM %s.t WHERE k = 1 AND s NOT CONTAINS 7 ALLOW FILTERING",
                                               "SELECT k FROM %s.t WHERE m['a'] > 0",
                                               "SELECT k FROM %s.t WHERE n >= 0 AND n != 1 ALLOW FILTERING",
+                                              "SELECT k FROM %s.t WHERE n = 1 AND fs CONTAINS 1 ALLOW FILTERING",
                                               NON_STRICT_IN_QUERY))
             {
                 long start = System.nanoTime();
