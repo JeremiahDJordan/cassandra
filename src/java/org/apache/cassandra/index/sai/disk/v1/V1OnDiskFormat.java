@@ -218,7 +218,8 @@ public class V1OnDiskFormat implements OnDiskFormat
         return new MemtableIndexWriter(memtableIndex,
                                        perIndexComponents,
                                        memtableIndex == null ? context.keyFactory() : memtableIndex.keyFactory(),
-                                       rowMapping);
+                                       rowMapping,
+                                       index.isDropped());
     }
 
     protected Version getExpectedEarliestVersion(IndexComponent.ForRead component)
