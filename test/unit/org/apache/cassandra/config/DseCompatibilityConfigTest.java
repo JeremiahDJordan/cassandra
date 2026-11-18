@@ -32,6 +32,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Paxos;
@@ -285,6 +286,43 @@ public class DseCompatibilityConfigTest
         finally
         {
             DatabaseDescriptor.setPaxosStatePurging(purgingBefore);
+        }
+    }
+
+    /**
+     * In the DSE modes auto-repair scheduling is refused, in cassandra.yaml and through JMX: system_distributed keeps
+     * DSE's definition, without the auto-repair tables, until UPGRADING.
+     */
+    @Test
+    public void dseRefusesAutoRepairScheduling()
+    {
+        try (WithProperties autoRepair = new WithProperties().set(CassandraRelevantProperties.AUTOREPAIR_ENABLE, true))
+        {
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                                 StorageCompatibilityMode.DSE_6_9,
+                                                                                 StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                Config config = dse6Config();
+                config.storage_compatibility_mode = mode;
+                config.auto_repair = new AutoRepairConfig(true);
+                String refusal = "storage_compatibility_mode " + mode + " refuses auto-repair scheduling: it is not " +
+                                 "available while the upgrade from DSE is in progress";
+                assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(refusal);
+
+                AutoRepairConfig scheduling = new AutoRepairConfig(false);
+                assertThatThrownBy(scheduling::startScheduler)
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(refusal);
+                assertThat(scheduling.isAutoRepairSchedulingEnabled()).isFalse();
+            }
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            Config none = new Config();
+            none.auto_repair = new AutoRepairConfig(true);
+            DseCompatibilityConfig.apply(none);
         }
     }
 
