@@ -945,7 +945,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         public boolean matchesStaticRow()
         {
-            return filter.isSatisfiedBy(key, staticRow, staticRow);
+            return filter.isSatisfiedByStaticRow(key, staticRow);
         }
 
         @Override
