@@ -56,10 +56,10 @@ public class CompactionCursorTest extends CQLTester
             RandomAccessReader reader = Mockito.spy((RandomAccessReader) invocation.callRealMethod());
             opened.add(reader);
             return reader;
-        }).when(first).openDataReader(Mockito.any(), Mockito.any());
+        }).when(first).openDataReaderForScan(Mockito.any());
         SSTableReader second = Mockito.spy(sstables.get(1));
         FSReadError error = new FSReadError(new IOException("injected read error"), second.getFilename());
-        Mockito.doThrow(error).when(second).openDataReader(Mockito.any(), Mockito.any());
+        Mockito.doThrow(error).when(second).openDataReaderForScan(Mockito.any());
 
         try (CompactionController controller = new CompactionController(cfs, Collections.emptySet(), Integer.MIN_VALUE))
         {
