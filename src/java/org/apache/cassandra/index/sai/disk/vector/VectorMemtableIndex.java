@@ -96,7 +96,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private PrimaryKey minimumKey;
     private PrimaryKey maximumKey;
 
-    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
+    // With a vector in a partition key column the static row and the rows of a partition are all indexed: keep their
+    // keys apart (a static key compares equal to the row keys of its partition)
+    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>(PrimaryKey.STATIC_BEFORE_ROWS);
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt)
     {
@@ -364,6 +366,13 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             if (min == null || max == null)
                 return false;
 
+            // static rows only, before the range check, whose bounds are static row keys
+            if (isStatic)
+            {
+                keys = PrimaryKeyListUtil.toStaticRowKeys(keys);
+                if (nextKey != null)
+                    nextKey = nextKey.forStaticRow();
+            }
             var memtableKeys = PrimaryKeyListUtil.getKeysInRange(keys, min, max);
             keysInRange += memtableKeys.size();
             int keysMapped = 0;
@@ -371,11 +380,6 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             {
                 if ((keysMapped++ & (KEYS_PER_CHECKPOINT - 1)) == 0)
                     context.checkpoint();
-                // if the indexed column is static, we need to get the static row associated with the non-static row that
-                // might be referenced by the key
-                if (isStatic)
-                    k = k.forStaticRow();
-
                 var v = graph.vectorForKey(k);
                 if (v == null)
                     continue;

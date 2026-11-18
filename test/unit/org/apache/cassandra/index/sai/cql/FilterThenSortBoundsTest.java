@@ -919,24 +919,59 @@ public class FilterThenSortBoundsTest extends SAITester
         }
     }
 
+    /**
+     * The keys of the predicate missing from an sstable lead to their ceiling row there, which can be the static row of
+     * a partition, whose key compares equal to the row keys of that partition: partition (3, 3) has a static row in the
+     * sstable, and (4, 1) sorts before it and is in the memtable only.
+     */
     @Test
-    public void testAnnStaticKeyMatchesVectorRowOfItsPartition()
+    public void testAnnKeyCeilingAtAStaticRow()
     {
-        for (Version version : new Version[]{ Version.EC, Version.GA })
+        for (String staticRowWrite : new String[]{ "DELETE st FROM %s WHERE pk1 = 3 AND pk2 = 3", "INSERT INTO %s (pk1, pk2, st) VALUES (3, 3, 5)" })
         {
-            SAIUtil.setCurrentVersion(version);
-            createTable("CREATE TABLE %s (pk int, ck int, s int static, v vector<float, 2>, PRIMARY KEY (pk, ck))");
-            createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
-            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+            createTable("CREATE TABLE %s (pk1 int, pk2 int, ck int, st int static, v int, vec vector<float, 2>, PRIMARY KEY ((pk1, pk2), ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
             disableCompaction();
-            // the only vector row of the partition in one sstable, its static column in another
-            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, [1, 1])");
+            execute(staticRowWrite);
+            execute("INSERT INTO %s (pk1, pk2, ck, v, vec) VALUES (4, 0, 5, 124, [7.746041, 8.3552])");
+            execute("INSERT INTO %s (pk1, pk2, ck, v, vec) VALUES (3, 3, 2, 125, [5.55044, 9.288937])");
             flush();
-            execute("UPDATE %s SET s = 1 WHERE pk = 0");
+            execute("INSERT INTO %s (pk1, pk2, ck) VALUES (4, 1, 2)");
+
+            String query = "SELECT pk1, pk2, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000" + FILTER_THEN_SORT;
+            assertRowsIgnoringOrder(execute(query), row(3, 3, 2), row(4, 0, 5));
             flush();
-            assertRows(execute("SELECT pk, ck FROM %s WHERE s = 1 ORDER BY v ANN OF [1, 1] LIMIT " + LIMIT + FILTER_THEN_SORT),
-                       row(0, 0));
+            assertRowsIgnoringOrder(execute(query), row(3, 3, 2), row(4, 0, 5));
         }
+    }
+
+    @Test
+    public void testAnnRowsAlternatingBetweenSSTables()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, st int static, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        disableCompaction();
+
+        // the key of each row of the second sstable is missing from the first, where its ceiling is the static row of
+        // the next partition, which compares equal to both keys of that partition; after ten such keys they are
+        // skipped by a sequential scan instead of a binary search
+        Object[][] rows = new Object[40][];
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, st, vec) VALUES (?, 0, 1, [?, 1])", pk, (float) pk);
+            rows[2 * pk] = row(pk, 0);
+        }
+        flush();
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, vec) VALUES (?, 1, [?, 1])", pk, (float) pk);
+            rows[2 * pk + 1] = row(pk, 1);
+        }
+        flush();
+
+        assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000" + FILTER_THEN_SORT), rows);
     }
 
     @Test

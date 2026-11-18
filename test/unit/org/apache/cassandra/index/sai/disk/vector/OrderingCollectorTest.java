@@ -500,5 +500,4 @@ public class OrderingCollectorTest extends SAITester
             return partition(iterator.next().primaryKey());
         }
     }
-
 }

@@ -538,6 +538,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         private final boolean mayPostFilter;
         private final int limit;
         private final int rerankK;
+        private final boolean isStatic;
 
         // open while a batch of keys is mapped
         private PrimaryKeyMap primaryKeyMap;
@@ -572,6 +573,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             this.mayPostFilter = mayPostFilter;
             this.limit = limit;
             this.rerankK = orderer.rerankKFor(limit, graph.getCompression());
+            this.isStatic = indexContext.getDefinition().isStatic();
         }
 
         private int segmentRows()
@@ -584,6 +586,13 @@ public class V2VectorIndexSearcher extends IndexSearcher
         {
             if (exhausted)
                 return false;
+            // static rows only, before the range check, whose bounds are static row keys
+            if (isStatic)
+            {
+                keys = PrimaryKeyListUtil.toStaticRowKeys(keys);
+                if (nextKey != null)
+                    nextKey = nextKey.forStaticRow();
+            }
             // Only the primary keys in the segment's range are mapped
             var segmentKeys = PrimaryKeyListUtil.getKeysInRange(keys, metadata.minKey, metadata.maxKey);
             if (!segmentKeys.isEmpty())
@@ -718,8 +727,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
-                            var nextPrimaryKey = keysInRange.get(i + keysToSkip);
-                            cmp = nextPrimaryKey.compareTo(ceilingPrimaryKey);
+                            cmp = compareWithCeiling(keysInRange.get(i + keysToSkip));
                             if (cmp >= 0)
                                 break;
                         }
@@ -732,7 +740,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     {
                         // Use a sublist to only search the remaining primary keys in range.
                         List<PrimaryKey> keysRemaining = keysInRange.subList(i, keysInRange.size());
-                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey);
+                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, null, (key, ignored) -> compareWithCeiling(key));
                         if (nextIndexForCeiling < 0)
                             // We got the inversion of the insertion point. Invert it to get the insertion point.
                             nextIndexForCeiling = ~nextIndexForCeiling;
@@ -782,6 +790,16 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         countPartition(sstableRowId);
                 }
             }
+        }
+
+        /**
+         * Compares a key with the ceiling. A static row compares equal to the rows of its partition, which follow it in
+         * the sstable, so a row key is taken as greater than a static ceiling of its partition.
+         */
+        private int compareWithCeiling(PrimaryKey key)
+        {
+            int cmp = key.compareTo(ceilingPrimaryKey);
+            return cmp == 0 && !ceilingPrimaryKey.hasClustering() && key.hasClustering() ? 1 : cmp;
         }
 
         private void countPartition(long sstableRowId)

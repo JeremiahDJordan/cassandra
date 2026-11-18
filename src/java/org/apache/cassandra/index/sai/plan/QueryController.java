@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -62,10 +63,13 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.OptimizerOptions;
@@ -76,7 +80,10 @@ import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.rows.UnfilteredSource;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -99,6 +106,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowWithSource;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -1040,6 +1048,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * collector of every sstable segment and memtable index of the ordering column, which keeps what it needs to order
      * the keys that it has. Unless the query asks for filter-then-sort, a collector of a query over the whole ring may
      * stop taking keys and search its whole graph, leaving the rows that don't match the keys to the post-filter.
+     * <p>
+     * If a key stands for its whole partition, the keys go through a {@link PartitionKeyExpander}, which replaces them
+     * by the keys of the partition's rows.
      */
     private CloseableIterator<PrimaryKeyWithSortKey> collectTopKRows(KeyRangeIterator source, int softLimit)
     {
@@ -1061,7 +1072,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
             List<CollectorSource> remaining = new ArrayList<>(sources);
             List<PrimaryKey> batch = new ArrayList<>();
-            long keys = forEachKeyInRange(source, key -> {
+            Predicate<PrimaryKey> batcher = key -> {
                 if (batch.size() < KEYS_PER_BATCH)
                 {
                     batch.add(key);
@@ -1071,7 +1082,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 addBatch(remaining, batch, key);
                 batch.add(key);
                 return !remaining.isEmpty();
-            });
+            };
+            PartitionKeyExpander expander = expandsPartitionKeys() ? new PartitionKeyExpander(batcher) : null;
+            long keys = forEachKeyInRange(source, expander == null ? batcher : expander);
+            if (expander != null)
+                expander.flush();
             if (!batch.isEmpty())
                 addBatch(remaining, batch, null);
             Tracing.logAndTrace(logger, "SAI predicates produced {} keys", keys);
@@ -1165,6 +1180,221 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             var msg = String.format("Failed search on index %s, aborting query.", index.getSSTable());
             logger.debug(index.getIndexContext().logMessage(msg), t);
+        }
+    }
+
+    /**
+     * The ordering indexes need a key per row, but a key without a clustering (of a static row, from an index on a
+     * static or partition key column) stands for its whole partition. This replaces the keys of every partition with
+     * such a key by the keys of its rows that have a value for the ordered column in the ordering index's memtables
+     * and sstables: for a primary key column, the keys of its live rows, or, for a partition key column and no live
+     * row, the clustering-less key, which the ordering answers with the static row. The keys of a partition are
+     * adjacent, since they are sorted by partition first.
+     */
+    private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys)
+    {
+        TableMetadata table = cfs.metadata();
+        ColumnMetadata orderedColumn = orderer.context.getDefinition();
+
+        List<PrimaryKey> expanded = null;
+        ColumnFilter columnFilter = null;
+        int start = 0;
+        while (start < keys.size())
+        {
+            DecoratedKey partitionKey = keys.get(start).partitionKey();
+            boolean wholePartition = false;
+            int end = start;
+            while (end < keys.size() && keys.get(end).partitionKey().equals(partitionKey))
+                wholePartition |= !keys.get(end++).hasClustering();
+
+            if (wholePartition && expanded == null)
+            {
+                expanded = new ArrayList<>(keys.subList(0, start));
+                // every row has a value for a primary key column, which no cell holds
+                columnFilter = orderedColumn.isPrimaryKeyColumn()
+                               ? ColumnFilter.all(table)
+                               : ColumnFilter.selection(RegularAndStaticColumns.of(orderedColumn));
+            }
+
+            if (wholePartition && orderedColumn.isPrimaryKeyColumn())
+            {
+                // A dead row of a primary key column is never stale by its value, so take the live rows of the merged
+                // partition, or the static key if none is live and the column is in the partition key
+                if (!addLiveRowKeys(partitionKey, columnFilter, expanded) && orderedColumn.isPartitionKey())
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        if (!keys.get(i).hasClustering())
+                        {
+                            expanded.add(keys.get(i));
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (wholePartition)
+            {
+                addRowKeys(partitionKey, orderedColumn, columnFilter, expanded);
+            }
+            else if (expanded != null)
+                expanded.addAll(keys.subList(start, end));
+            start = end;
+        }
+        return expanded == null ? keys : expanded;
+    }
+
+    /**
+     * Only row-aware keys of the static rows of a table with clustering columns lack a clustering, and only an index on
+     * a static or partition key column gives them. (An index on a static column orders static rows, so their keys are
+     * the ones it needs.)
+     */
+    private boolean expandsPartitionKeys()
+    {
+        TableMetadata table = cfs.metadata();
+        if (!indexFeatureSet.isRowAware()
+            || table.clusteringColumns().isEmpty()
+            || !table.hasStaticColumns()
+            || orderer.context.getDefinition().isStatic())
+            return false;
+        for (RowFilter.Expression expression : command.rowFilter().withoutOrderingExpressions().expressions())
+        {
+            if (expression.column().isStatic() || expression.column().isPartitionKey())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Passes the keys on to a consumer partition by partition, replacing the keys of a partition as
+     * {@link #expandPartitionKeys} does, for the keys streamed to the collectors of an ANN ordering.
+     */
+    private class PartitionKeyExpander implements Predicate<PrimaryKey>
+    {
+        private final Predicate<PrimaryKey> consumer;
+        private final List<PrimaryKey> partitionKeys = new ArrayList<>();
+
+        PartitionKeyExpander(Predicate<PrimaryKey> consumer)
+        {
+            this.consumer = consumer;
+        }
+
+        @Override
+        public boolean test(PrimaryKey key)
+        {
+            if (!partitionKeys.isEmpty() && !partitionKeys.get(0).partitionKey().equals(key.partitionKey()) && !flush())
+                return false;
+            partitionKeys.add(key);
+            return true;
+        }
+
+        /**
+         * Passes on the keys of the current partition.
+         *
+         * @return false if the consumer takes no more keys
+         */
+        boolean flush()
+        {
+            try
+            {
+                for (PrimaryKey key : expandPartitionKeys(partitionKeys))
+                {
+                    if (!consumer.test(key))
+                        return false;
+                }
+                return true;
+            }
+            finally
+            {
+                partitionKeys.clear();
+            }
+        }
+    }
+
+    private void addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys)
+    {
+        ColumnFamilyStore.ViewFragment view = sstablesHolding(getQueryView(orderer.context).viewFragment, partitionKey);
+        NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
+        for (Memtable memtable : view.memtables)
+            addClusterings(memtable, partitionKey, orderedColumn, columnFilter, clusterings, queryContext);
+        for (SSTableReader sstable : view.sstables)
+            addClusterings(sstable, partitionKey, orderedColumn, columnFilter, clusterings, queryContext);
+
+        for (Clustering<?> clustering : clusterings)
+            keys.add(primaryKeyFactory().create(partitionKey, clustering));
+    }
+
+    /**
+     * Adds the keys of the live rows of the given partition, merged over the memtables and sstables of the ordering
+     * index's view.
+     *
+     * @return whether the partition has a live row
+     */
+    private boolean addLiveRowKeys(DecoratedKey partitionKey, ColumnFilter columnFilter, List<PrimaryKey> keys)
+    {
+        ColumnFamilyStore.ViewFragment view = sstablesHolding(getQueryView(orderer.context).viewFragment, partitionKey);
+        List<UnfilteredRowIterator> sources = new ArrayList<>();
+        try
+        {
+            for (Memtable memtable : view.memtables)
+                addSource(memtable, partitionKey, columnFilter, sources);
+            for (SSTableReader sstable : view.sstables)
+                addSource(sstable, partitionKey, columnFilter, sources);
+        }
+        catch (Throwable t)
+        {
+            // UnfilteredRowIterators.merge closes the sources itself if it fails
+            Throwables.closeAndAddSuppressed(t, sources.toArray(new AutoCloseable[0]));
+            throw t;
+        }
+        if (sources.isEmpty())
+            return false;
+
+        boolean enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
+        boolean anyLive = false;
+        try (UnfilteredRowIterator rows = UnfilteredRowIterators.merge(sources))
+        {
+            while (rows.hasNext())
+            {
+                queryContext.checkpoint();
+                Unfiltered unfiltered = rows.next();
+                if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(command.nowInSec(), enforceStrictLiveness))
+                {
+                    keys.add(primaryKeyFactory().create(partitionKey, ((Row) unfiltered).clustering()));
+                    anyLive = true;
+                }
+            }
+        }
+        return anyLive;
+    }
+
+    private static void addSource(UnfilteredSource source, DecoratedKey partitionKey, ColumnFilter columnFilter, List<UnfilteredRowIterator> sources)
+    {
+        UnfilteredRowIterator rows = source.rowIterator(partitionKey, Slices.ALL, columnFilter, false, SSTableReadsListener.NOOP_LISTENER);
+        // a memtable returns null for a partition it doesn't have
+        if (rows != null)
+            sources.add(rows);
+    }
+
+    private static void addClusterings(UnfilteredSource source,
+                                       DecoratedKey partitionKey,
+                                       ColumnMetadata orderedColumn,
+                                       ColumnFilter columnFilter,
+                                       NavigableSet<Clustering<?>> clusterings,
+                                       QueryContext queryContext)
+    {
+        try (UnfilteredRowIterator rows = source.rowIterator(partitionKey, Slices.ALL, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            while (rows != null && rows.hasNext())
+            {
+                queryContext.checkpoint();
+                Unfiltered unfiltered = rows.next();
+                if (!unfiltered.isRow())
+                    continue;
+                // Rows without a value for the ordered column in this source can't be ordered by it from this source.
+                Row row = (Row) unfiltered;
+                if (row.getCell(orderedColumn) != null)
+                    clusterings.add(row.clustering());
+            }
         }
     }
 
