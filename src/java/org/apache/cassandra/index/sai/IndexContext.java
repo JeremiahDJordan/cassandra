@@ -407,6 +407,21 @@ public class IndexContext
     }
 
     /**
+     * The term this index holds for the given value: {@link TypeUtil#asIndexBytes}, or the value as written for a
+     * literal whose canonical form doesn't fit {@link #maxTermSize()} or the sstable index writers while the value as
+     * written does (queries search both forms, see {@link Expression#withUncanonicalizedBounds}).
+     */
+    public ByteBuffer asIndexTerm(ByteBuffer value)
+    {
+        ByteBuffer term = TypeUtil.asIndexBytes(value, getValidator());
+        if (term == value || term == null || !isLiteral())
+            return term;
+
+        long maxTermSize = maxTermSize();
+        return !fitsMaxTermSize(term, maxTermSize) && fitsMaxTermSize(value, maxTermSize) ? value : term;
+    }
+
+    /**
      * Returns the maximum size of the terms of a vector index, see {@link #maxTermSize()}.
      */
     public static long maxVectorTermSize()
@@ -1256,9 +1271,9 @@ public class IndexContext
 
     /**
      * Logs that the given map entry isn't indexed, because its key or its value is too large to be part of an entry
-     * term (see {@link TypeUtil#isIndexableMapEntry(Cell)}). Client writes of such entries are rejected (see
-     * {@link #validateIndexableMapEntries(Row)}), but those written otherwise, or before that validation, still
-     * reach the index, which leaves them out like other oversized terms.
+     * term (see {@link TypeUtil#fitsMapEntryTerm(Cell)}). Client writes of such entries are
+     * rejected (see {@link #validateIndexableMapEntries(Row)}), but those written otherwise, or before that
+     * validation, still reach the index, which leaves them out like other oversized terms.
      */
     private void logUnindexableMapEntry(Cell<?> cell)
     {
@@ -1266,17 +1281,18 @@ public class IndexContext
     }
 
     /**
-     * Describes what is too large in the given map entry for an entries index: e.g. "its key is 65536 bytes, more than
-     * the 65534 bytes an entry key can hold".
+     * Describes what is too large in the given map entry for this entries index: e.g. "its key is 65536 bytes, more
+     * than the 65534 bytes an entry key can hold". The sizes are those the index holds (see
+     * {@link TypeUtil#mapEntryKeySize}).
      */
-    private static String describeOversizedMapEntry(Cell<?> cell)
+    private String describeOversizedMapEntry(Cell<?> cell)
     {
         List<String> parts = new ArrayList<>(2);
-        int keySize = cell.path().get(0).remaining();
+        int keySize = TypeUtil.mapEntryKeySize(cell, validator);
         if (keySize > TypeUtil.MAX_MAP_ENTRY_KEY_SIZE)
             parts.add(String.format("its key is %d bytes, more than the %d bytes an entry key can hold",
                                     keySize, TypeUtil.MAX_MAP_ENTRY_KEY_SIZE));
-        int valueSize = cell.valueSize();
+        int valueSize = TypeUtil.mapEntryValueSize(cell, validator);
         if (valueSize > TypeUtil.MAX_MAP_ENTRY_VALUE_SIZE)
             parts.add(String.format("its value is %d bytes, more than the %d bytes an entry value can hold",
                                     valueSize, TypeUtil.MAX_MAP_ENTRY_VALUE_SIZE));
@@ -1285,8 +1301,8 @@ public class IndexContext
 
     /**
      * Rejects a write of a map entry that an entries index can't hold: its key over
-     * {@link TypeUtil#MAX_MAP_ENTRY_KEY_SIZE} or its value over {@link TypeUtil#MAX_MAP_ENTRY_VALUE_SIZE} bytes. Not a
-     * size limit a guardrail or property can change.
+     * {@link TypeUtil#MAX_MAP_ENTRY_KEY_SIZE} or its value over {@link TypeUtil#MAX_MAP_ENTRY_VALUE_SIZE} bytes in
+     * canonical form (see {@link TypeUtil#isIndexableMapEntry}). Not a size limit a guardrail or property can change.
      *
      * @param row a row of a client mutation, possibly the static row, or {@code null}
      */
@@ -1301,7 +1317,7 @@ public class IndexContext
 
         for (Cell<?> cell : data)
         {
-            if (!cell.isTombstone() && !TypeUtil.isIndexableMapEntry(cell))
+            if (!cell.isTombstone() && !TypeUtil.isIndexableMapEntry(cell, validator))
                 throw new InvalidRequestException(String.format(MAP_ENTRY_OVERSIZE_ERROR_MESSAGE,
                                                                 column.name,
                                                                 getIndexName(),
