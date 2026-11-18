@@ -64,8 +64,17 @@ public final class DataStaxFeatureSupport
      */
     public static Set<InetAddressAndPort> nodesNotSupporting(String keyspace, ConsistencyLevel consistency, IntPredicate supportedVersion)
     {
+        return DseCompat.enabled() ? Collections.emptySet()
+                                   : nodesNotSupportingInAnyMode(keyspace, consistency, supportedVersion);
+    }
+
+    /**
+     * Same as {@link #nodesNotSupporting(String, ConsistencyLevel, IntPredicate)}, but with the nodes of the DSE modes
+     * too, for what {@link org.apache.cassandra.service.DseReadGuard} doesn't check.
+     */
+    public static Set<InetAddressAndPort> nodesNotSupportingInAnyMode(String keyspace, ConsistencyLevel consistency, IntPredicate supportedVersion)
+    {
         if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none
-            || DseCompat.enabled()
             || Schema.isKeyspaceWithLocalStrategy(keyspace))
             return Collections.emptySet();
 
