@@ -96,7 +96,7 @@ public class PrefetchingRebuffererTest
     @Test
     public void testPrefetchSamePage()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
         assertSame(PrefetchingRebufferer.class, rebufferer.getClass());
 
@@ -144,7 +144,7 @@ public class PrefetchingRebuffererTest
             return mock;
         });
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         rebufferer.rebuffer(0).release();
         rebufferer.closeReader();
 
@@ -174,7 +174,7 @@ public class PrefetchingRebuffererTest
             return mock;
         });
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         rebufferer.rebuffer(0).release();
         assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
         rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
@@ -200,7 +200,7 @@ public class PrefetchingRebuffererTest
             return mock;
         }).when(source).instantiateRebufferer(false);
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         rebufferer.rebuffer(0).release();
         assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
         for (long pos = PAGE_SIZE; pos < 8 * PAGE_SIZE; pos += PAGE_SIZE)
@@ -262,7 +262,7 @@ public class PrefetchingRebuffererTest
         // including the end of the file.
         when(source.fileLength()).thenReturn((long)numPages * PAGE_SIZE);
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         for (int i = 0; i < numPages; i++)
@@ -305,7 +305,7 @@ public class PrefetchingRebuffererTest
     @Test
     public void testNonSequentialAccess()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         long[] offsets = new long[] { 0, PAGE_SIZE * 2, PAGE_SIZE };
@@ -393,7 +393,7 @@ public class PrefetchingRebuffererTest
     @Test(expected = CorruptSSTableException.class)
     public void testExceptionInSourceRebuffer()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
@@ -408,7 +408,7 @@ public class PrefetchingRebuffererTest
     @Test
     public void testExceptionInSourceRebufferDuringPrefetch()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
