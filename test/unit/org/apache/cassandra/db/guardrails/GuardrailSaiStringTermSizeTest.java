@@ -21,15 +21,19 @@ package org.apache.cassandra.db.guardrails;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
+import static java.lang.String.format;
 import static java.nio.ByteBuffer.allocate;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests the guardrails around the size of SAI string terms
@@ -66,7 +70,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testCompositePartitionKey() throws Throwable
     {
         createTable("CREATE TABLE %s (k1 int, k2 text, v int, PRIMARY KEY((k1, k2)))");
@@ -77,7 +80,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testSimpleClustering() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c text, v int, PRIMARY KEY(k, c))");
@@ -88,7 +90,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testRegularColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
@@ -99,7 +100,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testStaticColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, s text STATIC, r int, PRIMARY KEY(k, c))");
@@ -112,7 +112,20 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
+    public void testAnalyzedTermLargerThanValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '{" +
+                    "\"tokenizer\": {\"name\": \"keyword\"}, \"filters\": [{\"name\": \"patternReplace\", " +
+                    "\"args\": {\"pattern\": \"a\", \"replacement\": \"aaaaaaaaaaaa\", \"replace\": \"all\"}}]}'}");
+
+        // each 'a' becomes 12 bytes, so the terms are over the thresholds while the values are under the warning one
+        String query = "INSERT INTO %s (k, v) VALUES (0, ?)";
+        assertWarns("v", query, UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD / 12) + "bbbbb"));
+        assertFails("v", query, UTF8Type.instance.decompose("a".repeat(FAIL_THRESHOLD / 12) + "bbbbb"));
+    }
+
+    @Test
     public void testList() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, l list<text>)");
@@ -134,7 +147,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testBatch() throws Throwable
     {
         createTable("CREATE TABLE %s (k text, c text, r text, s text STATIC, PRIMARY KEY(k, c))");
@@ -153,7 +165,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testCASWithIfNotExistsCondition() throws Throwable
     {
         createTable("CREATE TABLE %s (k text, c text, v text, s text STATIC, PRIMARY KEY(k, c))");
@@ -206,7 +217,6 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
-    @Ignore("CNDB-12704")
     public void testFailingTermOnBuild()
     {
         ByteBuffer oversizedTerm = allocate(failThreshold() + 1);
@@ -220,5 +230,113 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
         // verify that the oversized term isn't written on initial index build
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", oversizedTerm)).result.size(), 0);
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", smallTerm)).result.size(), 1);
+    }
+
+    @Test
+    public void testWhitespaceTokenizerMaxTokenLen() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                    "WITH OPTIONS = {'index_analyzer': '{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}'}");
+
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", UTF8Type.instance.decompose("a".repeat(300)));
+        assertValid("INSERT INTO %s (k, v) VALUES (1, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD)));
+        assertWarns("v", "INSERT INTO %s (k, v) VALUES (2, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD + 1)));
+        assertFails("v", "INSERT INTO %s (k, v) VALUES (3, ?)", UTF8Type.instance.decompose("a".repeat(FAIL_THRESHOLD + 1)));
+    }
+
+    @Test
+    public void testBoundedAnalyzersGuardrailParity() throws Throwable
+    {
+        String htmlStandardPipeline = "{\"charFilters\": [{\"name\": \"htmlStrip\"}], " +
+                                      "\"tokenizer\": {\"name\": \"standard\"}, " +
+                                      "\"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"englishPossessive\"}, {\"name\": \"porterStem\"}]}";
+        String htmlWhitespacePipeline = "{\"charFilters\": [{\"name\": \"htmlStrip\"}], " +
+                                        "\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"300\"}}, " +
+                                        "\"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"stop\"}, {\"name\": \"englishPossessive\"}, {\"name\": \"porterStem\"}]}";
+
+        String[] analyzers = { "english",
+                               "simple",
+                               "stop",
+                               "whitespace",
+                               htmlStandardPipeline,
+                               htmlWhitespacePipeline };
+
+        try
+        {
+            guardrails().setSaiStringTermSizeThreshold("100B", "200B");
+
+            for (String analyzer : analyzers)
+            {
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+                createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                            "WITH OPTIONS = {'index_analyzer': '" + analyzer + "'}");
+
+                // Every term is below the warn threshold
+                assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", UTF8Type.instance.decompose("a".repeat(30)));
+
+                // Above the warn bound, analyzed and accepted when every token fits
+                assertValid("INSERT INTO %s (k, v) VALUES (1, ?)", UTF8Type.instance.decompose("a".repeat(100)));
+                assertValid("INSERT INTO %s (k, v) VALUES (2, ?)", UTF8Type.instance.decompose("word ".repeat(30)));
+
+                // Above the warn and fail thresholds
+                assertTermWarns("INSERT INTO %s (k, v) VALUES (3, ?)", "a".repeat(101), 101, 100);
+                assertTermFails("INSERT INTO %s (k, v) VALUES (4, ?)", "a".repeat(201), 201, 200);
+
+                // Total analyzed terms size reaching MAX_ANALYZED_SIZE
+                assertMaxAnalyzedSizeWarns("INSERT INTO %s (k, v) VALUES (5, ?)", "word ".repeat(2200));
+
+                if (analyzer.contains("htmlStrip"))
+                {
+                    assertValid("INSERT INTO %s (k, v) VALUES (6, ?)", UTF8Type.instance.decompose("<p>" + "a".repeat(100) + "'s</p>"));
+                    assertTermWarns("INSERT INTO %s (k, v) VALUES (7, ?)", "<p>" + "a".repeat(101) + "'s</p>", 101, 100);
+                    assertTermFails("INSERT INTO %s (k, v) VALUES (8, ?)", "<p>" + "a".repeat(201) + "'s</p>", 201, 200);
+                }
+            }
+
+            // CharTokenizer allows a supplementary surrogate pair to cross maxTokenLen by 1 char (301 UTF-8 bytes)
+            guardrails().setSaiStringTermSizeThreshold("300B", "400B");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                        "WITH OPTIONS = {'index_analyzer': '{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"100\"}}}'}");
+
+            assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", UTF8Type.instance.decompose("a".repeat(90)));
+            assertValid("INSERT INTO %s (k, v) VALUES (1, ?)", UTF8Type.instance.decompose("\u1e01".repeat(99)));
+            assertTermWarns("INSERT INTO %s (k, v) VALUES (2, ?)", "\u1e01".repeat(99) + "\uD83D\uDE00", 301, 300);
+        }
+        finally
+        {
+            guardrails().setSaiStringTermSizeThreshold(WARN_THRESHOLD + "B", FAIL_THRESHOLD + "B");
+        }
+    }
+
+    private void assertTermWarns(String query, String value, int actualBytes, int warnBytes) throws Throwable
+    {
+        String expected = format("Value of column 'v' has size %d, this exceeds the warning threshold of %d.",
+                                 actualBytes, warnBytes);
+        assertWarns(() -> execute(query, UTF8Type.instance.decompose(value)), expected);
+    }
+
+    private void assertTermFails(String query, String value, int actualBytes, int failBytes) throws Throwable
+    {
+        String expected = format("Value of column 'v' has size %d, this exceeds the failure threshold of %d.",
+                                 actualBytes, failBytes);
+        assertFails(() -> execute(query, UTF8Type.instance.decompose(value)), expected);
+    }
+
+    private void assertMaxAnalyzedSizeWarns(String query, String value)
+    {
+        ClientWarn.instance.captureWarnings();
+        try
+        {
+            execute(query, UTF8Type.instance.decompose(value));
+            assertNotNull(ClientWarn.instance.getWarnings());
+            assertEquals(1, ClientWarn.instance.getWarnings().size());
+            assertTrue(ClientWarn.instance.getWarnings().get(0).contains("cassandra.sai.max_analyzed_size_kb"));
+        }
+        finally
+        {
+            ClientWarn.instance.resetWarnings();
+        }
     }
 }
