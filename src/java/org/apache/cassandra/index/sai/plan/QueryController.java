@@ -133,12 +133,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                      ". Select version " + Version.BM25_EARLIEST + " or " +
                                                                      "later, flush the table and run nodetool " +
                                                                      "upgradesstables -a.";
-    public static final String SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES = "Ordering by %s needs SAI indexes that map terms " +
-                                                                         "to rows, but the table, or a memtable or sstable " +
-                                                                         "index of an index the query uses, has the " +
-                                                                         "partition-aware version aa. Select SAI version " +
-                                                                         "%s or later, flush the table and run nodetool " +
-                                                                         "upgradesstables -a.";
+    public static final String ORDERING_NEEDS_ROW_AWARE_INDEXES = "Ordering by %s needs SAI indexes that map terms " +
+                                                                  "to rows, but the table, or a memtable or sstable " +
+                                                                  "index of an index the query uses, has the " +
+                                                                  "partition-aware version aa. Select SAI version " +
+                                                                  "%s or later, flush the table and run nodetool " +
+                                                                  "upgradesstables -a.";
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
@@ -234,7 +234,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer != null && (orderer.isANN() || orderer.isBM25()) && !indexFeatureSet.isRowAware() && cfs.metadata().hasClustering())
         {
             Version required = orderer.isBM25() ? Version.BM25_EARLIEST : Version.JVECTOR_EARLIEST;
-            throw new FeatureNeedsIndexRebuildException(String.format(SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
+            throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
         }
         this.ranges = dataRanges(command);
         this.mergeRange = merge(ranges);
@@ -974,8 +974,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // Only row-aware keys of the static rows of a table with clustering columns lack a clustering, and only an
         // index on a static column or a partition key component gives them. (An index on a static column orders static
         // rows, so their keys are the ones it needs.)
-        if (!indexFeatureSet.isRowAware()
-            || table.clusteringColumns().isEmpty()
+        if (table.clusteringColumns().isEmpty()
             || !table.hasStaticColumns()
             || orderedColumn.isStatic()
             || !command.rowFilter().hasPartitionLevelExpression())
@@ -994,6 +993,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 queryContext.checkpointPeriodically(end);
                 wholePartition |= !keys.get(end++).hasClustering();
             }
+
+            // the row-aware indexes of a table whose version isn't row-aware any more: its keys can't tell the rows apart
+            if (wholePartition && !indexFeatureSet.isRowAware())
+                throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), Version.ROW_AWARE_EARLIEST));
 
             if (wholePartition && expanded == null)
             {
