@@ -158,7 +158,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     private ByteBuffer indexTerm(ByteBuffer value)
     {
         // as Apache Cassandra does: map entries, frozen values and varints as written
-        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : TypeUtil.asIndexBytes(value, indexContext.getValidator());
+        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : indexContext.asIndexTerm(value);
     }
 
     @Override
