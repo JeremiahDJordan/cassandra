@@ -215,6 +215,13 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
     }
 
     @Override
+    public boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        // AtomicBTreePartition.addAll merges and applies such an update under the partition's lock.
+        return true;
+    }
+
+    @Override
     public long partitionCount()
     {
         return partitions.size();
