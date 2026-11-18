@@ -42,6 +42,7 @@ import java.util.stream.Collectors;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +65,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -492,6 +494,22 @@ public class StorageAttachedIndex implements Index
         return false;
     }
 
+    /**
+     * Discards the components Apache Cassandra wrote for an index of this name on the table's SSTables: nothing says
+     * they were written for this index (e.g. they were left by a dropped index of the same name), so it must be built
+     * from the data (see {@link StorageAttachedIndexGroup#discardApacheIndexComponents}).
+     */
+    @Override
+    public void onAddedToExistingTable()
+    {
+        indexContext.setUsesApacheComponents(false);
+        // The live SSTables, and the sources a running compaction has written out of the live set: it restores them if
+        // it is stopped.
+        Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
+        sstables.addAll(baseCfs.getLiveSSTables());
+        StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables);
+    }
+
     @Override
     public Callable<?> getInitializationTask()
     {
@@ -499,7 +517,17 @@ public class StorageAttachedIndex implements Index
         // New storage-attached indexes will be available for queries after on disk index data are built.
         // Memtable data will be indexed via flushing triggered by schema change
         // We only want to validate the index files if we are starting up
-        return () -> startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+        return () -> {
+            try
+            {
+                return startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+            }
+            finally
+            {
+                // The components written by Apache Cassandra of the SSTables that arrive from now on are this index's.
+                indexContext.setUsesApacheComponents(true);
+            }
+        };
     }
 
     private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
@@ -679,6 +707,9 @@ public class StorageAttachedIndex implements Index
                 var components = sstableIndex.usedPerIndexComponents();
                 sstableIndex.getSSTable().unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             }
+            // The SSTables not in the view may still have this index's Apache Cassandra components (e.g. while it is
+            // rebuilt, or after a failed build): they must not be left for an index created later with the same name.
+            StorageAttachedIndexGroup.removeApacheIndexComponents(baseCfs, indexContext.getIndexName());
 
             indexContext.invalidate(true);
             return null;
