@@ -59,6 +59,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
@@ -1034,6 +1035,16 @@ public class IndexContext
             if (!perSSTableComponents.isComplete() || !perIndexComponents.isComplete())
             {
                 logger.debug(logMessage("An on-disk index build for SSTable {} has not completed (per-index components={})."), context.descriptor(), perIndexComponents.all());
+                return;
+            }
+
+            // Refused until the index is rebuilt
+            if (IndexDescriptor.hasObsoleteEncoding(perIndexComponents))
+            {
+                logger.error(logMessage("The index of SSTable {} was written with an obsolete encoding (the reversed " +
+                                        "encoding of a DESC decimal clustering column) and can't be used. Rebuild " +
+                                        "the index with nodetool rebuild_index."), context.descriptor());
+                invalid.add(context);
                 return;
             }
 
