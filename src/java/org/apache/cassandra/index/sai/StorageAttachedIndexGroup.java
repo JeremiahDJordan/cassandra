@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -185,9 +186,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // on disk. Note that we copy the contexts list because we're going to clear the manager, and we need to
             // make sure this does not clear the `contexts` collection below (since it exists to be used after the clear).
             Collection<SSTableContext> contexts = new ArrayList<>(contextManager.allContexts());
+            Map<Descriptor, SSTableReader> canonical = canonicalSSTables(baseCfs);
             contexts.forEach(context -> {
                 var components = context.usedPerSSTableComponents();
-                context.sstable.unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                canonical.getOrDefault(context.descriptor(), context.sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             });
 
             contextManager.clear();
@@ -196,6 +198,19 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 SSTableWatcher.instance.onIndexDropped(baseCfs.metadata(), context.usedPerSSTableComponents().forWrite());
             });
         }
+    }
+
+    /**
+     * The readers to unregister the components of dropped indexes from. The indexes can have an older reader of an SSTable,
+     * and a running compaction puts another one in the live set. The canonical reader must not keep components whose files
+     * are gone, as a compaction of the SSTable records how many files it has.
+     */
+    static Map<Descriptor, SSTableReader> canonicalSSTables(ColumnFamilyStore cfs)
+    {
+        Map<Descriptor, SSTableReader> canonical = new HashMap<>();
+        for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
+            canonical.put(sstable.descriptor, sstable);
+        return canonical;
     }
 
     @Override
@@ -653,7 +668,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 ScheduledExecutors.optionalTasks.execute(() -> removeReplacedApacheComponents(sstable));
         }
 
-        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices);
+        Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
+        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices, unloadable);
         if (optValid.isEmpty())
         {
             // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
@@ -665,7 +681,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
         for (StorageAttachedIndex index : indexes)
         {
-            Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(removed, optValid.get(), validate);
+            // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
+            // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
+            // goes on serving it from the files it has open.
+            Set<SSTableReader> toRemove = new HashSet<>(removed);
+            toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
+            Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
 
             if (!invalid.isEmpty())
             {
@@ -673,6 +694,31 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 index.makeIndexNonQueryable();
                 incomplete.add(index);
             }
+        }
+
+        // An index that doesn't have such an SSTable in its view can't serve it, so it can't stay queryable. Its rebuild
+        // (rebuild_index, or the initial build at the next start) brings it back.
+        for (Map.Entry<StorageAttachedIndex, Set<SSTableReader>> entry : unloadable.entrySet())
+        {
+            StorageAttachedIndex index = entry.getKey();
+            // The view of an index that is being built or rebuilt misses SSTables, which its build looks for at its end
+            if (!baseCfs.indexManager.isIndexQueryable(index))
+                continue;
+            View view = index.getIndexContext().getView();
+            List<Descriptor> missing = new ArrayList<>();
+            for (SSTableReader sstable : entry.getValue())
+            {
+                if (!view.containsSSTableIndex(sstable.descriptor))
+                    missing.add(sstable.descriptor);
+            }
+            if (missing.isEmpty())
+                continue;
+            logger.warn(index.getIndexContext().logMessage("Index has complete components on {} SSTable(s) whose per-SSTable index " +
+                                                           "components are incomplete, so it can't serve them: making it " +
+                                                           "non-queryable until it is rebuilt (nodetool rebuild_index {} {} {}): {}"),
+                        missing.size(), baseCfs.keyspace.getName(), baseCfs.name, index.getIndexContext().getIndexName(),
+                        missing.subList(0, Math.min(10, missing.size())));
+            index.makeIndexNonQueryable();
         }
         return incomplete;
     }
