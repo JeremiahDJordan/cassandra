@@ -552,6 +552,11 @@ Upgrading
       directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
       with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
       deleted.
+    - As in Apache Cassandra 5.0, CREATE INDEX of an SAI index on a non-float vector (a vector type that
+      -Dcassandra.float_only_vectors=false allows) is rejected ("SAI ANN indexes are only allowed on vector columns
+      with float elements"). An existing such index, created by an earlier DataStax version, is kept and doesn't block
+      other schema changes (Apache Cassandra 5.0 checks it on every change of the table), but SAI reads the bytes of
+      its vectors as floats (and fails on variable-length elements), so its results are meaningless: drop it.
     - On the skip-list memtables (SkipListMemtable and ShardedSkipListMemtable), the writes to one partition of a
       table with a storage-attached index (SAI) are now applied one at a time, under a lock of the partition, as the
       trie memtables apply the writes of a shard: writes racing on a partition could make SAI's in-memory index lose
