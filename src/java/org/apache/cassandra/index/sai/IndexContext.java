@@ -698,6 +698,8 @@ public class IndexContext
     // (not matching precisely will lead to false negatives)
     // 3. or includes everything if the expression's value is an empty value that the index doesn't store, which
     // matches no indexed value (see Expression#hasUnindexedEmptyValue).
+    // The negations on a collection index (NOT CONTAINS, NOT CONTAINS KEY and m[k] != v) include everything, because
+    // the index can match keys whose collection no longer holds the value (see IndexContext#canSubtractMatches).
     //
     // keys k such that row(k) not contains v = (all keys) \ (keys k such that row(k) contains v)
     //
@@ -714,7 +716,8 @@ public class IndexContext
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || hasPartitionAwareIndex(memtables)
-            || expression.hasUnindexedEmptyValue())
+            || expression.hasUnindexedEmptyValue()
+            || !canSubtractMatches(expression))
         {
             return allKeys;
         }
@@ -734,6 +737,16 @@ public class IndexContext
                 return true;
         }
         return false;
+    }
+
+    /**
+     * Whether the rows an index matches with the negation of a non-equality expression can be subtracted from all its
+     * rows. Not for collection element, key and entry indexes: their entries can be stale (expired by a TTL, shadowed
+     * by a deletion in another SSTable, or overwritten elements the memtable index wasn't given) until compaction.
+     */
+    public static boolean canSubtractMatches(Expression expression)
+    {
+        return !expression.context.isNonFrozenCollection();
     }
 
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
