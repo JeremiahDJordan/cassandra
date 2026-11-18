@@ -261,7 +261,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                       .start())
         {
             createSchema(cluster);
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int PRIMARY KEY, a text)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int PRIMARY KEY, b blob, a text)"));
+            String createBlobIndex = withKeyspace("CREATE INDEX b_idx ON %s.other(b) USING 'sai'");
 
             for (String query : new String[]{ LIKE_QUERY, OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
             {
@@ -278,11 +279,14 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                               .hasMessageMatching("(?s).*(" + LikeFilteringDistributedTest.REJECTION + "|The OR operator|clusters below DS 20).*");
                 }
             }
+            Assertions.assertThatThrownBy(() -> cluster.schemaChange(createBlobIndex))
+                      .hasMessageContaining("messaging version below DS 22");
 
             restart(cluster, 1);
             restart(cluster, 2);
             for (String query : new String[]{ LIKE_QUERY, OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
                 assertAccepted(cluster, query);
+            cluster.schemaChange(createBlobIndex);
         }
     }
 
