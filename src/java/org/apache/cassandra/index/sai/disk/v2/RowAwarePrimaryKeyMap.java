@@ -238,7 +238,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             var pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -260,7 +260,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             var pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -285,8 +285,8 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
         return cursor.floor(withOwnEncoding(key)::asComparableBytesMaxPrefix);
     }
 
-    // Keys of other factories (V9's, used by GA) are encoded without the token: re-create them as ours before looking
-    // them up.
+    // Keys of other factories (V9's, used by GA and the Apache components) are encoded without the token: re-create
+    // them as ours before looking them up.
     private PrimaryKey withOwnEncoding(PrimaryKey key)
     {
         if (key instanceof PrimaryKeyWithSource)

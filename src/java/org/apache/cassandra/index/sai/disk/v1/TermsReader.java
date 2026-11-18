@@ -214,6 +214,16 @@ public class TermsReader implements Closeable
                          : new ReverseTermsScanner(lower, upper, upperInclusive, null);
     }
 
+    /**
+     * Iterates, in the given order, the terms between the given terms as stored in the terms dictionary, both inclusive;
+     * a {@code null} bound is unbounded.
+     */
+    public TermsIterator rangeTerms(@Nullable ByteComparable lower, @Nullable ByteComparable upper, boolean ascending)
+    {
+        return ascending ? new TermsScanner(lower, upper, true, null)
+                         : new ReverseTermsScanner(lower, upper, true, null);
+    }
+
     public PostingList exactMatch(ByteComparable term, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context)
     {
         perQueryEventListener.onSegmentHit();
@@ -231,6 +241,16 @@ public class TermsReader implements Closeable
     {
         perQueryEventListener.onSegmentHit();
         Predicate<byte[]> termFilter = exp == null ? null : term -> exp.isSatisfiedBy(ByteBuffer.wrap(term));
+        return new RangeQuery(termFilter, lower, upper, true, perQueryEventListener, context, rows).execute();
+    }
+
+    /**
+     * Range query that keeps the terms of the range accepted by the provided filter, which is given the bytes of each
+     * term as stored in the terms dictionary. A {@code null} bound is unbounded.
+     */
+    public PostingList filteredRangeMatch(Predicate<byte[]> termFilter, ByteComparable lower, ByteComparable upper, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context, LazyMergePostingList.Rows rows)
+    {
+        perQueryEventListener.onSegmentHit();
         return new RangeQuery(termFilter, lower, upper, true, perQueryEventListener, context, rows).execute();
     }
 
@@ -378,7 +398,8 @@ public class TermsReader implements Closeable
         {
             PostingsReader.BlocksSummary header = new PostingsReader.BlocksSummary(postingsSummaryInput, offset);
 
-            return new PostingsReader(postingsInput, header, readFrequencies(), listener.postingListEventListener());
+            return new PostingsReader(postingsInput, header, readFrequencies(), listener.postingListEventListener(),
+                                      version.isApache());
         }
     }
 
@@ -556,7 +577,8 @@ public class TermsReader implements Closeable
                                           blocksSummary,
                                           readFrequencies(),
                                           listener.postingListEventListener(),
-                                          PostingsReader.InputCloser.NOOP);
+                                          PostingsReader.InputCloser.NOOP,
+                                          version.isApache());
             }
 
             @Override
@@ -621,7 +643,7 @@ public class TermsReader implements Closeable
         {
             assert entry != null;
             var blockSummary = new PostingsReader.BlocksSummary(postingsSummaryInput, entry.right, PostingsReader.InputCloser.NOOP);
-            return new ScanningPostingsReader(postingsInput, blockSummary, readFrequencies());
+            return new ScanningPostingsReader(postingsInput, blockSummary, readFrequencies(), version.isApache());
         }
 
         @Override
@@ -742,7 +764,7 @@ public class TermsReader implements Closeable
     {
         private ReverseTermsScanner()
         {
-            super(new ReverseTrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), termDictionaryRoot), null);
+            super(new ReverseTrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), termDictionaryRoot, termDictionaryFileEncodingVersion), null);
         }
 
         /**
