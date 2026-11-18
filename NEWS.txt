@@ -440,6 +440,9 @@ Upgrading
     - A table with an SAI vector index flushes each memtable to a single SSTable, also on a node with several data
       directories or with unified_compaction.l0_shards_enabled, as in CASSANDRA-19661: such flushes failed. Until
       compaction moves them, the data of such a table can be in another data directory than its token range's.
+    - ANN queries ordered by a static vector column return every live row of each matching partition, with the
+      partition's score, as Apache Cassandra does (CASSANDRA-20086); they returned only the first row of each
+      partition.
 
 4.0.20
 ======
