@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -605,6 +606,49 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         reloadSSTableIndexInPlace();
         simulateNodeRestart();
         assertThat(getIndexContext("wide_s").getView().getIndexes().stream().map(SSTableIndex::getSSTable).collect(Collectors.toSet())).isEqualTo(indexes);
+        assertThat(runQueries(queries)).isEqualTo(before);
+    }
+
+    /**
+     * Same as {@link #testCorruptedComponentIsRebuilt}, with a corrupted Apache per-SSTable component, which the
+     * segment metadata of every Apache index of the sstable reads.
+     */
+    @Test
+    public void testCorruptedApachePerSSTableComponentIsRebuilt() throws Throwable
+    {
+        createTable(WIDE);
+        disableCompaction();
+        createIndex("CREATE INDEX wide_s ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX wide_n ON %s(n) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("wide");
+        assertReadFromApacheComponents("wide_s", "wide_n");
+        List<String> queries = List.of("SELECT pk, ck FROM %s WHERE s = 'w1'", "SELECT pk, ck FROM %s WHERE n > 900", "SELECT pk, ck FROM %s WHERE s = 'w1' AND n < 500");
+        var before = runQueries(queries);
+
+        // break the footer of the clustering keys of one sstable
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        SSTableReader corrupted = cfs.getLiveSSTables().iterator().next();
+        IndexComponents.ForRead perSSTable = group.descriptorFor(corrupted).perSSTableComponents();
+        breakFooter(perSSTable.get(IndexComponentType.CLUSTERING_KEY_BLOCKS).file());
+
+        // opening the indexes (as on a restart) finds it, and the initial build rebuilds that sstable
+        reloadSSTableIndexInPlace();
+        simulateNodeRestart();
+        assertThat(runQueries(queries)).isEqualTo(before);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            Version expected = sstable.equals(corrupted) ? Version.current(KEYSPACE) : Version.APACHE_AA;
+            IndexDescriptor descriptor = group.descriptorFor(sstable);
+            assertThat(descriptor.perSSTableComponents().version()).isEqualTo(expected);
+            assertThat(descriptor.perIndexComponents(getIndexContext("wide_s")).version()).isEqualTo(expected);
+            assertThat(descriptor.perIndexComponents(getIndexContext("wide_n")).version()).isEqualTo(expected);
+        }
+        String prefix = corrupted.descriptor.baseFile().name() + '-' + APACHE_PREFIX;
+        waitForAssert(() -> assertThat(apacheFiles()).noneMatch(f -> f.startsWith(prefix)), 30, TimeUnit.SECONDS);
+
+        simulateNodeRestart();
         assertThat(runQueries(queries)).isEqualTo(before);
     }
 
