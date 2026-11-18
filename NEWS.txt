@@ -455,6 +455,9 @@ Upgrading
       written before keep failing them, now with an error that names the row; delete them with a range deletion.
     - SAI ORDER BY on a tuple or UDT column is refused, as on varint and decimal columns: with a LIMIT it returned
       rows out of the order of the type. So is SAI ORDER BY on custom CompositeType and DynamicCompositeType columns.
+    - CREATE INDEX of a storage-attached index on a vector whose elements aren't floats, which only exists with
+      -Dcassandra.float_only_vectors=false, is refused, as in Apache Cassandra 5.0: such indexes returned wrong results
+      or failed. An index created on such a column by an earlier release stays in the schema; drop it.
 
 4.0.20
 ======
