@@ -465,6 +465,37 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
+     * Adds an SSTable whose components for the given indexes are complete on disk to the views of these indexes. The
+     * cached descriptor of the SSTable can be older than the components, for example if a compaction that was stopped
+     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it.
+     *
+     * @return the set of column indexes that were marked as non-queryable as a result of their per-SSTable index files
+     * being corrupt or being unable to successfully update their views
+     */
+    synchronized Set<StorageAttachedIndex> onSSTableBuilt(SSTableReader sstable, Set<StorageAttachedIndex> indexes, boolean validate)
+    {
+        // Nothing would remove the cached descriptor of a compacted SSTable again
+        if (sstable.isMarkedCompacted())
+            return Collections.emptySet();
+
+        Collection<SSTableReader> built = Collections.singleton(sstable);
+        IndexDescriptor cached = descriptorFor(sstable);
+        IndexDescriptor onDisk = IndexDescriptor.load(sstable, contexts());
+        boolean outdated = isOutdated(cached.perSSTableComponents(), onDisk.perSSTableComponents());
+        for (StorageAttachedIndex index : indexes)
+            outdated |= isOutdated(cached.perIndexComponents(index.getIndexContext()), onDisk.perIndexComponents(index.getIndexContext()));
+
+        // The descriptor isn't replaced if another rebuild has deleted the per-SSTable components again
+        outdated &= onDisk.perSSTableComponents().isComplete();
+        return onSSTableChanged(outdated ? built : Collections.emptyList(), built, indexes, validate);
+    }
+
+    private static boolean isOutdated(IndexComponents.ForRead cached, IndexComponents.ForRead onDisk)
+    {
+        return !cached.isComplete() || !cached.buildId().equals(onDisk.buildId());
+    }
+
+    /**
      * Removes the SAI components written by Apache Cassandra 5.0 that the provided SSTable lists, once our components
      * have replaced them (see {@link StorageAttachedIndexBuilder}): unregisters them from the TOC, then deletes them.
      * They are streamable, so this runs under the SSTable's stream/rebuild reservation (CASSANDRA-21520), which the
