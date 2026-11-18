@@ -224,11 +224,11 @@ public class MissingIndexOnAddedSSTablesTest extends SAITester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         Set<SSTableReader> streamed = writeSSTablesNotAdded(0);
 
-        // Hold the initial build once it has built the SSTables handed to it, just before it completes.
+        // Hold the initial build once it has looked for SSTables without the index, just before it completes.
         Injections.Barrier holdEndOfBuild = barrier("hold_end_of_initial_build",
                                                     InvokePointBuilder.newInvokePoint()
                                                                       .onClass(StorageAttachedIndex.class)
-                                                                      .onMethod("buildSSTablesAddedDuringInitialBuild")
+                                                                      .onMethod("buildSSTablesMissedByInitialBuild")
                                                                       .atExit());
         Injections.inject(holdEndOfBuild);
         String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
