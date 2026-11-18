@@ -546,6 +546,12 @@ Upgrading
       non-queryable on the node. An index build that finds per-SSTable files whose row count doesn't match the rows it
       numbered fails, and the index stays non-queryable: then rebuild all the SAI indexes of the table in one command,
       nodetool rebuild_index <keyspace> <table> <index> [<index> ...].
+    - On a node with several data directories, a flush of a table with a storage-attached index (SAI) on a vector
+      writes a single sstable, in one of the directories, rather than one sstable per directory, which failed (Apache
+      Cassandra rejects such indexes on such nodes, CASSANDRA-18715). Until compaction moves its data to the
+      directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
+      with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
+      deleted.
     - On the skip-list memtables (SkipListMemtable and ShardedSkipListMemtable), the writes to one partition of a
       table with a storage-attached index (SAI) are now applied one at a time, under a lock of the partition, as the
       trie memtables apply the writes of a shard: writes racing on a partition could make SAI's in-memory index lose
