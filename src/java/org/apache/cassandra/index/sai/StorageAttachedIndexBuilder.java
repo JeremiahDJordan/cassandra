@@ -40,6 +40,7 @@ import org.apache.cassandra.utils.TimeUUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -93,12 +94,14 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     // The indexes that builds are writing the files of on an SSTable, once per build (see isBuildingDroppedIndex)
     private static final ConcurrentHashMultiset<StorageAttachedIndex> building = ConcurrentHashMultiset.create();
 
-    // Held by a build that rebuilds every index of an SSTable (Apache components replaced, see withAllIndexes) until
-    // it has published them; the other builders of the SSTable wait.
+    // Held by a build that rebuilds every index of an SSTable (Apache components replaced, or corrupt per-SSTable
+    // components rewritten, see withAllIndexes) until it has published them; the other builders of the SSTable wait.
     private static final Map<SSTableReader, CountDownLatch> rebuildingAllIndexes = Maps.newConcurrentMap();
 
     /**
-     * @return whether a build is replacing the components written by Apache Cassandra of the provided SSTable
+     * @return whether a build is replacing the components written by Apache Cassandra of the provided SSTable, or
+     * rewriting its per-SSTable components after they failed checksum validation: either way, it rebuilds every index
+     * of the SSTable, and owns its components until it has published them (see rebuildingAllIndexes)
      */
     static boolean isRebuildingAllIndexesOf(SSTableReader sstable)
     {
@@ -268,6 +271,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         Set<StorageAttachedIndex> requestedIndexes = indexes;
         CountDownLatch replacingApache = null;
         boolean rewritingApache = false;
+        // set when we rewrite per-SSTable components that failed checksum validation (see hasCorruptPerSSTableComponents)
+        CountDownLatch rewritingCorrupt = null;
         registered = false;
         boolean succeeded = false;
         PrimaryKeyMap.Factory existingRowIdsFactory = null;
@@ -299,14 +304,22 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 }
 
                 indexDescriptor = group.descriptorFor(sstable);
+                boolean corruptPerSSTable = hasCorruptPerSSTableComponents(indexDescriptor);
                 // decided before shouldWritePerSSTableFiles deletes the components that a full rebuild rewrites
                 boolean replacesApache = hasApacheComponents(indexDescriptor.perSSTableComponents())
                                          || (isFullRebuild && numbersLiveRows(indexDescriptor.perSSTableComponents()));
-                perSSTableFileLock = shouldWritePerSSTableFiles(sstable, indexDescriptor, replacedComponents);
+                perSSTableFileLock = shouldWritePerSSTableFiles(sstable, indexDescriptor, replacedComponents, corruptPerSSTable);
                 if (perSSTableFileLock != null && replacesApache)
                 {
                     replacingApache = CountDownLatch.newCountDownLatch(1);
                     rebuildingAllIndexes.put(sstable, replacingApache);
+                }
+                else if (perSSTableFileLock != null && corruptPerSSTable)
+                {
+                    // Like for the Apache components above, the other builders of the SSTable wait for us, as we rebuild
+                    // all of its indexes
+                    rewritingCorrupt = CountDownLatch.newCountDownLatch(1);
+                    rebuildingAllIndexes.put(sstable, rewritingCorrupt);
                 }
                 // Either we write the per-SSTable components, or they are ours (complete, or being written by
                 // another builder, as usual). Otherwise, another builder has just got the latch to replace the
@@ -329,6 +342,20 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 Set<StorageAttachedIndex> others = Sets.difference(indexes, requestedIndexes);
                 if (!others.isEmpty())
                     SSTableWatcher.instance.onIndexBuild(sstable, others);
+            }
+            else if (rewritingCorrupt != null)
+            {
+                // The per-SSTable components failed checksum validation, and every index of the SSTable uses them:
+                // rebuild all of them on the rewritten ones. They were all reading corrupt components, so they are all
+                // treated as requested: a failure of the build makes them all non-queryable.
+                indexes = withAllIndexes(indexes, indexDescriptor,
+                                         "per-SSTable components are rewritten after failing checksum validation");
+                if (!startWriting(indexes, writing).isEmpty())
+                    logger.debug(logMessage("Not rebuilding the indexes dropped since on SSTable {}"), sstable.descriptor);
+                Set<StorageAttachedIndex> others = Sets.difference(indexes, requestedIndexes);
+                if (!others.isEmpty())
+                    SSTableWatcher.instance.onIndexBuild(sstable, others);
+                requestedIndexes = indexes;
             }
 
             // If we were unable to get the per-SSTable file lock it means that the
@@ -470,6 +497,11 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 rebuildingAllIndexes.remove(sstable);
                 replacingApache.decrement();
             }
+            if (rewritingCorrupt != null)
+            {
+                rebuildingAllIndexes.remove(sstable);
+                rewritingCorrupt.decrement();
+            }
         }
     }
 
@@ -488,11 +520,14 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
      * if the per sstable index files are already created, not need to write it again, unless it's full rebuild.
      * if not created, try to acquire a lock, so only one builder will generate per sstable index files
      */
-    private CountDownLatch shouldWritePerSSTableFiles(SSTableReader sstable, IndexDescriptor indexDescriptor, Set<Component> replacedComponents)
+    private CountDownLatch shouldWritePerSSTableFiles(SSTableReader sstable, IndexDescriptor indexDescriptor,
+                                                      Set<Component> replacedComponents, boolean corrupt)
     {
         // if per-table files are incomplete or checksum failed during full rebuild, or if they are Apache Cassandra's,
-        // which a build replaces outside storage_compatibility_mode CASSANDRA_5 (see hasApacheComponents).
-        if (!indexDescriptor.perSSTableComponents().isComplete() || isFullRebuild || hasApacheComponents(indexDescriptor.perSSTableComponents()))
+        // which a build replaces outside storage_compatibility_mode CASSANDRA_5 (see hasApacheComponents), or if they
+        // failed checksum validation during a partial build (see hasCorruptPerSSTableComponents).
+        if (!indexDescriptor.perSSTableComponents().isComplete() || isFullRebuild
+            || hasApacheComponents(indexDescriptor.perSSTableComponents()) || corrupt)
         {
             CountDownLatch latch = CountDownLatch.newCountDownLatch(1);
             if (inProgress.putIfAbsent(sstable, latch) == null)
@@ -502,6 +537,25 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             }
         }
         return null;
+    }
+
+    /**
+     * Whether our complete per-SSTable components, which a partial build would reuse, fail checksum validation, when
+     * {@link CassandraRelevantProperties#SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD} is set (the default). Not
+     * for a full rebuild, which rewrites them anyway.
+     */
+    private boolean hasCorruptPerSSTableComponents(IndexDescriptor indexDescriptor)
+    {
+        if (isFullRebuild || !CassandraRelevantProperties.SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD.getBoolean())
+            return false;
+
+        IndexComponents.ForRead perSSTable = indexDescriptor.perSSTableComponents();
+        if (!perSSTable.isComplete() || perSSTable.version().isApache() || perSSTable.isValid(true))
+            return false;
+
+        logger.warn(indexDescriptor.logMessage("Per-SSTable index components failed checksum validation: rewriting them, " +
+                                               "and rebuilding every index of the SSTable"));
+        return true;
     }
 
     /**

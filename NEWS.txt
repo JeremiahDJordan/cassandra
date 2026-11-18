@@ -496,6 +496,14 @@ Upgrading
       stream or the import, which don't add the SSTables, without making the index non-queryable on the node. Once
       the SSTables are added, an index still missing some of them is built on them by its initial build if that is
       running, and is made non-queryable otherwise, until nodetool rebuild_index or a restart.
+    - A storage-attached index (SAI) build that doesn't rebuild every index of the table (the initial build of an
+      index created on an existing table, or the build of the indexes missing on streamed or imported sstables)
+      validates the checksums of the per-SSTable index files it would otherwise reuse, and if they fail, rewrites them
+      and rebuilds every index of that sstable, as Apache Cassandra does (CASSANDRA-18490). This reads all the
+      per-SSTable index files of each sstable such a build covers.
+      -Dcassandra.sai.validate_per_sstable_checksum_on_partial_build=false turns it off, which keeps the previous
+      behaviour: those files are then only checksum-validated when the sstable is loaded at startup, streamed or
+      imported, and a full rebuild (nodetool rebuild_index) always rewrites them.
 
 5.0.9
 =====
