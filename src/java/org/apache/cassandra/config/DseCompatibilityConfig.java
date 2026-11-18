@@ -32,6 +32,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompatRefusals;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -129,6 +130,8 @@ public final class DseCompatibilityConfig
                 && conf.paxos_state_purging != Config.PaxosStatePurging.legacy)
                 throw new ConfigurationException(dsePaxosStatePurgingRefusal(storageMode, conf.paxos_state_purging),
                                                  false);
+            if (conf != null && conf.auto_repair != null && conf.auto_repair.isAutoRepairSchedulingEnabled())
+                AutoRepairConfig.checkSchedulingAllowed();
             // a big me sstable cannot mark an sstable transient
             if (storageMode.isDse51() && conf != null && conf.transient_replication_enabled)
                 throw new ConfigurationException(DseCompatRefusals.refuse("transient_replication_enabled",
