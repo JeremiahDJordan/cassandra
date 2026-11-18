@@ -606,6 +606,12 @@ Upgrading
       when the index finishes the update, on any memtable). A write that fails this way while the rebuild runs is
       missed again, and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild can't
       repair such a row.
+    - Flushes and compactions of a table whose distinct partition keys share a token (Murmur3 token collisions) succeed
+      when its storage-attached indexes (SAI) are at the on-disk version "ga". SAI queries on such keys in different
+      SSTables return their rows, on the on-disk versions "ba" and later and on the SAI files of Apache Cassandra 5.0,
+      instead of failing with "skipTo skipped to an item smaller than the target" or, with assertions disabled, missing
+      rows of "ga" SSTables or of Apache Cassandra 5.0's. ANN queries restricted to a token range return the rows of an
+      SSTable that holds several keys of the last token of the range.
 
 5.0.9
 =====
