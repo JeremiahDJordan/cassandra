@@ -455,6 +455,13 @@ Upgrading
       reads with paxos_variant v2 are unchanged. With repaired_data_tracking_for_range_reads_enabled, these queries
       can report repaired data mismatches between replicas of this release and of earlier releases during an
       upgrade.
+    - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal now index their values
+      in non-reversed order, as Apache Cassandra 5.0 does, so range queries through them return the right rows, and
+      flushing an inet or varint index and querying a flushed decimal one work (CASSANDRA-20100). The
+      sstable indexes of a DESC decimal column flushed by an earlier version can't be read: an index that has one is
+      not queryable until it is rebuilt. Rebuild the indexes of DESC decimal clustering columns with nodetool
+      rebuild_index after upgrading; such an sstable index whose min and max terms are both raw decimals of exactly 24
+      bytes (a 20-byte unscaled value) is not detected and gives incomplete results until then.
 
 5.0.9
 =====

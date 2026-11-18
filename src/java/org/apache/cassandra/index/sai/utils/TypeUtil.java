@@ -205,7 +205,7 @@ public class TypeUtil
 
     public static ByteBuffer fromComparableBytes(ByteSource bytes, AbstractType<?> type, ByteComparable.Version version)
     {
-        if (type instanceof InetAddressType || type instanceof IntegerType || type instanceof DecimalType)
+        if (isInetAddress(type) || isBigInteger(type) || isBigDecimal(type))
             return ByteBuffer.wrap(ByteSourceInverse.readBytes(bytes));
 
         return type.fromComparableBytes(ByteSource.peekable(bytes), version);
@@ -218,14 +218,16 @@ public class TypeUtil
 
     public static ByteSource asComparableBytes(ByteBuffer value, AbstractType<?> type, ByteComparable.Version version)
     {
-        if (type instanceof InetAddressType || type instanceof IntegerType || type instanceof DecimalType)
+        // These types are indexed in their non-reversed form even on DESC clustering columns (see #isIndexedUnreversed),
+        // so this must also hold for a ReversedType, as it does in the on-disk balanced tree (see #toComparableBytes).
+        if (isInetAddress(type) || isBigInteger(type) || isBigDecimal(type))
             return ByteSource.optionalFixedLength(ByteBufferAccessor.instance, value);
         // The LongType.asComparableBytes uses variableLengthInteger which doesn't play well with
         // the balanced tree because it is expecting fixed length data. So for SAI we use a optionalSignedFixedLengthNumber
         // to keep all comparable values the same length
         else if (type instanceof LongType)
             return ByteSource.optionalSignedFixedLengthNumber(ByteBufferAccessor.instance, value);
-        // A DESC bigint column is indexed reversed, in the same fixed length.
+        // A DESC bigint column is indexed reversed (see #isIndexedUnreversed), in the same fixed length.
         else if (type.isReversed() && type.unwrap() instanceof LongType)
             return type.asComparableBytes(value, BYTE_COMPARABLE_VERSION);
         return type.asComparableBytes(value, version);
@@ -288,7 +290,7 @@ public class TypeUtil
             return encodeInetAddress(value);
         else if (isBigInteger(type))
             return encodeBigInteger(value);
-        else if (type instanceof DecimalType)
+        else if (isBigDecimal(type))
             return encodeDecimal(value);
         return value;
     }
@@ -307,7 +309,7 @@ public class TypeUtil
             return decodeInetAddress(value);
         else if (isBigInteger(type))
             return decodeBigInteger(value);
-        else if (type instanceof DecimalType)
+        else if (isBigDecimal(type))
             return decodeDecimal(value);
         return value;
     }
@@ -339,6 +341,10 @@ public class TypeUtil
     {
         if (isInetAddress(type))
             return compareInet(requestedValue.encoded, columnValue.encoded);
+        // varint and decimal values are indexed in their non-reversed form, and Expression doesn't swap their bounds
+        // on DESC clustering columns (see #isIndexedUnreversed), so they must be compared with the base type
+        else if (isBigInteger(type) || isBigDecimal(type))
+            return baseType(type).compare(requestedValue.raw, columnValue.raw);
         // Override comparisons for frozen collections
         else if (isFrozen(type))
             return FastByteOperations.compareUnsigned(requestedValue.raw, columnValue.raw);
@@ -613,6 +619,26 @@ public class TypeUtil
     {
         type = baseType(type);
         return type.isCollection() && type.isMultiCell();
+    }
+
+    /**
+     * Returns {@code true} if the values of the type are indexed unreversed even as a DESC clustering column: inet,
+     * varint and decimal, whose index encodings are compared as unsigned bytes and written to the balanced tree without
+     * the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
+     * {@link LongType} column is indexed reversed.
+     */
+    public static boolean isIndexedUnreversed(AbstractType<?> type)
+    {
+        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type);
+    }
+
+    /**
+     * Returns {@code true} if the given type is a {@link org.apache.cassandra.db.marshal.ReversedType} of
+     * {@link DecimalType}, the type of a DESC decimal clustering column.
+     */
+    public static boolean isReversedDecimal(AbstractType<?> type)
+    {
+        return type.isReversed() && isBigDecimal(type);
     }
 
     /**

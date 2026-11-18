@@ -51,6 +51,7 @@ import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.disk.oldlucene.EndiannessReverserChecksumIndexInput;
+import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
@@ -402,6 +403,23 @@ public class IndexDescriptor
         IndexDescriptor descriptor = IndexDescriptor.load(sstable, Set.of(context));
         return descriptor.perSSTableComponents().isComplete()
                && descriptor.perIndexComponents(context).isComplete();
+    }
+
+    /**
+     * Whether complete per-index components were written with an encoding this version can't read any more (see
+     * {@link V1SearchableIndex#hasObsoleteDescDecimalTerms}); false if their metadata can't be read.
+     */
+    public static boolean hasObsoleteEncoding(IndexComponents.ForRead perIndexComponents)
+    {
+        try
+        {
+            return V1SearchableIndex.hasObsoleteDescDecimalTerms(perIndexComponents);
+        }
+        catch (IOException | RuntimeException e)
+        {
+            logger.debug("Could not read the metadata of {} to check its encoding", perIndexComponents, e);
+            return false;
+        }
     }
 
     public boolean isIndexEmpty(IndexContext context)
