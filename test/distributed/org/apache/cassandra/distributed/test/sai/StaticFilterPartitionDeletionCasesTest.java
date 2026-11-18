@@ -87,6 +87,18 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
           "3: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "3: INSERT INTO %s (pk, ck, v, r) VALUES ($PK, 2, 1, {1}) USING TIMESTAMP 5" },
     };
 
+    /**
+     * KNOWN GAP, pinned: with indexes, from SSTables, nodes 2 and 3 of case P5 return nothing (SAI finds no key in a
+     * partition that has only its deletion), so row 1 of node 1 isn't found. The rows of every read of the case, for a
+     * table and a source; {@code null} where the case has no known gap.
+     */
+    private static List<String> knownGap(String testCase, String table, String source)
+    {
+        if (testCase.equals("P5") && table.equals("indexed") && source.equals("sstable"))
+            return Collections.emptyList();
+        return null;
+    }
+
     @Test
     public void testPartitionDeletionShadowingStaticRow() throws Throwable
     {
@@ -130,9 +142,7 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
         {
             String[] testCase = CASES[c];
             List<String> all = testCase[2].isEmpty() ? new ArrayList<>() : Arrays.asList(testCase[2].split(","));
-            // cases P5 and P8 run without indexes
-            boolean plainOnly = testCase[0].equals("P5") || testCase[0].equals("P8");
-            for (String table : plainOnly ? new String[]{ "plain" } : new String[]{ "plain", "indexed" })
+            for (String table : new String[]{ "plain", "indexed" })
             {
                 for (String prefix : new String[]{ "pk = " + c + " AND ", "token(pk) >= token(" + c + ") AND token(pk) <= token(" + c + ") AND " })
                 {
@@ -151,10 +161,12 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
                         {
                             String query = "SELECT pk, ck FROM " + KEYSPACE + '.' + table + " WHERE " + restriction + limits + " ALLOW FILTERING";
                             List<String> actual = rows(cluster, query, pageSize);
-                            if (!actual.equals(expected))
-                                failures.add(String.format("[%s %s %s %s] %s%s: expected %s but got %s", testCase[0], source, table,
+                            List<String> gap = knownGap(testCase[0], table, source);
+                            if (!actual.equals(gap == null ? expected : gap))
+                                failures.add(String.format("[%s %s %s %s] %s%s: expected %s%s but got %s", testCase[0], source, table,
                                                            pageSize == 0 ? "unpaged" : "page size " + pageSize,
-                                                           restriction, limits, expected, actual));
+                                                           restriction, limits, gap == null ? expected : gap,
+                                                           gap == null ? "" : " (known gap)", actual));
                         }
                     }
                 }
