@@ -359,6 +359,26 @@ public class VersionPerTableTest extends VectorTester
     }
 
     @Test
+    public void testOrderByWithStaticRestrictionAfterRuntimeChangeToPartitionAwareVersion()
+    {
+        SAIUtil.setCurrentVersion(Version.LATEST);
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, n int, m int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 0, 1, 2)");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 1, 1, 1)");
+        flush();
+
+        setVersion(Version.AA);
+        createIndex("CREATE INDEX ON %s(m) USING 'sai'");
+        String query = "SELECT ck FROM %s WHERE s = 1 ORDER BY n ASC LIMIT 2 WITH optimizer_options = {'hybrid_sort_order': ";
+        assertRows(execute(query + "'sort_then_filter'}"), row(1), row(0));
+        // the static row found by the index on s has to be replaced by the rows of its partition
+        assertThatThrownBy(() -> execute(query + "'filter_then_sort'}"))
+        .hasMessageContaining("FEATURE_NEEDS_INDEX_REBUILD");
+    }
+
+    @Test
     public void testWriteAfterPlanningQueryOfEmptyTable() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.AA);
