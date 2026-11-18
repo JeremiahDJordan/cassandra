@@ -72,8 +72,8 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
     }
 
     /**
-     * Creates an iterator over all keys of the sstable, for a pass over the whole file: it reads the data file through a
-     * scan reader, which bypasses the chunk cache.
+     * Creates an iterator over all keys of the sstable, for a pass over the whole file: it reads the row index and the
+     * data file through scan readers, which bypass the chunk cache (the row index's unless read prefetching is enabled).
      */
     static PartitionIterator createForScan(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile, Version version) throws IOException
     {
@@ -244,7 +244,7 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
     private void seekIndexInput(long pos) throws IOException
     {
         if (indexInput == null)
-            indexInput = rowIndexFile.createReader(pos);
+            indexInput = forScan ? rowIndexFile.createReaderForScan(pos) : rowIndexFile.createReader(pos);
         else
             indexInput.seek(pos);
     }
