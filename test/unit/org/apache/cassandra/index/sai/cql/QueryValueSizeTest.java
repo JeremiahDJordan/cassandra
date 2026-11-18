@@ -91,10 +91,12 @@ public class QueryValueSizeTest extends SAITester
     public void testBlob() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob, n int)");
+        createIndex("CREATE INDEX ON %s(b) USING 'sai'");
         createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         execute("INSERT INTO %s (k, b, n) VALUES (0, 0x01, 0)");
 
         ByteBuffer huge = blob(MAX + 1);
+        assertTooLarge("Query value", "b", MAX + 1, "SELECT k FROM %s WHERE b = ?", huge);
         assertTooLarge("Query value", "b", MAX + 1, "SELECT k FROM %s WHERE n = 0 AND b < ? ALLOW FILTERING", huge);
         assertRows(execute("SELECT k FROM %s WHERE n = 0 AND b < ? ALLOW FILTERING", blob(MAX)), row(0));
     }
