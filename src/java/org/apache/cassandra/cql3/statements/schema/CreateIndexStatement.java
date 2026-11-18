@@ -266,6 +266,11 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (attrs.isCustom && IndexMetadata.DSE_STORAGE_ATTACHED_INDEX.equalsIgnoreCase(attrs.customClass))
             throw ire(DSE_STORAGE_ATTACHED_INDEX_CLASS, attrs.customClass);
 
+        // SAI ANN indexes are only created on vectors of floats. That's checked before the table is validated, which
+        // would reject a single-dimension vector with cosine similarity first.
+        if (guardRails == IndexGuardrails.SAI)
+            StorageAttachedIndex.validateVectorElementType(table, index);
+
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
 
