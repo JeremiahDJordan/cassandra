@@ -355,6 +355,9 @@ Upgrading
       after upgrading it, with nodetool rebuild_index. The index on a DESC text, varchar, ascii, boolean or uuid
       clustering column doesn't serve != and NOT IN, nor range restrictions on uuid, like the index on an ASC column:
       such queries need ALLOW FILTERING or another index.
+    - SAI ORDER BY queries on a table with clustering columns are refused while an index the query uses has
+      SSTables of the on-disk version AA (e.g. from DSE 6.8), whose keys don't name rows: they returned one row per
+      partition. The error names cassandra.sai.latest.version and nodetool upgradesstables, which rewrite them.
 
 4.0.20
 ======
