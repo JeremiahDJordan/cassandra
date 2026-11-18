@@ -253,6 +253,42 @@ public class StoppedIndexBuildTest extends SAITester
         assertIndexesWorkAfterTheTruncate(cfs);
     }
 
+    /**
+     * While a full rebuild of v has deleted the per-SSTable components of its SSTables, a load of the SSTables (here by
+     * the initial build of a new index) can't load them, but w still has them in its view and stays queryable.
+     */
+    @Test
+    public void testOtherIndexStaysQueryableWhenSSTablesAreLoadedDuringAFullRebuild() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, x int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String v = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        String w = createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex'");
+        writeSSTables();
+
+        holdBuilders("indexPartitions");
+        CompletableFuture<Throwable> rebuild = rebuildAsync(cfs, v);
+        waitForBuildersHeld();
+
+        // the initial build of x loads the SSTables of the table, and then waits for the index build threads
+        String x = createIndexAsync("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        waitForAssert(() -> assertTrue(cfs.indexManager.isIndexBuilding(x)), 120, TimeUnit.SECONDS);
+        Thread.sleep(1000);
+        assertTrue("w serves all its SSTables, and must stay queryable", cfs.indexManager.isIndexQueryable(w));
+        assertEquals(SSTABLES * ROWS_PER_SSTABLE, rows("w"));
+
+        holdBuilders = false;
+        assertThat(rebuild.get(180, TimeUnit.SECONDS)).isNull();
+        Injections.deleteAll();
+        waitForAssert(() -> assertTrue(cfs.indexManager.isIndexQueryable(x)), 120, TimeUnit.SECONDS);
+        waitForIndexBuildsToSettle();
+        assertTrue(cfs.indexManager.isIndexQueryable(v));
+        assertTrue("w must still be queryable", cfs.indexManager.isIndexQueryable(w));
+        assertEquals(SSTABLES * ROWS_PER_SSTABLE, rows("v"));
+        assertEquals(SSTABLES * ROWS_PER_SSTABLE, rows("w"));
+    }
+
     private void truncateWhileBuildersAreHeld(ColumnFamilyStore cfs) throws Exception
     {
         CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
