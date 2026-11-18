@@ -34,9 +34,12 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 
 public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
@@ -210,6 +213,9 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     @Override
     public StorageAttachedIndexSearcher searcherFor(ReadCommand command)
     {
+        if (!isOrderingSupported())
+            throw new FeatureNeedsIndexRebuildException(orderingNotSupportedMessage());
+
         return new StorageAttachedIndexSearcher(cfs,
                                                 queryMetrics,
                                                 command,
@@ -249,6 +255,56 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     public boolean isTopK()
     {
         return orderer != null;
+    }
+
+    /**
+     * Validates the command against the indexes, and rejects an ordering that the replicas would reject (see
+     * {@link #isOrderingSupported}). This only sees the indexes of this node, so replicas check it too.
+     * <p>
+     * If an index isn't queryable (for example a vector index that couldn't be built with the current version), the
+     * replicas report that instead, so we don't check it here.
+     */
+    @Override
+    public void validate(ReadCommand command) throws InvalidRequestException
+    {
+        Index.QueryPlan.super.validate(command);
+
+        if (!isOrderingSupported() && allIndexesQueryable())
+            throw new InvalidRequestException(orderingNotSupportedMessage());
+    }
+
+    /**
+     * Whether the rows can be ordered by the values of a column. Memtable and SSTable indexes that aren't row-aware
+     * (on-disk format version {@link Version#AA}) only have partition keys, so in a table with clustering columns they
+     * can't say which row of a partition has each value. One among those of the query is enough. {@link QueryController}
+     * checks the scored orderings, which need more of the table's version.
+     */
+    private boolean isOrderingSupported()
+    {
+        if (orderer == null || orderer.isANN() || orderer.isBM25() || !cfs.metadata().hasClustering())
+            return true;
+
+        for (Index index : indexes)
+        {
+            if (((StorageAttachedIndex) index).getIndexContext().hasPartitionAwareIndex())
+                return false;
+        }
+        return true;
+    }
+
+    private String orderingNotSupportedMessage()
+    {
+        return String.format(QueryController.ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), Version.ROW_AWARE_EARLIEST);
+    }
+
+    private boolean allIndexesQueryable()
+    {
+        for (Index index : indexes)
+        {
+            if (!cfs.indexManager.isIndexQueryable(index))
+                return false;
+        }
+        return true;
     }
 
     @Override
