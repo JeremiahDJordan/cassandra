@@ -118,6 +118,15 @@ Upgrading
       return the static row of a partition none of whose rows match, which they did when the partition had deleted
       rows. Until all nodes are upgraded, such queries may still miss rows or return extra ones when the coordinator,
       or any replica contacted, runs an older version.
+    - Filtering queries with an expression on a static column, at consistency levels that need reconciliation, no
+      longer return rows that a replica deleted, and miss fewer rows, when the replicas' static rows differ. They can
+      make more replica filtering protection reads: a whole partition from each replica whose static row fails a
+      static expression that the static row of the partition satisfies, where that can change which rows the filter
+      selects, has different data for a LIKE or analyzer match (:) expression, or is shadowed by a partition deletion
+      that the replica missed; the partitions whose first merge has no live data; and, by name, from the replicas that
+      didn't return them, the rows that the coordinator selects from every partition read whole. LIMIT and the page size don't bound these reads. Their rows are held at the coordinator while the
+      partition is merged, but don't count against replica_filtering_protection.cached_rows_warn_threshold and
+      cached_rows_fail_threshold.
     - The intersect_filtering_query guardrail no longer takes the branches of an OR for an intersection on mutable
       columns: at a consistency level that needs reconciliation, a = 1 OR b = 2 ALLOW FILTERING used to warn, or fail
       with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,

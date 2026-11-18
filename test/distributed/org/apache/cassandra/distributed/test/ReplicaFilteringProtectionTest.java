@@ -549,6 +549,23 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                    row(0), row(1));
     }
 
+    /**
+     * Node 1 returns partition 1 for its row 1, which matches v = 1, with its older sx = 4, which leaves out its row 2;
+     * row 2 matches sx = 5 with the newer static row of node 2, which has no rows.
+     */
+    @Test
+    public void testRowsOfReplicaWithStricterStaticRow()
+    {
+        String table = createTable("stricter_static_row", "(k int, c int, sx int static, v int, PRIMARY KEY (k, c))");
+        write(1, "INSERT INTO %s (k, sx) VALUES (1, 4) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v) VALUES (1, 1, 1) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v) VALUES (1, 2, 0) USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, sx) VALUES (1, 5) USING TIMESTAMP 2", table);
+
+        assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE v = 1 OR sx = 5 ALLOW FILTERING", ALL),
+                   row(1), row(2));
+    }
+
     private String createTable(String name, String columns)
     {
         cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsWarnThreshold(DEFAULT_WARN_THRESHOLD));
