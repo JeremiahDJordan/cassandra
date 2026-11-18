@@ -149,7 +149,9 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         {
             // addAll can fail after applying the update (in Indexer#finish), so record its columns and stats anyway
             updateMin(minTimestamp, update.stats().minTimestamp);
-            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+            // EncodingStats uses a synthetic epoch for no local deletion time
+            if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+                updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
             columnsCollector.update(update.columns());
             statsCollector.update(update.stats());
             currentOperations.addAndGet(update.operationCount());
