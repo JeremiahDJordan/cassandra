@@ -723,9 +723,6 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private class CompleteRows
     {
         private final DataLimits.Counter counter;
-        // the partition-level (static and partition key) and row-level parts of the row filter, as RowFilter#filter does
-        private final RowFilter.FilterElement partitionLevelFilter;
-        private final RowFilter.FilterElement rowLevelFilter;
         private final boolean filtersRows;
 
         private DecoratedKey partitionKey;
@@ -740,11 +737,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private CompleteRows(DataLimits.Counter counter)
         {
             this.counter = counter;
-            RowFilter rowFilter = command.rowFilter();
             // key columns are immutable and never need to participate in replica filtering
-            this.filtersRows = rowFilter.hasNonKeyExpression();
-            this.partitionLevelFilter = rowFilter.root().partitionLevelTree();
-            this.rowLevelFilter = rowFilter.root().rowLevelTree();
+            this.filtersRows = command.rowFilter().hasNonKeyExpression();
         }
 
         private void startPartition(DecoratedKey key)
@@ -823,15 +817,12 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (!filtersRows)
                 return true;
 
-            TableMetadata metadata = command.metadata();
-            long nowInSec = command.nowInSec();
-            if (!partitionLevelFilter.isSatisfiedBy(metadata, partitionKey, staticRow, nowInSec))
-                return false;
-
-            // a partition without rows is dropped if the filter has row-level expressions
+            // the whole tree, with the values of static columns from the static row, as RowFilter#filter does for a
+            // disjunction of static and other columns; a partition without rows matches if its static row alone does
+            RowFilter.FilterElement filter = command.rowFilter().root();
             return row == null
-                   ? rowLevelFilter.isEmpty()
-                   : rowLevelFilter.isSatisfiedBy(metadata, partitionKey, row, nowInSec);
+                   ? filter.isSatisfiedByStaticRow(command.metadata(), partitionKey, staticRow, command.nowInSec())
+                   : filter.isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec());
         }
     }
 
