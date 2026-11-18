@@ -131,6 +131,12 @@ Upgrading
       types there as non-frozen (CASSANDRA-15035): sstabledump, sstablemetadata -s and sstablepartitions fail with an
       EOFException on such "ma" to "me" sstables, as on Apache Cassandra. A node reads them with the table's schema:
       import the sstable on a node, rewrite it with nodetool upgradesstables -a, and run the tool on the result.
+    - On a node with several data directories, a flush of a table with a storage-attached index (SAI) on a vector
+      writes a single sstable, in one of the directories, rather than one sstable per directory, which failed (Apache
+      Cassandra rejects such indexes on such nodes, CASSANDRA-18715). Until compaction moves its data to the
+      directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
+      with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
+      deleted.
     - GROUP BY queries with a limit or a page size, at consistency levels that read several replicas, now make short
       read protection requests when a replica returns as many groups as the limit and the reconciled result doesn't
       have as many groups, or doesn't have all the rows of the replica's last group: such a replica may have more
