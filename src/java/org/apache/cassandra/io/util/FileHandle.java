@@ -188,11 +188,6 @@ public class FileHandle extends SharedCloseableImpl
         return createReader(null, false, position, ReadPattern.RANDOM);
     }
 
-    public RandomAccessReader createReader(long position, boolean isScan)
-    {
-        return createReader(null, isScan, position, isScan ? ReadPattern.SEQUENTIAL : ReadPattern.RANDOM);
-    }
-
     public RandomAccessReader createReader(long position, ReadPattern accessPattern)
     {
         return createReader(null, false, position, accessPattern);
