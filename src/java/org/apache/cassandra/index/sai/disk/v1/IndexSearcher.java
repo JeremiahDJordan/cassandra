@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
@@ -31,12 +32,15 @@ import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.IndexSearcherContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.RowIdToPrimaryKeyWithSortKeyIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -154,6 +158,85 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     {
         return indexContext.isLiteral() ? v -> ByteSource.preencoded(input)
                                         : v -> TypeUtil.asComparableBytes(input, indexContext.getValidator(), v);
+    }
+
+    /**
+     * The rows of this segment that the key range can select, bounds of the rows that the iterator of a search reads:
+     * from the first row of the left token of the range to the last row of its right token. They are looked up in the
+     * primary key map once, when a merge of more than {@code max_lazy_posting_lists} lists asks for them.
+     */
+    protected class SegmentRows implements LazyMergePostingList.Rows
+    {
+        private final AbstractBounds<PartitionPosition> keyRange;
+        private boolean found;
+        private int firstRow;
+        private int lastRow;
+
+        public SegmentRows(AbstractBounds<PartitionPosition> keyRange)
+        {
+            this.keyRange = keyRange;
+        }
+
+        @Override
+        public int firstRow()
+        {
+            find();
+            return firstRow;
+        }
+
+        @Override
+        public int lastRow()
+        {
+            find();
+            return lastRow;
+        }
+
+        @Override
+        public int lastSegmentRow()
+        {
+            return (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
+        }
+
+        private void find()
+        {
+            if (found)
+                return;
+            found = true;
+            firstRow = 0;
+            lastRow = lastSegmentRow();
+            if (keyRange == null || keyRange instanceof Range && ((Range<?>) keyRange).isTrulyWrapAround())
+                return;
+
+            // a right token at or after the last key of the segment, such as the largest token, ends past its rows
+            Token right = keyRange.right.getToken();
+            Token after = keyRange.right.isMinimum() || right.compareTo(metadata.maxKey.token()) >= 0
+                          ? null
+                          : right.nextValidToken();
+            if (keyRange.left.isMinimum() && after == null)
+                return;
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            {
+                if (!keyRange.left.isMinimum())
+                {
+                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()));
+                    // no row of the segment is at or after the left token if there is none in the sstable
+                    firstRow = sstableRowId < 0
+                               ? lastSegmentRow() + 1
+                               : (int) Math.max(0, sstableRowId - metadata.segmentRowIdOffset);
+                }
+                if (after != null)
+                {
+                    // the rows of the right token end before the first row of the token after it
+                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(after));
+                    if (sstableRowId >= 0)
+                        lastRow = (int) Math.max(-1, Math.min(lastRow, sstableRowId - 1 - metadata.segmentRowIdOffset));
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
     }
 
     protected KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
