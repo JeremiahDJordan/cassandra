@@ -681,12 +681,13 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                 }
                 finally
                 {
-                    indexer.commit();
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
 
                     columns = columns.mergeTo(update.columns());
+                    // last, so that a failure in Indexer#finish doesn't skip the updates above
+                    indexer.commit();
                 }
             }
             finally
