@@ -22,6 +22,7 @@
 package org.apache.cassandra.index.sai;
 
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -29,6 +30,7 @@ import java.util.SortedMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
@@ -47,6 +49,7 @@ import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
@@ -59,6 +62,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -86,6 +90,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     // make sure only one builder can write to per sstable files when multiple storage-attached indexes are created simultaneously.
     private static final Map<SSTableReader, CountDownLatch> inProgress = Maps.newConcurrentMap();
 
+    // The indexes that builds are writing the files of on an SSTable, once per build (see isBuildingDroppedIndex)
+    private static final ConcurrentHashMultiset<StorageAttachedIndex> building = ConcurrentHashMultiset.create();
+
     // Held by a build that rebuilds every index of an SSTable (Apache components replaced, see withAllIndexes) until
     // it has published them; the other builders of the SSTable wait.
     private static final Map<SSTableReader, CountDownLatch> rebuildingAllIndexes = Maps.newConcurrentMap();
@@ -96,6 +103,21 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     static boolean isRebuildingAllIndexesOf(SSTableReader sstable)
     {
         return rebuildingAllIndexes.containsKey(sstable);
+    }
+
+    /**
+     * @return whether a build on this node is still writing the files of a dropped SAI index of the provided name on the
+     * provided table, which an index created with that name would also write
+     */
+    static boolean isBuildingDroppedIndex(TableId table, String indexName)
+    {
+        for (StorageAttachedIndex index : building.elementSet())
+        {
+            IndexContext context = index.getIndexContext();
+            if (index.isDropped().getAsBoolean() && context.getTableId().equals(table) && context.getIndexName().equals(indexName))
+                return true;
+        }
+        return false;
     }
 
     private final StorageAttachedIndexGroup group;
@@ -232,10 +254,17 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         boolean succeeded = false;
         PrimaryKeyMap.Factory existingRowIdsFactory = null;
         PrimaryKeyMap existingRowIds = null;
+        Set<StorageAttachedIndex> writing = new HashSet<>();
 
         try (RandomAccessReader dataFile = sstable.openDataReader(ReadPattern.SEQUENTIAL);
              LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
         {
+            Set<StorageAttachedIndex> dropped = startWriting(indexes, writing);
+            if (!dropped.isEmpty())
+                validateIndexes(dropped, sstable.descriptor);
+            if (indexes.isEmpty())
+                return false;
+
             while (true)
             {
                 if (isStopRequested())
@@ -277,6 +306,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 // same names in Apache Cassandra's format, whose row IDs may differ from theirs (see numbersLiveRows).
                 rewritingApache = writesApacheFormat(indexDescriptor.perSSTableComponents());
                 indexes = withAllIndexes(indexes, indexDescriptor, "Apache Cassandra components are replaced");
+                if (!startWriting(indexes, writing).isEmpty())
+                    logger.debug(logMessage("Not rebuilding the indexes dropped since on SSTable {}"), sstable.descriptor);
                 Set<StorageAttachedIndex> others = Sets.difference(indexes, requestedIndexes);
                 if (!others.isEmpty())
                     SSTableWatcher.instance.onIndexBuild(sstable, others);
@@ -287,7 +318,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // build the per-index components
             boolean perIndexComponentsOnly = perSSTableFileLock == null;
             for (StorageAttachedIndex index : indexes)
+            {
                 prepareForRebuild(sstable, indexDescriptor.perIndexComponents(index.getIndexContext()), replacedComponents);
+                deleteLeftoversUnderNewBuildNames(indexDescriptor, index.getIndexContext());
+            }
 
             long keyCount = SSTableReader.getApproximateKeyCount(Set.of(sstable));
             // Apache Cassandra's per-SSTable components number the rows that were live when they were written: the
@@ -394,6 +428,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             FileUtils.closeQuietly(existingRowIds);
             FileUtils.closeQuietly(existingRowIdsFactory);
             ref.release();
+            writing.forEach(building::remove);
             // release current lock in case of error
             if (perSSTableFileLock != null)
             {
@@ -437,6 +472,20 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             }
         }
         return null;
+    }
+
+    /**
+     * Without immutable components, the new build of an index writes the files of generation 0, and most of them are
+     * opened to append. Deletes any file there may be under those names, of any component type, so that the build doesn't
+     * append to the files of another build (e.g. left by a crash, or by a dropped index of the same name).
+     */
+    private static void deleteLeftoversUnderNewBuildNames(IndexDescriptor indexDescriptor, IndexContext context)
+    {
+        Version version = indexDescriptor.versionForNewComponents();
+        if (version.useImmutableComponentFiles())
+            return;
+        indexDescriptor.perIndexComponentsOfBuild(context, ComponentsBuildId.forNewSSTable(version), EnumSet.allOf(IndexComponentType.class))
+                       .forceDeleteAllComponents();
     }
 
     private void prepareForRebuild(SSTableReader sstable, IndexComponents.ForRead components, Set<Component> replacedComponents)
@@ -642,6 +691,33 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                             index.getIndexContext().getIndexName(), indexDescriptor.descriptor, reason);
         }
         return withAllIndexes;
+    }
+
+    /**
+     * Records the provided indexes that this build doesn't write yet as written by it (see
+     * {@link #isBuildingDroppedIndex}), before any of their files is deleted or written, and then removes from the
+     * provided indexes, and from the record, those of them dropped by then.
+     *
+     * @return the indexes removed
+     */
+    private static Set<StorageAttachedIndex> startWriting(Set<StorageAttachedIndex> indexes, Set<StorageAttachedIndex> writing)
+    {
+        Set<StorageAttachedIndex> dropped = new HashSet<>();
+        for (StorageAttachedIndex index : indexes)
+        {
+            if (!writing.add(index))
+                continue;
+            building.add(index);
+            if (index.isDropped().getAsBoolean())
+            {
+                dropped.add(index);
+                writing.remove(index);
+                building.remove(index);
+            }
+        }
+        if (!dropped.isEmpty())
+            indexes.removeAll(dropped);
+        return dropped;
     }
 
     /**

@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -583,18 +584,28 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
-     * Discards the components written by Apache Cassandra for the provided index name from the provided SSTables of the
-     * table, for an index of that name added to it: unregistered from the TOC and deleted right away, even if the TOC
-     * can't be rewritten.
+     * Discards the components written by Apache Cassandra for the provided index name from every live SSTable of the
+     * table, for an index of that name added to it: found from the TOC and the files on disk, unregistered and deleted
+     * right away, even if the TOC can't be rewritten, as {@link StorageAttachedIndex#onAddedToExistingTable} does for
+     * our components.
      *
+     * @param sstables the live SSTables of the table
+     * @param filesOnDisk the names of the SAI component files on disk of those SSTables
      * @return false if the completion marker of such components is still on disk on an SSTable
      */
-    static boolean discardApacheIndexComponents(ColumnFamilyStore cfs, String indexName, Collection<SSTableReader> sstables)
+    static boolean discardApacheIndexComponents(ColumnFamilyStore cfs, String indexName,
+                                                Collection<SSTableReader> sstables,
+                                                Map<SSTableReader, Set<String>> filesOnDisk)
     {
+        String prefix = Version.APACHE_COMPONENT_PREFIX + indexName + Version.SAI_SEPARATOR;
         boolean discarded = true;
         for (SSTableReader sstable : sstables)
         {
-            Set<Component> components = apacheIndexComponents(sstable, indexName);
+            Set<Component> listed = apacheIndexComponents(sstable, indexName);
+            Set<Component> components = new HashSet<>(listed);
+            for (String file : filesOnDisk.getOrDefault(sstable, Collections.emptySet()))
+                if (file.startsWith(prefix))
+                    components.add(new Component(SSTableFormat.Components.Types.CUSTOM, file));
             if (components.isEmpty())
                 continue;
             Ref<? extends SSTableReader> ref = sstable.tryRef();
@@ -604,7 +615,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             {
                 try
                 {
-                    sstable.unregisterComponents(components, cfs.getTracker());
+                    if (!listed.isEmpty())
+                        sstable.unregisterComponents(listed, cfs.getTracker());
                 }
                 catch (Throwable t)
                 {
@@ -864,6 +876,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public IndexDescriptor descriptorFor(SSTableReader sstable)
     {
         return contextManager.getOrLoadIndexDescriptor(sstable, indices);
+    }
+
+    /** Forgets the per-index components of that name of the descriptors cached for the SSTables of the table. */
+    void forgetCachedComponentsOfName(String indexName)
+    {
+        contextManager.forgetPerIndexComponentsOfName(indexName);
     }
 
     /**

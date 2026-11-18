@@ -203,7 +203,14 @@ public class SSTableIndexWriter implements PerIndexWriter
             }
 
             writeSegmentsMetadata();
+
+            // No completion marker once the index is dropped: an index of the same name created since may have
+            // deleted some of these files (see StorageAttachedIndex#onAddedToExistingTable). Checked again after the
+            // marker is written, which deletes it with the other files if the index was dropped in between.
+            if (maybeAbort())
+                return;
             perIndexComponents.markComplete();
+            maybeAbort();
         }
         finally
         {
