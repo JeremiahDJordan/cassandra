@@ -119,6 +119,17 @@ Upgrading
       runs this version or later. Earlier versions reject 0. When one of them coordinates a schema change that
       validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table that
       sets the option to 0. Before downgrading, set the option to 1 or more on those tables. (CASSANDRA-21615)
+    - SELECT queries using the parts of the WHERE and ORDER BY clauses that only DataStax supports, or that nodes on a
+      messaging version below DS 10, such as Apache Cassandra 5.0 nodes, would evaluate differently, are rejected
+      with an InvalidRequestException while the query can contact such a node: the OR operator (nested
+      restrictions), NOT CONTAINS and NOT CONTAINS KEY, map entry comparisons other than = (e.g. m['a'] > 1),
+      GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns, and the : operator, which is what = means on an
+      analyzed index by default (equals_behaviour_when_analyzed), unless every index of the column that supports it
+      is only case_sensitive, normalize or ascii and also supports =. NOT IN, != and ANN queries are accepted. A query
+      can contact the nodes of the local datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, and every node of
+      the keyspace at the other consistency levels. Nodes known to be below DS 10 count, and so do live nodes whose
+      version isn't known yet. A read that still reaches such a node fails for that node. Queries that only run
+      locally, such as internal queries on non-system keyspaces, are rejected too.
 
 5.0.9
 =====
