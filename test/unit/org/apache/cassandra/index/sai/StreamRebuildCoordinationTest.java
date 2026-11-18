@@ -187,4 +187,34 @@ public class StreamRebuildCoordinationTest extends SAITester
         for (SSTableReader sstable : all)
             assertEquals(State.NORMAL, sstable.streamRebuildState().state());
     }
+
+    /**
+     * A rebuild that can't reserve an SSTable because another build holds it (e.g. the other builders of a rebuild that
+     * has just failed) says so, rather than blame a stream.
+     */
+    @Test
+    public void reservationHeldByAnotherBuildIsReportedAsSuch()
+    {
+        StorageAttachedIndex sai = createIndexedTableWithSSTables(2);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<SSTableReader> live = new ArrayList<>(cfs.getLiveSSTables());
+        SSTableReader held = live.get(0);
+        assertTrue(held.streamRebuildState().tryBeginRebuild());
+        try
+        {
+            assertThatThrownBy(() -> sai.getBuildTaskSupport()
+                                        .getIndexBuildTask(cfs, Collections.singleton(sai), live, true))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Cannot build SAI index while another index build holds some of its SSTables")
+                .hasMessageContaining("Couldn't reserve " + held.descriptor)
+                .hasMessageContaining(held.descriptor + " (REBUILDING)")
+                .hasMessageNotContaining("streaming");
+            for (SSTableReader sstable : live.subList(1, live.size()))
+                assertEquals(State.NORMAL, sstable.streamRebuildState().state());
+        }
+        finally
+        {
+            held.streamRebuildState().endRebuild();
+        }
+    }
 }
