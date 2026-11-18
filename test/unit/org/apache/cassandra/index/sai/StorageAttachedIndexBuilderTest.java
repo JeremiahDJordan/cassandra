@@ -18,6 +18,9 @@ package org.apache.cassandra.index.sai;
 
 import java.nio.ByteBuffer;
 import java.util.Objects;
+import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -28,6 +31,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.AbstractTableOperation.OperationProgress;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
@@ -147,6 +151,28 @@ public class StorageAttachedIndexBuilderTest extends SAITester
 
         assertThat(recomputes.get()).isZero();
         assertThat(verifyChecksum(getIndexContext(index))).isTrue();
+    }
+
+    @Test
+    public void testBuildProgressReachesTotal()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, value text)");
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "value"));
+        execute("INSERT INTO %s (id, value) VALUES ('k1', 'v1')");
+        execute("INSERT INTO %s (id, value) VALUES ('k2', 'v2')");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SortedMap<SSTableReader, Set<StorageAttachedIndex>> sstables = new TreeMap<>(SSTableReader.idComparator);
+        sstables.put(Iterables.getOnlyElement(cfs.getLiveSSTables()),
+                     Set.of((StorageAttachedIndex) cfs.indexManager.getIndexByName(index)));
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        StorageAttachedIndexBuilder builder = new StorageAttachedIndexBuilder(group, sstables, true, false);
+        builder.build();
+
+        OperationProgress progress = builder.getProgress();
+        assertThat(progress.total()).isPositive();
+        assertThat(progress.completed()).isEqualTo(progress.total());
     }
 
     // called by byteman
