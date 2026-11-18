@@ -24,10 +24,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NavigableSet;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.ToIntFunction;
@@ -103,7 +103,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     // (minimum, maximum) of the indexed keys, replaced as a whole by updateKeyBounds(); null until a key is indexed
     private volatile KeyBounds keyBounds;
 
-    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
+    // With a vector in a partition key column the static row and the rows of a partition are all indexed: keep their
+    // keys apart (a static key compares equal to the row keys of its partition)
+    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>(PrimaryKey.STATIC_BEFORE_ROWS);
     private final VectorType.VectorSerializer serializer;
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt)
@@ -373,7 +375,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
         assert orderer.isANN() : "Only ANN is supported for vector search, received " + orderer;
         // Compute the keys that exist in the current memtable and their corresponding graph ordinals
-        var keysInGraph = new HashSet<PrimaryKey>();
+        var keysInGraph = new TreeSet<PrimaryKey>(PrimaryKey.STATIC_BEFORE_ROWS);
         var relevantOrdinals = new IntHashSet();
 
         var keysInRange = PrimaryKeyListUtil.getKeysInRange(keys, bounds.minimum, bounds.maximum);
