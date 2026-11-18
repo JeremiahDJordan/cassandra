@@ -164,8 +164,15 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
         {
             try
             {
-                boolean shouldLock = shouldLock(writeOp);
+                boolean atomically = indexer.requiresAtomicApply();
+                boolean shouldLock = !atomically && shouldLock(writeOp);
                 indexer.start();
+
+                if (atomically)
+                {
+                    addAllAtomically(update, onApplied);
+                    return this;
+                }
 
                 while (true)
                 {
@@ -191,6 +198,28 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
                 if (applied)
                     reportAllocatedMemory();
                 indexer.commit();
+            }
+        }
+
+        /**
+         * Merges and applies the update under the partition's lock, which every update whose index transaction
+         * {@linkplain UpdateTransaction#requiresAtomicApply requires it} takes, and tells the transaction which
+         * merge it applied before releasing the lock. Its indexes then see the updates of the partition once each,
+         * in the order they were applied (see {@link org.apache.cassandra.db.memtable.Memtable#appliesUpdatesAtomicallyOnRequest}).
+         * A writer that doesn't take the lock (an update with no such index transaction) can still change the
+         * partition first; the merge is then retried, still under the lock.
+         * <p>
+         * Allocations never wait for room in the memtable pool (that is done before the write starts, see
+         * {@link org.apache.cassandra.db.memtable.Memtable#checkSpaceAndPut}), so holding the lock can't stop a flush
+         * from completing, whatever the write's op order group.
+         */
+        private void addAllAtomically(BTreePartitionUpdate update, Consumer<BTreePartitionUpdater> onApplied)
+        {
+            synchronized (AtomicBTreePartition.this)
+            {
+                while (!tryUpdateData(update, onApplied))
+                    indexer.onAttemptLost();
+                indexer.onApplied();
             }
         }
 
