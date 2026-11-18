@@ -504,6 +504,12 @@ Upgrading
       -Dcassandra.sai.validate_per_sstable_checksum_on_partial_build=false turns it off, which keeps the previous
       behaviour: those files are then only checksum-validated when the sstable is loaded at startup, streamed or
       imported, and a full rebuild (nodetool rebuild_index) always rewrites them.
+    - Storage-attached indexes (SAI) on a clustering column ordered DESC now behave as on the same column ordered ASC,
+      as Apache Cassandra 5.0's do. An index on a DESC text, varchar, ascii or boolean clustering column, or on a DESC
+      frozen tuple or UDT clustering column, indexes the empty value, so c = '' or c IN ('', 'a') find the rows whose
+      clustering value is empty. Indexes built by earlier DataStax versions lack those entries until they are rebuilt
+      or their SSTables compacted: if you query such columns for the empty value, rebuild those indexes on each node
+      after upgrading it, with nodetool rebuild_index.
 
 5.0.9
 =====
