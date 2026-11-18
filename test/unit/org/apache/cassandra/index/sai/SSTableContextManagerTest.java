@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -68,7 +69,7 @@ public class SSTableContextManagerTest extends SAITester
         manager.clear();
 
         // initialization task after registering first index
-        manager.update(Set.of(), Set.of(sstable), false, Set.of(v1));
+        manager.update(Set.of(), Set.of(sstable), false, Set.of(v1), new HashMap<>());
         IndexDescriptor firstDescriptor = manager.getOrLoadIndexDescriptor(sstable, Set.of(v1));
         assertTrue(firstDescriptor.perIndexComponents(v1.getIndexContext()).isComplete());
         assertFalse(firstDescriptor.perIndexComponents(v2.getIndexContext()).isComplete());
@@ -78,7 +79,7 @@ public class SSTableContextManagerTest extends SAITester
         assertFalse(firstContext.usedPerSSTableComponents().indexDescriptor().perIndexComponents(v2.getIndexContext()).isComplete());
 
         // initialization task after registering second index
-        manager.update(Set.of(), Set.of(sstable), false, Set.of(v1, v2));
+        manager.update(Set.of(), Set.of(sstable), false, Set.of(v1, v2), new HashMap<>());
         IndexDescriptor secondDescriptor = manager.getOrLoadIndexDescriptor(sstable, Set.of(v1, v2));
 
         assertSame(firstDescriptor, secondDescriptor);
