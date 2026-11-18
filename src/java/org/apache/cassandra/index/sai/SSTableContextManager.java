@@ -91,6 +91,15 @@ public class SSTableContextManager
                 continue;
             }
 
+            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            {
+                // The index components of a compaction result opened early may still be being written, and the
+                // final reader that the compaction adds is equal to this one. A descriptor loaded now would be
+                // cached, incomplete, for it.
+                logger.debug("Skipped tracking sstable {} because it's opened early", sstable);
+                continue;
+            }
+
             IndexDescriptor indexDescriptor = getOrLoadIndexDescriptor(sstable, indices);
             var perSSTableComponents = indexDescriptor.perSSTableComponents();
             if (!perSSTableComponents.isComplete())
@@ -251,6 +260,10 @@ public class SSTableContextManager
     IndexDescriptor getOrLoadIndexDescriptor(SSTableReader sstable, Set<StorageAttachedIndex> indices)
     {
         Set<IndexContext> requested = contexts(indices);
+        // A compaction result opened early may not have all its index components yet, and the final reader that the
+        // compaction adds is equal to it, so its descriptor must not be cached, whoever asks for it (see update).
+        if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            return IndexDescriptor.load(sstable, requested);
         return sstableDescriptors.compute(sstable, (k, existing) -> {
             // load for the 1st time
             if (existing == null)

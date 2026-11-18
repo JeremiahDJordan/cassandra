@@ -440,7 +440,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     /**
      * Checks that every index of this group includes the specified SSTables, just added by a stream or import that
      * built the missing indexes first (see {@link #buildMissingSSTableAttachedIndexes}). An index created after that
-     * build hands them to its running initial build, which builds them before the index becomes queryable; an index
+     * build looks for them at the end of its running initial build, and builds them before it becomes queryable. An index
      * that isn't being built is made non-queryable.
      */
     @Override
@@ -456,7 +456,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             {
                 logger.info(index.getIndexContext().logMessage("SSTables {} were added without this index while it is being built. " +
                                                                "They will be built before it becomes queryable."), descriptors(missing));
-                index.buildBeforeQueryable(missing);
                 checkAfterBuild(index, missing);
             }
             else
@@ -471,8 +470,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
     /**
      * Once the build of the specified index is over, makes it non-queryable if it still doesn't include some of the
-     * specified SSTables. That covers SSTables added just after its initial build checked the SSTables it had been
-     * handed, which it would otherwise make queryable without them.
+     * specified SSTables. That covers SSTables added just after its initial build looked for SSTables without the index.
      */
     private void checkAfterBuild(StorageAttachedIndex index, List<SSTableReader> sstables)
     {
@@ -486,7 +484,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 return;
             }
 
-            index.forgetBuildBeforeQueryable(sstables);
             List<SSTableReader> missing = unindexedLiveSSTables(index, sstables);
             if (!missing.isEmpty())
                 makeNonQueryable(index, missing);
@@ -503,7 +500,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     /**
      * @return those of the specified SSTables that are live, but not included by the specified index
      */
-    List<SSTableReader> unindexedLiveSSTables(StorageAttachedIndex index, Collection<SSTableReader> sstables)
+    private List<SSTableReader> unindexedLiveSSTables(StorageAttachedIndex index, Collection<SSTableReader> sstables)
     {
         // Ignore the SSTables that a compaction has already replaced, as their replacements are indexed.
         Set<SSTableReader> live = baseCfs.getTracker().getView().liveSSTables();
