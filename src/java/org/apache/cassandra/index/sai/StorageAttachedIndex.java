@@ -113,6 +113,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_TERMS_AT_COORDINATOR;
 import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K;
@@ -1059,34 +1060,81 @@ public class StorageAttachedIndex implements Index
      * synchronized so that the view is unchanged between validation and the selection of non-indexed SSTables.
      *
      * @return a list SSTables without attached indexes
+     * @throws IllegalStateException if the index of some SSTables failed to load although their components are
+     * complete and weren't found corrupt. They aren't rebuilt, and the index can't be made queryable.
      */
     private synchronized List<SSTableReader> findNonIndexedSSTables(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, boolean validate)
     {
         Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
 
-        // Initialize the SSTable indexes w/ valid existing components...
         assert group != null : "Missing index group on " + baseCfs.name;
-        group.onSSTableChanged(Collections.emptyList(), sstables, Collections.singleton(this), validate);
-
-        // ...then identify and rebuild the SSTable indexes that are missing.
         List<SSTableReader> nonIndexed = new ArrayList<>();
-        View view = indexContext.getView();
-
-        for (SSTableReader sstable : sstables)
+        List<Descriptor> failedToLoad = new ArrayList<>();
+        try (Refs<SSTableReader> toLoad = new Refs<>())
         {
-            // An SSTable is considered not indexed if:
-            //   1. The current view does not contain the SSTable
-            //   2. The SSTable is not marked compacted
-            //   3. The column index does not have a completion marker
-            if (!view.containsSSTableIndex(sstable.descriptor)
-                && !sstable.isMarkedCompacted()
-                && !IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+            // A reader that was released (e.g. by a compaction that is being stopped) can't be loaded. Loading it anyway
+            // would invalidate its healthy per-SSTable components.
+            for (SSTableReader sstable : sstablesNotInView(sstables))
             {
+                if (!toLoad.tryRef(sstable) && !sstable.isMarkedCompacted())
+                    nonIndexed.add(sstable);
+            }
+
+            // Initialize the SSTable indexes w/ valid existing components. An invalid per-SSTable component fails the
+            // whole load, and is invalidated, so load the SSTables again without it...
+            if (group.onSSTableChanged(Collections.emptyList(), toLoad, Collections.singleton(this), validate).contains(this))
+                group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(toLoad), Collections.singleton(this), validate);
+
+            // ...then identify and rebuild the SSTable indexes that are missing.
+            for (SSTableReader sstable : sstablesNotInView(toLoad))
+            {
+                if (sstable.isMarkedCompacted())
+                    continue;
+
+                if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                {
+                    // Another build can have completed the components since the load above, so load the SSTable again by
+                    // itself.
+                    group.onSSTableBuilt(sstable, Collections.singleton(this), validate);
+                    if (indexContext.getView().containsSSTableIndex(sstable.descriptor) || sstable.isMarkedCompacted())
+                        continue;
+
+                    // Corrupt components are invalidated when they fail to validate or to load. If they are still
+                    // complete, loading them failed for another reason (e.g. too many open files, out of direct memory,
+                    // or the mmap limit). Rebuilding wouldn't help, and would replace healthy components.
+                    if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                    {
+                        failedToLoad.add(sstable.descriptor);
+                        continue;
+                    }
+                }
                 nonIndexed.add(sstable);
             }
         }
 
+        if (!failedToLoad.isEmpty())
+        {
+            String message = String.format("Failed to load the index of %d SSTable(s) whose index components are " +
+                                           "complete: %s. They are not rebuilt, as the errors above don't show " +
+                                           "that these are corrupt, and the index stays non-queryable. Once the " +
+                                           "cause is fixed, restart the node, or rebuild the index.",
+                                           failedToLoad.size(), failedToLoad);
+            throw new IllegalStateException(indexContext.logMessage(message));
+        }
+
         return nonIndexed;
+    }
+
+    private List<SSTableReader> sstablesNotInView(Collection<SSTableReader> sstables)
+    {
+        View view = indexContext.getView();
+        List<SSTableReader> notInView = new ArrayList<>();
+        for (SSTableReader sstable : sstables)
+        {
+            if (!view.containsSSTableIndex(sstable.descriptor))
+                notInView.add(sstable);
+        }
+        return notInView;
     }
 
     private class UpdateIndexer extends IndexerAdapter
