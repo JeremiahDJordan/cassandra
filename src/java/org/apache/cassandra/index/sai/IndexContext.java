@@ -729,6 +729,21 @@ public class IndexContext
         }
     }
 
+    /**
+     * @return whether a memtable or SSTable index of this index maps terms to partitions rather than rows
+     */
+    public boolean hasPartitionAwareIndex()
+    {
+        if (hasPartitionAwareIndex(liveMemtables.values()))
+            return true;
+        for (SSTableIndex sstableIndex : getView().getIndexes())
+        {
+            if (!sstableIndex.indexFeatureSet().isRowAware())
+                return true;
+        }
+        return false;
+    }
+
     private static boolean hasPartitionAwareIndex(Collection<MemtableIndex> memtables)
     {
         for (MemtableIndex memtable : memtables)
