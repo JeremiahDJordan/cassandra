@@ -342,6 +342,9 @@ public class CassandraStreamReceiver implements StreamReceiver
                     // also if the build of an index fails, because the sstables are live then
                     invalidateCaches(readers);
                 }
+                // An SSTable-attached index created since they were validated or built doesn't cover them.
+                if (added)
+                    cfs.indexManager.checkSSTableAttachedIndexesAfterAdding(readers);
             }
         }
 
