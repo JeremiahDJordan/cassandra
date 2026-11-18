@@ -34,12 +34,17 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.FileUtils;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v9.V9SSTableComponentsWriter;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -204,6 +209,113 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
                                   beforeToken);
             }
         });
+    }
+
+    /**
+     * SSTables of the version of the test and SSTables of another version, alternately: the keys of a token are in
+     * SSTables of both versions.
+     */
+    @Test
+    public void testMixedVersions()
+    {
+        Version other = version == Version.GA ? Version.EC : Version.GA;
+        createTables("CREATE TABLE %s (pk blob, ck int, a int, b int, PRIMARY KEY (pk, ck))", "a", "b");
+        for (int sstable = 0; sstable < KEYS_PER_TOKEN; sstable++)
+        {
+            SAIUtil.setCurrentVersion(sstable % 2 == 0 ? version : other);
+            for (int i = 0; i < keys.size(); i++)
+            {
+                DecoratedKey key = keys.get(i);
+                if (sstableOf(key) != sstable)
+                    continue;
+                for (int ck = 0; ck < 2; ck++)
+                    insert("INSERT INTO %s (pk, ck, a, b) VALUES (?, ?, ?, ?)", key.getKey(), ck, (i + ck) % 3, i % 2);
+            }
+            flush();
+        }
+
+        List<String> queries = commonQueries("pk, ck, a, b");
+        assertQueries(queries);
+
+        compact();
+        assertQueries(queries);
+    }
+
+    /**
+     * The SSTables and SAI files that Apache Cassandra 5.0 wrote with the rows of {@link #testSkinny()}
+     * (test/data/legacy-sai/apache-aa/collisions-skinny*, see its README), read with the primary key maps of version
+     * "ga", then compacted.
+     */
+    @Test
+    public void testApacheSkinny() throws Exception
+    {
+        testApache(SKINNY, "collisions-skinny", "collisions_skinny_", "a", "b");
+    }
+
+    @Test
+    public void testApacheSkinnySpread() throws Exception
+    {
+        testApache(SKINNY, "collisions-skinny-spread", "collisions_skinny_", "a", "b");
+    }
+
+    /**
+     * As {@link #testApacheSkinny()}, with the rows of {@link #testWideWithStaticRows()}.
+     */
+    @Test
+    public void testApacheWide() throws Exception
+    {
+        testApache(WIDE, "collisions-wide", "collisions_wide_", "s", "a", "b");
+    }
+
+    @Test
+    public void testApacheWideSpread() throws Exception
+    {
+        testApache(WIDE, "collisions-wide-spread", "collisions_wide_", "s", "a", "b");
+    }
+
+    private void testApache(String create, String data, String indexPrefix, String... indexedColumns) throws Exception
+    {
+        unindexed = createTable(create);
+        indexed = createTable(create);
+        for (String column : indexedColumns)
+            createIndex("CREATE INDEX " + indexPrefix + column + " ON %s(" + column + ") USING 'sai'");
+        disableCompaction();
+        keys = keys();
+
+        boolean wide = indexedColumns.length == 3;
+        String table = KEYSPACE + '.' + unindexed;
+        for (int i = 0; i < keys.size(); i++)
+        {
+            ByteBuffer key = keys.get(i).getKey();
+            if (!wide)
+            {
+                execute("INSERT INTO " + table + " (pk, a, b) VALUES (?, ?, ?)", key, i % 3, i % 2);
+                continue;
+            }
+            execute("INSERT INTO " + table + " (pk, s) VALUES (?, ?)", key, i % 2);
+            for (int ck = 0; ck < 3; ck++)
+                execute("INSERT INTO " + table + " (pk, ck, a, b) VALUES (?, ?, ?, ?)", key, ck, (i + ck) % 3, (i * ck) % 2);
+        }
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        FileUtils.copySSTablesAndIndexes(cfs.getDirectories().getDirectoryForNewSSTables().toJavaIOFile(), "apache-aa/" + data);
+        cfs.loadNewSSTables();
+        assertThat(cfs.getLiveSSTables()).hasSize(data.endsWith("-spread") ? KEYS_PER_TOKEN : 1);
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            assertThat(group.descriptorFor(sstable).perSSTableComponents().version()).isEqualTo(Version.APACHE_AA);
+
+        String columns = wide ? "pk, ck, s, a, b" : "pk, a, b";
+        List<String> queries = new ArrayList<>(commonQueries(columns));
+        if (wide)
+        {
+            queries.add("SELECT " + columns + " FROM %s WHERE s = 0 AND a = 1");
+            queries.add("SELECT " + columns + " FROM %s WHERE s = 1 OR a = 2");
+        }
+        assertQueries(queries);
+
+        compact();
+        assertQueries(queries);
     }
 
     private void createTables(String create, String... indexedColumns)
