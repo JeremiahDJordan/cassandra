@@ -247,6 +247,9 @@ Upgrading
       replicas filter an IN restriction (on a regular column, on a partition key column when the partition key is not
       fully restricted, or on a clustering column that follows an unrestricted one): DSE 5.1 replicas fail it. An IN
       that selects partitions or rows by their key is served. Both are served again from UPGRADING.
+    - In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1, auto-repair scheduling (auto_repair.enabled, with
+      -Dcassandra.autorepair.enable=true) is refused at startup and through JMX: system_distributed keeps the
+      definition DSE wrote, without the auto-repair tables, until UPGRADING.
     - The offline tools that write sstables (sstableupgrade, sstablescrub, sstablesplit) and clients such as
       CQLSSTableWriter write what a node in their configured storage compatibility mode writes: the
       storage_compatibility_mode of the cassandra.yaml they read or, for a client, the system property
