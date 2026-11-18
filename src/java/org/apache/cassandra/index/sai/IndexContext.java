@@ -1448,7 +1448,18 @@ public class IndexContext
 
             var perSSTableComponents = context.usedPerSSTableComponents();
             var perIndexComponents = perSSTableComponents.indexDescriptor().perIndexComponents(this);
-            if (!perSSTableComponents.isComplete() || !perIndexComponents.isComplete())
+            // A full rebuild of another index can delete the per-SSTable components at any time
+            boolean perSSTableComplete = perSSTableComponents.isComplete();
+            boolean perIndexComplete = perIndexComponents.isComplete();
+            if (!perSSTableComplete && perIndexComplete)
+            {
+                logger.warn(logMessage("The per-SSTable index components of {} are gone, so the index can't serve this SSTable. " +
+                                       "It is non-queryable until it is rebuilt or the node is restarted."), context.descriptor());
+                invalid.add(context);
+                return;
+            }
+
+            if (!perSSTableComplete || !perIndexComplete)
             {
                 logger.debug(logMessage("An on-disk index build for SSTable {} has not completed (per-index components={})."), context.descriptor(), perIndexComponents.all());
                 return;
