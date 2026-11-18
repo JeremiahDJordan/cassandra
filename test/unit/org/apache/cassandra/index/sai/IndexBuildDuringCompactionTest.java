@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -31,6 +32,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
@@ -38,12 +40,17 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +70,7 @@ public class IndexBuildDuringCompactionTest extends SAITester
     private static final int LARGE_ROW_PAD = 2048;
 
     private int preemptiveOpenInterval;
+    private int concurrentCompactors;
 
     // The state of the injected hold of a compaction once it has moved the starts of its sources
     private static volatile ColumnFamilyStore holdTable;
@@ -76,6 +84,7 @@ public class IndexBuildDuringCompactionTest extends SAITester
     public void saveConfig()
     {
         preemptiveOpenInterval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
+        concurrentCompactors = DatabaseDescriptor.getConcurrentCompactors();
     }
 
     @After
@@ -87,6 +96,7 @@ public class IndexBuildDuringCompactionTest extends SAITester
             releaseBuilder.countDown();
         Injections.deleteAll();
         DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(preemptiveOpenInterval);
+        DatabaseDescriptor.setConcurrentCompactors(concurrentCompactors);
     }
 
     /**
@@ -327,15 +337,229 @@ public class IndexBuildDuringCompactionTest extends SAITester
         assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
     }
 
+    /**
+     * As testInitialBuildWhenCompactionOfSSTableItBuildsIsStopped, for the rebuild of an index, which also replaces the per-sstable components that the other index uses.
+     */
+    @Test
+    public void testRebuildWhenCompactionOfSSTableItBuildsIsStopped() throws Throwable
+    {
+        testRebuildWhenCompactionIsStopped();
+
+        // The list of files of an sstable doesn't keep those of dropped indexes
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (Index index : cfs.indexManager.listIndexes())
+            dropIndex("DROP INDEX %s." + index.getIndexMetadata().name);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            assertThat(TOCComponent.loadTOC(sstable.descriptor, false)).noneMatch(component -> component.name.startsWith(Version.SAI_DESCRIPTOR));
+
+        // A new index registers its files, which have the same names
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        loadSSTablesAgain(cfs);
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * With immutable components, the rebuild leaves the previous components in place until it completes the new ones.
+     */
+    @Test
+    public void testRebuildWithImmutableComponentsWhenCompactionOfSSTableItBuildsIsStopped() throws Throwable
+    {
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS, true))
+        {
+            StorageAttachedIndex rebuilt = testRebuildWhenCompactionIsStopped();
+            assertThat(rebuilt.getIndexContext().getView().getIndexes()).hasSize(SSTABLES)
+                                                                       .allMatch(index -> index.usedPerIndexComponents().buildId().generation() == 1);
+        }
+    }
+
+    private StorageAttachedIndex testRebuildWhenCompactionIsStopped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, pad blob)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForTableIndexesQueryable();
+        writeLargeSSTables();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(1);
+
+        // One builder for all sstables, as another one could delete the per-sstable components of an sstable while the index
+        // on v loads it again
+        DatabaseDescriptor.setConcurrentCompactors(1);
+        injectHoldOfFirstBuilder();
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index)));
+        assertThat(builderHeld.await(60, TimeUnit.SECONDS)).isTrue();
+
+        stopCompactions(cfs, startCompactionHeldOnceStartsAreMoved(cfs));
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+
+        releaseBuilder.countDown();
+        rebuild.get(120, TimeUnit.SECONDS);
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+        return (StorageAttachedIndex) cfs.indexManager.getIndexByName(index);
+    }
+
+    /**
+     * A rebuild of an index that is stopped while it writes leaves its sstables without per-sstable components, which the
+     * other index uses too. The other index keeps the sstables when they are loaded again.
+     */
+    @Test
+    public void testSSTablesLoadedAgainAfterStoppedRebuildOfOtherIndex() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableAndStopRebuildOfW();
+
+        loadSSTablesAgain(cfs);
+        assertAllRowsFound("v", SSTABLES * ROWS_PER_SSTABLE);
+
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(currentTable() + "_w"));
+        assertAllRowsFound("v", SSTABLES * ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * An index that keeps an older reader of the sstables is dropped after another index was built on them.
+     */
+    @Test
+    public void testDropIndexThatKeptSSTablesLoadedAgain() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableAndStopRebuildOfW();
+        loadSSTablesAgain(cfs);
+
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(currentTable() + "_w"));
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "x"));
+        dropIndex("DROP INDEX %s." + currentTable() + "_v");
+        loadSSTablesAgain(cfs);
+        assertAllRowsFound("x", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * An index is built after a compaction has moved the starts of its sources, and another one is dropped after that
+     * compaction was stopped, which restores the sources from the readers with the moved starts.
+     */
+    @Test
+    public void testDropIndexAfterStoppedCompactionDuringBuildOfOtherIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+        writeSSTables();
+
+        try (LifecycleTransaction txn = moveStarts(cfs))
+        {
+            createIndex(String.format(CREATE_INDEX_TEMPLATE, "w"));
+            waitForTableIndexesQueryable();
+        }
+
+        dropIndex("DROP INDEX %s." + index);
+        loadSSTablesAgain(cfs);
+        assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * As above, for an index that is dropped before the compaction is stopped, and created again after that.
+     */
+    @Test
+    public void testRecreateIndexDroppedDuringStoppedCompaction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+        writeSSTables();
+
+        try (LifecycleTransaction txn = moveStarts(cfs))
+        {
+            dropIndex("DROP INDEX %s." + index);
+        }
+
+        assertThat(createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"))).isEqualTo(index);
+        waitForTableIndexesQueryable();
+        loadSSTablesAgain(cfs);
+        assertAllRowsFound("v", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /** Moves the starts of all sstables, as a compaction does when it opens its result early. */
+    private static LifecycleTransaction moveStarts(ColumnFamilyStore cfs)
+    {
+        LifecycleTransaction txn = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION);
+        for (SSTableReader sstable : txn.originals())
+            txn.update(sstable.cloneWithNewStart(sstable.getLast()), true);
+        txn.checkpoint();
+        return txn;
+    }
+
+    /**
+     * An index that has lost the sstables from its view can't load them without their per-sstable components.
+     */
+    @Test
+    public void testIndexIsNotQueryableWithoutSSTablesItCannotLoad() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableAndStopRebuildOfW();
+
+        StorageAttachedIndexGroup.getIndexGroup(cfs).unsafeReload();
+        assertThat(cfs.indexManager.isIndexQueryable(currentTable() + "_v")).isFalse();
+
+        cfs.indexManager.rebuildIndexesBlocking(Set.of(currentTable() + "_v", currentTable() + "_w"));
+        assertAllRowsFound("v", SSTABLES * ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    private ColumnFamilyStore createTableAndStopRebuildOfW() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, x int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex("CREATE CUSTOM INDEX " + currentTable() + "_v ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX " + currentTable() + "_w ON %s(w) USING 'StorageAttachedIndex'");
+        for (int s = 0; s < SSTABLES; s++)
+        {
+            for (int k = s * ROWS_PER_SSTABLE; k < (s + 1) * ROWS_PER_SSTABLE; k++)
+                execute("INSERT INTO %s (k, v, w, x) VALUES (?, ?, ?, ?)", k, k % 2, k % 2, k % 2);
+            flush();
+        }
+
+        // One builder for all sstables, as another one could still be queued when they are stopped, and run after that
+        DatabaseDescriptor.setConcurrentCompactors(1);
+        injectHoldOfFirstBuilder(StorageAttachedIndexWriter.class, "startPartition");
+        String w = currentTable() + "_w";
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(w)));
+        assertThat(builderHeld.await(60, TimeUnit.SECONDS)).isTrue();
+        CompactionManager.instance.stopCompaction("INDEX_BUILD");
+        releaseBuilder.countDown();
+        assertThatThrownBy(() -> rebuild.get(60, TimeUnit.SECONDS)).hasRootCauseInstanceOf(CompactionInterruptedException.class);
+        assertThat(cfs.indexManager.isIndexQueryable(w)).isFalse();
+        return cfs;
+    }
+
+    /** An operation that has read all sstables to the end is stopped. */
+    private static void loadSSTablesAgain(ColumnFamilyStore cfs)
+    {
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION))
+        {
+            txn.originals().forEach(txn::obsolete);
+            txn.checkpoint();
+        }
+        assertThat(cfs.getLiveSSTables()).hasSize(SSTABLES);
+    }
+
     private static void injectHoldOfFirstBuilder() throws Throwable
+    {
+        injectHoldOfFirstBuilder(StorageAttachedIndexBuilder.class, "completeSSTable");
+    }
+
+    private static void injectHoldOfFirstBuilder(Class<?> clazz, String method) throws Throwable
     {
         builderHeld = new CountDownLatch(1);
         releaseBuilder = new CountDownLatch(1);
         holdBuilder.set(true);
         Injections.inject(Injections.newCustom("hold_builder")
                                     .add(InvokePointBuilder.newInvokePoint()
-                                                           .onClass(StorageAttachedIndexBuilder.class)
-                                                           .onMethod("completeSSTable"))
+                                                           .onClass(clazz)
+                                                           .onMethod(method))
                                     .add(ActionBuilder.newActionBuilder()
                                                       .actions()
                                                       .doAction(Expression.expr(IndexBuildDuringCompactionTest.class.getName())
@@ -344,7 +568,7 @@ public class IndexBuildDuringCompactionTest extends SAITester
                                     .build());
     }
 
-    /** Called by the injected rule before a builder completes the components of an sstable. Holds the first one. */
+    /** Called by the injected rule in a builder. Holds the first one. */
     public static void holdBuilder()
     {
         if (!holdBuilder.compareAndSet(true, false))
