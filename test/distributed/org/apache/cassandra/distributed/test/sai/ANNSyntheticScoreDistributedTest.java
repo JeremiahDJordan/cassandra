@@ -98,6 +98,32 @@ public class ANNSyntheticScoreDistributedTest extends TestBaseImpl
     }
 
     /**
+     * Nodes 2 and 3 are on the Apache Cassandra 5.0 messaging version, and have a newer vector of row 0 than node 1.
+     * The range read of node 1 gets row 0 from node 1, with the score of its vector, and from node 2 or 3, with the
+     * newer vector and no score: the row is scored by the newer vector.
+     */
+    @Test
+    public void testNewerVectorOnApache50() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 2, 3))
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start(), 2))
+        {
+            createSchema(cluster);
+            for (int node = 1; node <= cluster.size(); node++)
+            {
+                String vector = node == 1 ? "[1, 0]" : "[0, 1]";
+                cluster.get(node).executeInternal(withKeyspace("INSERT INTO %s.t (k, n, v) VALUES (0, 0, " + vector + ") USING TIMESTAMP " + (node == 1 ? 100 : 200)));
+                cluster.get(node).executeInternal(withKeyspace("INSERT INTO %s.t (k, n, v) VALUES (1, 1, [1, 1]) USING TIMESTAMP 100"));
+            }
+
+            String query = "SELECT k FROM %s.t ORDER BY v ANN OF [1, 0] LIMIT 2";
+            Assertions.assertThat(execute(cluster, 1, query, 0)).isEqualTo(Arrays.asList(1, 0));
+        }
+    }
+
+    /**
      * Runs the queries on the given coordinator, reading the partition of the other node for the single-partition
      * ones, and adds to {@code sent} whether each read command that it sends to the other node has synthetic columns,
      * as that node deserializes it.
