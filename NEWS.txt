@@ -117,6 +117,8 @@ New features
     - The UnifiedCompactionStrategy table option max_sstables_per_shard_factor accepts 0, which turns off the
       compaction of all sstables of a shard that holds more than this factor times the level's fanout sstables.
       (CASSANDRA-21615)
+    - The virtual table system_views.sstable_index_segments, of SAI index segments, is also available under its
+      Apache Cassandra name, system_views.sai_sstable_index_segments, with the same columns.
 
 Upgrading
 ---------
