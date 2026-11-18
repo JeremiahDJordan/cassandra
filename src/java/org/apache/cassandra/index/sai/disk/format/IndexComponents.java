@@ -77,9 +77,10 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
  * highest generation within that version.
  * <p>
  * A group of components may or may not be "complete" ({@link #isComplete()}): it is complete if the completion marker
- * component for that group is present. Groups are temporarily incomplete during writing, but can also be more
- * permanently incomplete for 2 main reasons: a build may fail mid-way, leaving one or more group incomplete, or we can
- * have some corruption of the component files of some sort (corruption could here mean that a file is mistakenly
+ * component for that group is present (for a per-index group written by Apache Cassandra, version {@link
+ * Version#APACHE_AA}, one of the two markers it writes). Groups are temporarily incomplete during writing, but can also
+ * be more permanently incomplete for 2 main reasons: a build may fail mid-way, leaving one or more group incomplete, or
+ * we can have some corruption of the component files of some sort (corruption could here mean that a file is mistakenly
  * deleted, or that the content of the file is corrupted somehow; the later triggers a removal of the corrupted file and
  * of the completion marker, but not of the other component of the group). The bumping of generations takes incomplete
  * groups into account, and so incomplete groups are not overridden either. Essentially, the generation used by a new
