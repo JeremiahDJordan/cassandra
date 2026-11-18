@@ -40,8 +40,6 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -143,85 +141,6 @@ public class InvertedIndexSearcher extends IndexSearcher
     {
         PostingList postingList = searchPosting(exp, keyRange, context);
         return toPrimaryKeyIterator(postingList, context);
-    }
-
-    /**
-     * The rows of this segment that the key range can select, bounds of the rows that the iterator of a search reads:
-     * from the first row of the left token of the range to the last row of its right token. They are looked up in the
-     * primary key map once, when a merge of more than {@code max_lazy_posting_lists} lists asks for them.
-     */
-    private class SegmentRows implements LazyMergePostingList.Rows
-    {
-        private final AbstractBounds<PartitionPosition> keyRange;
-        private boolean found;
-        private int firstRow;
-        private int lastRow;
-
-        SegmentRows(AbstractBounds<PartitionPosition> keyRange)
-        {
-            this.keyRange = keyRange;
-        }
-
-        @Override
-        public int firstRow()
-        {
-            find();
-            return firstRow;
-        }
-
-        @Override
-        public int lastRow()
-        {
-            find();
-            return lastRow;
-        }
-
-        @Override
-        public int lastSegmentRow()
-        {
-            return (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
-        }
-
-        private void find()
-        {
-            if (found)
-                return;
-            found = true;
-            firstRow = 0;
-            lastRow = lastSegmentRow();
-            if (keyRange == null || keyRange instanceof Range && ((Range<?>) keyRange).isTrulyWrapAround())
-                return;
-
-            // a right token at or after the last key of the segment, such as the largest token, ends past its rows
-            Token right = keyRange.right.getToken();
-            Token after = keyRange.right.isMinimum() || right.compareTo(metadata.maxKey.token()) >= 0
-                          ? null
-                          : right.nextValidToken();
-            if (keyRange.left.isMinimum() && after == null)
-                return;
-            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
-            {
-                if (!keyRange.left.isMinimum())
-                {
-                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()));
-                    // no row of the segment is at or after the left token if there is none in the sstable
-                    firstRow = sstableRowId < 0
-                               ? lastSegmentRow() + 1
-                               : (int) Math.max(0, sstableRowId - metadata.segmentRowIdOffset);
-                }
-                if (after != null)
-                {
-                    // the rows of the right token end before the first row of the token after it
-                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(after));
-                    if (sstableRowId >= 0)
-                        lastRow = (int) Math.max(-1, Math.min(lastRow, sstableRowId - 1 - metadata.segmentRowIdOffset));
-                }
-            }
-            catch (IOException e)
-            {
-                throw new UncheckedIOException(e);
-            }
-        }
     }
 
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context)
@@ -468,15 +387,15 @@ public class InvertedIndexSearcher extends IndexSearcher
     }
 
     /**
-     * An iterator that iterates over a source
+     * An iterator over the row ids of the postings of each term of a source, with their term.
      */
-    private static class RowIdWithTermsIterator extends AbstractIterator<RowIdWithByteComparable>
+    public static class RowIdWithTermsIterator extends AbstractIterator<RowIdWithByteComparable>
     {
         private final TermsIterator source;
         private PostingList currentPostingList = PostingList.EMPTY;
         private ByteComparable currentTerm = null;
 
-        RowIdWithTermsIterator(TermsIterator source)
+        public RowIdWithTermsIterator(TermsIterator source)
         {
             this.source = source;
         }
