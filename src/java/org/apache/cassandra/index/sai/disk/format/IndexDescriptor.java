@@ -61,6 +61,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.lucene.store.BufferedChecksumIndexInput;
@@ -148,15 +149,31 @@ public class IndexDescriptor
     public static IndexDescriptor load(SSTableReader sstable, Set<IndexContext> indices, Supplier<Version> versionForFirstBuild)
     {
         SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstable);
+        return load(sstable.descriptor, sstable.metadata().comparator, indices, discovered, versionForFirstBuild);
+    }
+
+    /**
+     * Loads the descriptor of an SSTable that isn't open (e.g. one about to be imported); not cached. Prefer
+     * {@link #load(SSTableReader, Set)} when the SSTable is open.
+     */
+    public static IndexDescriptor load(Descriptor sstableDescriptor, TableMetadata metadata, Set<IndexContext> indices)
+    {
+        SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstableDescriptor, metadata);
+        return load(sstableDescriptor, metadata.comparator, indices, discovered, () -> Version.current(metadata.keyspace).forNewComponents());
+    }
+
+    private static IndexDescriptor load(Descriptor sstableDescriptor, ClusteringComparator comparator, Set<IndexContext> indices,
+                                        SSTableIndexComponentsState discovered, Supplier<Version> versionForFirstBuild)
+    {
         // An sstable with per-sstable components keeps their version, even when they are incomplete or invalidated for a
         // rebuild, unless Apache Cassandra wrote them, as a build then replaces them. Otherwise, the version of the empty
         // groups only marks them.
         ComponentsBuildId perSSTableBuild = discovered.perSSTableBuild();
         IndexDescriptor descriptor = perSSTableBuild != null && !perSSTableBuild.version().isApache()
-                                     ? new IndexDescriptor(sstable.descriptor, sstable.metadata().comparator, perSSTableBuild.version(), perSSTableBuild::version)
-                                     : new IndexDescriptor(sstable.descriptor,
-                                                           sstable.metadata().comparator,
-                                                           Version.current(sstable.getKeyspaceName()).forNewComponents(),
+                                     ? new IndexDescriptor(sstableDescriptor, comparator, perSSTableBuild.version(), perSSTableBuild::version)
+                                     : new IndexDescriptor(sstableDescriptor,
+                                                           comparator,
+                                                           Version.current(sstableDescriptor.ksname).forNewComponents(),
                                                            Suppliers.memoize(versionForFirstBuild::get));
         descriptor.initialize(indices, discovered);
         return descriptor;
