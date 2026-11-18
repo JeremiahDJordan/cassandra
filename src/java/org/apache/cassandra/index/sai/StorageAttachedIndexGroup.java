@@ -55,6 +55,7 @@ import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.apache.ApacheOnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -230,6 +231,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                 .filter(Objects::nonNull)
                                 .collect(Collectors.toSet());
 
+        // Only a memtable that applies updates atomically delivers events for an update it has already applied. On any
+        // other memtable an indexer failure fails the update before it is applied, so stop at the first one.
+        final boolean deliverToAll = memtable != null && memtable.appliesUpdatesAtomically();
+
         return indexers.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
         {
             @Override
@@ -262,9 +267,29 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
             }
 
+            // On a memtable that applies updates atomically, delivers the event to every SAI index, then throws the
+            // first failure; otherwise stops at the first failure, which fails the update before it is applied.
             private void forEach(Consumer<Index.Indexer> action)
             {
-                indexers.forEach(action::accept);
+                if (!deliverToAll)
+                {
+                    indexers.forEach(action::accept);
+                    return;
+                }
+
+                Throwable failures = null;
+                for (Index.Indexer indexer : indexers)
+                {
+                    try
+                    {
+                        action.accept(indexer);
+                    }
+                    catch (Throwable t)
+                    {
+                        failures = SecondaryIndexManager.addFailure(failures, t);
+                    }
+                }
+                Throwables.maybeFail(failures);
             }
         };
     }
