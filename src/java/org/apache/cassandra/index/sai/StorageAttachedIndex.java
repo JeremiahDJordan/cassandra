@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
@@ -200,6 +201,9 @@ public class StorageAttachedIndex implements Index
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
+
+    /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
+    private static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
 
     /**
      * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
@@ -460,7 +464,54 @@ public class StorageAttachedIndex implements Index
         // New storage-attached indexes will be available for queries after on disk index data are built.
         // Memtable data will be indexed via flushing triggered by schema change
         // We only want to validate the index files if we are starting up
-        return () -> startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+        return () -> {
+            Object result = startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+            if (!decision.skipped())
+                buildSSTablesMissedByInitialBuild();
+            return result;
+        };
+    }
+
+    /**
+     * Builds this index on the sstables that are still without it once its initial build is over, until there are
+     * none. The builders skip an sstable they can't reference any more. That's right when a compaction has replaced it
+     * (its result has the index, as its writers were created after the initial build stopped the compactions of the
+     * table), but not when that compaction was then stopped, which restores its sources as other readers. A compaction
+     * that is being committed has marked its sources compacted, but not added its result to the index yet.
+     *
+     * @throws IllegalStateException if some sstables are still without this index after several attempts
+     */
+    private void buildSSTablesMissedByInitialBuild() throws Exception
+    {
+        int builds = 0;
+        while (true)
+        {
+            // Usually, every sstable is in the view, so don't reload the index on all of them to find that out.
+            View view = indexContext.getView();
+            boolean anyMissing = false;
+            for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+                anyMissing |= !view.containsSSTableIndex(sstable.descriptor);
+            if (!anyMissing)
+                return;
+
+            // A compaction can take a moment to add its result, or to restore its sources if it's being stopped
+            TimeUnit.SECONDS.sleep(1);
+
+            // the view of an index that was dropped or unloaded meanwhile is empty
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (dropped || unloaded || group == null || !group.containsIndex(this))
+                return;
+
+            List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
+            if (nonIndexed.isEmpty())
+                continue;
+
+            if (++builds > MAX_BUILDS_OF_MISSED_SSTABLES)
+                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
+
+            logger.info(indexContext.logMessage("Building {} SSTables that are still without this index after its initial build"), nonIndexed.size());
+            submitInitialBuilds(group, nonIndexed).get();
+        }
     }
 
     private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
@@ -533,6 +584,11 @@ public class StorageAttachedIndex implements Index
             return ImmediateFuture.success(null);
         }
 
+        return submitInitialBuilds(indexGroup, nonIndexed);
+    }
+
+    private Future<?> submitInitialBuilds(StorageAttachedIndexGroup indexGroup, List<SSTableReader> nonIndexed)
+    {
         // split sorted sstables into groups with similar size and build each group in separate compaction thread
         List<List<SSTableReader>> groups = groupBySize(nonIndexed, DatabaseDescriptor.getConcurrentCompactors());
         List<Future<?>> futures = new ArrayList<>();
