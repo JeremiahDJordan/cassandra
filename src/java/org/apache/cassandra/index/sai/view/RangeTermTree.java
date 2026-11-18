@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -195,6 +196,27 @@ public class RangeTermTree implements TermTree
             if (o.term == null)
                 return 1;
             return TypeUtil.compare(term, o.term, comparator, version);
+        }
+
+        // as compareTo, for which different bytes can be equal (e.g. 1.0 and 1.00 in a map entry), so hashCode leaves
+        // out the term
+        @Override
+        public boolean equals(Object other)
+        {
+            if (this == other)
+                return true;
+            if (other == null || getClass() != other.getClass())
+                return false;
+            Term otherTerm = (Term) other;
+            return Objects.equals(comparator, otherTerm.comparator)
+                   && Objects.equals(version, otherTerm.version)
+                   && compareTo(otherTerm) == 0;
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(comparator, version);
         }
     }
 }
