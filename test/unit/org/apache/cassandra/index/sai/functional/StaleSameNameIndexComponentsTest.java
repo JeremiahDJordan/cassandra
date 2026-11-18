@@ -21,6 +21,7 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
@@ -148,6 +149,40 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         assertBuiltFromData();
         simulateNodeRestart();
         assertBuiltFromData();
+    }
+
+    /**
+     * SSTables carrying the components of an index of the same definition (in another table) are imported into a table
+     * without indexes, then the index is created: it uses them, without building the SSTables again.
+     */
+    @Test
+    public void testImportedComponentsOfSameDefinition() throws Throwable
+    {
+        createTable(SCHEMA);
+        disableCompaction();
+        createIndex("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'");
+        createIndex("CREATE INDEX other_idx ON %s(o) USING 'sai'");
+        waitForTableIndexesQueryable();
+        insertRows();
+        flush();
+        importInto(saveSSTableFiles());
+        SSTableReader sstable = sstable();
+        Map<String, Object> imported = indexFileKeys(sstable);
+        assertThat(imported).isNotEmpty();
+
+        createIndex("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'");
+        waitForTableIndexesQueryable();
+        assertThat(indexFileKeys(sstable)).isEqualTo(imported);
+        assertBuiltFromData();
+    }
+
+    /** The file keys (inodes) of the files of {@link #INDEX} on the provided SSTable, by name. */
+    private static Map<String, Object> indexFileKeys(SSTableReader sstable) throws IOException
+    {
+        Map<String, Object> keys = new TreeMap<>();
+        for (String name : indexFileSizes(sstable).keySet())
+            keys.put(name, Files.readAttributes(sstable.descriptor.directory.toPath().resolve(name), BasicFileAttributes.class).fileKey());
+        return keys;
     }
 
     /**
