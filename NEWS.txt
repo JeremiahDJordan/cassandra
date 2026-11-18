@@ -347,6 +347,14 @@ Upgrading
       as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms in periodic
       mode), as earlier DataStax 4.0 builds did.
     - cqlsh accepts the --credentials option (CASSANDRA-16983), which names the credentials file.
+    - Storage-attached indexes (SAI) on a clustering column ordered DESC now behave as on the same column ordered ASC,
+      as Apache Cassandra 5.0's do. An index on a DESC text, varchar, ascii or boolean clustering column, or on a DESC
+      frozen tuple or UDT clustering column, indexes the empty value, so c = '' or c IN ('', 'a') find the rows whose
+      clustering value is empty. Indexes built by earlier versions lack those entries until they are rebuilt
+      or their SSTables compacted: if you query such columns for the empty value, rebuild those indexes on each node
+      after upgrading it, with nodetool rebuild_index. The index on a DESC text, varchar, ascii, boolean or uuid
+      clustering column doesn't serve != and NOT IN, nor range restrictions on uuid, like the index on an ASC column:
+      such queries need ALLOW FILTERING or another index.
 
 4.0.20
 ======
