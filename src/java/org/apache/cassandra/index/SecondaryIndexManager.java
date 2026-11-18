@@ -718,7 +718,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             }
             else
             {
-                buildSSTableAttachedIndexesBlocking(sstables);
+                buildMissingSSTableAttachedIndexes(sstables);
                 builds++;
             }
         }
@@ -770,6 +770,42 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         {
             lock.unlock();
         }
+    }
+
+    /**
+     * Builds the missing SSTable-attached indexes of each group, see
+     * {@link Index.Group#buildMissingSSTableAttachedIndexes}.
+     */
+    public void buildMissingSSTableAttachedIndexes(Collection<SSTableReader> sstables)
+    {
+        for (Index.Group group : indexGroups.values())
+        {
+            if (hasSSTableAttachedIndex(group))
+                group.buildMissingSSTableAttachedIndexes(sstables);
+        }
+    }
+
+    /**
+     * Checks the SSTable-attached indexes of each group, see
+     * {@link Index.Group#checkSSTableAttachedIndexesAfterAdding}.
+     */
+    public void checkSSTableAttachedIndexesAfterAdding(Collection<SSTableReader> sstables)
+    {
+        for (Index.Group group : indexGroups.values())
+        {
+            if (hasSSTableAttachedIndex(group))
+                group.checkSSTableAttachedIndexesAfterAdding(sstables);
+        }
+    }
+
+    private static boolean hasSSTableAttachedIndex(Index.Group group)
+    {
+        for (Index index : group.getIndexes())
+        {
+            if (index.isSSTableAttached())
+                return true;
+        }
+        return false;
     }
 
     /**
