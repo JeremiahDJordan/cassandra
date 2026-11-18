@@ -22,10 +22,12 @@ import java.util.Collection;
 import java.util.List;
 import java.util.function.Function;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
@@ -39,6 +41,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.junit.Assert.assertEquals;
@@ -60,7 +63,15 @@ public class FailedWriteFlushTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object> parameters()
     {
-        return Arrays.asList("trie", "trie_stage1", "trie_stage2", "trie_stage3");
+        return Arrays.asList("trie", "trie_stage1", "trie_stage2", "trie_stage3", "skiplist", "skiplist_sharded", "skiplist_sharded_locking");
+    }
+
+    @BeforeClass
+    public static void allowShardedMemtables()
+    {
+        // The sharded memtable configurations cannot be written to the schema in the CC4-compatible storage
+        // compatibility modes (HCD_1, the test default, and CASSANDRA_4), see MemtableParams.asSchemaValueMap
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     /// Two rows in the memtable; the failed write deletes the partition.
