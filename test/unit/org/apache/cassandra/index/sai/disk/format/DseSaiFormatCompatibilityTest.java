@@ -189,7 +189,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     private static final Set<String> AA_RELAXED = Set.of(".componentLayout", ".numRows", ".minSSTableRowId",
                                                          ".maxSSTableRowId", ".maxKey", MARKER_LENGTH);
     /**
-     * The facts of an index build that follow from its extra per-sstable key, partition 1, and from the stale posting
+     * The facts of an index build that follow from the stale posting
      * DSE's flush keeps ({@link #rebuildWritesOnePostingPerRow}): the per-sstable keys and their counts, the sizes and
      * offsets of the per-sstable components, the row count and row id bounds, the root, offset and length of the
      * terms and postings; and the min term, which DSE's flush took from {@code 'val1'} of partition 1 before its
@@ -556,7 +556,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
      * DSE's sstable is built from its data ({@link #assertBuiltFromTheData}): the postings of DSE's files, by key, but
      * the stale one of (2, ck1), whose value was deleted after it was indexed (DSE keeps it in {@code ca},
      * {@link #assertCaPostings}, and in {@code aa}, where the flush of this tree keeps it too), and the per-sstable
-     * keys of DSE's flush and partition 1; the other facts are DSE's ({@link #BUILD_RELAXED}).
+     * keys of DSE's flush; the other facts are DSE's ({@link #BUILD_RELAXED}).
      */
     private void rebuildWritesOnePostingPerRow(ColumnFamilyStore cfs,
                                                DseVersion fixture,
@@ -571,11 +571,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         IndexFiles rebuilt = assertBuiltFromTheData(cfs, fixture, dseSSTable);
         Version version = releaseVersionOf(fixture);
 
-        // the per-sstable keys of DSE's flush, and partition 1, so the per-sstable components are not DSE's bytes
-        assertThat(dse.keys).doesNotContain("1");
-        List<String> keys = new ArrayList<>(rebuilt.keys);
-        assertThat(keys.remove("1")).isTrue();
-        assertThat(keys).isEqualTo(dse.keys);
+        assertThat(rebuilt.keys).isEqualTo(dse.keys);
 
         // DSE's postings, by key, but the stale one
         Map<String, List<String>> dsePostings = keysOfPostings(dse);
@@ -590,10 +586,9 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     /**
      * The index of {@code sstable}, the one of {@code fixture}, was built from its data: under DSE's file names, at
      * DSE's version, whatever the version the node writes for new sstables, with one posting for each live row
-     * holding the value, counted by {@code numRows} (unlike a flush of {@code aa}, {@link #assertAaPostings}), and a
-     * per-sstable key for partition 1, which only its deletion holds: on a table with static columns,
-     * {@code StorageAttachedIndexBuilder} passes the static row of every partition to the writer, empty or not, while
-     * a flush skips an empty static row.
+     * holding the value, counted by {@code numRows} (unlike a flush of {@code aa}, {@link #assertAaPostings}), and no
+     * per-sstable key for partition 1, which only its deletion holds: a build skips an empty static row, as a flush
+     * does.
      */
     private static IndexFiles assertBuiltFromTheData(ColumnFamilyStore cfs, DseVersion fixture, SSTableReader sstable)
     throws IOException
@@ -604,7 +599,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         assertThat(saiFileNames(sstable.descriptor)).isEqualTo(fixtureSaiDigests(fixture).keySet());
         IndexFiles built = describe(cfs, sstable);
         assertThat(built.facts.get("version")).isEqualTo(version.toString());
-        assertThat(built.keys).contains("1");
+        assertThat(built.keys).doesNotContain("1");
         assertDigestMarker(built);
         assertThat(keysOfPostings(built)).as("the keys of the postings of each term, after a build")
                                          .isEqualTo(livePostings(fixture));
