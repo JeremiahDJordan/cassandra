@@ -47,7 +47,6 @@ import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
-import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.TimeUUID;
 import org.slf4j.Logger;
@@ -75,6 +74,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1070,10 +1070,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                         indexWriter.nextUnfilteredCluster(partition.next());
                 }
 
-                bytesProcessed += position - previousBytesRead;
-                previousBytesRead = position;
-
-                keys.advance();
+                long bytesRead = keys.advance() ? keys.dataPosition() : sstable.uncompressedLength();
+                bytesProcessed += bytesRead - previousBytesRead;
+                previousBytesRead = bytesRead;
             }
         }
     }
