@@ -1272,7 +1272,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             if (!tracker.getView().liveSSTables().contains(sstable))
                 return;
 
-            incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, false);
+            incomplete = group.onSSTableBuilt(sstable, existing, false);
         }
         catch (Throwable t)
         {
