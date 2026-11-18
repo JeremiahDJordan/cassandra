@@ -180,12 +180,12 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     private static final String MARKER_LENGTH = "COLUMN_COMPLETION_MARKER.length";
     /**
      * The facts that follow from the postings, compared through them instead: the root, offset and length of the
-     * terms and postings in their files, and, for {@code aa}, the row count and the row id bounds, and so the max key:
+     * terms and postings in their files, the row count, and, for {@code aa}, the row id bounds, and so the max key:
      * this tree's last posting is the one kept at the static row of partition 3, the last partition in token order
      * ({@link #assertAaPostings}). Also the length of the column's completion marker, which holds the digest of the
      * index definition outside the DSE 6 modes ({@link #MARKER_LENGTH}).
      */
-    private static final Set<String> CA_RELAXED = Set.of(".componentLayout", MARKER_LENGTH);
+    private static final Set<String> CA_RELAXED = Set.of(".componentLayout", ".numRows", MARKER_LENGTH);
     private static final Set<String> AA_RELAXED = Set.of(".componentLayout", ".numRows", ".minSSTableRowId",
                                                          ".maxSSTableRowId", ".maxKey", MARKER_LENGTH);
     /**
@@ -808,6 +808,17 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
             }
         }
         assertThat(missing).isEqualTo(Map.of("val3", List.of("97=2:ck1")));
+        // the row count of each counts its postings, DSE's the stale one too
+        assertThat(ours.facts.get("segment.0.numRows")).isEqualTo(Integer.toString(postingCount(ours)));
+        assertThat(dse.facts.get("segment.0.numRows")).isEqualTo(Integer.toString(postingCount(dse)));
+    }
+
+    private static int postingCount(IndexFiles files)
+    {
+        int count = 0;
+        for (List<Posting> postings : files.postings.values())
+            count += postings.size();
+        return count;
     }
 
     /** The row id bounds of each segment are those of its postings, and the max key that of the last one. */
