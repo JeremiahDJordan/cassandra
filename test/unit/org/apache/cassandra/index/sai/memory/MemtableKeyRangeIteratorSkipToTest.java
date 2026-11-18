@@ -268,7 +268,7 @@ public class MemtableKeyRangeIteratorSkipToTest extends SAITester
         PrimaryKeys keys = new PrimaryKeys();
         for (int ck = 0; ck < NUM_CLUSTERINGS; ck++)
             keys.addAndIncrementFrequency(row(factory, partition, ck));
-        return new TrieMemoryIndex.SortedSetKeyRangeIterator(keys.keys());
+        return new TrieMemoryIndex.SortedSetKeyRangeIterator(keys.keys(), true, factory);
     }
 
     private List<DecoratedKey> sortedKeys()
