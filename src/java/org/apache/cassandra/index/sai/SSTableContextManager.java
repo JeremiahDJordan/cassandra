@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai;
 import java.lang.invoke.MethodHandles;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +70,8 @@ public class SSTableContextManager
      * @param removed SSTables being removed
      * @param added SSTables being added
      * @param validate if true, header and footer will be validated.
+     * @param unloadable to add the indexes that have complete components on an added SSTable whose per-SSTable
+     *                   components are incomplete, with those SSTables, as the indexes can't load them
      *
      * @return if all the added (and still "live" at the time of this call) sstable with complete index build have
      * valid per-sstable components, then an optional with the context for all those sstables. Otherwise, if any sstable
@@ -76,7 +79,11 @@ public class SSTableContextManager
      * context removed, after a call to onInvalid).
      */
     @SuppressWarnings("resource")
-    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed, Iterable<SSTableReader> added, boolean validate, Set<StorageAttachedIndex> indices)
+    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed,
+                                                Iterable<SSTableReader> added,
+                                                boolean validate,
+                                                Set<StorageAttachedIndex> indices,
+                                                Map<StorageAttachedIndex, Set<SSTableReader>> unloadable)
     {
         release(removed);
 
@@ -110,6 +117,14 @@ public class SSTableContextManager
                 // not ready yet. We know a future call of this method will be triggered for that sstable once the
                 // index finishes building.
                 logger.debug("Skipped tracking sstable {} because per sstable components are not complete (components={})", sstable, perSSTableComponents.all());
+                // An index with complete components here was built on per-SSTable components that are gone
+                // (deleted by a full rebuild of another index): it can't load the sstable. Our caller decides, once
+                // the views are updated, whether it can stay queryable.
+                for (StorageAttachedIndex index : indices)
+                {
+                    if (indexDescriptor.perIndexComponents(index.getIndexContext()).isComplete())
+                        unloadable.computeIfAbsent(index, i -> new HashSet<>()).add(sstable);
+                }
                 continue;
             }
 
