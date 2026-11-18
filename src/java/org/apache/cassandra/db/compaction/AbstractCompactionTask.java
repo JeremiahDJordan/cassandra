@@ -222,6 +222,14 @@ public abstract class AbstractCompactionTask
         }
     }
 
+    /**
+     * Returns true if the task was cancelled after it started executing and before it became active.
+     */
+    protected boolean isAborted()
+    {
+        return executionState.get() == ExecutionState.ABORT;
+    }
+
     public boolean switchToActive()
     {
         boolean switched = executionState.compareAndSet(ExecutionState.STARTED, ExecutionState.ACTIVE);
