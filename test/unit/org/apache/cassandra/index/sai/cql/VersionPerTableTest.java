@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -387,6 +388,34 @@ public class VersionPerTableTest extends VectorTester
             search.disable();
         }
         assertRowsIgnoringOrder(read.get(1, TimeUnit.MINUTES), row(0), row(1));
+    }
+
+    @Test
+    public void testRebuildOfLargeMapEntryAfterRuntimeVersionChange()
+    {
+        String warn = Guardrails.instance.getSaiStringTermSizeWarnThreshold();
+        String fail = Guardrails.instance.getSaiStringTermSizeFailThreshold();
+        Guardrails.instance.setSaiStringTermSizeThreshold(null, "32KiB");
+        try
+        {
+            SAIUtil.setCurrentVersion(Version.CA);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, text>, n int)");
+            String index = createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+            // fits the term size limit as ca stores it, but not once byte-comparable encoded in the latest version
+            String value = "a\0".repeat(12000);
+            execute("INSERT INTO %s (k, m) VALUES (0, ?)", map("x", value));
+            flush();
+
+            setVersion(Version.LATEST);
+            createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+            rebuildIndexes(index);
+            waitForTableIndexesQueryable();
+            assertRows(execute("SELECT k FROM %s WHERE m['x'] = ?", value), row(0));
+        }
+        finally
+        {
+            Guardrails.instance.setSaiStringTermSizeThreshold(warn, fail);
+        }
     }
 
     @Test
