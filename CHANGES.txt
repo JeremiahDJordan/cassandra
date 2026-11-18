@@ -82,6 +82,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix reads of tables with only_purge_repaired_tombstones purging no tombstone after a write without deletion or TTL (CASSANDRA-XXXXX)
  * Various fixes for local SAI query path post-filtering and SSTable reference bookkeeping (CASSANDRA-21926)
  * ADD IDENTITY should check inherited superuser status of the target role (CASSANDRA-21922)
  * Repair open range tombstones when blocking read repair stops before their end (CASSANDRA-21914)
