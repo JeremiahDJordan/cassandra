@@ -242,6 +242,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
     // (not matching precisely will lead to false negatives)
     // 3. or includes everything if the expression's value is an empty value that the index doesn't store, which
     // matches no indexed value (see Expression#hasUnindexedEmptyValue).
+    // The negations on a collection index (NOT CONTAINS, NOT CONTAINS KEY and m[k] != v) include everything, because
+    // the index can match keys whose collection no longer holds the value (see IndexContext#canSubtractMatches).
     //
     // keys k such that row(k) not contains v = (all keys) \ (keys k such that row(k) contains v)
     //
@@ -265,7 +267,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
-            || expression.hasUnindexedEmptyValue())
+            || expression.hasUnindexedEmptyValue()
+            || !IndexContext.canSubtractMatches(expression))
         {
             return allKeys;
         }
