@@ -483,11 +483,10 @@ Upgrading
       files are used as before. An index created on an existing table (CREATE INDEX) deletes the files of its name on
       the table's sstables that weren't built for its definition, so that it also builds over such files from the data.
       Files written before the upgrade, or by Apache Cassandra, can still be used by an index of the same name and
-      another definition on a node that receives DROP INDEX and CREATE INDEX as one schema change (e.g. it was down),
-      on sstables imported or streamed once it exists, after a restart that follows a CREATE INDEX that couldn't
-      list the sstable files (an error is logged), and on a node that crashed after persisting a schema change that
-      replaces the index with a new one of the same name and before applying it: run nodetool rebuild_index on the
-      nodes concerned. Older versions ignore the content of the marker. CREATE INDEX
+      another definition on sstables imported or streamed once it exists, after a restart that follows a CREATE
+      INDEX that couldn't list the sstable files (an error is logged), and on a node that crashed after persisting a
+      schema change that replaces the index with a new one of the same name and before applying it: run nodetool
+      rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE INDEX
       of a storage-attached index is rejected while a build of a dropped index of the same name on the table is still
       running on the node that runs the statement: retry once the build has stopped.
     - A node that receives SSTables by streaming (repair, rebuild, bootstrap, decommission...) without entire-SSTable
