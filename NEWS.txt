@@ -370,6 +370,9 @@ Upgrading
       failed when it finished an update that the trie memtable applied. A write that fails this way while the rebuild
       runs is missed again, and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild
       can't repair such a row.
+    - A read that needs an index the replica doesn't know or hasn't registered yet (ANN, BM25, SAI ORDER BY, the :
+      operator, or an index named in the query's index hints), as right after CREATE INDEX, fails on that replica
+      with an index-not-available error instead of an internal error or rows that don't match the query.
 
 4.0.20
 ======
