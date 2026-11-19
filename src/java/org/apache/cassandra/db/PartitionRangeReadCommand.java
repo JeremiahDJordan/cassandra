@@ -415,10 +415,11 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         {
             ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
             SSTableReadsListener readCountUpdater = newReadCountUpdater();
+            boolean onlyPurgeRepairedTombstones = cfs.getCompactionStrategyManager().onlyPurgeRepairedTombstones();
             for (Memtable memtable : view.memtables)
             {
                 UnfilteredPartitionIterator iter = memtable.partitionIterator(sourceColumnFilter, dataRange(), readCountUpdater);
-                controller.updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+                controller.updateMinOldestUnrepairedTombstone(memtable, onlyPurgeRepairedTombstones);
                 inputCollector.addMemtableIterator(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
             }
 
