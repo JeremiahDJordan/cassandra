@@ -140,6 +140,7 @@ public class QueryControllerTest
         Expression expression = mock(Expression.class);
         when(expression.getIndexOperator()).thenReturn(Expression.IndexOperator.EQ);
         when(expression.getIndex()).thenReturn(index);
+        when(expression.searchedRanges()).thenReturn(Collections.singletonList(expression));
         return expression;
     }
 }
