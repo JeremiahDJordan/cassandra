@@ -1403,7 +1403,8 @@ public class CompactionStrategyManager implements INotificationConsumer
 
     public boolean onlyPurgeRepairedTombstones()
     {
-        return params.onlyPurgeRepairedTombstones();
+        // index sstables are never repaired
+        return !cfs.isIndex() && params.onlyPurgeRepairedTombstones();
     }
 
     public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
