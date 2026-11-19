@@ -21,7 +21,6 @@ import java.io.RandomAccessFile;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -266,6 +265,10 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         ranges.put(select + "ci <= '10.1.10.0'", r -> compareInet(r.ci, ci) <= 0);
         ranges.put(select + "ci >= '2001::50b'", r -> compareInet(r.ci, ci6) >= 0);
         ranges.put(select + "ci >= '10.1.3.4' AND ci < '10.1.10.0'", r -> compareInet(r.ci, ip4) >= 0 && compareInet(r.ci, ci) < 0);
+        // the IPv6 addresses sort before 64.0.0.0, and their index terms after it
+        InetAddress ci64 = InetAddress.getByName("64.0.0.0");
+        ranges.put(select + "ci < '64.0.0.0'", r -> compareInet(r.ci, ci64) < 0);
+        ranges.put(select + "ci > '64.0.0.0'", r -> compareInet(r.ci, ci64) > 0);
         for (BigInteger bound : new BigInteger[]{ BigInteger.valueOf(1000000), BigInteger.valueOf(-100), BigInteger.TEN.pow(20).negate() })
         {
             ranges.put(select + "cv > " + bound, r -> r.cv.compareTo(bound) > 0);
@@ -292,19 +295,7 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
 
     private static int compareInet(InetAddress a, InetAddress b)
     {
-        return ByteBuffer.wrap(ipv6(a)).compareTo(ByteBuffer.wrap(ipv6(b)));
-    }
-
-    private static byte[] ipv6(InetAddress address)
-    {
-        byte[] bytes = address.getAddress();
-        if (bytes.length == 16)
-            return bytes;
-        byte[] mapped = new byte[16];
-        mapped[10] = (byte) 0xff;
-        mapped[11] = (byte) 0xff;
-        System.arraycopy(bytes, 0, mapped, 12, 4);
-        return mapped;
+        return InetAddressType.instance.compare(InetAddressType.instance.decompose(a), InetAddressType.instance.decompose(b));
     }
 
     @Test
