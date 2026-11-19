@@ -236,11 +236,6 @@ public interface Memtable extends Comparable<Memtable>
 
     interface MemtableUnfilteredPartitionIterator extends UnfilteredPartitionIterator
     {
-        /**
-         * Returns the minimum local deletion time for all partitions in the range.
-         * Required for the efficiency of partition range read commands.
-         */
-        int getMinLocalDeletionTime();
     }
 
 
@@ -263,6 +258,12 @@ public interface Memtable extends Comparable<Memtable>
 
     /** Minimum timestamp of all stored data */
     long getMinTimestamp();
+
+    /**
+     * Minimum local deletion time of all stored data, for the reads of tables that only purge repaired tombstones. It
+     * goes down before a write is visible, as these reads take it again at each purge decision.
+     */
+    int getMinLocalDeletionTime();
 
     /** Min partition key inserted so far. */
     DecoratedKey minPartitionKey();

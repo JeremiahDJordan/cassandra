@@ -330,6 +330,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
         return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
     }
 
+    @Override
     public int getMinLocalDeletionTime()
     {
         int min = Integer.MAX_VALUE;
@@ -400,11 +401,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                                                        allocator.ensureOnHeap(),
                                                        subMap,
                                                        columnFilter,
-                                                       dataRange,
-                                                       getMinLocalDeletionTime());
-        // Note: the minLocalDeletionTime reported by the iterator is the memtable's minLocalDeletionTime. This is okay
-        // because we only need to report a lower bound that will eventually advance, and calculating a more precise
-        // bound would be an unnecessary expense.
+                                                       dataRange);
     }
 
     private static ByteComparable toComparableBound(PartitionPosition position, boolean before)
@@ -655,6 +652,9 @@ public class TrieMemtable extends AbstractAllocatorMemtable
             }
             try
             {
+                // The stats give the minimum local deletion time, which goes down before the update is visible, for the
+                // reads that purge the tombstones older than it
+                stats = stats.mergeWith(update.stats());
                 try
                 {
                     indexer.start();
@@ -686,7 +686,6 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                     updateCurrentOperations(update.operationCount());
 
                     columns = columns.mergeTo(update.columns());
-                    stats = stats.mergeWith(update.stats());
                     // last, so that a failure in Indexer#finish doesn't skip the updates above
                     indexer.commit();
                 }
@@ -789,25 +788,17 @@ public class TrieMemtable extends AbstractAllocatorMemtable
         private final Iterator<TrieBackedPartition> iter;
         private final ColumnFilter columnFilter;
         private final DataRange dataRange;
-        private final int minLocalDeletionTime;
 
         public MemtableUnfilteredPartitionIterator(TableMetadata metadata,
                                                    EnsureOnHeap ensureOnHeap,
                                                    Trie<Object> source,
                                                    ColumnFilter columnFilter,
-                                                   DataRange dataRange,
-                                                   int minLocalDeletionTime)
+                                                   DataRange dataRange)
         {
             this.iter = new PartitionIterator(source, metadata, ensureOnHeap);
             this.metadata = metadata;
             this.columnFilter = columnFilter;
             this.dataRange = dataRange;
-            this.minLocalDeletionTime = minLocalDeletionTime;
-        }
-
-        public int getMinLocalDeletionTime()
-        {
-            return minLocalDeletionTime;
         }
 
         public TableMetadata metadata()
