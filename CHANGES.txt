@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Read keys and data positions through scan readers in SAI index builds instead of looking up every key (CASSANDRA-XXXXX)
  * Fix a skip-list memtable failing to flush after an index failed in Indexer#finish on a write (CASSANDRA-XXXXX)
  * Fix IllegalArgumentException in GROUP BY queries when short read protection asks for more rows of a partition in which a replica returned only range tombstones (CASSANDRA-XXXXX)
  * Fix SELECT JSON and to_json of tuple values with fewer components than their type (CASSANDRA-XXXXX)

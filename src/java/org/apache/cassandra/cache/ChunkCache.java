@@ -28,6 +28,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.RemovalListener;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
 
@@ -208,6 +209,12 @@ public class ChunkCache implements CacheLoader<ChunkCache.Key, ChunkCache.Buffer
     public void invalidateFile(String fileName)
     {
         cache.invalidateAll(Iterables.filter(cache.asMap().keySet(), x -> x.path.equals(fileName)));
+    }
+
+    @VisibleForTesting
+    public int sizeOfFile(String fileName)
+    {
+        return Iterables.size(Iterables.filter(cache.asMap().keySet(), x -> x.path.equals(fileName)));
     }
 
     // TODO: Invalidate caches for obsoleted/MOVED_START tables?

@@ -250,6 +250,12 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return delegate.keyReaderForScan();
+    }
+
+    @Override
     public KeyIterator keyIterator() throws IOException
     {
         return delegate.keyIterator();
