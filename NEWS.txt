@@ -258,6 +258,9 @@ Upgrading
     - A list or map literal passed to a function parameter of another type (e.g. count([i, j]) or blobasint({1: 2}))
       is refused with an InvalidRequestException instead of failing with a server error, and with overloads such as
       f(list<bigint>) and f(blob), f([1]) and f({1: 2}) call the overload that fits instead of being refused.
+    - CONTAINS, CONTAINS KEY, NOT CONTAINS and NOT CONTAINS KEY on a frozen collection clustering column with
+      descending order are accepted (CASSANDRA-21742) instead of being refused with "Cannot use CONTAINS on
+      non-collection column" or "Cannot use CONTAINS KEY on non-map column".
 
 4.0.20
 ======
