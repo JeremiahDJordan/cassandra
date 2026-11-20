@@ -259,10 +259,6 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.nodeCode = readByteBefore(nodePos);
         this.postCodePos = nodePos - 1;
         this.currentImpl = OnDiskReadNodeType.selectNodeImpl(nodeCode);
-        // The writer puts a node's children in a node of their own after its content, so a leaf or another prefix
-        // there is corrupt; another prefix would be loaded by this method again, as many times as the bytes repeat it.
-        if (currentImpl == OnDiskReadNodeType.LEAF || currentImpl == OnDiskReadNodeType.PREFIX)
-            throw corrupt("prefix node followed by node code " + nodeCode + " at position " + nodePos);
         this.currentImpl.load(this); // may modify currentEncodedPosition
     }
 

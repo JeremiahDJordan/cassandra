@@ -1883,7 +1883,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
             trie[i + 1] = 1;
             trie[i + 2] = (byte) 0xF5;
         }
-        assertCorruptionRejected(withTrie(bytes, trie), "prefix node followed by node code 245");
+        assertCorruptionRejected(withTrie(bytes, trie), "chained prefix nodes");
     }
 
     /**
