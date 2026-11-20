@@ -18,7 +18,10 @@
 
 package org.apache.cassandra.net;
 
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.nio.ReadOnlyBufferException;
 import java.util.Arrays;
 import java.util.Random;
 
@@ -28,10 +31,14 @@ import org.junit.Test;
 import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.memory.BufferPool;
+import org.apache.cassandra.utils.memory.MemoryUtil;
 import org.assertj.core.api.Assertions;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class BufferPoolAllocatorTest
 {
@@ -113,6 +120,79 @@ public class BufferPoolAllocatorTest
 
         buffer.release();
         ensureThatAllMemoryIsReturnedBackToBufferPool();
+    }
+
+    @Test
+    public void testReleaseAfterResizeToOverflow()
+    {
+        int size = BufferPool.NORMAL_CHUNK_SIZE + 1;
+        ByteBuf buffer = allocateByteBuf(256, size);
+        buffer.writeInt(42);
+        buffer.capacity(size);
+        assertEquals(size, GlobalBufferPoolAllocator.instance.overflowMemoryInBytes());
+        assertEquals(42, buffer.readInt());
+        long directMemoryUsed = directMemoryUsed();
+        buffer.release();
+        assertTrue(directMemoryUsed() <= directMemoryUsed - size);
+        ensureThatAllMemoryIsReturnedBackToBufferPool();
+    }
+
+    @Test
+    public void testAdoptAfterResizeToOverflow()
+    {
+        int size = BufferPool.NORMAL_CHUNK_SIZE + 1;
+        BufferPoolAllocator.Wrapped buffer = (BufferPoolAllocator.Wrapped) allocateByteBuf(256, size);
+        buffer.writeInt(42);
+        buffer.capacity(size);
+        buffer.capacity(256);
+        assertEquals(0, GlobalBufferPoolAllocator.instance.overflowMemoryInBytes());
+        buffer.capacity(size);
+        ByteBuffer adopted = buffer.adopt();
+        buffer.release();
+        assertEquals(size, GlobalBufferPoolAllocator.instance.overflowMemoryInBytes());
+        // the allocation itself, which has the cleaner, rather than a view of it
+        assertNull(MemoryUtil.getAttachment(adopted));
+        assertEquals(42, adopted.getInt());
+        GlobalBufferPoolAllocator.instance.put(adopted);
+        ensureThatAllMemoryIsReturnedBackToBufferPool();
+    }
+
+    @Test
+    public void testFailedResizeKeepsPreviousAllocation()
+    {
+        GlobalBufferPoolAllocator allocator = GlobalBufferPoolAllocator.instance;
+        int size = BufferPool.NORMAL_CHUNK_SIZE + 1;
+        ByteBuffer initial = allocator.getAtLeast(256);
+        ByteBuf buffer = new BufferPoolAllocator.Wrapped(allocator, initial, size)
+        {
+            @Override
+            protected ByteBuffer allocateDirect(int capacity)
+            {
+                // Fail Netty's copy after the pool has supplied a replacement.
+                return super.allocateDirect(capacity).asReadOnlyBuffer();
+            }
+        };
+        try
+        {
+            buffer.clear().writeInt(42);
+            Assertions.assertThatThrownBy(() -> buffer.capacity(size)).isInstanceOf(ReadOnlyBufferException.class);
+            assertEquals(0, allocator.overflowMemoryInBytes());
+            assertEquals(initial.capacity(), allocator.usedSizeInBytes());
+            assertEquals(42, buffer.readInt());
+        }
+        finally
+        {
+            buffer.release();
+        }
+        ensureThatAllMemoryIsReturnedBackToBufferPool();
+    }
+
+    private static long directMemoryUsed()
+    {
+        for (BufferPoolMXBean pool : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class))
+            if ("direct".equals(pool.getName()))
+                return pool.getMemoryUsed();
+        throw new AssertionError("no direct buffer pool");
     }
 
     @Test
