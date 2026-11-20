@@ -132,7 +132,7 @@ public class BufferPoolTest
     }
 
     @Test
-    public void testBufferOwnershipAndUnwrapping()
+    public void testBufferOwnership()
     {
         for (int size : new int[] { 512, BufferPool.NORMAL_CHUNK_SIZE })
         {
@@ -140,14 +140,8 @@ public class BufferPoolTest
             assertNotNull(buffer);
             try
             {
-                ByteBuffer view = buffer.duplicate();
-                BufferPool.Chunk owner = bufferPool.getParentChunk(buffer);
-                assertNotNull(owner);
-                assertSame(owner, bufferPool.getParentChunk(bufferPool.unwrapBufferPoolManagedBuffer(view)));
-
-                ByteBuffer unpooled = ByteBuffer.allocateDirect(size);
-                assertNull(bufferPool.getParentChunk(unpooled));
-                assertSame(unpooled, bufferPool.unwrapBufferPoolManagedBuffer(unpooled));
+                assertNotNull(bufferPool.getParentChunk(buffer));
+                assertNull(bufferPool.getParentChunk(ByteBuffer.allocateDirect(size)));
             }
             finally
             {

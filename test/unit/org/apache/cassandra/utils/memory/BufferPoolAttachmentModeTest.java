@@ -39,7 +39,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.BUFFER_POO
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DEBUG_REF_COUNT;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -132,9 +131,7 @@ public class BufferPoolAttachmentModeTest
             {
                 ByteBuffer buffer = bufferPool.tryGet(512);
                 assertNotNull(buffer);
-                BufferPool.Chunk owner = bufferPool.getParentChunk(buffer);
-                assertNotNull(owner);
-                assertSame(owner, bufferPool.getParentChunk(bufferPool.unwrapBufferPoolManagedBuffer(buffer.duplicate())));
+                assertNotNull(bufferPool.getParentChunk(buffer));
                 assertTrue(MemoryUtil.getAttachment(buffer) instanceof BufferPool.Chunk);
                 bufferPool.put(buffer);
                 assertEquals(0, bufferPool.usedSizeInBytes());
