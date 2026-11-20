@@ -1,4 +1,5 @@
 7.0
+ * Retain the owning direct buffer when Netty resizes a pooled buffer (CASSANDRA-XXXXX)
  * Hold off interrupts while the commit log allocator discards its prepared segment (CASSANDRA-XXXXX)
  * Add the ability to run without using a JDK Security Manager (CASSANDRA-21670)
  * Fix incorrect client warnings on GRANT ALL/ REVOKE ALL; Add stateful test for authorization (CASSANDRA-21837)
