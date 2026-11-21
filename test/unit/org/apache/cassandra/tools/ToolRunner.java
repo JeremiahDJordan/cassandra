@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -709,7 +710,32 @@ public class ToolRunner
         {
             if (!process.isAlive())
                 return;
-            process.destroyForcibly();
+            // tool scripts run java as a child of the shell; kill it first so the shell reaps it
+            try
+            {
+                if (destroyDescendants() && process.waitFor(10, TimeUnit.SECONDS))
+                    return;
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            finally
+            {
+                if (process.isAlive())
+                {
+                    destroyDescendants();
+                    process.destroyForcibly();
+                }
+            }
+        }
+
+        private boolean destroyDescendants()
+        {
+            List<ProcessHandle> descendants = process.descendants().collect(Collectors.toList());
+            descendants.forEach(ProcessHandle::destroyForcibly);
+            return !descendants.isEmpty();
         }
     }
 
