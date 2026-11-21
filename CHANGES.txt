@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Write the last block of a direct I/O commit log flush from a private copy (CASSANDRA-XXXXX)
  * Close the SAI iterators already built when a later index search of the query fails (CASSANDRA-XXXXX)
  * Don't let a dropped index's build change the build state of its same-name replacement (CASSANDRA-XXXXX)
  * Compare inet values in SAI as the column type does (CASSANDRA-XXXXX)
