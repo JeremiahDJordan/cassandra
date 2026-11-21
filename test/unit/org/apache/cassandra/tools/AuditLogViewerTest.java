@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -47,7 +48,9 @@ import org.apache.cassandra.tools.ToolRunner.ToolResult;
 import org.assertj.core.api.Assertions;
 import org.hamcrest.CoreMatchers;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertTrue;
 
@@ -130,6 +133,7 @@ public class AuditLogViewerTest
     public void testFollowNRollArgs()
     {
             Lists.cartesianProduct(Arrays.asList("-f", "--follow"), Arrays.asList("-r", "--roll_cycle")).forEach(arg -> {
+                List<ProcessHandle> toolProcesses = new ArrayList<>();
                 try (ObservableTool tool = ToolRunner.invokeAsync(toolPath,
                                                              path.toAbsolutePath().toString(),
                                                              arg.get(0),
@@ -140,6 +144,8 @@ public class AuditLogViewerTest
                     try
                     {
                         Thread.sleep(3000);
+                        // the tool's script and its JVM
+                        ProcessHandle.current().descendants().forEach(toolProcesses::add);
                     }
                     catch(InterruptedException e)
                     {
@@ -151,6 +157,10 @@ public class AuditLogViewerTest
     //                           tool.getCleanedStderr().isEmpty() // j8 is fine
     //                           || tool.getCleanedStderr().startsWith("WARNING: An illegal reflective access operation has occurred")); //j11 throws an error
                 }
+                assertFalse(toolProcesses.isEmpty());
+                await().atMost(30, TimeUnit.SECONDS)
+                       .untilAsserted(() -> assertTrue("tool processes still running: " + toolProcesses,
+                                                       toolProcesses.stream().noneMatch(ProcessHandle::isAlive)));
         });
     }
 
