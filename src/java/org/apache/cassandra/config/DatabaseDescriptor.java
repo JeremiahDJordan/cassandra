@@ -453,9 +453,10 @@ public class DatabaseDescriptor
     {
         applyCompatibilityMode();
 
-        applySSTableFormats();
-
+        // Format plugins can construct the first buffer pool, which uses the installed AES-GCM provider.
         applyCryptoProvider();
+
+        applySSTableFormats();
 
         applySimpleConfig();
 
