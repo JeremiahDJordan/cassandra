@@ -165,6 +165,8 @@ New features
       A limit is disabled by setting it to 0, and setting both limits of a tier to 0 disables the in-memory path for that tier.
       Note that the limits are not enforced in the middle of a range tombstone span, so a response may exceed them in that case.
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
+    - Amazon Corretto Crypto Provider is installed on macOS on Apple silicon, as well as on Linux on x86_64 and
+      aarch64. (CASSANDRA-XXXXX)
 Upgrading
 ---------
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
