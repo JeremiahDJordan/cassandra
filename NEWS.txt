@@ -74,6 +74,8 @@ New features
       no overlapping sstables to compact and one of its shards holds more than this factor times the level's fanout
       sstables, all sstables in that shard are compacted together. Set it to 0 to keep the previous behaviour.
       (CASSANDRA-21615)
+    - Amazon Corretto Crypto Provider is installed on macOS on Apple silicon, as well as on Linux on x86_64 and
+      aarch64. (CASSANDRA-XXXXX)
 
 Upgrading
 ---------
