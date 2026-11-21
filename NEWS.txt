@@ -250,9 +250,14 @@ New features
       (CASSANDRA-21615)
     - The virtual table system_views.sstable_index_segments, of SAI index segments, is also available under its
       Apache Cassandra name, system_views.sai_sstable_index_segments, with the same columns.
+    - Amazon Corretto Crypto Provider is installed on macOS 15 or later on Apple silicon, as well as on Linux on
+      x86_64 and aarch64.
 
 Upgrading
 ---------
+    - Amazon Corretto Crypto Provider is upgraded to 2.6.0, which needs glibc 2.34 or later on Linux and macOS 15
+      or later. On older systems the provider is not installed and the node uses the JRE's providers, or does
+      not start when fail_on_missing_provider is true.
     - The shipped cassandra.yaml selects the trie memtable (TrieMemtable) as the default memtable configuration, which
       the tables without a memtable property use, as the server does when cassandra.yaml has no memtable section. It
       selected the skip-list memtable (SkipListMemtable) before. A node that keeps its earlier cassandra.yaml keeps
