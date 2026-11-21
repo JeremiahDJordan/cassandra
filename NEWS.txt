@@ -94,6 +94,8 @@ New features
       deployments that authenticate over mutual TLS. PasswordDefaultRoleInitializer
       remains the default and produces the historical behaviour. See CASSANDRA-21546
       for more information.
+    - Amazon Corretto Crypto Provider is installed on macOS on Apple silicon, as well as on Linux on x86_64 and
+      aarch64. (CASSANDRA-XXXXX)
 
 Upgrading
 ---------
