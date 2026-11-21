@@ -1,4 +1,5 @@
 5.0.10
+ * Keep pooled direct buffer attachments usable by SunJCE on JDK 25 (CASSANDRA-XXXXX)
  * Retain the owning direct buffer when Netty resizes a pooled buffer (CASSANDRA-XXXXX)
  * Hold off interrupts while the commit log allocator discards its prepared segment (CASSANDRA-XXXXX)
  * Add the ability to run without using a JDK Security Manager (CASSANDRA-21670)
