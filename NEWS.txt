@@ -299,6 +299,8 @@ New features
       InMemoryResponses, InMemoryRowLimitHits and InMemorySizeLimitHits count the responses kept in memory and the ones
       serialized because of each limit. Responses kept in memory are not counted in the ReplicaResponseSize metrics.
       (CASSANDRA-21354)
+    - Amazon Corretto Crypto Provider is upgraded to 2.5.0 and is installed on macOS on Apple silicon, as well as on
+      Linux on x86_64 and aarch64.
 
 Upgrading
 ---------
