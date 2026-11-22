@@ -76,12 +76,13 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.test.sai.SAIUtil.toStrings;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * SAI queries whose row filter replicas can't strictly apply, because they need reconciliation and intersect several
  * mutable columns (CASSANDRA-19018), on a cluster of 3 nodes with non-strict replica filtering enabled. The replicas
  * return candidate rows, which the coordinator filters: a model of random partial writes, partition-restricted reads,
- * short read protection, GROUP BY and stale index entries.
+ * short read protection, GROUP BY, LIKE literals and stale index entries.
  */
 public class NonStrictFilteringTest extends TestBaseImpl
 {
@@ -1351,6 +1352,63 @@ public class NonStrictFilteringTest extends TestBaseImpl
         }
         if (!expected.equals(actual))
             mismatches.add(select + when + " at " + cl + (pageSize == 0 ? "" : " page size " + pageSize) + ": expected " + expected + " but got " + actual);
+    }
+
+    /**
+     * A LIKE suffix or contains literal too repetitive for an automaton, on an indexed column in a disjunction with an
+     * unindexed column, is filtered by its bytes: the replicas don't search its index, also when they look for matches
+     * in unrepaired data for a non-strict read. A disjunction whose other restriction is an IN that the replicas search
+     * as equalities to its elements, or as nothing without elements, searches the index, so the query is rejected.
+     */
+    @Test
+    public void testLongLiteralInDisjunctionWithUnindexedColumn()
+    {
+        String table = KEYSPACE + ".t";
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (k int PRIMARY KEY, v text, i int, x int, z int, f frozen<list<int>>)");
+        CLUSTER.schemaChange("CREATE INDEX ON " + table + "(v) USING 'sai'");
+        CLUSTER.schemaChange("CREATE INDEX ON " + table + "(i) USING 'sai'");
+        CLUSTER.schemaChange("CREATE INDEX ON " + table + "(full(f)) USING 'sai'");
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        String repeated = "a".repeat(500);
+        CLUSTER.coordinator(1).execute("INSERT INTO " + table + " (k, v, i, x, z) VALUES (1, ?, 1, 0, 1)", ConsistencyLevel.ALL, "x" + repeated + "x");
+        CLUSTER.coordinator(1).execute("INSERT INTO " + table + " (k, v, i, x, z) VALUES (2, 'abc', 1, 0, 1)", ConsistencyLevel.ALL);
+        String pattern = '%' + repeated + '%';
+
+        // i = 2 has no match, so the replicas look for unrepaired matches of v
+        String[][] queries = {
+            { "(x = 1 OR v LIKE ?) AND i = 1", "[1]" },
+            { "(x = 1 OR v LIKE ?) AND i = 2", "[]" },
+            { "(x = 1 OR (z = 1 AND v LIKE ?)) AND i = 2", "[]" },
+            { "(v LIKE ? OR (x = 1 AND z = 1)) AND i = 2", "[]" },
+        };
+        for (boolean flush : new boolean[]{ false, true })
+        {
+            if (flush)
+                CLUSTER.forEach(node -> node.flush(KEYSPACE));
+            for (String[] query : queries)
+            {
+                for (int coordinator = 1; coordinator <= 2; coordinator++)
+                {
+                    List<Object> keys = new ArrayList<>();
+                    for (Object[] row : CLUSTER.coordinator(coordinator).execute("SELECT k FROM " + table + " WHERE " + query[0] + " ALLOW FILTERING",
+                                                                                ConsistencyLevel.ALL, pattern))
+                        keys.add(row[0]);
+                    assertThat(keys.toString()).as("%s on node %d, flushed: %s", query[0], coordinator, flush).isEqualTo(query[1]);
+                }
+            }
+            for (String where : new String[]{ "(x IN () OR v LIKE ?) AND i = 2", "(f IN ([1], [2]) OR v LIKE ?) AND i = 2" })
+            {
+                for (int coordinator = 1; coordinator <= 2; coordinator++)
+                {
+                    int node = coordinator;
+                    assertThatThrownBy(() -> CLUSTER.coordinator(node).execute("SELECT k FROM " + table + " WHERE " + where + " ALLOW FILTERING",
+                                                                               ConsistencyLevel.ALL, pattern))
+                    .as("%s on node %d, flushed: %s", where, coordinator, flush)
+                    .hasMessageContaining("Invalid pattern for LIKE '%<term>%' restriction on column v");
+                }
+            }
+        }
     }
 
     /**
