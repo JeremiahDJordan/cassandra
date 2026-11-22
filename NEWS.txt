@@ -252,6 +252,10 @@ New features
       Apache Cassandra name, system_views.sai_sstable_index_segments, with the same columns.
     - Amazon Corretto Crypto Provider is installed on macOS 15 or later on Apple silicon, as well as on Linux on
       x86_64 and aarch64.
+    - Client warnings that a replica raises while it applies a write, such as SAI's warning that it didn't index a
+      value whose analyzed terms reach cassandra.sai.max_analyzed_size_kb, reach the client. Replica warnings add to
+      write acknowledgements, so a very small internode message size limit (internode_max_message_size) can make those
+      acknowledgements fail.
 
 Upgrading
 ---------

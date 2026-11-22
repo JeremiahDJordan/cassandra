@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -94,6 +95,10 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 
     protected final RequestSensors requestSensors;
 
+    private static final AtomicReferenceFieldUpdater<AbstractWriteResponseHandler, ReplicaWarnings.Received> replicaWarningsUpdater =
+        AtomicReferenceFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, ReplicaWarnings.Received.class, "replicaWarnings");
+    private volatile ReplicaWarnings.Received replicaWarnings;
+
     /**
       * Delegate to another WriteResponseHandler or possibly this one to track if the ideal consistency level was reached.
       * Will be set to null if ideal CL was not configured
@@ -137,19 +142,28 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 
     public void get() throws WriteTimeoutException, WriteFailureException
     {
-        boolean signaled = await();
-
-        if (!signaled)
-            throwTimeout();
-
-        if (blockFor() + failures > candidateReplicaCount())
+        try
         {
-            if (RequestCallback.isTimeout(this.failureReasonByEndpoint.keySet().stream()
-                                                                      .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
-                                                                      .collect(Collectors.toMap(Function.identity(), this.failureReasonByEndpoint::get))))
+            boolean signaled = await();
+
+            if (!signaled)
                 throwTimeout();
 
-            throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, this.failureReasonByEndpoint);
+            if (blockFor() + failures > candidateReplicaCount())
+            {
+                if (RequestCallback.isTimeout(this.failureReasonByEndpoint.keySet().stream()
+                                                                          .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
+                                                                          .collect(Collectors.toMap(Function.identity(), this.failureReasonByEndpoint::get))))
+                    throwTimeout();
+
+                throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, this.failureReasonByEndpoint);
+            }
+        }
+        finally
+        {
+            ReplicaWarnings.Received received = replicaWarnings;
+            if (received != null)
+                ReplicaWarnings.publish(received.snapshot());
         }
     }
 
@@ -410,6 +424,23 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     public RequestSensors getRequestSensors()
     {
         return requestSensors;
+    }
+
+    @Override
+    public void addReplicaWarnings(Message<?> response)
+    {
+        if (!waitingFor(response.from()))
+            return;
+
+        List<String> warnings = ReplicaWarnings.fromResponse(response);
+        if (warnings != null)
+            addReplicaWarnings(warnings);
+    }
+
+    @Override
+    public void addReplicaWarnings(List<String> warnings)
+    {
+        ReplicaWarnings.received(replicaWarningsUpdater, this).add(warnings);
     }
 
     @Override
