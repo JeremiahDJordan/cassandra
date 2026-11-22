@@ -21,8 +21,11 @@ package org.apache.cassandra.service;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -40,6 +43,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.exceptions.WriteFailureException;
+import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -371,6 +375,54 @@ public class WriteResponseHandlerTest
         assertThatThrownBy(awr::get).isInstanceOf(WriteFailureException.class);
     }
 
+    @Test
+    public void testReplicaWarningsOfCompletingReply()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+
+        respond(awr, createDummyMessage(0, "first"));
+        respond(awr, createDummyMessage(1, "completing"));
+        assertThat(awr.isCompleted()).isTrue();
+
+        assertThat(publishedWarnings(awr)).containsExactly("first", "completing");
+    }
+
+    @Test
+    public void testReplicaWarningsAfterTimeout()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.ALL, ConsistencyLevel.ALL,
+                                                                         new Dispatcher.RequestTime(nanoTime() - DAYS.toNanos(1)));
+        respond(awr, createDummyMessage(0, "w0"));
+
+        assertThat(publishedWarnings(awr)).containsExactly("w0");
+    }
+
+    // what ResponseVerbHandler does with a reply
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static void respond(AbstractWriteResponseHandler handler, Message<?> message)
+    {
+        handler.addReplicaWarnings(message);
+        handler.onResponse(message);
+    }
+
+    private static List<String> publishedWarnings(AbstractWriteResponseHandler<?> handler)
+    {
+        ClientWarn.instance.captureWarnings();
+        try
+        {
+            handler.get();
+            return ClientWarn.instance.getWarnings();
+        }
+        catch (WriteTimeoutException e)
+        {
+            return ClientWarn.instance.getWarnings();
+        }
+        finally
+        {
+            ClientWarn.instance.resetWarnings();
+        }
+    }
+
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal)
     {
         return createWriteResponseHandler(cl, ideal, Dispatcher.RequestTime.forImmediateExecution());
@@ -387,6 +439,15 @@ public class WriteResponseHandlerTest
         return Message.builder(Verb.ECHO_REQ, noPayload)
                       .from(targets.get(target).endpoint())
                       .build();
+    }
+
+    private static Message<?> createDummyMessage(int target, @Nullable String warning)
+    {
+        Message.Builder<?> builder = Message.builder(Verb.MUTATION_RSP, noPayload)
+                                            .from(targets.get(target).endpoint());
+        if (warning != null)
+            builder.withCustomParam(ReplicaWarnings.KEY, ReplicaWarnings.encode(Collections.singletonList(warning)));
+        return builder.build();
     }
 
     /**
