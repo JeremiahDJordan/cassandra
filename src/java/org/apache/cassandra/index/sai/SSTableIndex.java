@@ -55,6 +55,7 @@ import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Throwables;
 
@@ -362,8 +363,23 @@ public class SSTableIndex implements Comparable<SSTableIndex>
              * components are not in use.
              */
             if (indexWasDropped.get())
-                SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
+            {
+                // A storage-attached index created since with the same name has deleted these files already (see
+                // StorageAttachedIndex#onAddedToExistingTable), and its own have the same names.
+                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+                {
+                    if (!hasStorageAttachedIndexNamed(sstable.metadata(), indexContext.getIndexName()))
+                        SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
+                }
+            }
         }
+    }
+
+    private static boolean hasStorageAttachedIndexNamed(TableMetadata metadata, String name)
+    {
+        return metadata.indexes.get(name)
+                               .map(index -> StorageAttachedIndex.isStorageAttachedIndexClass(index.getIndexClassName()))
+                               .orElse(false);
     }
 
     /**
