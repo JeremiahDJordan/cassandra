@@ -25,6 +25,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.crypto.IKeyProvider;
 import org.apache.cassandra.crypto.IKeyProviderFactory;
+import org.apache.cassandra.crypto.LocalFileSystemKeyProviderFactory;
+import org.apache.cassandra.io.util.FileUtils;
 
 import static org.apache.cassandra.io.compress.EncryptionConfig.CIPHER_ALGORITHM;
 import static org.apache.cassandra.io.compress.EncryptionConfig.IV_LENGTH;
@@ -60,6 +62,16 @@ public class EncryptionConfigTest
         explicitIvLengthOptions.put(IV_LENGTH, "24");
         assertNotEquals(baseConfig, configFor(explicitIvLengthOptions));
         assertNotEquals(baseConfig.hashCode(), configFor(explicitIvLengthOptions).hashCode());
+    }
+
+    @Test
+    public void testDefaultKeyProviderFactory()
+    {
+        String secretKeyFile = FileUtils.createDeletableTempFile("secret_key_file_", ".txt").toPath().toAbsolutePath().toString();
+        EncryptionConfig config = configFor(Collections.singletonMap(LocalFileSystemKeyProviderFactory.SECRET_KEY_FILE, secretKeyFile));
+
+        assertTrue(config.getKeyProviderFactory() instanceof LocalFileSystemKeyProviderFactory);
+        assertNotNull(config.getKeyProvider());
     }
 
     private static EncryptionConfig configFor(Map<String, String> options)
