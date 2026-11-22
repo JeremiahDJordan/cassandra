@@ -141,6 +141,13 @@ public class IndexContext
     "The analyzed terms of the value of column %s reach the limit of cassandra.sai.max_analyzed_size_kb: the value " +
     "is written, but not indexed by %s.%s.";
 
+    public static final String TERM_NOT_INDEXED_WARNING =
+    "A term of the value of column %s is over the max term size: the value is written, but that term is not indexed " +
+    "by %s.%s.";
+
+    public static final String VECTOR_NOT_INDEXED_WARNING =
+    "The vector of column %s is over the max term size: the value is written, but not indexed by %s.%s.";
+
     private static final String MAP_ENTRY_OVERSIZE_LOG_MESSAGE =
     "Can't add an entry of map column {} to its ENTRIES index: {}.";
     private static final String MAP_ENTRY_OVERSIZE_ERROR_MESSAGE =
@@ -379,8 +386,11 @@ public class IndexContext
         }
         else
         {
-            ByteBuffer value = withoutOversizedVector(key, getValueOf(key, row, 0));
-            target.index(key, row.clustering(), value, mt, opGroup, row);
+            ByteBuffer value = getValueOf(key, row, 0);
+            ByteBuffer indexedValue = withoutOversizedVector(key, value);
+            if (indexedValue == null && value != null && isLiveValue(row, value))
+                warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
+            target.index(key, row.clustering(), indexedValue, mt, opGroup, row);
         }
         indexMetrics.flatMap(metrics -> metrics.memtableIndexWriteLatency).ifPresent(timer ->
                 timer.update(nanoTime() - start, TimeUnit.NANOSECONDS));
@@ -754,12 +764,16 @@ public class IndexContext
         return column.isStatic() == row.isStatic() ? row.getCell(column) : null;
     }
 
-    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector
+    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector, of which
+    // the client is warned
     private ByteBuffer vectorOf(DecoratedKey key, Cell<?> cell)
     {
         if (!cell.isLive(FBUtilities.nowInSeconds()) || !cell.buffer().hasRemaining())
             return null;
-        return withoutOversizedVector(key, cell.buffer());
+        ByteBuffer vector = withoutOversizedVector(key, cell.buffer());
+        if (vector == null)
+            warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
+        return vector;
     }
 
     /**
