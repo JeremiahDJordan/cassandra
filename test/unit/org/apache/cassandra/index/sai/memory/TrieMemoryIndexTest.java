@@ -17,11 +17,14 @@
  */
 package org.apache.cassandra.index.sai.memory;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.function.IntFunction;
@@ -36,6 +39,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -260,6 +264,37 @@ public class TrieMemoryIndexTest
         testLongFilterEstimate(context, index, values, Long.MIN_VALUE, Long.MIN_VALUE);
         testLongFilterEstimate(context, index, values, Long.MIN_VALUE, Long.MAX_VALUE);
         testLongFilterEstimate(context, index, values, Long.MAX_VALUE, Long.MAX_VALUE);
+    }
+
+    @Test
+    public void testDecimalRangeEstimatesFarApartExponents()
+    {
+        // The exact difference of the smallest and largest values overflows a BigInteger.
+        List<BigDecimal> values = new ArrayList<>();
+        values.add(new BigDecimal("1E-300000000"));
+        for (int i = 1; i <= 1000; i++)
+            values.add(BigDecimal.valueOf(i));
+        values.add(new BigDecimal("1E+300000000"));
+        TrieMemoryIndex index = newDecimalIndex(values);
+
+        // The range covers half of the span of the values.
+        assertEquals(values.size() / 2, estimateDecimalRange(index, BigDecimal.valueOf(100), new BigDecimal("5E+299999999")), 10);
+    }
+
+    private TrieMemoryIndex newDecimalIndex(List<BigDecimal> values)
+    {
+        TrieMemoryIndex index = new TrieMemoryIndex(newIndexContext(UTF8Type.instance, DecimalType.instance));
+        for (int i = 0; i < values.size(); i++)
+            index.add(makeKey(table, Integer.toString(i)), Clustering.EMPTY, DecimalType.instance.decompose(values.get(i)), allocatedBytes -> {}, allocatesBytes -> {});
+        return index;
+    }
+
+    private long estimateDecimalRange(TrieMemoryIndex index, BigDecimal lower, BigDecimal upper)
+    {
+        Expression expression = new Expression(index.indexContext);
+        expression.add(Operator.GTE, DecimalType.instance.decompose(lower));
+        expression.add(Operator.LTE, DecimalType.instance.decompose(upper));
+        return index.estimateMatchingRowsCount(expression);
     }
 
     private void testLongFilterEstimate(IndexContext context, TrieMemoryIndex index, long[] allValues, long lower, long upper)
