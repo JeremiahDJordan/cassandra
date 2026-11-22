@@ -157,6 +157,60 @@ public class TermsDistributionTest
 
 
     @Test
+    public void testRangeBoundsAtBucketTerms()
+    {
+        // A bound that is the term of a bucket gives the same estimate as a bound not in the histogram that converts to
+        // the same value: a term that only differs after the first NON_NUMBER_RESOLUTION_BYTES bytes. The first term
+        // is left out: a bound before it is before the histogram.
+        AbstractType<String> type = UTF8Type.instance;
+        var builder = new TermsDistribution.Builder(type, VERSION, 10, 0, SAIUtil.currentVersion());
+        for (int i = 0; i < 1000; i++)
+            builder.add(encode(String.format("%020d-term", i)), 1 + i % 3);
+        var td = builder.build();
+
+        int bucketTerms = 0;
+        for (int i = 1; i < 1000; i++)
+        {
+            ByteComparable term = encode(String.format("%020d-term", i));
+            ByteComparable sameValue = encode(String.format("%020d-ter", i));
+            if (td.histogram.stream().anyMatch(bucket -> ByteComparable.compare(bucket.term, term, VERSION) == 0))
+                bucketTerms++;
+
+            assertEquals(td.estimateNumRowsInRange(null, sameValue), td.estimateNumRowsInRange(null, term));
+            assertEquals(td.estimateNumRowsInRange(sameValue, null), td.estimateNumRowsInRange(term, null));
+        }
+        assertTrue(bucketTerms > 1);
+
+        // With most frequent terms, a bound that is the term of a bucket counts all the rows up to it.
+        var withMft = new TermsDistribution.Builder(type, VERSION, 10, 20, SAIUtil.currentVersion());
+        long[] cumulativeRowCounts = new long[1000];
+        for (int i = 0; i < 1000; i++)
+        {
+            long rowCount = i % 25 == 0 ? 100 : 1 + i % 3;
+            cumulativeRowCounts[i] = (i == 0 ? 0 : cumulativeRowCounts[i - 1]) + rowCount;
+            withMft.add(encode(String.format("%020d-term", i)), rowCount);
+        }
+        td = withMft.build();
+
+        bucketTerms = 0;
+        int frequentBucketTerms = 0;
+        for (int i = 0; i < 1000; i++)
+        {
+            ByteComparable term = encode(String.format("%020d-term", i));
+            if (td.histogram.stream().noneMatch(bucket -> ByteComparable.compare(bucket.term, term, VERSION) == 0))
+                continue;
+            bucketTerms++;
+            if (td.mostFrequentTerms.containsKey(term))
+                frequentBucketTerms++;
+
+            assertEquals(cumulativeRowCounts[i], td.estimateNumRowsInRange(null, term));
+            assertEquals(cumulativeRowCounts[999] - cumulativeRowCounts[i], td.estimateNumRowsInRange(term, null));
+        }
+        assertTrue(bucketTerms > 1);
+        assertTrue(frequentBucketTerms > 0);
+    }
+
+    @Test
     public void testFractionalBuckets()
     {
         // Test if we get reasonable range estimates when selecting a fraction of a single bucket:
@@ -258,6 +312,110 @@ public class TermsDistributionTest
         assertEquals(COUNT * 0.00005, td.estimateNumRowsInRange(encodeAsDecimal(0.5), encodeAsDecimal(0.50005)), 1);
         assertEquals(COUNT * 0.00002, td.estimateNumRowsInRange(encodeAsDecimal(0.5), encodeAsDecimal(0.50002)), 1);
         assertEquals(COUNT * 0.00001, td.estimateNumRowsInRange(encodeAsDecimal(0.5), encodeAsDecimal(0.50001)), 1);
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalFarApartExponents()
+    {
+        // The exact differences of these values overflow a BigInteger.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(new BigDecimal("1E-700000000")), 1);
+        for (int i = 1; i <= 100; i++)
+            builder.add(encodeAsDecimal(BigDecimal.valueOf(i)), 1);
+        builder.add(encodeAsDecimal(new BigDecimal("1E+700000000")), 1);
+        var td = builder.build();
+
+        assertEquals(100, td.estimateNumRowsInRange(encodeAsDecimal(new BigDecimal("0.5")), encodeAsDecimal(BigDecimal.valueOf(1000))), 10);
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalLargestDouble()
+    {
+        // The differences of these values are finite doubles, but exceed Double.MAX_VALUE when rounded to 16 digits.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        for (int i = 1; i <= 100; i++)
+            builder.add(encodeAsDecimal(BigDecimal.valueOf(i)), 1);
+        builder.add(encodeAsDecimal(BigDecimal.valueOf(Double.MAX_VALUE)), 1);
+        var td = builder.build();
+
+        assertEquals(101, td.estimateNumRowsInRange(encodeAsDecimal(new BigDecimal("0.5")), encodeAsDecimal(BigDecimal.valueOf(Double.MAX_VALUE))), 10);
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalTinyTerms()
+    {
+        // The fractions of the buckets below these terms are smaller than the smallest double.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        for (int i = 0; i <= 100; i++)
+            builder.add(encodeAsDecimal(BigDecimal.valueOf(i)), 1);
+        var td = builder.build();
+        assertEquals(50, td.estimateNumRowsInRange(encodeAsDecimal(new BigDecimal("1E-2147483640")), encodeAsDecimal(BigDecimal.valueOf(50))), 1);
+
+        builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(BigDecimal.ZERO), 1);
+        builder.add(encodeAsDecimal(new BigDecimal("1E+100")), 1);
+        td = builder.build();
+        assertEquals(0, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(new BigDecimal("1E-2147483600"))));
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalSmallestScale()
+    {
+        // The differences of these terms have more than 16 digits at a scale close to Integer.MIN_VALUE.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        for (int i = 0; i <= 100; i++)
+            builder.add(encodeAsDecimal(atSmallestScale(i)), 1);
+        var td = builder.build();
+        assertEquals(50, td.estimateNumRowsInRange(encodeAsDecimal(atSmallestScale(0)), encodeAsDecimal(atSmallestScale(50))), 1);
+
+        // and from 0, whose scale is far from theirs
+        builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(BigDecimal.ZERO), 1);
+        for (int i = 1; i <= 100; i++)
+            builder.add(encodeAsDecimal(atSmallestScale(i)), 1);
+        td = builder.build();
+        assertEquals(50, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(atSmallestScale(50))), 1);
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalZeroNearScaleLimits()
+    {
+        // The difference of 0 and 18 nines at the scale Integer.MIN_VALUE + 2 rounds up to the scale Integer.MIN_VALUE.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        BigDecimal nines = new BigDecimal(new BigInteger("999999999999999999"), Integer.MIN_VALUE + 2);
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(BigDecimal.ZERO), 1);
+        builder.add(encodeAsDecimal(nines), 1);
+        var td = builder.build();
+        assertEquals(0, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(new BigDecimal(new BigInteger("500000000000000000"), Integer.MIN_VALUE + 2))));
+        assertEquals(1, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(nines)));
+
+        // and 0 with decimals at the scale Integer.MAX_VALUE
+        BigDecimal two = new BigDecimal(BigInteger.valueOf(2), Integer.MAX_VALUE);
+        builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(BigDecimal.ZERO), 1);
+        builder.add(encodeAsDecimal(two), 1);
+        td = builder.build();
+        assertEquals(0, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE))));
+        assertEquals(1, td.estimateNumRowsInRange(encodeAsDecimal(BigDecimal.ZERO), encodeAsDecimal(two)));
+    }
+
+    @Test
+    public void testFractionalBucketsDecimalLargestScale()
+    {
+        // The difference of decimals at the scales Integer.MAX_VALUE - 1 and Integer.MAX_VALUE, in a bucket up to 1.
+        AbstractType<BigDecimal> type = DecimalType.instance;
+        BigDecimal tiny = new BigDecimal(BigInteger.valueOf(2), Integer.MAX_VALUE);
+        var builder = new TermsDistribution.Builder(type, VERSION, 13, 13, SAIUtil.currentVersion());
+        builder.add(encodeAsDecimal(tiny), 1);
+        builder.add(encodeAsDecimal(BigDecimal.ONE), 1);
+        var td = builder.build();
+        assertEquals(0, td.estimateNumRowsInRange(encodeAsDecimal(tiny), encodeAsDecimal(new BigDecimal(new BigInteger("10000000000000000001"), Integer.MAX_VALUE - 1))));
+        assertEquals(1, td.estimateNumRowsInRange(encodeAsDecimal(tiny), encodeAsDecimal(BigDecimal.ONE)));
     }
 
     @Test
@@ -430,6 +588,11 @@ public class TermsDistributionTest
         return v -> Int32Type.instance.asComparableBytes(Int32Type.instance.decompose(value), v);
     }
 
+    private ByteComparable encode(String value)
+    {
+        return SAIUtil.currentVersion().onDiskFormat().encodeForTrie(UTF8Type.instance.decompose(value), UTF8Type.instance);
+    }
+
     private ByteComparable encode(double value)
     {
         return v -> DoubleType.instance.asComparableBytes(DoubleType.instance.decompose(value), v);
@@ -437,7 +600,12 @@ public class TermsDistributionTest
 
     private ByteComparable encodeAsDecimal(double value)
     {
-        ByteBuffer raw = DecimalType.instance.decompose(BigDecimal.valueOf(value));
+        return encodeAsDecimal(BigDecimal.valueOf(value));
+    }
+
+    private ByteComparable encodeAsDecimal(BigDecimal value)
+    {
+        ByteBuffer raw = DecimalType.instance.decompose(value);
         return v -> TypeUtil.asComparableBytes(TypeUtil.asIndexBytes(raw, DecimalType.instance), DecimalType.instance, v);
     }
 
@@ -445,5 +613,14 @@ public class TermsDistributionTest
     {
         ByteBuffer raw = IntegerType.instance.decompose(BigInteger.valueOf(value));
         return v -> TypeUtil.asComparableBytes(TypeUtil.asIndexBytes(raw, IntegerType.instance), IntegerType.instance, v);
+    }
+
+    /**
+     * Returns {@code 100000000000000001 + i * 40000000000000001} at the scale {@code Integer.MIN_VALUE + 1}.
+     */
+    private static BigDecimal atSmallestScale(int i)
+    {
+        BigInteger unscaled = BigInteger.valueOf(40000000000000001L).multiply(BigInteger.valueOf(i)).add(BigInteger.valueOf(100000000000000001L));
+        return new BigDecimal(unscaled, Integer.MIN_VALUE + 1);
     }
 }
