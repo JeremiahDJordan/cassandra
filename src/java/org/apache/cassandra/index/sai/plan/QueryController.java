@@ -825,6 +825,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
     }
 
+    /**
+     * @return {@code true} if the given expression can be served by an index scan, which requires an index that isn't
+     * excluded by the user-provided hints, {@code false} otherwise
+     */
+    boolean isIndexScanned(Expression expression)
+    {
+        return expression.context.isIndexed() && !command.rowFilter().indexHints.excludes(expression.context.getIndexName());
+    }
+
     @Override
     public Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate)
     {
