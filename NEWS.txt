@@ -414,6 +414,8 @@ Upgrading
       nodetool rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE CUSTOM
       INDEX of a storage-attached index is rejected while a build of a dropped index of the same name on the table is
       still running on the node that runs the statement: retry once the build has stopped.
+    - CREATE INDEX of an SAI index whose analyzer uses an n-gram tokenizer or filter named "nGram" or with another
+      case of "ngram" now gets the n-gram client warning that "ngram" gets.
 
 4.0.20
 ======
