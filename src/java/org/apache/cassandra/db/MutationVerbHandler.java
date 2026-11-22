@@ -49,6 +49,14 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
         Tracing.trace("Payload application resulted in WriteTimeout, not replying");
     }
 
+    private void failed(Message<Mutation> message, Throwable t)
+    {
+        if (t instanceof WriteTimeoutException)
+            failed();
+        else
+            MessagingService.instance().inboundSink.fail(message.header, t);
+    }
+
     public void doVerb(Message<Mutation> message)
     {
         if (approxTime.now() > message.expiresAtNanos())
@@ -80,7 +88,7 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
     protected void applyMutation(Message<Mutation> message, InetAddressAndPort respondToAddress)
     {
         Map<ParamType, Object> params = MessageParams.capture();
-        message.payload.applyFuture().addCallback(o -> respond(message, respondToAddress, params), wto -> failed());
+        message.payload.applyFuture().addCallback(o -> respond(message, respondToAddress, params), t -> failed(message, t));
     }
 
     private static void forwardToLocalNodes(Message<Mutation> originalMessage, ForwardingInfo forwardTo)
