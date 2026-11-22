@@ -834,9 +834,9 @@ Upgrading
     - A base write no longer fails on its replica when that replica's paired view replica is down: the view update is
       hinted, where hints are allowed, and kept in the local batchlog, which the write's own send removes only once the
       paired view replica and every pending view replica have acknowledged it.
-    - A materialized view's restrictions are prepared without indexes. A view whose filter has = on a column with an
-      analyzed SAI index compares raw values; before, such a view failed every write to its base table once its internal
-      SELECT was prepared while the index existed, and one prepared before the index was created compared raw values
+    - A materialized view's restrictions are prepared without indexes. A view whose filter has = or IN on a column
+      with an analyzed SAI index compares raw values; before, such a view failed every write to its base table once its
+      internal SELECT was prepared while the index existed, and one prepared before the index was created compared raw values
       until the node restarted. Creating an index that could serve a view's key restrictions no longer fails the writes
       to its base table, and a view build no longer reads the base table through an index. CREATE MATERIALIZED VIEW no
       longer warns about such an =, nor rejects it as ambiguous when the column also has an index that is not analyzed.
