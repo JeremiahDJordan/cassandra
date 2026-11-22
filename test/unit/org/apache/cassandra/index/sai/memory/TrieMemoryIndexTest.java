@@ -140,20 +140,20 @@ public class TrieMemoryIndexTest
         long documentLength = onHeap.sum();
         assertTrue(documentLength > 0);
 
-        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(""), UTF8Type.instance.decompose(" "), onHeap::add, allocatedBytes -> {});
+        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(""), UTF8Type.instance.decompose(" "), onHeap::add, allocatedBytes -> {}, null);
         assertEquals(documentLength, onHeap.sum());
 
-        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(" "), null, onHeap::add, allocatedBytes -> {});
+        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(" "), null, onHeap::add, allocatedBytes -> {}, null);
         assertEquals(0, onHeap.sum());
 
-        index.update(key, Clustering.EMPTY, null, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {});
+        index.update(key, Clustering.EMPTY, null, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {}, null);
         assertEquals(documentLength, onHeap.sum());
     }
 
     private static void update(TrieMemoryIndex index, DecoratedKey key, String oldValue, String newValue)
     {
         index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(oldValue), UTF8Type.instance.decompose(newValue),
-                     allocatedBytes -> {}, allocatedBytes -> {});
+                     allocatedBytes -> {}, allocatedBytes -> {}, null);
     }
 
     /** Keys added to a term after an exact match read its bounds are not returned outside them. */
