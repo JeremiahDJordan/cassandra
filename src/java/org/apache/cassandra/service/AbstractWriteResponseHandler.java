@@ -443,6 +443,14 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         ReplicaWarnings.received(replicaWarningsUpdater, this).add(warnings);
     }
 
+    /**
+     * Drops the replica warnings this handler received and will receive, for a write that isn't the client's.
+     */
+    public void discardReplicaWarnings()
+    {
+        ReplicaWarnings.received(replicaWarningsUpdater, this).discard();
+    }
+
     @Override
     public void accumulateExecutionTimeSensor(Context context, Type type, double value)
     {
