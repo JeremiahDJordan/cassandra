@@ -39,6 +39,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_ST
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_VECTOR_TERM_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
+import static org.apache.cassandra.index.sai.NotIndexedValues.NGRAM_ANALYZER;
+import static org.apache.cassandra.index.sai.NotIndexedValues.NGRAM_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -211,22 +213,89 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
     public void testAnalyzedValueOverMaxAnalyzedSize() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         disableCompaction();
 
-        // the write is accepted, with a warning that the value isn't indexed
+        // the write is accepted, with a warning that the value isn't indexed, given once by the coordinator and the replica
         String document = words(IndexContext.MAX_ANALYZED_SIZE + 4000);
+        assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                              () -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(document)));
+        assertAnalyzedRows("w7", 0);
+    }
+
+    /**
+     * An analyzed value under the term size warning threshold whose terms add up to the max analyzed size isn't indexed,
+     * and the replica warns, for an internal write.
+     */
+    @Test
+    public void testReplicaAnalyzedValueOverMaxAnalyzedSizeInternal() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " + NGRAM_ANALYZER);
+
+        assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                              () -> executeInternal("INSERT INTO %s (k, v) VALUES (0, ?)", NGRAM_VALUE));
+        assertEquals(1, rows("SELECT k FROM %s WHERE k = 0"));
+        assertEquals(0, rows("SELECT k FROM %s WHERE v : 'ab'"));
+    }
+
+    /**
+     * The same as {@link #testReplicaAnalyzedValueOverMaxAnalyzedSizeInternal}, for a client write applied locally.
+     */
+    @Test
+    public void testReplicaAnalyzedValueOverMaxAnalyzedSize() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " + NGRAM_ANALYZER);
+
+        assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                              () -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(NGRAM_VALUE)));
+        assertEquals(1, rows("SELECT k FROM %s WHERE k = 0"));
+        assertEquals(0, rows("SELECT k FROM %s WHERE v : 'ab'"));
+    }
+
+    /**
+     * Replacing or deleting a value that isn't indexed because of its analyzed size, in the same memtable, doesn't warn.
+     */
+    @Test
+    public void testAnalyzedValueOverMaxAnalyzedSizeReplacedOrDeleted() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text) WITH memtable = '" + memtable + "'");
+            String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " + NGRAM_ANALYZER);
+
+            ByteBuffer value = ByteBufferUtil.bytes(NGRAM_VALUE);
+            assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                                  () -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", value));
+            assertValid(() -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes("ab")));
+            assertEquals(memtable, 1, rows("SELECT k FROM %s WHERE v : 'ab'"));
+
+            assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                                  () -> execute("INSERT INTO %s (k, v) VALUES (1, ?)", value));
+            assertValid(() -> execute(userClientState, "DELETE FROM %s WHERE k = 1"));
+            assertEquals(memtable, 0, rows("SELECT k FROM %s WHERE k = 1"));
+        }
+    }
+
+    /** Checks that the write gives exactly the warning of the given format that a value of v isn't indexed. */
+    private void assertWarnsNotIndexed(String format, String index, CheckedFunction write) throws Throwable
+    {
+        assertWarnsNotIndexed(format, "v", index, write);
+    }
+
+    private void assertWarnsNotIndexed(String format, String column, String index, CheckedFunction write) throws Throwable
+    {
         ClientWarn.instance.captureWarnings();
         try
         {
-            execute("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(document));
-            assertThat(ClientWarn.instance.getWarnings()).anyMatch(w -> w.contains("the value is written, but not indexed"));
+            write.apply();
+            assertThat(ClientWarn.instance.getWarnings()).containsExactly(String.format(format, column, keyspace(), index));
         }
         finally
         {
             ClientWarn.instance.resetWarnings();
         }
-        assertAnalyzedRows("w7", 0);
     }
 
     /**

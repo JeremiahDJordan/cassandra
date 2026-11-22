@@ -34,6 +34,7 @@ import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.paxos.v1.AbstractPaxosCallback;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -70,6 +71,15 @@ public class ResponseVerbHandler implements IVerbHandler
         {
             MessagingService.instance().latencySubscribers.maybeAdd(cb, message.verb(), message.from(), latencyNanos, NANOSECONDS, false);
             trackReplicaSensors(callbackInfo, message);
+            try
+            {
+                cb.addReplicaWarnings(message);
+            }
+            catch (Throwable e)
+            {
+                JVMStabilityInspector.inspectThrowable(e);
+                NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, MINUTES, "Error for response callback {} and message {}, no replica warnings will be kept.", cb, message, e);
+            }
             cb.onResponse(message);
         }
     }
