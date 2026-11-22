@@ -416,6 +416,10 @@ Upgrading
       still running on the node that runs the statement: retry once the build has stopped.
     - CREATE INDEX of an SAI index whose analyzer uses an n-gram tokenizer or filter named "nGram" or with another
       case of "ngram" now gets the n-gram client warning that "ngram" gets.
+    - An IN restriction on a column with an analyzed storage-attached index (e.g. a text column indexed with
+      index_analyzer) is served as the disjunction of the analyzed equalities of its values, as v = 'a' OR v = 'b'
+      would be, and logs the same client warning as = on such a column. With both an analyzed and a non-analyzed
+      index on the column, IN is refused unless index hints choose one of them, as = is.
 
 4.0.20
 ======
