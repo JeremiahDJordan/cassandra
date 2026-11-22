@@ -124,6 +124,8 @@ implements InMemoryBaseTrie.UpsertTransformer<Object, Object>
             livenessInfo = LivenessInfo.EMPTY;
         this.dataSize += (livenessInfo.dataSize() + deletion.dataSize())
                          - (existing.livenessInfo.dataSize() + existing.deletion.dataSize());
+        this.heapSize += (livenessInfo.unsharedHeapSize() + deletion.unsharedHeapSize())
+                         - (existing.livenessInfo.unsharedHeapSize() + existing.deletion.unsharedHeapSize());
 
         Object[] tree = BTreeRow.mergeRowBTrees(this,
                                                 existing.columnsBTree, update.columnsBTree,
