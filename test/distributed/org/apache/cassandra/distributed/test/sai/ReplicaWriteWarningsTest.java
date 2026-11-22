@@ -38,9 +38,11 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.Argument;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
@@ -51,6 +53,7 @@ import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.ReplicaWarnings;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -59,13 +62,16 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.index.sai.NotIndexedValues.NGRAM_ANALYZER;
 import static org.apache.cassandra.index.sai.NotIndexedValues.NGRAM_VALUE;
+import static org.apache.cassandra.index.sai.NotIndexedValues.letters;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Tests that the client warnings that replicas raise while applying a write reach the client, here those of SAI
- * values that aren't indexed. In-JVM dtests have no authentication, so the coordinator doesn't check the values.
+ * Tests that the client warnings that replicas raise while applying a write, LWT commits included, reach the client,
+ * here those of SAI values that aren't indexed. In-JVM dtests have no authentication, so the coordinator doesn't check
+ * the values.
  * <p>
  * The cluster has two datacenters: nodes 1 and 2 in datacenter1, nodes 3 and 4 in datacenter2.
  */
@@ -84,7 +90,8 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
     {
         cluster = Cluster.build(4)
                          .withDCs(2)
-                         .withConfig(config -> config.with(GOSSIP, NETWORK))
+                         .withConfig(config -> config.with(GOSSIP, NETWORK)
+                                                     .set("hinted_handoff_enabled", false))
                          .withInstanceInitializer(BBHelper::install)
                          .start();
 
@@ -180,6 +187,60 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
         assertThat(write(1, KS_FOUR, table, 1, "abc", ConsistencyLevel.LOCAL_QUORUM)).isEmpty();
     }
 
+    @Test
+    public void testLwt()
+    {
+        for (String variant : new String[]{ "v1", "v2" })
+        {
+            setPaxosVariant(variant);
+            String table = createTable(KS_ONE);
+            List<Integer> keys = keys(KS_ONE, table, 2, 2);
+            String warning = notIndexedWarning(KS_ONE, table);
+
+            // through a coordinator that isn't a replica, then through the replica, whose commit gives its warnings to
+            // the response handler
+            for (int i = 0; i < 2; i++)
+            {
+                int coordinator = i + 1;
+                String insert = String.format("INSERT INTO %s.%s (k, v) VALUES (?, ?) IF NOT EXISTS", KS_ONE, table);
+                assertThat(cas(coordinator, insert, ConsistencyLevel.SERIAL, ConsistencyLevel.ALL, keys.get(i), NGRAM_VALUE))
+                .as(variant + " insert through node " + coordinator).containsExactly(warning);
+
+                String update = String.format("UPDATE %s.%s SET v = ? WHERE k = ? IF EXISTS", KS_ONE, table);
+                assertThat(cas(coordinator, update, ConsistencyLevel.SERIAL, ConsistencyLevel.ALL, letters(512, 1), keys.get(i)))
+                .as(variant + " update through node " + coordinator).containsExactly(warning);
+            }
+        }
+    }
+
+    @Test
+    public void testLwtRecoveredProposal()
+    {
+        for (String variant : new String[]{ "v1", "v2" })
+        {
+            setPaxosVariant(variant);
+            String table = createTable(KS_THREE);
+            int key = keys(KS_THREE, table, 1, 1, 2, 3).get(0);
+
+            // client A's commit doesn't reach the replicas
+            cluster.filters().verbs(Verb.PAXOS_COMMIT_REQ.id, Verb.PAXOS2_COMMIT_REMOTE_REQ.id).from(4).to(1, 2, 3).drop();
+            String insert = String.format("INSERT INTO %s.%s (k, v) VALUES (?, ?) IF NOT EXISTS", KS_THREE, table);
+            assertThatThrownBy(() -> cas(4, insert, ConsistencyLevel.SERIAL, ConsistencyLevel.QUORUM, key, NGRAM_VALUE))
+            .as(variant).satisfies(e -> assertThat(e.getClass().getSimpleName()).contains("Timeout"));
+            cluster.filters().reset();
+            String select = String.format("SELECT k FROM %s.%s WHERE k = ?", KS_THREE, table);
+            for (int node = 1; node <= 3; node++)
+                assertEquals(variant, 0, cluster.get(node).executeInternal(select, key).length);
+
+            // client B's read finishes A's proposal, whose warnings aren't B's
+            int captured = capturedNotIndexedWarnings();
+            SimpleQueryResult result = cluster.coordinator(1).executeWithResult(select, ConsistencyLevel.SERIAL, key);
+            assertThat(result.warnings()).as(variant).isEmpty();
+            assertTrue(variant, result.hasNext());
+            assertThat(capturedNotIndexedWarnings()).as(variant).isGreaterThan(captured);
+        }
+    }
+
     // creates a table with an n-gram index on v, named <table>_idx
     private static String createTable(String keyspace)
     {
@@ -201,6 +262,24 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
         return cluster.coordinator(coordinator)
                       .executeWithResult(String.format("INSERT INTO %s.%s (k, v) VALUES (?, ?)", keyspace, table), cl, key, value)
                       .warnings();
+    }
+
+    private static List<String> cas(int coordinator, String query, ConsistencyLevel serial, ConsistencyLevel commit, Object... values)
+    {
+        return cluster.coordinator(coordinator).executeWithResult(query, serial, commit, values).warnings();
+    }
+
+    private static void setPaxosVariant(String variant)
+    {
+        cluster.forEach(node -> node.runOnInstance(() -> Paxos.setPaxosVariant(Config.PaxosVariant.valueOf(variant))));
+    }
+
+    private static int capturedNotIndexedWarnings()
+    {
+        int captured = 0;
+        for (int node = 1; node <= 4; node++)
+            captured += cluster.get(node).callOnInstance(() -> BBHelper.capturedNotIndexedWarnings.get());
+        return captured;
     }
 
     private static List<String> execute(int coordinator, String query, ConsistencyLevel cl)
@@ -251,6 +330,7 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
         // the warnings this node raises whenever it adds a value to an SAI memtable index
         public static volatile List<String> warnings;
         public static final AtomicInteger remoteDcHookCalls = new AtomicInteger();
+        public static final AtomicInteger capturedNotIndexedWarnings = new AtomicInteger();
 
         @SuppressWarnings("resource")
         public static void install(ClassLoader classLoader, Integer node)
@@ -264,6 +344,12 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
             new ByteBuddy().rebase(AbstractWriteResponseHandler.class)
                            .method(named("addReplicaWarnings").and(takesArguments(Message.class)))
                            .intercept(MethodDelegation.to(RemoteHook.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+
+            new ByteBuddy().rebase(IndexContext.class)
+                           .method(named("warnNotIndexed"))
+                           .intercept(MethodDelegation.to(NotIndexedHook.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
         }
@@ -291,6 +377,17 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
             String datacenter = DatabaseDescriptor.getEndpointSnitch().getDatacenter(response.from());
             if (!datacenter.equals(DatabaseDescriptor.getLocalDataCenter()))
                 BBHelper.remoteDcHookCalls.incrementAndGet();
+        }
+    }
+
+    public static class NotIndexedHook
+    {
+        @SuppressWarnings("unused")
+        public static void warnNotIndexed(@SuperCall Callable<?> zuper) throws Exception
+        {
+            if (ReplicaWarnings.isCapturing())
+                BBHelper.capturedNotIndexedWarnings.incrementAndGet();
+            zuper.call();
         }
     }
 }
