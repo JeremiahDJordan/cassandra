@@ -17,15 +17,20 @@
 package org.apache.cassandra.index.sai;
 
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.collect.Iterables;
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
@@ -34,11 +39,18 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class StorageAttachedIndexBuilderTest extends SAITester
 {
     private static volatile ColumnFamilyStore columnFamilyStore;
     private static volatile boolean descriptorCacheEvicted;
+
+    private static final AtomicBoolean holdNextRowWrite = new AtomicBoolean();
+    private static volatile Thread heldBuild;
+    private static volatile CountDownLatch rowWriteHeld;
+    private static volatile CountDownLatch rowWriteRelease;
+    private static volatile CountDownLatch otherBuildWritten;
 
     @Test
     public void testRegisterComponentsFromBuildDescriptorAfterCacheEviction() throws Throwable
@@ -100,6 +112,107 @@ public class StorageAttachedIndexBuilderTest extends SAITester
 
         group.sstableContextManager().clear();
         descriptorCacheEvicted = true;
+    }
+
+    @Test
+    public void testBuildWaitingForFailedPerSSTableBuildFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, a, b) VALUES (?, ?, ?)", pk, pk, pk % 7);
+        flush();
+        getCurrentColumnFamilyStore().getTracker().unloadSSTables();
+        String indexA = createIndex(String.format(CREATE_INDEX_TEMPLATE, "a"));
+        try
+        {
+            injectHolds();
+
+            // the import's build of a takes the per-SSTable lock and is held, the initial build of b waits for it
+            holdNextRowWrite.set(true);
+            CompletableFuture<Void> load = CompletableFuture.runAsync(getCurrentColumnFamilyStore()::loadNewSSTables);
+            assertThat(rowWriteHeld.await(30, TimeUnit.SECONDS)).isTrue();
+            String indexB = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "b"));
+            assertThat(otherBuildWritten.await(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(load).isNotDone();
+
+            rowWriteRelease.countDown();
+            assertThatThrownBy(load::join).hasRootCauseMessage("Injected failure");
+            waitForIndexBuilds(indexB);
+            releaseHolds();
+
+            assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s WHERE b = 3")).isInstanceOf(IndexNotAvailableException.class);
+
+            rebuildIndexes(indexA, indexB);
+            assertRowCount(execute("SELECT pk FROM %s WHERE a < 50"), 50);
+            assertRowCount(execute("SELECT pk FROM %s WHERE b = 3"), 14);
+        }
+        finally
+        {
+            releaseHolds();
+        }
+    }
+
+    private void injectHolds() throws Throwable
+    {
+        heldBuild = null;
+        rowWriteHeld = new CountDownLatch(1);
+        rowWriteRelease = new CountDownLatch(1);
+        otherBuildWritten = new CountDownLatch(1);
+
+        Injections.inject(newHold("hold_first_row_write",
+                                  InvokePointBuilder.newInvokePoint()
+                                                    .onClass(SSTableIndexWriter.class)
+                                                    .onMethod("addRow")
+                                                    .atEntry(),
+                                  "holdRowWrite"),
+                          newHold("signal_per_index_components_written",
+                                  InvokePointBuilder.newInvokePoint()
+                                                    .onClass(StorageAttachedIndexBuilder.class)
+                                                    .onMethod("completeSSTable")
+                                                    .after("INVOKE " + StorageAttachedIndexWriter.class.getName() + ".complete"),
+                                  "otherBuildWritten"));
+    }
+
+    private static Injection newHold(String name, InvokePointBuilder invokePoint, String method)
+    {
+        return Injections.newCustom(name)
+                         .add(invokePoint)
+                         .add(ActionBuilder.newActionBuilder()
+                                           .actions()
+                                           .doAction(Expression.expr(StorageAttachedIndexBuilderTest.class.getName())
+                                                               .method(method)
+                                                               .args()))
+                         .build();
+    }
+
+    private static void releaseHolds()
+    {
+        holdNextRowWrite.set(false);
+        Injections.deleteAll();
+        if (rowWriteRelease != null)
+            rowWriteRelease.countDown();
+    }
+
+    // called by byteman
+    @SuppressWarnings("unused")
+    public static void holdRowWrite() throws InterruptedException
+    {
+        if (!holdNextRowWrite.compareAndSet(true, false))
+            return;
+
+        heldBuild = Thread.currentThread();
+        rowWriteHeld.countDown();
+        rowWriteRelease.await(60, TimeUnit.SECONDS);
+        throw new RuntimeException("Injected failure");
+    }
+
+    // called by byteman
+    @SuppressWarnings("unused")
+    public static void otherBuildWritten()
+    {
+        if (Thread.currentThread() != heldBuild)
+            otherBuildWritten.countDown();
     }
 
     private void assertCompleteComponents(StorageAttachedIndexGroup group, SSTableReader sstable)
