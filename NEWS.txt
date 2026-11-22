@@ -208,9 +208,9 @@ Upgrading
       (CASSANDRA-20214).
     - The classes named in the schema and in the configuration (custom indexes, compaction strategies, compressors,
       types, memtables, triggers, replication strategies, authenticators, authorizers, role managers, network
-      authorizers and internode authenticators) are checked to be of the expected type before they are initialized
-      (CASSANDRA-21525), so the static initializer of a wrong class doesn't run. Some of the errors for a wrong class
-      change, e.g. to "... must extend or implement ..." for a custom index.
+      authorizers, internode authenticators and key provider factories) are checked to be of the expected type before
+      they are initialized (CASSANDRA-21525), so the static initializer of a wrong class doesn't run. Some of the errors
+      for a wrong class change, e.g. to "... must extend or implement ..." for a custom index.
     - cqlsh prints "ATTENTION: All commands will be saved to history file ..." when it starts on a terminal; use
       --disable-history or disabled = true in the [history] section of cqlshrc to keep no history
       (CASSANDRA-21180). It also prints "WARNING: cqlsh was built against ..., but this server is ..." when the
