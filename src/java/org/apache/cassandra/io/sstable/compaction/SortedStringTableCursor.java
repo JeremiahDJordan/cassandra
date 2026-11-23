@@ -22,6 +22,7 @@ import java.io.IOException;
 
 import com.google.common.util.concurrent.RateLimiter;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBoundOrBoundary;
 import org.apache.cassandra.db.ClusteringPrefix;
@@ -95,7 +96,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
     public SortedStringTableCursor(SSTableReader sstable, Range<Token> tokenRange, RateLimiter limiter)
     {
-        this(sstable, sstable.openDataReaderForScan(limiter), tokenRange);
+        this(sstable, sstable.openDataReaderForScan(DatabaseDescriptor.getCompactionReadDiskAccessMode(), limiter), tokenRange);
     }
 
     public SortedStringTableCursor(SSTableReader sstable, RandomAccessReader dataFile, Range<Token> tokenRange)

@@ -24,6 +24,7 @@ import java.util.List;
 
 import com.google.common.base.Throwables;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -79,13 +80,16 @@ public class ScannerList implements AutoCloseable
         ISSTableScanner.closeAllAndPropagate(scanners, null);
     }
 
+    /**
+     * The scanners of a compaction of the given sstables, which read with the compaction read disk access mode.
+     */
     public static ScannerList of(Collection<SSTableReader> sstables, Collection<Range<Token>> ranges)
     {
         ArrayList<ISSTableScanner> scanners = new ArrayList<>();
         try
         {
             for (SSTableReader sstable : sstables)
-                scanners.add(sstable.getScanner(ranges));
+                scanners.add(sstable.getScanner(ranges, DatabaseDescriptor.getCompactionReadDiskAccessMode()));
             return new ScannerList(scanners);
         }
         catch (Throwable t)
