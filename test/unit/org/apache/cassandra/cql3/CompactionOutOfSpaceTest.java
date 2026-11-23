@@ -48,7 +48,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     public static void setupClass()
     {
         CassandraDaemon d = new CassandraDaemon();
-        d.activate();
+        d.activate(false);
 
         // these were moved after CassandraDaemon::activate to avoid
         // race condition between compaction (triggered by setUpClass)
