@@ -212,8 +212,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
 import static org.apache.cassandra.db.partitions.PartitionIterators.singletonIterator;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.writeMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.writeMetricsForLevel;
 import static org.apache.cassandra.net.Message.out;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.Verb.BATCH_STORE_REQ;
@@ -429,7 +427,7 @@ public class StorageProxy implements StorageProxyMBean
         private void asyncWriteBatchedMutations(List<StorageProxy.WriteResponseHandlerWrapper> wrappers, Dispatcher.RequestTime requestTime)
         throws WriteTimeoutException, OverloadedException
         {
-            String localDataCenter = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
+            String localDataCenter = DatabaseDescriptor.getLocalDataCenter();
             StorageProxy.asyncWriteBatchedMutations(wrappers, localDataCenter, Stage.MUTATION, requestTime);
         }
     }
@@ -1875,35 +1873,6 @@ public class StorageProxy implements StorageProxyMBean
                 batchConsistencyLevel = consistencyLevel;
         }
         return batchConsistencyLevel;
-    }
-
-    private static void doFallibleWriteWithMetricTracking(Runnable r, ConsistencyLevel consistencyLevel)
-    {
-        try
-        {
-            r.run();
-        }
-        catch (UnavailableException e)
-        {
-            writeMetrics.unavailables.mark();
-            writeMetricsForLevel(consistencyLevel).unavailables.mark();
-            Tracing.trace("Unavailable");
-            throw e;
-        }
-        catch (WriteTimeoutException e)
-        {
-            writeMetrics.timeouts.mark();
-            writeMetricsForLevel(consistencyLevel).timeouts.mark();
-            Tracing.trace("Write timeout; received {} of {} required replies", e.received, e.blockFor);
-            throw e;
-        }
-        catch (WriteFailureException e)
-        {
-            writeMetrics.failures.mark();
-            writeMetricsForLevel(consistencyLevel).failures.mark();
-            Tracing.trace("Write failure; received {} of {} required replies", e.received, e.blockFor);
-            throw e;
-        }
     }
 
     /**

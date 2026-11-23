@@ -25,13 +25,13 @@ import accord.primitives.TxnId;
 import org.apache.cassandra.config.AccordConfig;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.StringRetryStrategy;
+import org.apache.cassandra.metrics.AccordClientRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.RetryStrategy;
 import org.apache.cassandra.service.TimeoutStrategy;
 
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordReadMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordWriteMetrics;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.none;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.of;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.rw;
@@ -122,17 +122,17 @@ public class AccordWaitStrategies
     public static void setSlowRead(String spec)
     {
         // TODO (expected): track raw inter-DC link latencies and use some simple offset from these by default
-        slowRead = TimeoutStrategy.parse(spec, of(accordReadMetrics));
+        slowRead = TimeoutStrategy.parse(spec, of(accordReadMetrics()));
     }
 
     public static void setSlowStatusCheck(String spec)
     {
-        slowStatusCheck = TimeoutStrategy.parse(spec, of(accordReadMetrics));
+        slowStatusCheck = TimeoutStrategy.parse(spec, of(accordReadMetrics()));
     }
 
     public static void setSlowTxnPreaccept(String spec)
     {
-        slowTxnPreaccept = TimeoutStrategy.parse(spec, rw(accordReadMetrics, accordWriteMetrics));
+        slowTxnPreaccept = TimeoutStrategy.parse(spec, rw(accordReadMetrics(), accordWriteMetrics()));
     }
 
     public static void setSlowSyncPointPreaccept(String spec)
@@ -142,7 +142,7 @@ public class AccordWaitStrategies
 
     public static void setExpireTxn(String spec)
     {
-        expireTxn = TimeoutStrategy.parse(spec, rw(accordReadMetrics, accordWriteMetrics));
+        expireTxn = TimeoutStrategy.parse(spec, rw(accordReadMetrics(), accordWriteMetrics()));
     }
 
     public static void setExpireSyncPoint(String spec)
@@ -162,7 +162,7 @@ public class AccordWaitStrategies
 
     public static void setFetchTxn(String spec)
     {
-        fetchTxn = TimeoutStrategy.parse(spec, rw(accordReadMetrics, accordWriteMetrics));
+        fetchTxn = TimeoutStrategy.parse(spec, rw(accordReadMetrics(), accordWriteMetrics()));
     }
 
     public static void setFetchSyncPoint(String spec)
@@ -172,7 +172,7 @@ public class AccordWaitStrategies
 
     public static void setRecoverTxn(String spec)
     {
-        recoverTxn = RetryStrategy.parse(spec, rw(accordReadMetrics, accordWriteMetrics));
+        recoverTxn = RetryStrategy.parse(spec, rw(accordReadMetrics(), accordWriteMetrics()));
     }
 
     public static void setRecoverSyncPoint(StringRetryStrategy spec)
@@ -220,5 +220,15 @@ public class AccordWaitStrategies
         if (txnId.is(ExclusiveSyncPoint))
             return recoverSyncPoint;
         return recoverTxn;
+    }
+
+    private static AccordClientRequestMetrics accordReadMetrics()
+    {
+        return ClientRequestsMetricsProvider.instance.metrics(null).accordReadMetrics;
+    }
+
+    private static AccordClientRequestMetrics accordWriteMetrics()
+    {
+        return ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics;
     }
 }

@@ -51,6 +51,7 @@ import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -72,8 +73,6 @@ import org.apache.cassandra.utils.CloseableIterator;
 
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetricsForLevel;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 @VisibleForTesting
@@ -386,6 +385,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     // Wrap the iterator to retry if request routing is incorrect
     protected PartitionIterator retryingPartitionIterator(Function<ClusterMetadata, PartitionIterator> attempt, ConsistencyLevel cl)
     {
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace);
         return new PartitionIterator()
         {
             private ClusterMetadata lastClusterMetadata = ClusterMetadata.current();
@@ -408,15 +408,15 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
                     }
                     catch (RetryOnDifferentSystemException e)
                     {
-                        readMetrics.retryDifferentSystem.mark();
-                        readMetricsForLevel(cl).retryDifferentSystem.mark();
+                        metrics.readMetrics.retryDifferentSystem.mark();
+                        metrics.readMetricsForLevel(cl).retryDifferentSystem.mark();
                         logger.debug("Retrying range read on different system because some reads were misrouted according to Accord");
                         Tracing.trace("Got {} from range reads, will retry", e);
                     }
                     catch (CoordinatorBehindException e)
                     {
-                        readMetrics.retryCoordinatorBehind.mark();
-                        readMetricsForLevel(cl).retryCoordinatorBehind.mark();
+                        metrics.readMetrics.retryCoordinatorBehind.mark();
+                        metrics.readMetricsForLevel(cl).retryCoordinatorBehind.mark();
                         logger.debug("Retrying range read now that coordinator has caught up to cluster metadata");
                         Tracing.trace("Got {} from range reads, will retry", e);
                     }

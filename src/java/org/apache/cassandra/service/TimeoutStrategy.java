@@ -185,7 +185,7 @@ public class TimeoutStrategy implements WaitStrategy
 
         static LatencySourceFactory of(ClientRequestMetrics latencies)
         {
-            LatencySource source = new TimeLimitedLatencySupplier(latencies.latency::getSnapshot, 10, SECONDS);
+            LatencySource source = new TimeLimitedLatencySupplier(latencies.executionTimeMetrics.latency::getSnapshot, 10, SECONDS);
             return ignore -> source;
         }
 
@@ -201,7 +201,7 @@ public class TimeoutStrategy implements WaitStrategy
 
         public ReadWriteLatencySourceFactory(ClientRequestMetrics reads, ClientRequestMetrics writes)
         {
-            this(reads.latency::getSnapshot, writes.latency::getSnapshot);
+            this(reads.executionTimeMetrics.latency::getSnapshot, writes.executionTimeMetrics.latency::getSnapshot);
         }
 
         public ReadWriteLatencySourceFactory(Supplier<Snapshot> reads, Supplier<Snapshot> writes)
