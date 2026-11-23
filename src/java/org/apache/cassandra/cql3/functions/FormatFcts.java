@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.config.DataStorageSpec.DataStorageUnit;
 import org.apache.cassandra.config.DurationSpec;
+import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -293,7 +294,7 @@ public class FormatFcts
                                        optional(fixed(ASCII)))
             {
                 @Override
-                protected NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
+                protected NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args, List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
                 {
                     if (argTypes.isEmpty() || argTypes.size() > 3)
                         throw invalidNumberOfArgumentsException();
@@ -434,7 +435,7 @@ public class FormatFcts
                                        optional(fixed(ASCII)))
             {
                 @Override
-                protected NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
+                protected NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args, List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
                 {
                     if (argTypes.isEmpty() || argTypes.size() > 3)
                         throw invalidNumberOfArgumentsException();

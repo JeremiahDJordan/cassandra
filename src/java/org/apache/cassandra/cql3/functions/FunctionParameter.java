@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3.functions;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -145,12 +146,15 @@ public interface FunctionParameter
     }
 
     /**
-     * @param type the accepted data type
-     * @return a function parameter definition that accepts values of a specific data type
+     * @param types the accepted data types
+     * @return a function parameter definition that accepts values of the specified data types
      */
-    static FunctionParameter fixed(CQL3Type type)
+    static FunctionParameter fixed(CQL3Type... types)
     {
-        return fixed(type.toString(), type);
+        String name = types.length == 1
+                      ? types[0].toString()
+                      : '[' + Arrays.stream(types).map(Object::toString).collect(Collectors.joining("|")) + ']';
+        return fixed(name, types);
     }
 
     /**
