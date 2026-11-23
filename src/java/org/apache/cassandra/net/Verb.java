@@ -601,6 +601,9 @@ public enum Verb
     // could cause a conflict later when new normal verbs are added.
     private static final int MAX_CUSTOM_VERB_ID = 1000;
 
+    /** The id of {@link #MULTI_RANGE_RSP} on DataStax 5.0-based nodes, which is {@link #PAXOS2_UPDATE_LOW_BALLOT_RSP} on 6.0. */
+    private static final int DS_50_MULTI_RANGE_RSP_ID = 67;
+
     private static final Verb[] idToVerbMap;
     private static final Verb[] idToCustomVerbMap;
     private static final int minCustomId;
@@ -654,6 +657,36 @@ public enum Verb
 
         idToVerbMap = idMap;
         idToCustomVerbMap = customIdMap;
+    }
+
+    /**
+     * The id of this verb in messages to nodes on the given messaging version: nodes on versions without the 6.0
+     * serialization changes (see {@link MessagingService#isVersion60OrLater}) don't know the verbs of Apache Cassandra
+     * 6.0, and those that are DataStax nodes use {@link #DS_50_MULTI_RANGE_RSP_ID} for {@link #MULTI_RANGE_RSP}.
+     *
+     * @throws IllegalArgumentException if nodes on the given version would read this verb as another one
+     */
+    int idFor(int version)
+    {
+        if (MessagingService.isVersion60OrLater(version))
+            return id;
+
+        if (this == MULTI_RANGE_RSP)
+            return DS_50_MULTI_RANGE_RSP_ID;
+
+        if (id == DS_50_MULTI_RANGE_RSP_ID)
+            throw new IllegalArgumentException(String.format("Verb %s can't be sent with messaging version %s", this, version));
+        return id;
+    }
+
+    /**
+     * The verb with the given id in a message from a node on the given messaging version (see {@link #idFor}).
+     */
+    static Verb fromId(int id, int version)
+    {
+        if (id == DS_50_MULTI_RANGE_RSP_ID && !MessagingService.isVersion60OrLater(version))
+            return MULTI_RANGE_RSP;
+        return fromId(id);
     }
 
     public static Verb fromId(int id)
