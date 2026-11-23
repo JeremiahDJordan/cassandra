@@ -54,7 +54,7 @@ public abstract class VectorKeyRestrictedTester extends VectorTester.VersionedWi
     protected Collection<Integer> keysWithLowerBound(Collection<Integer> keys, int leftKey, boolean leftInclusive)
     {
         return keysInTokenRange(keys, partitioner.getToken(Int32Type.instance.decompose(leftKey)), leftInclusive,
-                                partitioner.getMaximumToken().getToken(), true);
+                                partitioner.getMaximumTokenForSplitting().getToken(), true);
     }
 
     protected Collection<Integer> keysInBounds(Collection<Integer> keys, int leftKey, boolean leftInclusive, int rightKey, boolean rightInclusive)

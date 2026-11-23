@@ -187,7 +187,7 @@ public class InvertedIndexSearcherTest extends SaiRandomizedTest
         SegmentMetadataBuilder metadataBuilder = new SegmentMetadataBuilder(0, components);
         metadataBuilder.setRowIdRange(0, Long.MAX_VALUE);
         metadataBuilder.setKeyRange(SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMinimumToken()),
-                                    SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMaximumToken()));
+                                    SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMaximumTokenForSplitting()));
         metadataBuilder.setTermRange(termsEnum.get(0).originalTermBytes,
                                      termsEnum.get(terms - 1).originalTermBytes);
 
