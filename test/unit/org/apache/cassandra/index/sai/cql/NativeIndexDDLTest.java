@@ -537,6 +537,40 @@ public class NativeIndexDDLTest extends SAITester
                                             "WITH OPTIONS = {'case_sensitive': ''}")).isInstanceOf(InvalidQueryException.class);
     }
 
+    /**
+     * Apache Cassandra's shards option is accepted with the values Apache Cassandra 6.0 accepts, and ignored.
+     */
+    @Test
+    public void shouldCreateIndexWithShardsOption()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, i int, t text, b boolean)");
+        createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': '1'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': '256'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': 'AUTO'}");
+
+        execute("INSERT INTO %s (id, i, t, b) VALUES ('0', 0, 'a', true)");
+        assertRows(execute("SELECT id FROM %s WHERE i = 0 AND t = 'a' AND b = true"), row("0"));
+    }
+
+    @Test
+    public void shouldFailToCreateIndexWithInvalidShardsOption()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, val int, v vector<float, 2>)");
+
+        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': '0'}"))
+                .isInstanceOf(InvalidQueryException.class)
+                .hasMessageContaining("must be a positive integer, was 0");
+        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': '257'}"))
+                .isInstanceOf(InvalidQueryException.class)
+                .hasMessageContaining("must not exceed 256, was 257");
+        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': 'x'}"))
+                .isInstanceOf(InvalidQueryException.class)
+                .hasMessageContaining("must be a valid integer, got 'x'");
+        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'shards': '4'}"))
+                .isInstanceOf(InvalidQueryException.class)
+                .hasMessageContaining(StorageAttachedIndex.VECTOR_SHARDING_SUPPORT_MESSAGE);
+    }
+
     @Test
     public void shouldFailCreationOnMultipleColumns()
     {

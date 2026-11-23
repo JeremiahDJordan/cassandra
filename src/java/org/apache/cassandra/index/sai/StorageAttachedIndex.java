@@ -163,6 +163,16 @@ public class StorageAttachedIndex implements Index
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index on the blob values of column %s while there are nodes before Apache " +
     "Cassandra 6.0 or DataStax 5.0.10 (messaging version DS 21): nodes %s don't support it";
+    /**
+     * Apache Cassandra's option for the number of shards of an index's memtable index: a positive number up to
+     * {@link #MAX_SHARD_COUNT}, or {@code auto}. It's validated as Apache Cassandra 6.0 does, so that the nodes of both
+     * agree on every index created with it, and ignored: memtable indexes have the memtables' default shard count (see
+     * {@link org.apache.cassandra.index.sai.memory.TrieMemtableIndex}).
+     */
+    public static final String SHARDS_OPTION = "shards";
+    public static final int MAX_SHARD_COUNT = 256;
+    private static final String AUTO_SHARDS_OPTION = "auto";
+    public static final String VECTOR_SHARDING_SUPPORT_MESSAGE = "A storage-attached index on a vector column does not support sharding";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -380,7 +390,8 @@ public class StorageAttachedIndex implements Index
                                                                      IndexWriterConfig.OPTIMIZE_FOR,
                                                                      LuceneAnalyzer.INDEX_ANALYZER,
                                                                      LuceneAnalyzer.QUERY_ANALYZER,
-                                                                     AnalyzerEqOperatorSupport.OPTION);
+                                                                     AnalyzerEqOperatorSupport.OPTION,
+                                                                     SHARDS_OPTION);
 
     // this does not include vectors because each Vector declaration is a separate type instance
     public static final Set<CQL3Type> SUPPORTED_TYPES = ImmutableSet.of(CQL3Type.Native.ASCII, CQL3Type.Native.BIGINT, CQL3Type.Native.DATE,
@@ -473,6 +484,29 @@ public class StorageAttachedIndex implements Index
         Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupportingBlobIndexes(metadata.directory);
         if (!unsupported.isEmpty())
             throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+    }
+
+    private static void validateShardsOption(String shardsOption, AbstractType<?> type)
+    {
+        if (type.isVector())
+            throw new InvalidRequestException(VECTOR_SHARDING_SUPPORT_MESSAGE);
+
+        if (shardsOption.equalsIgnoreCase(AUTO_SHARDS_OPTION))
+            return;
+
+        int shardCount;
+        try
+        {
+            shardCount = Integer.parseInt(shardsOption);
+        }
+        catch (NumberFormatException e)
+        {
+            throw new InvalidRequestException("Shard count for a storage-attached index must be a valid integer, got '" + shardsOption + "'");
+        }
+        if (shardCount <= 0)
+            throw new InvalidRequestException("Shard count for a storage-attached index must be a positive integer, was " + shardCount);
+        if (shardCount > MAX_SHARD_COUNT)
+            throw new InvalidRequestException("Shard count for a storage-attached index must not exceed " + MAX_SHARD_COUNT + ", was " + shardCount);
     }
 
     /**
@@ -568,6 +602,10 @@ public class StorageAttachedIndex implements Index
         // are new (CASSANDRA-20012), so no existing index has one.
         if (indexesBlobTerms(type) && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
             throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
+
+        String shardsOption = options.get(SHARDS_OPTION);
+        if (shardsOption != null)
+            validateShardsOption(shardsOption, type);
 
         // Validate analyzers by building them
         try (AbstractAnalyzer.AnalyzerFactory analyzerFactory = AbstractAnalyzer.fromOptions(targetColumn, type, options))
