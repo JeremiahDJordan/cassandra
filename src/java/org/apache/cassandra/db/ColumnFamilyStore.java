@@ -3761,50 +3761,40 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return strategyContainer.getPerLevelSizeBytes();
     }
 
-    /**
-     * The per-level UCS statistics are computed by {@link CompactionStrategyManager}; other strategy containers
-     * report none.
-     */
-    private double[] ucsLevelStats(Function<CompactionStrategyManager, double[]> stats)
-    {
-        CompactionStrategyContainer container = strategyContainer;
-        return container instanceof CompactionStrategyManager ? stats.apply((CompactionStrategyManager) container) : null;
-    }
-
     @Override
     public double[] getPerLevelAvgTokenSpace()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgTokenSpace);
+        return strategyContainer.getPerLevelAvgTokenSpace();
     }
 
     @Override
     public double[] getPerLevelMaxDensityThreshold()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelMaxDensityThreshold);
+        return strategyContainer.getPerLevelMaxDensityThreshold();
     }
 
     @Override
     public double[] getPerLevelAvgSize()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgSize);
+        return strategyContainer.getPerLevelAvgSize();
     }
 
     @Override
     public double[] getPerLevelAvgDensity()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgDensity);
+        return strategyContainer.getPerLevelAvgDensity();
     }
 
     @Override
     public double[] getPerLevelAvgDensityMaxDensityThresholdRatio()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgDensityMaxDensityThresholdRatio);
+        return strategyContainer.getPerLevelAvgDensityMaxDensityThresholdRatio();
     }
 
     @Override
     public double[] getPerLevelMaxDensityMaxDensityThresholdRatio()
     {
-        return ucsLevelStats(CompactionStrategyManager::getPerLevelMaxDensityMaxDensityThresholdRatio);
+        return strategyContainer.getPerLevelMaxDensityMaxDensityThresholdRatio();
     }
 
     @Override

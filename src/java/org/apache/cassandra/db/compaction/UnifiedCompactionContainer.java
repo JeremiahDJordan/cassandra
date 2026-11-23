@@ -294,6 +294,42 @@ public class UnifiedCompactionContainer implements CompactionStrategyContainer
     }
 
     @Override
+    public double[] getPerLevelAvgTokenSpace()
+    {
+        return strategy.getPerLevelAvgTokenSpace();
+    }
+
+    @Override
+    public double[] getPerLevelMaxDensityThreshold()
+    {
+        return strategy.getPerLevelMaxDensityThreshold();
+    }
+
+    @Override
+    public double[] getPerLevelAvgSize()
+    {
+        return strategy.getPerLevelAvgSize();
+    }
+
+    @Override
+    public double[] getPerLevelAvgDensity()
+    {
+        return strategy.getPerLevelAvgDensity();
+    }
+
+    @Override
+    public double[] getPerLevelAvgDensityMaxDensityThresholdRatio()
+    {
+        return strategy.getPerLevelAvgDensityMaxDensityThresholdRatio();
+    }
+
+    @Override
+    public double[] getPerLevelMaxDensityMaxDensityThresholdRatio()
+    {
+        return strategy.getPerLevelMaxDensityMaxDensityThresholdRatio();
+    }
+
+    @Override
     public long getMaxSSTableBytes()
     {
         return strategy.getMaxSSTableBytes();
