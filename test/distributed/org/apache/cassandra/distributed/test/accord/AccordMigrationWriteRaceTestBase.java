@@ -84,7 +84,7 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.metrics.AccordClientRequestMetrics;
-import org.apache.cassandra.metrics.ClientRequestsMetricsHolder;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
@@ -667,11 +667,11 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                      // The filters wouldn't have been reset yet if they were needed to make the batchlog or original mutation time out
                      // Need to reset so Hints can use Accord txns
                      cluster.filters().reset();
-                     long startingAccordTimeouts = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsHolder.accordWriteMetrics.timeouts.getCount());
-                     long startingAccordPreempted = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsHolder.accordWriteMetrics.preempted.getCount());
-                     long startingAccordMigrationRejects = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsHolder.accordWriteMetrics.accordMigrationRejects.getCount());
+                     long startingAccordTimeouts = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.timeouts.getCount());
+                     long startingAccordPreempted = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.preempted.getCount());
+                     long startingAccordMigrationRejects = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.accordMigrationRejects.getCount());
                      long startingHintTimeouts = outOfSyncInstance.callOnInstance(() -> HintsServiceMetrics.hintsTimedOut.getCount());
-                     long startingTopologyMismatches = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsHolder.accordWriteMetrics.topologyMismatches.getCount());
+                     long startingTopologyMismatches = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.topologyMismatches.getCount());
                      outOfSyncInstance.runOnInstance(() -> HintsService.instance.resumeDispatch());
                      // The initial hinting attempt should fail, unless it's a batchlog routing failure in which
                      // case the coordinator has already caught up so the hint will succeed on the first try
@@ -681,7 +681,7 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                      {
                          Callable<Boolean> test = () -> outOfSyncInstance.callOnInstance(() -> {
                              HintsService.instance.flushAndFsyncBlockingly();
-                             AccordClientRequestMetrics accordMetrics = ClientRequestsMetricsHolder.accordWriteMetrics;
+                             AccordClientRequestMetrics accordMetrics = ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics;
                              logger.info("startingAccordTimeouts {}, startingAccordPreempts {}, startingAccordMigrationRejects {}, startingHintTimeouts {}, startingTopoloygMismatches {}, accord timeouts {}, accordPreempts {}, accordMigrationRejects {}, hint timeouts {}, topologyMismatches {}", startingAccordTimeouts, startingAccordPreempted, startingAccordMigrationRejects, startingHintTimeouts, startingTopologyMismatches, accordMetrics.timeouts.getCount(), accordMetrics.preempted.getCount(), accordMetrics.accordMigrationRejects.getCount(), HintsServiceMetrics.hintsTimedOut.getCount(), accordMetrics.topologyMismatches.getCount());
                              return accordMetrics.timeouts.getCount() >= (startingAccordTimeouts + 1) && HintsServiceMetrics.hintsTimedOut.getCount() >= (startingHintTimeouts + 1);
                          });
