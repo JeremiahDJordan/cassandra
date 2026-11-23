@@ -425,11 +425,11 @@ public class AsyncProfilerService implements AsyncProfilerMBean
     {
         String dir = new File(logDir).toAbsolute().toString();
 
-        if ((DatabaseDescriptor.getCommitLogLocation() != null && dir.startsWith(DatabaseDescriptor.getCommitLogLocation())) ||
+        if ((DatabaseDescriptor.getCommitLogLocation() != null && dir.startsWith(DatabaseDescriptor.getCommitLogLocation().absolutePath())) ||
             (DatabaseDescriptor.getAccordJournalDirectory() != null && dir.startsWith(DatabaseDescriptor.getAccordJournalDirectory())) ||
             dir.startsWith(DatabaseDescriptor.getHintsDirectory().absolutePath()) ||
-            (DatabaseDescriptor.getCDCLogLocation() != null && dir.startsWith(DatabaseDescriptor.getCDCLogLocation())) ||
-            (DatabaseDescriptor.getSavedCachesLocation() != null && dir.startsWith(DatabaseDescriptor.getSavedCachesLocation())))
+            (DatabaseDescriptor.getCDCLogLocation() != null && dir.startsWith(DatabaseDescriptor.getCDCLogLocation().absolutePath())) ||
+            (DatabaseDescriptor.getSavedCachesLocation() != null && dir.startsWith(DatabaseDescriptor.getSavedCachesLocation().absolutePath())))
         {
             throw new RuntimeException("You can not store Async-Profiler results into system Cassandra directory.");
         }
