@@ -33,7 +33,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 
 /**
- * Tests how {@code SingleColumnRestriction.LikeRestriction#makeSpecific} classifies a bound LIKE pattern: every
+ * Tests how {@code LikeRestriction#makeSpecific} classifies a bound LIKE pattern: every
  * {@code '%'} and {@code '_'} is a wildcard, wherever it appears in the pattern, unless it is escaped.
  */
 public class LikeRestrictionTest
@@ -122,19 +122,19 @@ public class LikeRestrictionTest
         // the bound value may be a slice of a larger buffer
         ByteBuffer buffer = UTF8Type.instance.decompose("xx%abc%");
         buffer.position(2);
-        Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.makeSpecific(buffer);
+        Pair<Operator, ByteBuffer> specific = LikeRestriction.makeSpecific(buffer);
         assertEquals(Operator.LIKE_CONTAINS, specific.left);
         assertEquals("abc", UTF8Type.instance.compose(specific.right));
 
         buffer = UTF8Type.instance.decompose("xx%a%b");
         buffer.position(2);
-        specific = SingleColumnRestriction.LikeRestriction.makeSpecific(buffer);
+        specific = LikeRestriction.makeSpecific(buffer);
         assertEquals(Operator.LIKE_MATCHES, specific.left);
         assertEquals("%a%b", UTF8Type.instance.compose(specific.right));
 
         buffer = UTF8Type.instance.decompose("%%%a%%b");
         buffer.position(2);
-        specific = SingleColumnRestriction.LikeRestriction.makeSpecific(buffer);
+        specific = LikeRestriction.makeSpecific(buffer);
         assertEquals(Operator.LIKE_MATCHES, specific.left);
         assertEquals("%a%b", UTF8Type.instance.compose(specific.right));
     }
@@ -190,19 +190,19 @@ public class LikeRestrictionTest
         pattern.position(2).limit(6);
         ByteBuffer escape = UTF8Type.instance.decompose("?!?");
         escape.position(1).limit(2);
-        assertArrayEquals(expected("a_", S), SingleColumnRestriction.LikeRestriction.tokenize(pattern, escape));
+        assertArrayEquals(expected("a_", S), LikeRestriction.tokenize(pattern, escape));
         assertEquals(2, pattern.position());
         assertEquals(6, pattern.limit());
         assertEquals(1, escape.position());
     }
 
-    private static final Object S = SingleColumnRestriction.LikeRestriction.ANY_STRING;
-    private static final Object C = SingleColumnRestriction.LikeRestriction.ANY_CHAR;
+    private static final Object S = LikeRestriction.ANY_STRING;
+    private static final Object C = LikeRestriction.ANY_CHAR;
 
     private static int[] tokenize(String pattern, String escape)
     {
-        return SingleColumnRestriction.LikeRestriction.tokenize(UTF8Type.instance.decompose(pattern),
-                                                                escape == null ? null : UTF8Type.instance.decompose(escape));
+        return LikeRestriction.tokenize(UTF8Type.instance.decompose(pattern),
+                                        escape == null ? null : UTF8Type.instance.decompose(escape));
     }
 
     /**
@@ -229,13 +229,13 @@ public class LikeRestrictionTest
 
     private static Pair<Operator, ByteBuffer> makeSpecific(String pattern)
     {
-        return SingleColumnRestriction.LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern));
+        return LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern));
     }
 
     private static Pair<Operator, ByteBuffer> makeSpecific(String pattern, String escape)
     {
-        return SingleColumnRestriction.LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern),
-                                                                    UTF8Type.instance.decompose(escape));
+        return LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern),
+                                            UTF8Type.instance.decompose(escape));
     }
 
     private static void assertSpecific(String pattern, Operator expectedOperator, String expectedValue)

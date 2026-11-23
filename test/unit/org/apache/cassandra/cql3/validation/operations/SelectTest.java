@@ -1470,6 +1470,9 @@ public class SelectTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE e CONTAINS KEY 1 AND e[1] != 6 ALLOW FILTERING"),
                        row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
 
+            assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 AND e CONTAINS KEY 1 ALLOW FILTERING"),
+                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
+
             assertRows(execute("SELECT * FROM %s WHERE e CONTAINS KEY 1 AND e CONTAINS 2 ALLOW FILTERING"),
                        row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
 
@@ -3333,6 +3336,9 @@ public class SelectTest extends CQLTester
             assertInvalidMessage("Slice restrictions are not supported on collections containing durations",
                     "SELECT * FROM %s WHERE m < {1:1s, 3:3s} ALLOW FILTERING");
 
+            assertInvalidMessage("Slice restrictions are not supported on collections containing durations",
+                    "SELECT * FROM %s WHERE m[1] > 1s ALLOW FILTERING");
+
             assertRows(execute("SELECT * FROM %s WHERE m CONTAINS 1s ALLOW FILTERING"),
                        row(0, map(1, Duration.from("1s"), 2, Duration.from("2s"))),
                        row(2, map(1, Duration.from("1s"), 3, Duration.from("3s"))));
@@ -3634,6 +3640,23 @@ public class SelectTest extends CQLTester
         execute("INSERT INTO " + KEYSPACE + ".t4 (id, udt_data) values(1, {data: 'I''m newb'})");
 
         assertRows(execute("SELECT udt_data FROM " + KEYSPACE + ".t4"), row(userType("random", "I'm newb")));
+    }
+
+    @Test
+    public void testMapEntryRangesOnFrozenMaps() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<int, int>, fm frozen<map<int, int>>)");
+        execute("INSERT INTO %s (k, m, fm) VALUES (0, {1: 1}, {1: 1})");
+
+        assertRows(execute("SELECT k FROM %s WHERE m[1] > 0 ALLOW FILTERING"), row(0));
+        assertRows(execute("SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING"), row(0));
+        for (String operator : new String[]{ "<", "<=", ">", ">=" })
+            assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "fm"),
+                                 "SELECT * FROM %s WHERE fm[1] " + operator + " 0 ALLOW FILTERING");
+
+        createTable("CREATE TABLE %s (fm frozen<map<int, int>> PRIMARY KEY, v int)");
+        assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "fm"),
+                             "SELECT * FROM %s WHERE fm[1] > 0 ALLOW FILTERING");
     }
 
     @Test

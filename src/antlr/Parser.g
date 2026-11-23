@@ -2278,7 +2278,7 @@ relation[WhereClause.Builder clauses]
     : name=cident
            ( type=relationType t=term { $clauses.add(Relation.singleColumn(name, type, t)); }
            | K_BETWEEN betweenValues=singleColumnBetweenValues { $clauses.add(Relation.singleColumn(name, Operator.BETWEEN, betweenValues)); }
-           | K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
+           | K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(Relation.like(name, t, e)); }
            | K_IS K_NOT K_NULL { $clauses.add(Relation.singleColumn(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
            | rtInOperator=inOperator inValue=singleColumnInValues { $clauses.add(Relation.singleColumn(name, rtInOperator, inValue)); }
            | rtContainsOperator=containsOperator t=term { $clauses.add(Relation.singleColumn(name, rtContainsOperator, t)); }
@@ -2288,7 +2288,7 @@ relation[WhereClause.Builder clauses]
         | K_BETWEEN betweenValues=singleColumnBetweenValues { $clauses.add(Relation.token(l, Operator.BETWEEN, betweenValues)); }
         )
     | K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
-        { $clauses.add(new GeoDistanceRelation(name, point, type, distance)); }
+        { $clauses.add(Relation.geoDistance(name, point, type, distance)); }
     | name=cident '[' key=term ']' type=relationType t=term { $clauses.add(Relation.mapElement(name, key, type, t)); }
     | ids=tupleOfIdentifiers
         ( rt=inOperator inValue=multiColumnInValues { $clauses.add(Relation.multiColumn(ids, rt, inValue)); }

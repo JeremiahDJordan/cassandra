@@ -24,12 +24,12 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.RangeSet;
 
-import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.MultiCBuilder;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -198,9 +198,10 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter,
+    public void addToRowFilter(RowFilter.Builder filter,
                                IndexRegistry indexRegistry,
-                               FunctionContext context,
+                               QueryOptions options,
+                               ANNOptions annOptions,
                                IndexHints indexHints) throws InvalidRequestException
     {
         int position = 0;
@@ -210,7 +211,7 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
             // We ignore all the clustering columns that can be handled by slices.
             if (handleInFilter(restriction, position) || restriction.hasSupportingIndex(indexRegistry, indexHints))
             {
-                restriction.addToRowFilter(filter, indexRegistry, context, indexHints);
+                restriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
                 continue;
             }
 

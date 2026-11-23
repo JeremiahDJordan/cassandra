@@ -174,7 +174,7 @@ public enum Operator
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
             // this method is used only in restrictions, not in conditions where different rules apply for now
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     LTE(3)
@@ -227,7 +227,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
 
     },
@@ -281,7 +281,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     GT(2)
@@ -334,7 +334,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     IN(7)
@@ -1284,6 +1284,11 @@ public enum Operator
             case ELEMENT:
                 ColumnMetadata column = expression.firstColumn();
                 AbstractType<?> type = column.type;
+                checkFalse(isSlice() && this != Operator.NEQ && expression.isMapElementExpression() && type.referencesDuration(),
+                           "Slice restrictions are not supported on collections containing durations");
+                // ranges on map entries are supported on non-frozen maps only
+                checkFalse(isSlice() && this != Operator.NEQ && expression.isMapElementExpression() && !type.isMultiCell(),
+                           Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, column.name);
                 if (type.isMultiCell())
                 {
                     // Non-frozen UDTs don't support any operator

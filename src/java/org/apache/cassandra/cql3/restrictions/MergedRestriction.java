@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3.restrictions;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -27,14 +29,17 @@ import com.google.common.collect.RangeSet;
 
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
@@ -46,6 +51,8 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  */
 public final class MergedRestriction implements SingleRestriction
 {
+    public static final String ANALYZER_MATCHES_CANNOT_BE_MERGED_ERROR = "%s cannot be restricted by other operators if it includes analyzer match (:)";
+
     /**
      * The columns to which the restrictions apply.
      */
@@ -82,9 +89,16 @@ public final class MergedRestriction implements SingleRestriction
         {
             MergedRestriction composite = (MergedRestriction) restriction;
 
+            // a GEO_DISTANCE merged with an ANN ordering rejects the other relations first
             for (SimpleRestriction r : composite.restrictions)
             {
-                validate(r, other);
+                if (r.isBoundedAnn())
+                    validate(r, other);
+            }
+            for (SimpleRestriction r : composite.restrictions)
+            {
+                if (!r.isBoundedAnn())
+                    validate(r, other);
             }
 
             builder.addAll(composite.restrictions);
@@ -123,10 +137,36 @@ public final class MergedRestriction implements SingleRestriction
 
     private static void validate(SimpleRestriction restriction, SimpleRestriction other)
     {
+        // an ORDER BY on a regular column combines with the other restrictions on it, and ANN with GEO_DISTANCE
+        if (restriction.isOrderingOnColumn() || other.isOrderingOnColumn()
+            || (restriction.isANN() && other.isBoundedAnn())
+            || (restriction.isBoundedAnn() && other.isANN()))
+            return;
+
+        if (restriction.isAnalyzerMatches() != other.isAnalyzerMatches())
+            throw invalidRequest(ANALYZER_MATCHES_CANNOT_BE_MERGED_ERROR, restriction.firstColumn().name);
+
+        if (restriction.isLIKE() || other.isLIKE())
+            throw invalidRequest("%s cannot be restricted by more than one relation if it includes a %s",
+                                 restriction.firstColumn().name,
+                                 restriction.isLIKE() ? restriction.operator() : other.operator());
+
+        if (restriction.isBoundedAnn() || other.isBoundedAnn())
+            throw invalidRequest("%s cannot be restricted by both BOUNDED_ANN and %s",
+                                 restriction.firstColumn().name,
+                                 (restriction.isBoundedAnn() ? other : restriction).operator().name());
+
         checkOperator(restriction);
         checkOperator(other);
 
-        if (restriction.isContains() != other.isContains())
+        // a map entry slice only merges with other map entry slices, whose bounds are checked per entry once the keys
+        // are bound (see checkMapEntryBounds); a map entry != is not a slice
+        boolean isMapEntrySlice = isMapEntrySlice(restriction);
+        if (isMapEntrySlice && !isMapEntrySlice(other))
+            throw invalidRequest("Column \"%s\" cannot be restricted by both an inequality relation and \"%s\"",
+                                 restriction.firstColumn().name, other);
+
+        if (restriction.isContains() != other.isContains() || isMapEntrySlice != isMapEntrySlice(other))
         {
             SimpleRestriction mapEntryRestriction = restriction.isContains() ? restriction : other;
             if (mapEntryRestriction.isMapElementExpression())
@@ -143,7 +183,7 @@ public final class MergedRestriction implements SingleRestriction
                                  restriction.firstColumn().name);
         }
 
-        if (restriction.isSlice() && other.isSlice())
+        if (restriction.isSlice() && other.isSlice() && !isMapEntrySlice)
         {
             ColumnMetadata firstColumn = restriction.firstColumn();
             ColumnMetadata otherFirstColumn = other.firstColumn();
@@ -172,6 +212,36 @@ public final class MergedRestriction implements SingleRestriction
         }
     }
 
+    private static boolean isMapEntrySlice(SimpleRestriction restriction)
+    {
+        return restriction.isMapElementExpression() && restriction.isSlice() && restriction.operator() != Operator.NEQ;
+    }
+
+    /**
+     * Rejects two start bounds, or two end bounds, on the same entry of a map. This can only be checked once the map
+     * keys, which may be bind markers, are bound; bounds on different entries are accepted.
+     */
+    private void checkMapEntryBounds(QueryOptions options)
+    {
+        Set<ByteBuffer> startKeys = new HashSet<>();
+        Set<ByteBuffer> endKeys = new HashSet<>();
+        for (SimpleRestriction restriction : restrictions)
+        {
+            if (!isMapEntrySlice(restriction))
+                continue;
+
+            ByteBuffer key = restriction.mapElementKey(options);
+            if (key == null || key == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                continue; // rejected when the restriction is added to the filter
+
+            Operator operator = restriction.operator();
+            if ((operator == Operator.GT || operator == Operator.GTE || operator == Operator.BETWEEN) && !startKeys.add(key))
+                throw invalidRequest("More than one restriction was found for the start bound on %s", toCQLString(columns));
+            if ((operator == Operator.LT || operator == Operator.LTE || operator == Operator.BETWEEN) && !endKeys.add(key))
+                throw invalidRequest("More than one restriction was found for the end bound on %s", toCQLString(columns));
+        }
+    }
+
     private static void checkOperator(SimpleRestriction restriction)
     {
         if (restriction.isColumnLevel() || restriction.isOnToken())
@@ -185,6 +255,9 @@ public final class MergedRestriction implements SingleRestriction
                                      toCQLString(restriction.columns()));
             if (restriction.isANN())
                 throw invalidRequest("%s cannot be restricted by more than one relation in an ANN ordering",
+                                     toCQLString(restriction.columns()));
+            if (restriction.operator() == Operator.BM25)
+                throw invalidRequest("%s cannot be restricted by both BM25 and another relation",
                                      toCQLString(restriction.columns()));
         }
     }
@@ -223,6 +296,49 @@ public final class MergedRestriction implements SingleRestriction
     private boolean isContains(SingleRestriction restriction)
     {
         return restriction instanceof SimpleRestriction && ((SimpleRestriction) restriction).isContains();
+    }
+
+    /**
+     * Returns the number of {@code CONTAINS}, {@code CONTAINS_KEY}, {@code NOT_CONTAINS}, {@code NOT_CONTAINS_KEY}
+     * and map equality restrictions composing this restriction.
+     */
+    int containsCount()
+    {
+        return containsCount;
+    }
+
+    @Override
+    public boolean isContains()
+    {
+        return containsCount > 0;
+    }
+
+    @Override
+    public boolean isAnalyzerMatches()
+    {
+        return restrictions.get(0).isAnalyzerMatches();
+    }
+
+    @Override
+    public boolean isIndexBasedOrdering()
+    {
+        for (SimpleRestriction restriction : restrictions)
+        {
+            if (restriction.isIndexBasedOrdering())
+                return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean isBoundedAnn()
+    {
+        for (SimpleRestriction restriction : restrictions)
+        {
+            if (restriction.isBoundedAnn())
+                return true;
+        }
+        return false;
     }
 
     @Override
@@ -311,6 +427,13 @@ public final class MergedRestriction implements SingleRestriction
     @Override
     public Index findSupportingIndex(Iterable<Index> indexes, IndexHints indexHints)
     {
+        if (isIndexBasedOrdering())
+        {
+            List<Index> candidates = new ArrayList<>();
+            indexes.forEach(candidates::add);
+            return indexHints.getBestIndexFor(candidates, this::isSupportedBy, false).orElse(null);
+        }
+
         for (int i = 0, m = restrictions.size(); i < m; i++)
         {
             Index index = restrictions.get(i).findSupportingIndex(indexes, indexHints);
@@ -323,6 +446,17 @@ public final class MergedRestriction implements SingleRestriction
     @Override
     public boolean isSupportedBy(Index index)
     {
+        // an index-based ordering needs an index that also supports the other restrictions on its column
+        if (isIndexBasedOrdering())
+        {
+            for (SingleRestriction restriction : restrictions)
+            {
+                if (!restriction.isSupportedBy(index))
+                    return false;
+            }
+            return true;
+        }
+
         for (SingleRestriction restriction : restrictions)
         {
             if (restriction.isSupportedBy(index))
@@ -352,11 +486,16 @@ public final class MergedRestriction implements SingleRestriction
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, FunctionContext context, IndexHints indexHints)
+    public void addToRowFilter(RowFilter.Builder filter,
+                               IndexRegistry indexRegistry,
+                               QueryOptions options,
+                               ANNOptions annOptions,
+                               IndexHints indexHints)
     {
+        checkMapEntryBounds(options);
         for (int i = 0, m = restrictions.size(); i < m; i++)
         {
-            restrictions.get(i).addToRowFilter(filter, indexRegistry, context, indexHints);
+            restrictions.get(i).addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
         }
     }
 }

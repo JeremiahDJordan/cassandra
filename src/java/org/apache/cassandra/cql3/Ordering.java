@@ -18,9 +18,10 @@
 
 package org.apache.cassandra.cql3;
 
+import java.util.Collections;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.cql3.terms.Terms;
@@ -100,7 +101,10 @@ public class Ordering
         @Override
         public SingleRestriction toRestriction()
         {
-            return new SingleColumnRestriction.OrderRestriction(columnMetadata, direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
+            return new SimpleRestriction(ColumnsExpression.singleColumn(columnMetadata, tableMetadata),
+                                         direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC,
+                                         Terms.of(Collections.emptyList()),
+                                         false);
         }
     }
 
@@ -177,7 +181,10 @@ public class Ordering
         @Override
         public SingleRestriction toRestriction()
         {
-            return new SingleColumnRestriction.Bm25Restriction(columnMetadata, queryValue);
+            return new SimpleRestriction(ColumnsExpression.singleColumn(columnMetadata, tableMetadata),
+                                         Operator.BM25,
+                                         Terms.of(queryValue),
+                                         false);
         }
 
         @Override

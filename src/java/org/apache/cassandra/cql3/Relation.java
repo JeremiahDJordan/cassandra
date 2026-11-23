@@ -17,22 +17,33 @@
  */
 package org.apache.cassandra.cql3;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.cql3.restrictions.LikeRestriction;
 import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.cql3.terms.Terms;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientWarn;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -45,6 +56,10 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
 public final class Relation
 {
     public static final String FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED = "Map-entry predicates on frozen map column %s are not supported";
+
+    public static final String ANALYZER_MATCHES_ON_CLUSTERING_ERROR =
+    "Cannot restrict column '%s' by analyzer match (:) because it is a clustering column. Equals (=) can be used " +
+    "instead of match, but it will produce incomplete results due to clustering column post filtering.";
 
     /**
      * The raw columns'expression.
@@ -61,11 +76,23 @@ public final class Relation
      */
     private final Terms.Raw rawTerms;
 
+    /**
+     * The comparison of the distance of a {@code GEO_DISTANCE} relation, {@code null} for other relations.
+     */
+    @Nullable
+    private final Operator distanceOperator;
+
     private Relation(ColumnsExpression.Raw rawExpressions, Operator operator, Terms.Raw rawTerms)
+    {
+        this(rawExpressions, operator, rawTerms, null);
+    }
+
+    private Relation(ColumnsExpression.Raw rawExpressions, Operator operator, Terms.Raw rawTerms, @Nullable Operator distanceOperator)
     {
         this.rawExpressions = rawExpressions;
         this.operator = operator;
         this.rawTerms = rawTerms;
+        this.distanceOperator = distanceOperator;
     }
 
     public Operator operator()
@@ -99,6 +126,37 @@ public final class Relation
     {
         assert operator.kind() != Operator.Kind.BINARY;
         return new Relation(ColumnsExpression.Raw.singleColumn(identifier), operator, rawTerms);
+    }
+
+    /**
+     * Creates a {@code LIKE} relation (e.g. {@code columnA LIKE ?}).
+     *
+     * @param identifier the column identifier to which the relation applies
+     * @param pattern the LIKE pattern
+     * @param escape the escape character of the pattern, {@code null} if there is no {@code ESCAPE} clause
+     * @return a {@code LIKE} relation
+     */
+    public static Relation like(ColumnIdentifier identifier, Term.Raw pattern, @Nullable Term.Raw escape)
+    {
+        Terms.Raw rawTerms = escape == null ? Terms.Raw.of(pattern) : Terms.Raw.of(List.of(pattern, escape));
+        return new Relation(ColumnsExpression.Raw.singleColumn(identifier), Operator.LIKE, rawTerms);
+    }
+
+    /**
+     * Creates a relation on the distance between the values of a {@code vector<float, 2>} column and a point (e.g.
+     * {@code GEO_DISTANCE(columnA, ?) < ?}).
+     *
+     * @param identifier the vector column identifier
+     * @param point the point
+     * @param distanceOperator the comparison of the distance, {@link Operator#LT} or {@link Operator#LTE}
+     * @param distance the distance
+     * @return a {@code GEO_DISTANCE} relation
+     */
+    public static Relation geoDistance(ColumnIdentifier identifier, Term.Raw point, Operator distanceOperator, Term.Raw distance)
+    {
+        if (distanceOperator != Operator.LT && distanceOperator != Operator.LTE)
+            throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", distanceOperator);
+        return new Relation(ColumnsExpression.Raw.singleColumn(identifier), Operator.BOUNDED_ANN, Terms.Raw.of(List.of(point, distance)), distanceOperator);
     }
 
     /**
@@ -294,7 +352,31 @@ public final class Relation
      */
     public SingleRestriction toRestriction(TableMetadata table, VariableSpecifications boundNames, Object owner, boolean allowFiltering)
     {
+        return toRestriction(table, boundNames, owner, allowFiltering, IndexHints.NONE);
+    }
+
+    /**
+     * Converts this <code>Relation</code> into a <code>Restriction</code>. An equality on a column with an analyzed
+     * index that treats equality as an analyzer match becomes an analyzer match.
+     *
+     * @param table the table metadata
+     * @param boundNames the variables specification where to collect the bind variables
+     * @param indexHints the user-provided index hints, which select the index of an equality
+     * @return the <code>Restriction</code> corresponding to this <code>Relation</code>
+     * @throws InvalidRequestException if this <code>Relation</code> is not valid
+     */
+    public SingleRestriction toRestriction(TableMetadata table, VariableSpecifications boundNames, Object owner, boolean allowFiltering, IndexHints indexHints)
+    {
         ColumnsExpression columnsExpression = rawExpressions.prepare(table);
+
+        if (operator == Operator.BOUNDED_ANN)
+            return toGeoDistanceRestriction(table, columnsExpression, boundNames, owner);
+
+        if ((operator == Operator.ANALYZER_MATCHES || operator.isLike()) && columnsExpression.isCollectionElementExpression())
+            throw invalidRequest("%s can't be used with collections.", operator);
+
+        if (operator == Operator.LIKE)
+            return toLikeRestriction(table, columnsExpression, boundNames, owner, allowFiltering);
 
         if (operator == Operator.NEQ && columnsExpression.kind() == ColumnsExpression.Kind.TOKEN)
             throw invalidRequest("Unsupported '!=' relation: %s", this);
@@ -316,6 +398,9 @@ public final class Relation
 
         operator.validateFor(columnsExpression);
 
+        if (operator == Operator.ANALYZER_MATCHES && columnsExpression.firstColumn().isClusteringColumn())
+            throw invalidRequest(ANALYZER_MATCHES_ON_CLUSTERING_ERROR, columnsExpression.firstColumn().name);
+
         ColumnSpecification receiver = columnsExpression.columnSpecification();
         if (!operator.appliesToColumnValues())
             receiver = ((CollectionType<?>) receiver.type.unwrap()).makeCollectionReceiver(receiver, operator.appliesToMapKeys());
@@ -330,11 +415,95 @@ public final class Relation
         Terms terms = rawTerms.prepare(table.keyspace, receiver);
         terms.collectMarkerSpecification(boundNames, owner);
 
+        boolean singleColumn = columnsExpression.kind() == ColumnsExpression.Kind.SINGLE_COLUMN;
+
         // An IN restriction with only one element is the same as an EQ restriction
         if (operator.isIN() && terms.containsSingleTerm())
-            return new SimpleRestriction(columnsExpression, Operator.EQ, terms, allowFiltering);
+        {
+            Operator eqOperator = singleColumn ? equalityOperator(table, columnsExpression.firstColumn(), indexHints) : Operator.EQ;
+            return new SimpleRestriction(columnsExpression, eqOperator, terms, allowFiltering);
+        }
+
+        if (operator == Operator.EQ && singleColumn)
+            return new SimpleRestriction(columnsExpression, equalityOperator(table, columnsExpression.firstColumn(), indexHints), terms, allowFiltering);
+
+        // IN is a disjunction of EQs, served by the indexes as EQ is
+        if (operator.isIN() && singleColumn && equalityOperator(table, columnsExpression.firstColumn(), indexHints) == Operator.ANALYZER_MATCHES)
+            return SimpleRestriction.analyzerMatchesIn(columnsExpression, terms, allowFiltering);
 
         return new SimpleRestriction(columnsExpression, operator, terms, allowFiltering);
+    }
+
+    /**
+     * The operator of an equality on the given column: {@link Operator#ANALYZER_MATCHES} if an analyzed index
+     * configured to match on equality serves it, {@link Operator#EQ} otherwise.
+     */
+    private static Operator equalityOperator(TableMetadata table, ColumnMetadata column, IndexHints indexHints)
+    {
+        // The primary key always has ambiguous EQ behavior and we have to defer to later logic to decide
+        // whether the EQ is analayzed or not. This is a legacy behavior that "does the right thing" when
+        // there is a fully restricted partition key or not.
+        if (column.isPrimaryKeyColumn())
+            return Operator.EQ;
+
+        IndexRegistry.EqBehaviorIndexes ebi = IndexRegistry.obtain(table).getEqBehavior(column, indexHints);
+        if (ebi.behavior == IndexRegistry.EqBehavior.EQ)
+            return Operator.EQ;
+
+        // the index is configured to transform EQ into MATCH for backwards compatibility
+        if (ebi.behavior == IndexRegistry.EqBehavior.MATCH)
+        {
+            ClientWarn.instance.warn(String.format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING,
+                                                   column.toString(),
+                                                   Index.joinNames(ebi.matchIndexes)),
+                                     column);
+            return Operator.ANALYZER_MATCHES;
+        }
+
+        // multiple indexes support EQ, this is unsupported
+        assert ebi.behavior == IndexRegistry.EqBehavior.AMBIGUOUS;
+        throw invalidRequest(AnalyzerEqOperatorSupport.EQ_AMBIGUOUS_ERROR,
+                             column.toString(),
+                             Index.joinNames(ebi.matchIndexes),
+                             Index.joinNames(ebi.eqIndexes),
+                             ebi.matchIndexes.iterator().next().getIndexMetadata().name);
+    }
+
+    private SingleRestriction toLikeRestriction(TableMetadata table,
+                                                ColumnsExpression columnsExpression,
+                                                VariableSpecifications boundNames,
+                                                Object owner,
+                                                boolean allowFiltering)
+    {
+        operator.validateFor(columnsExpression);
+
+        ColumnMetadata column = columnsExpression.firstColumn();
+        List<? extends Term.Raw> raws = rawTerms.asList();
+        List<Term> terms = new ArrayList<>(raws.size());
+        terms.add(raws.get(0).prepare(table.keyspace, new ColumnSpecification(column.ksName, column.cfName, column.name, column.type)));
+        if (raws.size() > 1)
+            terms.add(raws.get(1).prepare(table.keyspace, LikeRestriction.escapeReceiver(column)));
+
+        Terms preparedTerms = Terms.of(terms);
+        preparedTerms.collectMarkerSpecification(boundNames, owner);
+        return new SimpleRestriction(columnsExpression, operator, preparedTerms, allowFiltering);
+    }
+
+    private SingleRestriction toGeoDistanceRestriction(TableMetadata table,
+                                                       ColumnsExpression columnsExpression,
+                                                       VariableSpecifications boundNames,
+                                                       Object owner)
+    {
+        ColumnMetadata column = columnsExpression.firstColumn();
+        if (!(column.type instanceof VectorType) || ((VectorType<?>) column.type).dimension != 2)
+            throw invalidRequest("GEO_DISTANCE is only supported against vector<float, 2> columns");
+
+        List<? extends Term.Raw> raws = rawTerms.asList();
+        ColumnSpecification radius = new ColumnSpecification(column.ksName, column.cfName, new ColumnIdentifier("radius", true), FloatType.instance);
+        Terms pointAndDistance = Terms.of(List.of(raws.get(0).prepare(table.keyspace, column),
+                                                  raws.get(1).prepare(table.keyspace, radius)));
+        pointAndDistance.collectMarkerSpecification(boundNames, owner);
+        return SimpleRestriction.geoDistance(columnsExpression, pointAndDistance, distanceOperator);
     }
 
     public ColumnIdentifier column()
@@ -351,7 +520,7 @@ public final class Relation
      */
     public Relation renameIdentifier(ColumnIdentifier from, ColumnIdentifier to)
     {
-        return new Relation(rawExpressions.renameIdentifier(from, to), operator, rawTerms);
+        return new Relation(rawExpressions.renameIdentifier(from, to), operator, rawTerms, distanceOperator);
     }
 
     @Override
@@ -366,13 +535,14 @@ public final class Relation
         Relation relation = (Relation) o;
         return Objects.equals(rawExpressions, relation.rawExpressions)
             && operator == relation.operator
-            && Objects.equals(rawTerms, relation.rawTerms);
+            && Objects.equals(rawTerms, relation.rawTerms)
+            && distanceOperator == relation.distanceOperator;
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(rawExpressions, operator, rawTerms);
+        return Objects.hash(rawExpressions, operator, rawTerms, distanceOperator);
     }
 
     /**
@@ -382,6 +552,23 @@ public final class Relation
      */
     public String toCQLString()
     {
+        if (operator == Operator.BOUNDED_ANN)
+        {
+            List<? extends Term.Raw> pointAndDistance = rawTerms.asList();
+            return String.format("GEO_DISTANCE(%s, %s) %s %s",
+                                 rawExpressions.toCQLString(),
+                                 pointAndDistance.get(0).getText(),
+                                 distanceOperator,
+                                 pointAndDistance.get(1).getText());
+        }
+
+        if (operator == Operator.LIKE)
+        {
+            List<? extends Term.Raw> patternAndEscape = rawTerms.asList();
+            String like = String.format("%s LIKE %s", rawExpressions.toCQLString(), patternAndEscape.get(0).getText());
+            return patternAndEscape.size() == 1 ? like : like + " ESCAPE " + patternAndEscape.get(1).getText();
+        }
+
         return operator.buildCQLString(rawExpressions, rawTerms);
     }
 

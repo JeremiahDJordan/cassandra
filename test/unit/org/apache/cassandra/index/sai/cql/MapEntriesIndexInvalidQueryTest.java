@@ -36,9 +36,33 @@ public class MapEntriesIndexInvalidQueryTest extends SAITester
                              "SELECT partition FROM %s WHERE item_cost['apple'] <= 6 AND item_cost['apple'] < 10");
         assertInvalidMessage("More than one restriction was found for the start bound on item_cost",
                              "SELECT partition FROM %s WHERE item_cost['apple'] > 0 AND item_cost['apple'] > 1");
-        assertInvalidMessage("Column \"item_cost\" cannot be restricted by both an inequality " +
-                             "relation and \"CONTAINS(values=[], keys=[], entryKeys=[6170706c65], entryValues=[00000001])\"",
+        assertInvalidMessage("Column \"item_cost\" cannot be restricted by both an inequality relation and",
                              "SELECT partition FROM %s WHERE item_cost['apple'] > 0 AND item_cost['apple'] = 1");
+        assertInvalidMessage("Collection column item_cost can only be restricted by",
+                             "SELECT partition FROM %s WHERE item_cost['apple'] = 1 AND item_cost['apple'] > 0");
+        assertInvalidMessage("Column \"item_cost\" cannot be restricted by both an inequality relation and",
+                             "SELECT partition FROM %s WHERE item_cost['apple'] > 0 AND item_cost['apple'] != 1 ALLOW FILTERING");
+        assertInvalidMessage("Collection column item_cost can only be restricted by",
+                             "SELECT partition FROM %s WHERE item_cost['apple'] != 1 AND item_cost['apple'] > 0 ALLOW FILTERING");
+        assertInvalidMessage("Column \"item_cost\" cannot be restricted by both an inequality relation and",
+                             "SELECT partition FROM %s WHERE item_cost['apple'] > 0 AND item_cost['orange'] != 1 ALLOW FILTERING");
+        assertInvalidMessage("More than one restriction was found for the start bound on item_cost",
+                             "SELECT partition FROM %s WHERE item_cost[?] > ? AND item_cost[?] > ?", "apple", 0, "apple", 1);
+    }
+
+    @Test
+    public void testBoundsOnDifferentEntries()
+    {
+        createTable("CREATE TABLE %s (partition int primary key, item_cost map<text, int>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(entries(item_cost)) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (partition, item_cost) VALUES (0, {'apple': 2, 'orange': 1})");
+        execute("INSERT INTO %s (partition, item_cost) VALUES (1, {'apple': 5, 'orange': 4})");
+
+        assertRows(execute("SELECT partition FROM %s WHERE item_cost['apple'] > 1 AND item_cost['orange'] > 3"), row(1));
+        assertRows(execute("SELECT partition FROM %s WHERE item_cost[?] > ? AND item_cost[?] > ?", "apple", 1, "orange", 3),
+                   row(1));
+        assertRows(execute("SELECT partition FROM %s WHERE item_cost[?] < ? AND item_cost[?] < ?", "apple", 6, "orange", 2),
+                   row(0));
     }
 
 }

@@ -37,6 +37,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
+import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE;
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -143,6 +144,24 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         // Verify ORDER BY works with non-analyzed index
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
         assertRows(execute("SELECT * FROM %s ORDER BY val LIMIT 10"), row(1, "ciao amico"), row(2, "ciao amico"));
+    }
+
+    @Test
+    public void cannotOrderWithPredicateTheIndexDoesNotSupport()
+    {
+        createTable("CREATE TABLE %s (pk int primary key, val text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, val) VALUES (1, 'a')");
+        execute("INSERT INTO %s (pk, val) VALUES (2, 'z')");
+
+        // the literal index can order val, but can't serve a range on it
+        assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE val > 'm' ORDER BY val LIMIT 5"))
+        .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE val > 'm' ORDER BY val LIMIT 5 ALLOW FILTERING"))
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessage(NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+
+        assertRows(execute("SELECT pk FROM %s WHERE val = 'z' ORDER BY val LIMIT 5"), row(2));
     }
 
     @Test

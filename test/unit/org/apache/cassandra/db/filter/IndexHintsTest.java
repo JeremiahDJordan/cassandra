@@ -33,7 +33,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QualifiedName;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
@@ -1246,7 +1246,7 @@ public class IndexHintsTest extends CQLTester
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH included_indexes={analyzed}", row1, row2).selects(analyzed).doesntWarn();
 
         // CONTAINS and NOT CONTAINS with hints excluding the legacy index.
-        String warning = format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', literal);
+        String warning = format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', literal);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH excluded_indexes={legacy}", row2).selects(literal).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
@@ -1259,7 +1259,7 @@ public class IndexHintsTest extends CQLTester
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH excluded_indexes={legacy}", row1, row2).selects(literal).warns(warning);
 
         // CONTAINS and NOT CONTAINS with hints excluding the non-analyzed index.
-        warning = format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', legacy);
+        warning = format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', legacy);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH excluded_indexes={literal}", row2).selects(legacy).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={literal}").selects(legacy).warns(warning);

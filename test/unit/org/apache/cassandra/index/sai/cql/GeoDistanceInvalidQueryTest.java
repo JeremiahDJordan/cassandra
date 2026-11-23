@@ -123,6 +123,11 @@ public class GeoDistanceInvalidQueryTest extends VectorTester
         assertThatThrownBy(() -> execute( "SELECT pk FROM %s WHERE GEO_DISTANCE(v, [1, 1]) < 1000"))
         .hasMessage(StatementRestrictions.VECTOR_INDEX_PRESENT_NOT_SUPPORT_GEO_DISTANCE_MESSAGE)
         .isInstanceOf(InvalidRequestException.class);
+
+        // the index serves the ANN ordering, but not the GEO_DISTANCE on the same column
+        assertThatThrownBy(() -> execute( "SELECT pk FROM %s WHERE GEO_DISTANCE(v, [1, 1]) < 1000 ORDER BY v ANN OF [1, 1] LIMIT 1"))
+        .hasMessage(StatementRestrictions.VECTOR_INDEX_PRESENT_NOT_SUPPORT_GEO_DISTANCE_MESSAGE)
+        .isInstanceOf(InvalidRequestException.class);
     }
 
     @Test
