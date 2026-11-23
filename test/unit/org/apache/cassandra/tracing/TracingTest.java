@@ -22,7 +22,7 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.EnumMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -195,7 +195,7 @@ public final class TracingTest extends CQLTester
         assert keyspace.equals(((TracingClientState)tracing.get(sessionId).clientState).tracedKeyspace());
         assert keyspace.equals(tracing.get().tracedKeyspace());
 
-        Map<ParamType, Object> headers = tracing.addTraceHeaders(new HashMap<>());
+        Map<ParamType, Object> headers = tracing.addTraceHeaders(new EnumMap<>(ParamType.class));
         assert keyspace.equals(headers.get(ParamType.TRACE_KEYSPACE));
         tracing.stopSession();
     }
