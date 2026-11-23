@@ -291,6 +291,8 @@ public class CommitLogDescriptor
                 return VERSION_40;
             case MessagingService.VERSION_50:
                 return VERSION_50;
+            case MessagingService.VERSION_60:
+                return VERSION_60;
             case MessagingService.VERSION_DSE_68:
                 return VERSION_DSE_68;
             case MessagingService.VERSION_DS_10:
