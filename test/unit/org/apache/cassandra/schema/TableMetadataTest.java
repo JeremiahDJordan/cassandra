@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.schema;
 
+import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -33,6 +34,10 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.assertj.core.api.Assertions;
 
 import static org.junit.Assert.assertEquals;
@@ -181,5 +186,38 @@ public class TableMetadataTest
                                                          .build())
                   .isInstanceOf(AssertionError.class)
                   .hasMessageContaining("Invalid columns (contains dropped)");
+    }
+
+    @Test
+    public void testDroppedColumnStaysDroppedWithUniqueId()
+    {
+        TableMetadata metadata = TableMetadata.builder("ks", "tab")
+                                              .addPartitionKeyColumn("k", UTF8Type.instance)
+                                              .addRegularColumn("v", UTF8Type.instance)
+                                              .recordColumnDrop(ColumnMetadata.regularColumn("ks", "tab", "d", UTF8Type.instance, ColumnMetadata.NO_UNIQUE_ID), 1000L)
+                                              .build();
+        ColumnMetadata dropped = metadata.droppedColumns.get(ByteBufferUtil.bytes("d")).column;
+        assertTrue(dropped.uniqueId != ColumnMetadata.NO_UNIQUE_ID);
+        assertTrue(dropped.isDropped());
+    }
+
+    @Test
+    public void testDroppedColumnSerializationKeepsDropped() throws IOException
+    {
+        TableMetadata metadata = TableMetadata.builder("ks", "tab")
+                                              .addPartitionKeyColumn("k", UTF8Type.instance)
+                                              .recordColumnDrop(ColumnMetadata.regularColumn("ks", "tab", "d", UTF8Type.instance, ColumnMetadata.NO_UNIQUE_ID), 1000L)
+                                              .build();
+        DroppedColumn dropped = metadata.droppedColumns.get(ByteBufferUtil.bytes("d"));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            DroppedColumn.serializer.serialize(dropped, out, NodeVersion.CURRENT_METADATA_VERSION);
+            DroppedColumn read = DroppedColumn.serializer.deserialize(new DataInputBuffer(out.buffer(), true),
+                                                                      Types.none(),
+                                                                      UserFunctions.none(),
+                                                                      NodeVersion.CURRENT_METADATA_VERSION);
+            assertTrue(read.column.isDropped());
+            assertEquals(dropped, read);
+        }
     }
 }

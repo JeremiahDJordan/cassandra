@@ -1235,7 +1235,7 @@ public class TableMetadata implements SchemaElement
 
         static ColumnMetadata withUniqueId(ColumnMetadata prev, int uniqueId)
         {
-            return new ColumnMetadata(prev.ksName, prev.cfName, prev.name, prev.type, uniqueId, prev.position(), prev.kind, prev.getMask(), prev.getColumnConstraints(), prev.comment, prev.securityLabel);
+            return new ColumnMetadata(prev.ksName, prev.cfName, prev.name, prev.type, uniqueId, prev.position(), prev.kind, prev.getMask(), prev.getColumnConstraints(), prev.comment, prev.securityLabel, prev.isDropped(), prev.sythenticSourceColumn);
         }
 
         public Builder id(TableId val)
