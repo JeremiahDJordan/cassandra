@@ -20,13 +20,15 @@ import java.util.function.Function;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
@@ -73,8 +75,8 @@ public final class WriteOrigin
     public static final WriteOrigin LOCAL = new WriteOrigin(null, null, false, false);
 
     /**
-     * The origin could not be determined: the snitch is missing or misbehaving, this node's own datacenter
-     * is not configured, or placing an endpoint threw. The write may well have come from another
+     * The origin could not be determined: the locator is missing, the location of this node or of the
+     * coordinator is unknown, or placing an endpoint threw. The write may well have come from another
      * datacenter -- there is just no way to tell -- so this is deliberately NOT {@link #LOCAL}, whose
      * contract is "genuinely originated here".
      * <p>
@@ -105,13 +107,17 @@ public final class WriteOrigin
      * Never throws: any failure yields {@link #UNKNOWN} -- not {@link #LOCAL}, because a write we could
      * not place may well be cross-datacenter, and LOCAL promises it is not.
      * <p>
-     * Note that "the snitch cannot place this endpoint" is mostly <em>not</em> such a failure. Most snitches
-     * in this tree ({@code GossipingPropertyFileSnitch}, the cloud metadata snitches) answer an endpoint they
-     * do not know with a synthetic datacenter name rather than null, so an endpoint missing from the local
-     * topology reads as a real — and therefore remote — datacenter. Consumers must treat
-     * {@link #isCrossDatacenter()} as best-effort during a topology change, not as ground truth.
+     * An endpoint the {@link Locator} does not know ({@link Location#UNKNOWN}) is one {@link #origin} cannot
+     * place. Consumers must still treat {@link #isCrossDatacenter()} as best-effort during a topology change,
+     * not as ground truth.
      */
     public static WriteOrigin fromMessage(Message<?> message)
+    {
+        return fromMessage(message, DatabaseDescriptor.getLocator());
+    }
+
+    @VisibleForTesting
+    static WriteOrigin fromMessage(Message<?> message, @Nullable Locator locator)
     {
         try
         {
@@ -121,22 +127,16 @@ public final class WriteOrigin
             if (FBUtilities.getBroadcastAddressAndPort().equals(message.respondTo()))
                 return LOCAL;
 
-            IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-            if (snitch == null)
+            if (locator == null)
                 return UNKNOWN;
 
-            String localDatacenter = DatabaseDescriptor.getLocalDataCenter();
-            if (localDatacenter == null)
-                localDatacenter = snitch.getLocalDatacenter();
-
-            return origin(message.respondTo(), message.from(), localDatacenter, snitch::getDatacenter);
+            return origin(message.respondTo(), message.from(), datacenter(locator.local()), endpoint -> datacenter(locator.location(endpoint)));
         }
         catch (Throwable t)
         {
             JVMStabilityInspector.inspectThrowable(t);
-            // A snitch that throws for an endpoint (PropertyFileSnitch does, for one it has no entry for)
-            // must not fail the write. Degrade to "undetermined" and say so once per problem endpoint
-            // rather than on every mutation -- this runs on the mutation stage.
+            // A lookup that throws for an endpoint must not fail the write. Degrade to "undetermined" and say
+            // so once per problem endpoint rather than on every mutation -- this runs on the mutation stage.
             logger.debug("Could not determine the origin of a {} from {}", message.verb(), message.from(), t);
             return UNKNOWN;
         }
@@ -150,21 +150,22 @@ public final class WriteOrigin
      */
     public static WriteOrigin fromPeer(InetAddressAndPort peer)
     {
+        return fromPeer(peer, DatabaseDescriptor.getLocator());
+    }
+
+    @VisibleForTesting
+    static WriteOrigin fromPeer(InetAddressAndPort peer, @Nullable Locator locator)
+    {
         try
         {
             // See fromMessage: a delivery from this node itself is a local apply, not an inbound one.
             if (FBUtilities.getBroadcastAddressAndPort().equals(peer))
                 return LOCAL;
 
-            IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-            if (snitch == null)
+            if (locator == null)
                 return UNKNOWN;
 
-            String localDatacenter = DatabaseDescriptor.getLocalDataCenter();
-            if (localDatacenter == null)
-                localDatacenter = snitch.getLocalDatacenter();
-
-            return origin(peer, peer, localDatacenter, snitch::getDatacenter);
+            return origin(peer, peer, datacenter(locator.local()), endpoint -> datacenter(locator.location(endpoint)));
         }
         catch (Throwable t)
         {
@@ -174,8 +175,14 @@ public final class WriteOrigin
         }
     }
 
+    @Nullable
+    private static String datacenter(Location location)
+    {
+        return Location.UNKNOWN.equals(location) ? null : location.datacenter;
+    }
+
     /**
-     * The datacenter-placement logic, free of any snitch or configuration lookup: the coordinator and
+     * The datacenter-placement logic, free of any locator or configuration lookup: the coordinator and
      * the sender of the message, this node's datacenter, and the topology to place them with.
      * <p>
      * {@code datacenterOf} may return null for an endpoint it cannot place. Undetermined cases resolve
@@ -184,7 +191,6 @@ public final class WriteOrigin
      * while a coordinator or a local datacenter we cannot place means we simply do not know
      * ({@link #UNKNOWN}). An unplaceable sender leaves {@link #isDirectFromRemoteDatacenter()} false
      * rather than asserting a delivery path we did not observe.
-     * (In practice most snitches here never return null — see {@link #fromMessage}.)
      * <p>
      * Public so that code reacting to an origin -- a secondary index, typically -- can build one
      * deterministically in a unit test instead of standing up a cluster.
