@@ -823,7 +823,12 @@ public final class CassandraGenerators
         {
             Set<String> known = MemtableParams.knownDefinitions();
             // for testing reason, some invalid types are added; filter out
-            List<String> valid = known.stream().filter(name -> !name.startsWith("test_")).collect(Collectors.toList());
+            // sharded memtables are not available before 5.0 storage compatibility
+            boolean pre50 = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major);
+            List<String> valid = known.stream()
+                                      .filter(name -> !name.startsWith("test_"))
+                                      .filter(name -> !pre50 || !name.toLowerCase().contains("sharded"))
+                                      .collect(Collectors.toList());
             memtableKeyGen = SourceDSL.arbitrary().pick(valid);
             return this;
         }
@@ -927,8 +932,13 @@ public final class CassandraGenerators
 
         public Gen<TableParams> build()
         {
+            return build(KEYSPACE_NAME_GEN);
+        }
+
+        public Gen<TableParams> build(Gen<String> keyspaceGen)
+        {
             return rnd -> {
-                TableParams.Builder params = TableParams.builder();
+                TableParams.Builder params = TableParams.builder(keyspaceGen.generate(rnd));
                 if (memtableKeyGen != null)
                     params.memtable(MemtableParams.get(memtableKeyGen.generate(rnd)));
                 if (cachingParamsGen != null)
@@ -1191,7 +1201,7 @@ public final class CassandraGenerators
             try
             {
                 String tableName = tableNameGen.generate(rnd);
-                TableParams params = paramsBuilder.build().generate(rnd);
+                TableParams params = paramsBuilder.build(ignore -> ks).generate(rnd);
                 boolean isCounter = useCounter.generate(rnd);
                 TableMetadata.Builder builder = TableMetadata.builder(ks, tableName, tableIdGen.generate(rnd))
                                                              .partitioner(partitionerGen.generate(rnd))
