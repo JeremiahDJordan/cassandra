@@ -332,7 +332,7 @@ public class AutomatonIntersectionTest extends SaiRandomizedTest
         SegmentMetadataBuilder metadataBuilder = new SegmentMetadataBuilder(0, components);
         metadataBuilder.setRowIdRange(0, Long.MAX_VALUE);
         metadataBuilder.setKeyRange(SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMinimumToken()),
-                                    SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMaximumToken()));
+                                    SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMaximumTokenForSplitting()));
         var entries = toTermEntries(dictionary);
         metadataBuilder.setTermRange(UTF8Type.instance.fromString("alcove"), UTF8Type.instance.fromString("gamma"));
 
