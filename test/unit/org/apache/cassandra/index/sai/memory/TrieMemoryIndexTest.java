@@ -88,8 +88,8 @@ public class TrieMemoryIndexTest
 
     private TableMetadata table;
 
-    @Before
-    public void setup()
+    @BeforeClass
+    public static void setup()
     {
         SchemaLoader.prepareServer();
     }

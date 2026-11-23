@@ -43,6 +43,7 @@ public class ReplicaWarningsTest
     public static void setUpClass()
     {
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     @Test
