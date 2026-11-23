@@ -54,6 +54,7 @@ public enum StorageCompatibilityMode
      * Similar to CASSANDRA_4.
      * The new features in 6.0 are
      * - ZSTD dictionary-based compression. Once SSTables are compressed with dictionary, they cannot be rolled back.
+     * Commit log, hints and batchlog are written at the Cassandra 5.0 messaging version.
      */
     CASSANDRA_5(5),
 
@@ -128,6 +129,8 @@ public enum StorageCompatibilityMode
             case CASSANDRA_4:
             case HCD_1:
                 return MessagingService.VERSION_40;
+            case CASSANDRA_5:
+                return MessagingService.VERSION_50;
             case HCD_2:
                 return MessagingService.serializationVersion(MessagingService.VERSION_DS_21);
             case UPGRADING:
