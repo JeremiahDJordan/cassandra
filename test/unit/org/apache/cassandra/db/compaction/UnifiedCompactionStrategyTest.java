@@ -447,6 +447,59 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
     @Test
     public void testGetLevelsWithCompactingSSTables()
     {
+        UnifiedCompactionStrategy strategy = createStrategyForCompactingSSTables();
+
+        int sstableCount = 4;
+        List<SSTableReader> sstables = mockSSTables(sstableCount, 100, 0, System.currentTimeMillis(), 0, true, null);
+        dataTracker.addInitialSSTables(sstables);
+
+        // all sstables are non-compacting
+        assertEquals(sstableCount, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
+
+        // mark one sstable as compacting
+        try (LifecycleTransaction txn = dataTracker.tryModify(List.of(sstables.get(0)), OperationType.COMPACTION))
+        {
+            assertEquals(sstableCount - 1, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
+
+            txn.obsoleteOriginals();
+            txn.abort(); // unmark compacting
+        }
+
+        // all sstables are non-compacting
+        assertEquals(sstableCount, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
+    }
+
+    @Test
+    public void testPerLevelMetricsIncludeCompactingSSTables()
+    {
+        UnifiedCompactionStrategy strategy = createStrategyForCompactingSSTables();
+
+        List<SSTableReader> sstables = mockSSTables(4, 100, 0, System.currentTimeMillis(), 0, true, null);
+        dataTracker.addInitialSSTables(sstables);
+
+        double[] avgSize = strategy.getPerLevelAvgSize();
+        double[] avgDensity = strategy.getPerLevelAvgDensity();
+        double[] maxDensityThreshold = strategy.getPerLevelMaxDensityThreshold();
+        double[] avgRatio = strategy.getPerLevelAvgDensityMaxDensityThresholdRatio();
+        assertTrue(avgSize.length > 0);
+        assertEquals(avgSize.length, avgRatio.length);
+        for (int i = 0; i < avgRatio.length; i++)
+            assertEquals(avgDensity[i] / maxDensityThreshold[i], avgRatio[i], 0.0);
+
+        try (LifecycleTransaction txn = dataTracker.tryModify(sstables, OperationType.COMPACTION))
+        {
+            Assert.assertArrayEquals(avgSize, strategy.getPerLevelAvgSize(), 0.0);
+            Assert.assertArrayEquals(avgDensity, strategy.getPerLevelAvgDensity(), 0.0);
+            Assert.assertArrayEquals(maxDensityThreshold, strategy.getPerLevelMaxDensityThreshold(), 0.0);
+            Assert.assertArrayEquals(avgRatio, strategy.getPerLevelAvgDensityMaxDensityThresholdRatio(), 0.0);
+
+            txn.obsoleteOriginals();
+            txn.abort();
+        }
+    }
+
+    private UnifiedCompactionStrategy createStrategyForCompactingSSTables()
+    {
         final int m = 2; // minimal sorted run size in MB m
         long minimalSizeBytes = m << 20;
 
@@ -468,26 +521,87 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
         when(controller.getSurvivalFactor(anyInt())).thenReturn(1.0);
         when(controller.random()).thenCallRealMethod();
 
-        UnifiedCompactionStrategy strategy = new UnifiedCompactionStrategy(strategyFactory, controller);
+        return new UnifiedCompactionStrategy(strategyFactory, controller);
+    }
 
-        int sstableCount = 4;
-        List<SSTableReader> sstables = mockSSTables(sstableCount, 100, 0, System.currentTimeMillis(), 0, true, null);
-        dataTracker.addInitialSSTables(sstables);
+    @Test
+    public void testAverageArrayFinalizer()
+    {
+        UnifiedCompactionStrategy.LevelMetricsData data = new UnifiedCompactionStrategy.LevelMetricsData(null);
+        Random random = new Random();
+        data.numberOfLevels = random.nextInt(32);
 
-        // all sstables are non-compacting
-        assertEquals(sstableCount, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
-
-        // mark one sstable as compacting
-        try (LifecycleTransaction txn = dataTracker.tryModify(List.of(sstables.get(0)), OperationType.COMPACTION))
+        for (int i = 0; i < data.numberOfLevels; i++)
         {
-            assertEquals(sstableCount - 1, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
-
-            txn.obsoleteOriginals();
-            txn.abort(); // unmark compacting
+            data.sum[i] = random.nextInt(250);
+            data.count[i] = random.nextInt(10);
         }
 
-        // all sstables are non-compacting
-        assertEquals(sstableCount, strategy.getLevels().values().stream().flatMap(Collection::stream).mapToInt(l -> l.sstables.size()).sum());
+        double[] res = UnifiedCompactionStrategy.averageArrayFinalizer(data);
+        assertEquals(res.length, data.numberOfLevels);
+        for (int i = 0; i < data.numberOfLevels; i++)
+            if (data.count[i] == 0)
+                assertEquals(0, res[i], 0.0);
+            else
+                assertEquals(data.sum[i] / data.count[i], res[i], 0.1);
+    }
+
+    @Test
+    public void testMaxArrayFinalizer()
+    {
+        UnifiedCompactionStrategy.LevelMetricsData data = new UnifiedCompactionStrategy.LevelMetricsData(null);
+        Random random = new Random();
+        data.numberOfLevels = random.nextInt(32);
+
+        for (int i = 0; i < data.numberOfLevels; i++)
+            data.max[i] = random.nextInt(250);
+
+        double[] res = UnifiedCompactionStrategy.maxArrayFinalizer(data);
+        assertEquals(res.length, data.numberOfLevels);
+        for (int i = 0; i < data.numberOfLevels; i++)
+            assertEquals(data.max[i], res[i], 0.0);
+    }
+
+    @Test
+    public void testRatioArrayFinalizer()
+    {
+        UnifiedCompactionStrategy.LevelMetricsData data = new UnifiedCompactionStrategy.LevelMetricsData(null);
+        Random random = new Random();
+        data.numberOfLevels = random.nextInt(32);
+
+        for (int i = 0; i < data.numberOfLevels; i++)
+        {
+            data.sum[i] = random.nextInt(250);
+            data.max[i] = 250 + random.nextInt(500);
+        }
+
+        double[] res = UnifiedCompactionStrategy.ratioArrayFinalizer(data);
+        assertEquals(res.length, data.numberOfLevels);
+        for (int i = 0; i < data.numberOfLevels; i++)
+            assertEquals(data.sum[i] / data.max[i], res[i], 0.1);
+    }
+
+    @Test
+    public void testAverageRatioArrayFinalizer()
+    {
+        UnifiedCompactionStrategy.LevelMetricsData data = new UnifiedCompactionStrategy.LevelMetricsData(null);
+        Random random = new Random();
+        data.numberOfLevels = random.nextInt(32);
+
+        for (int i = 0; i < data.numberOfLevels; i++)
+        {
+            data.sum[i] = random.nextInt(250);
+            data.count[i] = random.nextInt(10);
+            data.max[i] = 250 + random.nextInt(500);
+        }
+
+        double[] res = UnifiedCompactionStrategy.averageRatioArrayFinalizer(data);
+        assertEquals(res.length, data.numberOfLevels);
+        for (int i = 0; i < data.numberOfLevels; i++)
+            if (data.count[i] == 0)
+                assertEquals(0, res[i], 0.0);
+            else
+                assertEquals(data.sum[i] / data.count[i] / data.max[i], res[i], 0.001);
     }
 
     private BufferDecoratedKey key(long token)

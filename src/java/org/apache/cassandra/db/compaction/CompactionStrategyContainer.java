@@ -189,4 +189,38 @@ public interface CompactionStrategyContainer extends CompactionStrategy, INotifi
      * UnifiedCompactionContainer does not need it.
      */
     ReentrantReadWriteLock.WriteLock getWriteLock();
+
+    /**
+     * Per-level statistics of the unified compaction strategy's levels, one value per level, or null if the
+     * container does not run the unified compaction strategy.
+     */
+    default double[] getPerLevelAvgTokenSpace()
+    {
+        return null;
+    }
+
+    default double[] getPerLevelMaxDensityThreshold()
+    {
+        return null;
+    }
+
+    default double[] getPerLevelAvgSize()
+    {
+        return null;
+    }
+
+    default double[] getPerLevelAvgDensity()
+    {
+        return null;
+    }
+
+    default double[] getPerLevelAvgDensityMaxDensityThresholdRatio()
+    {
+        return null;
+    }
+
+    default double[] getPerLevelMaxDensityMaxDensityThresholdRatio()
+    {
+        return null;
+    }
 }

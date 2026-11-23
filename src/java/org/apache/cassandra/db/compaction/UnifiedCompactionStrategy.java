@@ -28,6 +28,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1304,6 +1306,132 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
     Map<Arena, List<Level>> getLevels()
     {
         return getLevels(Sets.newHashSet(realm.getSSTables(SSTableSet.NONCOMPACTING)), UnifiedCompactionStrategy::isSuitableForCompaction);
+    }
+
+    public double[] getPerLevelAvgTokenSpace()
+    {
+        return computeLevelMetric(data -> {
+                                      data.sum[data.levelIndex] += data.sstable.tokenSpaceCoverage();
+                                      data.count[data.levelIndex]++;
+                                  },
+                                  UnifiedCompactionStrategy::averageArrayFinalizer);
+    }
+
+    public double[] getPerLevelMaxDensityThreshold()
+    {
+        return computeLevelMetric(data -> data.max[data.levelIndex] = Math.max(data.max[data.levelIndex], data.level.max),
+                                  UnifiedCompactionStrategy::maxArrayFinalizer);
+    }
+
+    public double[] getPerLevelAvgSize()
+    {
+        return computeLevelMetric(data -> {
+                                      data.sum[data.levelIndex] += data.sstable.onDiskLength();
+                                      data.count[data.levelIndex]++;
+                                  },
+                                  UnifiedCompactionStrategy::averageArrayFinalizer);
+    }
+
+    public double[] getPerLevelAvgDensity()
+    {
+        return computeLevelMetric(data -> {
+                                      data.sum[data.levelIndex] += data.shardManager.density(data.sstable);
+                                      data.count[data.levelIndex]++;
+                                  },
+                                  UnifiedCompactionStrategy::averageArrayFinalizer);
+    }
+
+    public double[] getPerLevelAvgDensityMaxDensityThresholdRatio()
+    {
+        return computeLevelMetric(data -> {
+                                      data.sum[data.levelIndex] += data.shardManager.density(data.sstable);
+                                      data.count[data.levelIndex]++;
+                                      data.max[data.levelIndex] = Math.max(data.max[data.levelIndex], data.level.max);
+                                  },
+                                  UnifiedCompactionStrategy::averageRatioArrayFinalizer);
+    }
+
+    public double[] getPerLevelMaxDensityMaxDensityThresholdRatio()
+    {
+        return computeLevelMetric(data -> {
+                                      data.sum[data.levelIndex] = Math.max(data.sum[data.levelIndex], data.shardManager.density(data.sstable));
+                                      data.max[data.levelIndex] = Math.max(data.max[data.levelIndex], data.level.max);
+                                  },
+                                  UnifiedCompactionStrategy::ratioArrayFinalizer);
+    }
+
+    /// State of a per-level metric computation over the levels of all arenas.
+    @VisibleForTesting
+    static class LevelMetricsData
+    {
+        final double[] sum = new double[MAX_LEVELS];
+        final int[] count = new int[MAX_LEVELS];
+        final double[] max = new double[MAX_LEVELS];
+        int numberOfLevels = 0;
+
+        final ShardManager shardManager;
+        int levelIndex;
+        Level level;
+        CompactionSSTable sstable;
+
+        LevelMetricsData(ShardManager shardManager)
+        {
+            this.shardManager = shardManager;
+        }
+    }
+
+    /// Computes a metric over the levels formed by all live sstables, including the ones being compacted.
+    private double[] computeLevelMetric(Consumer<LevelMetricsData> accumulator, Function<LevelMetricsData, double[]> finalizer)
+    {
+        LevelMetricsData data = new LevelMetricsData(getShardManager());
+        for (List<Level> levels : getLevels(realm.getLiveSSTables(), (sstable, isCompacting) -> sstable.isSuitableForCompaction()).values())
+        {
+            data.numberOfLevels = Math.max(data.numberOfLevels, levels.size());
+            for (int i = 0; i < levels.size(); i++)
+            {
+                data.levelIndex = i;
+                data.level = levels.get(i);
+                for (CompactionSSTable sstable : data.level.getSSTables())
+                {
+                    data.sstable = sstable;
+                    accumulator.accept(data);
+                }
+            }
+        }
+        return finalizer.apply(data);
+    }
+
+    @VisibleForTesting
+    static double[] averageArrayFinalizer(LevelMetricsData data)
+    {
+        double[] res = new double[data.numberOfLevels];
+        for (int i = 0; i < data.numberOfLevels; i++)
+            res[i] = data.count[i] == 0 ? 0 : data.sum[i] / data.count[i];
+        return res;
+    }
+
+    @VisibleForTesting
+    static double[] maxArrayFinalizer(LevelMetricsData data)
+    {
+        return Arrays.copyOf(data.max, data.numberOfLevels);
+    }
+
+    @VisibleForTesting
+    static double[] averageRatioArrayFinalizer(LevelMetricsData data)
+    {
+        double[] res = new double[data.numberOfLevels];
+        for (int i = 0; i < data.numberOfLevels; i++)
+            res[i] = data.count[i] == 0 ? 0 : data.sum[i] / data.count[i] / data.max[i];
+        return res;
+    }
+
+    @VisibleForTesting
+    static double[] ratioArrayFinalizer(LevelMetricsData data)
+    {
+        double[] res = new double[data.numberOfLevels];
+        for (int i = 0; i < data.numberOfLevels; i++)
+            res[i] = data.sum[i] / data.max[i];
+        return res;
     }
 
     private static boolean isSuitableForCompaction(CompactionSSTable sstable, boolean isCompacting)
