@@ -54,7 +54,7 @@ public class SegmentCompactor<V> extends AbstractSegmentCompactor<V>
     @Override
     void finishAndAddWriter()
     {
-        cfs.addSSTables(writer.finish(true));
+        cfs.addSSTables(writer.finish(true, cfs.getStorageHandler()));
         writer.close();
         writer = null;
         // await reads to complete before swapping segments, to provide additional guarantees against reading incomplete data
