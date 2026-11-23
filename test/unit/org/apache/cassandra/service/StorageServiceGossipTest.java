@@ -20,11 +20,10 @@ package org.apache.cassandra.service;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.junit.Before;
@@ -32,6 +31,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -40,19 +40,18 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.VersionedValue;
-import org.apache.cassandra.locator.AbstractEndpointSnitch;
 import org.apache.cassandra.locator.EndpointsByRange;
 import org.apache.cassandra.locator.EndpointsForRange;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.SystemReplicas;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
@@ -71,6 +70,8 @@ public class StorageServiceGossipTest
     public static final String COLUMN_FAMILY = "StorageServiceGossipTestColumnFamily";
     static InetAddressAndPort aAddress;
     static InetAddressAndPort bAddress;
+    static Token startToken;
+    static Token endToken;
 
     @BeforeClass
     public static void setUpClass() throws Exception
@@ -80,10 +81,14 @@ public class StorageServiceGossipTest
         aAddress = InetAddressAndPort.getByName("127.0.0.1");
         bAddress = InetAddressAndPort.getByName("127.0.0.2");
 
-        SchemaLoader.prepareServer();
+        ServerTestUtils.prepareServerNoRegister();
+        startToken = StorageService.instance.getTokenFactory().fromString("788");
+        endToken = StorageService.instance.getTokenFactory().fromString("789");
+        ServerTestUtils.registerLocal(Set.of(startToken, endToken));
         SchemaLoader.createKeyspace(KEYSPACE,
                                     KeyspaceParams.local(),
                                     SchemaLoader.standardCFMD(KEYSPACE, COLUMN_FAMILY));
+        ServerTestUtils.markCMS();
     }
 
     private static final Token threeToken = new RandomPartitioner.BigIntegerToken("3");
@@ -94,25 +99,7 @@ public class StorageServiceGossipTest
     {
         DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
-        IEndpointSnitch snitch = new AbstractEndpointSnitch()
-        {
-            public int compareEndpoints(InetAddressAndPort target, Replica r1, Replica r2)
-            {
-                return 0;
-            }
-
-            public String getRack(InetAddressAndPort endpoint)
-            {
-                return "R1";
-            }
-
-            public String getDatacenter(InetAddressAndPort endpoint)
-            {
-                return "DC1";
-            }
-        };
-
-        DatabaseDescriptor.setEndpointSnitch(snitch);
+        ServerTestUtils.resetCMS();
 
         CommitLog.instance.start();
         Nodes.peers().get().forEach(p -> Nodes.peers().remove(p.getPeerAddressAndPort(), false, true));
@@ -123,7 +110,7 @@ public class StorageServiceGossipTest
     {
         List<InetAddressAndPort> endpoints = Arrays.asList(aAddress, bAddress);
 
-        RandomPartitioner partitioner = new RandomPartitioner();
+        RandomPartitioner partitioner = RandomPartitioner.instance;
         Util.joinNodeToRing(aAddress, threeToken, partitioner);
         Util.joinNodeToRing(bAddress, sixToken, partitioner);
 
@@ -140,10 +127,6 @@ public class StorageServiceGossipTest
     public void testTokensInLocalDC()
     {
         InetAddressAndPort localAddress = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
-        Token startToken = StorageService.instance.getTokenFactory().fromString("788");
-        Token endToken = StorageService.instance.getTokenFactory().fromString("789");
-        tmd.updateNormalTokens(Arrays.asList(startToken, endToken), localAddress);
 
         EndpointsByRange endpointsByRange = StorageService.instance.getRangeToAddressMapInLocalDC(KEYSPACE);
         boolean rangeCoversEndpoint = endpointsByRange.get(new Range(startToken, endToken)).endpointList().contains(localAddress);
@@ -184,46 +167,39 @@ public class StorageServiceGossipTest
     }
 
     @Test
-    public void testAddAndRemoveNotifications() throws UnknownHostException
+    public void testUpNotifications() throws UnknownHostException
     {
         StorageService ss = StorageService.instance;
-        IPartitioner partitioner = StorageService.instance.getTokenMetadata().partitioner;
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
         TestEndpointSubscriber subscriber = new TestEndpointSubscriber();
         ss.register(subscriber);
         InetAddressAndPort liveNode = InetAddressAndPort.getByName("127.0.0.200");
         Token token = ss.getTokenFactory().fromString("200");
-        Util.joinNodeToRing(liveNode, token, partitioner);
+        ClusterMetadataTestHelper.addEndpoint(liveNode, token);
+        Gossiper.instance.initializeNodeUnsafe(liveNode, ClusterMetadata.current().directory.peerId(liveNode).toUUID(), 1);
         Gossiper.instance.injectApplicationState(liveNode, ApplicationState.RPC_READY, new VersionedValue.VersionedValueFactory(partitioner).rpcReady(true));
 
-        TokenMetadata tmd = ss.getTokenMetadata();
-        assertTrue("liveNode was not member of ring", tmd.isMember(liveNode));
+        assertTrue("liveNode was not member of ring", isMember(liveNode));
         ss.onAlive(liveNode, null);
         assertTrue("onUp() notification never called", subscriber.upCalled());
-        ss.onRemove(liveNode);
-        assertFalse("liveNode is still member of ring but was removed", tmd.isMember(liveNode));
 
         subscriber.reset();
 
         InetAddressAndPort deadNode = InetAddressAndPort.getByName("127.0.0.201");
-        assertFalse("deadNode was member of ring but shouldn't be", tmd.isMember(deadNode));
+        assertFalse("deadNode was member of ring but shouldn't be", isMember(deadNode));
         ss.onAlive(deadNode, null);
         assertFalse("onUp() notification should not have been called", subscriber.upCalled());
-        ss.onRemove(deadNode);
-        assertFalse("deadNode somehow was added to the ring", tmd.isMember(deadNode));
+    }
+
+    private static boolean isMember(InetAddressAndPort endpoint)
+    {
+        return ClusterMetadata.current().directory.allJoinedEndpoints().contains(endpoint);
     }
 
     @Test
     public void testTokenOwnership() throws UnknownHostException
     {
         StorageService ss = StorageService.instance;
-        TokenMetadata tmd = ss.getTokenMetadata();
-        tmd.clearUnsafe();
-
-        ArrayList<Token> endpointTokens = new ArrayList<>();
-        ArrayList<Token> keyTokens = new ArrayList<>();
-        List<InetAddressAndPort> hosts = new ArrayList<>();
-        List<UUID> hostIds = new ArrayList<>();
-        Util.createInitialRing(ss, new RandomPartitioner(), endpointTokens, keyTokens, hosts, hostIds, 1);
 
         Map<InetAddress, Float> map =  ss.getOwnership();
         List<Float> ownershipList = map.values().stream().collect(Collectors.toList());
