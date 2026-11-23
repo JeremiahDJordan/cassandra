@@ -20,6 +20,7 @@ package org.apache.cassandra.net;
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -958,7 +959,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public Set<InetAddressAndPort> endpointsWithVersionBelow(String keyspace, int version)
     {
         Set<InetAddressAndPort> nodes = new HashSet<>();
-        for (InetAddressAndPort node : StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints())
+        for (InetAddressAndPort node : StorageService.instance.getEndpointsForKeyspace(keyspace))
         {
             if (versions.knows(node) && versions.getRaw(node) < version)
                 nodes.add(node);
@@ -978,7 +979,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionBelow(String keyspace, int version)
     {
         Set<InetAddressAndPort> nodes = new HashSet<>();
-        for (InetAddressAndPort node : StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints())
+        for (InetAddressAndPort node : StorageService.instance.getEndpointsForKeyspace(keyspace))
         {
             if (hasConnectionWithVersionBelow(node, version))
                 nodes.add(node);

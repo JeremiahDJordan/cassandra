@@ -22,9 +22,8 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -66,13 +65,11 @@ public final class DataStaxFeatureSupport
 
     private static Set<InetAddressAndPort> checkRead(String keyspace, @Nullable String datacenter)
     {
-        // the endpoints with a host ID include the ring members, whose host ID is set before their tokens
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
         Set<InetAddressAndPort> scoped = new HashSet<>();
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
+        Locator locator = DatabaseDescriptor.getLocator();
+        for (InetAddressAndPort endpoint : StorageService.instance.getEndpointsForKeyspace(keyspace))
         {
-            if (datacenter == null || datacenter.equals(snitch.getDatacenter(endpoint)))
+            if (datacenter == null || datacenter.equals(locator.location(endpoint).datacenter))
                 scoped.add(endpoint);
         }
         return nodesNotSupporting(scoped, false);
@@ -160,10 +157,9 @@ public final class DataStaxFeatureSupport
         if (unknownIsUnsupported)
             return false;
 
-        // A ring member that Nodes doesn't know (such as a peer of a custom token metadata provider) has never had its
-        // gossip state installed here: gossip records a node in Nodes when it installs its state
-        // (Gossiper#putEndpointState), before the node can be marked alive. So the failure detector shouldn't be asked
-        // about it (it would log an "Unknown endpoint" error).
+        // A ring member that Nodes doesn't know has never had its gossip state installed here: gossip records a node in
+        // Nodes when it installs its state (Gossiper#putEndpointState), before the node can be marked alive. So the
+        // failure detector shouldn't be asked about it (it would log an "Unknown endpoint" error).
         IPeerInfo peer = Nodes.peers().get(node);
         if (peer == null || peer.isRemoved())
             return true;

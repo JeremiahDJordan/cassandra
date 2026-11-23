@@ -2189,6 +2189,27 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return mapOut;
     }
 
+    /**
+     * Returns the nodes that replicate the given keyspace, including those that are joining or leaving its ring, or
+     * every registered node that hasn't left for a local keyspace or a keyspace that isn't known.
+     */
+    public Set<InetAddressAndPort> getEndpointsForKeyspace(String keyspace)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        KeyspaceMetadata ksm = metadata.schema.getKeyspaces().getNullable(keyspace);
+        if (ksm == null || ksm.params.replication.isLocal())
+            return endpointsNotLeft(metadata.directory);
+        return metadata.placement(ksm.params.replication).writes.byEndpoint().keySet();
+    }
+
+    private static Set<InetAddressAndPort> endpointsNotLeft(Directory directory)
+    {
+        return directory.allAddresses()
+                        .stream()
+                        .filter(endpoint -> directory.peerState(endpoint) != NodeState.LEFT)
+                        .collect(Collectors.toSet());
+    }
+
     public Map<String, String> getHostIdToEndpoint()
     {
         return getHostIdToEndpoint(false);

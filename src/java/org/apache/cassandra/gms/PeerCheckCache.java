@@ -30,10 +30,12 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaChangeListener;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.listeners.ChangeListener;
 
 /**
  * Keeps the result of a check of the nodes that the reads of a keyspace can contact, for every node or for those of
- * this node's datacenter, until something the check reads changes: the endpoints of the keyspace's token metadata, the
+ * this node's datacenter, until something the check reads changes: the nodes and placements of the cluster metadata, the
  * peers known to {@link org.apache.cassandra.nodes.Nodes} and their datacenter, the messaging version of a node, its
  * gossip state and liveness, or the keyspace. Each of those changes calls {@link #peersChanged()} once it's made. A
  * read that finds a result older than the last change checks the nodes again, one read at a time for a keyspace and
@@ -50,6 +52,18 @@ public final class PeerCheckCache<T>
     private static final long INVALIDATED = -1;
 
     private static final AtomicLong peerChanges = new AtomicLong();
+
+    /** Calls {@link #peersChanged()} when the nodes or the placements of the cluster metadata change. */
+    public static final ChangeListener metadataListener = new ChangeListener()
+    {
+        @Override
+        public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+        {
+            if (!prev.directory.lastModified().equals(next.directory.lastModified())
+                || !prev.placements().lastModified().equals(next.placements().lastModified()))
+                peersChanged();
+        }
+    };
 
     private static final List<PeerCheckCache<?>> caches = new CopyOnWriteArrayList<>();
     private static final AtomicBoolean listeningToSchema = new AtomicBoolean();

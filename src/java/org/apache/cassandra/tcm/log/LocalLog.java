@@ -48,6 +48,7 @@ import org.apache.cassandra.concurrent.Interruptible;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -316,7 +317,11 @@ public abstract class LocalLog implements Closeable
         if (!(expected.epoch.isEqualOrBefore(Epoch.UPGRADE_GOSSIP) && updated.epoch.is(Epoch.UPGRADE_GOSSIP)))
             throw new IllegalStateException(String.format("Illegal epochs for setting from gossip; expected: %s, updated: %s",
                                                           expected.epoch, updated.epoch));
-        return committed.compareAndSet(expected, updated);
+        if (!committed.compareAndSet(expected, updated))
+            return false;
+        // the listeners aren't notified of a metadata set from gossip
+        PeerCheckCache.peersChanged();
+        return true;
     }
 
     public void unsafeSetCommittedFromGossip(ClusterMetadata updated)
@@ -325,6 +330,7 @@ public abstract class LocalLog implements Closeable
             throw new IllegalStateException(String.format("Illegal epoch for setting from gossip; updated: %s",
                                                           updated.epoch));
         committed.set(updated);
+        PeerCheckCache.peersChanged();
     }
 
     public int pendingBufferSize()
@@ -963,6 +969,7 @@ public abstract class LocalLog implements Closeable
         addListener(new MetadataSnapshotListener());
         addListener(new ClientNotificationListener());
         addListener(new UpgradeMigrationListener());
+        addListener(PeerCheckCache.metadataListener);
         if (DatabaseDescriptor.getAccordTransactionsEnabled())
             addListener(AccordService.MetadataChangeListener.instance);
     }
