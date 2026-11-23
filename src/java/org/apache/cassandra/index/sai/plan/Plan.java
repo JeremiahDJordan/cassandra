@@ -152,6 +152,15 @@ abstract public class Plan
         return Double.isFinite(hitRate) ? hitRate : 1.0;
     };
 
+    /** Sets the supplier of the chunk cache hit rate and returns the previous one. */
+    @VisibleForTesting
+    public static DoubleSupplier setHitRateSupplier(DoubleSupplier supplier)
+    {
+        DoubleSupplier previous = hitRateSupplier;
+        hitRateSupplier = supplier;
+        return previous;
+    }
+
     /**
      * Identifier of the plan tree node.
      * Used to identify the nodes of the plan.
