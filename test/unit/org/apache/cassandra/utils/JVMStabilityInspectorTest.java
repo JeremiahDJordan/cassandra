@@ -156,7 +156,7 @@ public class JVMStabilityInspectorTest
             assertTrue(killerForTests.calledShutDownOnLogger());
 
             killerForTests.reset();
-            JVMStabilityInspector.inspectCommitLogThrowable(new Throwable());
+            JVMStabilityInspector.inspectCommitLogThrowable("testCallShutDownOnLoggerOnSpecificErrors", new Throwable());
             assertTrue(killerForTests.wasKilled());
             assertTrue(killerForTests.calledShutDownOnLogger());
 
