@@ -44,6 +44,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -823,7 +824,7 @@ public enum Operator
             return expression.kind() != ColumnsExpression.Kind.ELEMENT;
         }
     },
-    NOT_LIKE_PREFIX(19)
+    NOT_LIKE_PREFIX(105)
     {
         @Override
         public String toString()
@@ -837,7 +838,7 @@ public enum Operator
             return !LIKE_PREFIX.isSatisfiedBy(type, leftOperand, rightOperand);
         }
     },
-    NOT_LIKE_SUFFIX(20)
+    NOT_LIKE_SUFFIX(106)
     {
         @Override
         public String toString()
@@ -851,7 +852,7 @@ public enum Operator
             return !LIKE_SUFFIX.isSatisfiedBy(type, leftOperand, rightOperand);
         }
     },
-    NOT_LIKE_CONTAINS(21)
+    NOT_LIKE_CONTAINS(107)
     {
         @Override
         public String toString()
@@ -865,7 +866,7 @@ public enum Operator
             return !LIKE_CONTAINS.isSatisfiedBy(type, leftOperand, rightOperand);
         }
     },
-    NOT_LIKE_MATCHES(22)
+    NOT_LIKE_MATCHES(108)
     {
         @Override
         public String toString()
@@ -879,7 +880,7 @@ public enum Operator
             return !LIKE_MATCHES.isSatisfiedBy(type, leftOperand, rightOperand);
         }
     },
-    NOT_LIKE(23)
+    NOT_LIKE(109)
     {
         @Override
         public String toString()
@@ -1015,6 +1016,13 @@ public enum Operator
 
     private static final Operator[] idToOperatorMapping;
 
+    /**
+     * The NOT LIKE operators, which DataStax 5.0-based nodes serialize with the ids from {@link #DS_50_NOT_LIKE_FIRST_ID}
+     * on, where Apache Cassandra 6.0 has {@link #BETWEEN} and its later operators.
+     */
+    private static final List<Operator> DS_50_NOT_LIKE_OPERATORS = List.of(NOT_LIKE_PREFIX, NOT_LIKE_SUFFIX, NOT_LIKE_CONTAINS, NOT_LIKE_MATCHES, NOT_LIKE);
+    private static final int DS_50_NOT_LIKE_FIRST_ID = 19;
+
     static
     {
         Operator[] operators = values();
@@ -1068,9 +1076,56 @@ public enum Operator
         output.writeUnsignedVInt32(b);
     }
 
+    /**
+     * Write the serialized version of this <code>Operator</code> for the specified messaging version.
+     *
+     * @param output the output to write to
+     * @param version the messaging version of the node that reads it
+     * @throws IOException if an I/O problem occurs while writing to the specified output
+     */
+    public void writeTo(DataOutput output, int version) throws IOException
+    {
+        output.writeInt(getValue(version));
+    }
+
     public int getValue()
     {
         return b;
+    }
+
+    /**
+     * The id of this operator for the specified messaging version: nodes on a DataStax 5.0-based version use other
+     * ids for the NOT LIKE operators, and don't know the operators that Apache Cassandra 6.0 gave those ids.
+     *
+     * @throws IllegalArgumentException if nodes on the specified version don't know this operator
+     */
+    public int getValue(int version)
+    {
+        if (!usesDataStax50Ids(version))
+            return b;
+
+        int index = DS_50_NOT_LIKE_OPERATORS.indexOf(this);
+        if (index >= 0)
+            return DS_50_NOT_LIKE_FIRST_ID + index;
+
+        checkArgument(isSerializableFor(version), "Operator %s can't be serialized for messaging version %s", this, version);
+        return b;
+    }
+
+    /**
+     * Whether nodes on the specified messaging version know this operator.
+     */
+    public boolean isSerializableFor(int version)
+    {
+        return !usesDataStax50Ids(version)
+               || DS_50_NOT_LIKE_OPERATORS.contains(this)
+               || b < DS_50_NOT_LIKE_FIRST_ID
+               || b >= DS_50_NOT_LIKE_FIRST_ID + DS_50_NOT_LIKE_OPERATORS.size();
+    }
+
+    private static boolean usesDataStax50Ids(int version)
+    {
+        return version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21;
     }
 
     /**
@@ -1116,6 +1171,22 @@ public enum Operator
     }
 
     /**
+     * Deserializes a <code>Operator</code> instance written for the specified messaging version.
+     *
+     * @param input the input to read from
+     * @param version the messaging version it was written with
+     * @return the <code>Operator</code> instance deserialized
+     * @throws IOException if a problem occurs while deserializing the <code>Type</code> instance.
+     */
+    public static Operator readFrom(DataInput input, int version) throws IOException
+    {
+        int b = input.readInt();
+        if (usesDataStax50Ids(version) && b >= DS_50_NOT_LIKE_FIRST_ID && b < DS_50_NOT_LIKE_FIRST_ID + DS_50_NOT_LIKE_OPERATORS.size())
+            return DS_50_NOT_LIKE_OPERATORS.get(b - DS_50_NOT_LIKE_FIRST_ID);
+        return fromBinary(b);
+    }
+
+    /**
      * Deserializes a <code>Operator</code> instance from the specified input.
      *
      * @param input the input to read from
@@ -1130,7 +1201,7 @@ public enum Operator
     private static Operator fromBinary(int b) throws IOException
     {
         checkArgument(b > -1, "b must be > -1 to be a valid Operator id");
-        if (b > idToOperatorMapping.length)
+        if (b >= idToOperatorMapping.length || idToOperatorMapping[b] == null)
             throw new IOException(String.format("Cannot resolve Operator from binary representation: %s", b));
         return idToOperatorMapping[b];
     }

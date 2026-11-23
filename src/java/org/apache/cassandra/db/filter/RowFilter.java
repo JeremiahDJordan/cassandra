@@ -2248,6 +2248,10 @@ public class RowFilter
                     if (feature != null)
                         throw incompatibleVersion(version, feature);
                 }
+                else if (!expression.operator.isSerializableFor(version))
+                {
+                    throw serializationRefused(version, String.format("the %s operator needs DataStax 6.0", expression.operator));
+                }
                 else if (expression.operator.isLike()
                          && !MessagingService.isDataStax21OrLater(version)
                          && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
@@ -2296,7 +2300,7 @@ public class RowFilter
                 }
 
                 ByteBufferUtil.writeWithShortLength(expression.column.name.bytes, out);
-                wireOperator(expression, version).writeTo(out);
+                wireOperator(expression, version).writeTo(out, version);
 
                 switch (expression.kind())
                 {
@@ -2335,7 +2339,7 @@ public class RowFilter
                     return UserExpression.deserialize(in, version, metadata);
 
                 ByteBuffer name = ByteBufferUtil.readWithShortLength(in);
-                Operator operator = Operator.readFrom(in);
+                Operator operator = Operator.readFrom(in, version);
                 ColumnMetadata column = metadata.getColumn(name);
                 IndexRegistry indexRegistry = IndexRegistry.obtain(metadata);
 
