@@ -37,6 +37,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
@@ -373,6 +374,7 @@ public class NonStrictFilteringQueryTest extends SAITester
                                select.getLimit(options),
                                select.getPerPartitionLimit(options),
                                select.getOffset(options),
-                               select.getAggregationSpec(options));
+                               select.getAggregationSpec(options),
+                               PotentialTxnConflicts.DISALLOW);
     }
 }
