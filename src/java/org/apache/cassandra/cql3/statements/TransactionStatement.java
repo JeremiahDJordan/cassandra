@@ -572,7 +572,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             Preconditions.checkState(hasNoConditions, "No condition should exist without updates present");
             List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
             Keys keys = keyCollector.build();
-            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency()), Domain.Key);
+            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
             Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
             return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
         }
@@ -608,7 +608,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 // cleanup memory
                 keyCollector.clear();
                 autoReads.clear();
-                return maybeCreateTxnFromEmptyWrites(cm, options, tables);
+                return maybeCreateTxnFromEmptyWrites(cm, state, options, tables);
             }
             ConsistencyLevel commitCL = consistencyLevelForAccordCommit(cm, tables, keyCollector, options.getConsistency());
             Keys keys = keyCollector.build();
@@ -621,7 +621,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
     }
 
     @Nullable
-    private Txn.InMemory maybeCreateTxnFromEmptyWrites(ClusterMetadata cm, QueryOptions options, TableMetadatas.Complete tables)
+    private Txn.InMemory maybeCreateTxnFromEmptyWrites(ClusterMetadata cm, ClientState state, QueryOptions options, TableMetadatas.Complete tables)
     {
         TableMetadatasAndKeys.KeyCollector keyCollector = new TableMetadatasAndKeys.KeyCollector(tables);
         List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
@@ -640,7 +640,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
         // Return a read only txn
         Keys keys = keyCollector.build();
-        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency()), Domain.Key);
+        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
         Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
         return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
     }
