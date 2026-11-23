@@ -83,7 +83,7 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         long timestamp = FBUtilities.timestampMicros() + 1000;
         Row.Builder builder = BTreeRow.unsortedBuilder();
         builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         if (b)
             builder.addCell(BufferCell.live(column(metadata, "b"), timestamp, Int32Type.instance.decompose(2)));
         if (d)
@@ -211,7 +211,7 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
             long timestamp = FBUtilities.timestampMicros() + 1000;
             Row.Builder builder = BTreeRow.unsortedBuilder();
             builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
-            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, FBUtilities.nowInSeconds()));
+            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
             builder.addCell(BufferCell.live(column(added, "a"), timestamp, Int32Type.instance.decompose(1)));
             builder.addCell(BufferCell.live(column(added, "b"), timestamp, Int32Type.instance.decompose(2)));
             builder.addCell(BufferCell.live(column(added, "d"), timestamp, Int32Type.instance.decompose(4)));

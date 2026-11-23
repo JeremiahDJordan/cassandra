@@ -170,7 +170,7 @@ public class DroppedColumnLateWriteTest extends CQLTester
             builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
             if (otherColumns)
             {
-                builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, FBUtilities.nowInSeconds()));
+                builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
                 builder.addCell(BufferCell.live(column(before, "v"), timestamp, Int32Type.instance.decompose(2)));
             }
             if (!kind.isStatic)

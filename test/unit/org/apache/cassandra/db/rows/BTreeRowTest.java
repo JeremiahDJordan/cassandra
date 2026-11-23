@@ -71,7 +71,7 @@ public class BTreeRowTest
         int v2CellTimestamp = 500;
         int primaryKeyTimestamp = 2000;
         BTreeRow.Builder builder = row(1, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         Row row = builder.build();
         assertEquals(v2CellTimestamp, row.minTimestamp());
     }
@@ -83,7 +83,7 @@ public class BTreeRowTest
         int v2CellTimestamp = 500;
         int primaryKeyTimestamp = 100;
         BTreeRow.Builder builder = row(2, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         Row row = builder.build();
         assertEquals(primaryKeyTimestamp, row.minTimestamp());
     }
@@ -96,7 +96,7 @@ public class BTreeRowTest
         int primaryKeyTimestamp = 100;
         int deletionTimestamp = 50;
         BTreeRow.Builder builder = row(3, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         builder.addRowDeletion(new Row.Deletion(DeletionTime.build(deletionTimestamp, FBUtilities.nowInSeconds()), true));
         Row row = builder.build();
         assertEquals(primaryKeyTimestamp, row.minTimestamp());
@@ -110,7 +110,7 @@ public class BTreeRowTest
         int primaryKeyTimestamp = 100;
         int deletionTimestamp = 50;
         BTreeRow.Builder builder = row(3, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         builder.addRowDeletion(new Row.Deletion(DeletionTime.build(deletionTimestamp, FBUtilities.nowInSeconds()), false));
         Row row = builder.build();
         assertEquals(deletionTimestamp, row.minTimestamp());
@@ -130,7 +130,7 @@ public class BTreeRowTest
 
         BTreeRow.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(Util.clustering(table.comparator, 1));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(100, now));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(100));
         builder.addComplexDeletion(m, complexDeletion);
         builder.addCell(BufferCell.live(m, 20, ByteBufferUtil.bytes(1), CellPath.create(ByteBufferUtil.bytes(1))));
         Row row = builder.build();

@@ -91,7 +91,7 @@ public class TrieBackedRowTest
         int v2CellTimestamp = 500;
         int primaryKeyTimestamp = 2000;
         TrieBackedRow.Builder builder = row(1, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         Row row = builder.build();
         assertEquals(v2CellTimestamp, row.minTimestamp());
     }
@@ -103,7 +103,7 @@ public class TrieBackedRowTest
         int v2CellTimestamp = 500;
         int primaryKeyTimestamp = 100;
         TrieBackedRow.Builder builder = row(2, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         Row row = builder.build();
         assertEquals(primaryKeyTimestamp, row.minTimestamp());
     }
@@ -116,7 +116,7 @@ public class TrieBackedRowTest
         int primaryKeyTimestamp = 100;
         int deletionTimestamp = 50;
         TrieBackedRow.Builder builder = row(3, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(primaryKeyTimestamp));
         builder.addRowDeletion(new Row.Deletion(DeletionTime.build(deletionTimestamp, FBUtilities.nowInSeconds()), false));
         Row row = builder.build();
         assertEquals(deletionTimestamp, row.minTimestamp());
@@ -144,7 +144,7 @@ public class TrieBackedRowTest
         // Live row with simple and complex cells.
         Row.Builder builder = TrieBackedRow.builder(table.regularColumns());
         builder.newRow(Util.clustering(table.comparator, 1));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(100, now));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(100));
         builder.addCell(BufferCell.live(a, 100, ByteBufferUtil.bytes(1)));
         builder.addCell(BufferCell.live(b, 101, ByteBufferUtil.bytes("one")));
         builder.addCell(BufferCell.live(m, 102, ByteBufferUtil.bytes("x"), CellPath.create(ByteBufferUtil.bytes(1))));
@@ -172,7 +172,7 @@ public class TrieBackedRowTest
         // Complex column deleted with no remaining cells.
         builder = TrieBackedRow.builder(table.regularColumns());
         builder.newRow(Util.clustering(table.comparator, 5));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(500, now));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(500));
         builder.addComplexDeletion(m, DeletionTime.build(501, now));
         rows.add(builder.build());
 
@@ -331,7 +331,7 @@ public class TrieBackedRowTest
     {
         builder.newRow(Util.clustering(complexMetadata.comparator, 1));
         if (withLiveness)
-            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(300, FBUtilities.nowInSeconds()));
+            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(300));
         if (rowDeletion != null)
             builder.addRowDeletion(Row.Deletion.regular(rowDeletion));
         builder.addCell(cell(vMetadata, 1, 300));

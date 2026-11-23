@@ -76,7 +76,7 @@ public class ReadCommandSkippableCellsTest extends CQLTester
 
         ReadCommand command = readCommand(formatQuery("SELECT k, c, x, m['b'] FROM %s WHERE k = 1 AND c = 1"));
         long nowInSec = command.nowInSec();
-        LivenessInfo liveMarker = LivenessInfo.create(10, nowInSec);
+        LivenessInfo liveMarker = LivenessInfo.create(10);
         LivenessInfo expiredMarker = LivenessInfo.create(10, 1, nowInSec - 100);
 
         for (RowType type : RowType.values())
