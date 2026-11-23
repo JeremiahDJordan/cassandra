@@ -1245,7 +1245,7 @@ snapshot_links_per_second: 0
 # storage_compatibility_mode CASSANDRA_4 the default is "big", and "bti" is
 # refused, as Apache Cassandra 4.x can't read it.
 #sstable:
-#  selected_format: big
+#  selected_format: bti
 
 # Granularity of the collation index of rows within a partition.
 # Applies to both BIG and BTI SSTable formats. In both formats,
