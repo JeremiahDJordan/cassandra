@@ -411,6 +411,15 @@ public class EndpointState
     }
 
     @Nullable
+    public CassandraVersion getReleaseVersion()
+    {
+        VersionedValue applicationState = getApplicationState(ApplicationState.RELEASE_VERSION);
+        return applicationState != null
+               ? new CassandraVersion(applicationState.value)
+               : null;
+    }
+
+    @Nullable
     public Collection<Token> getTokens(IPartitioner partitioner)
     {
         VersionedValue value = getApplicationState(TOKENS);
