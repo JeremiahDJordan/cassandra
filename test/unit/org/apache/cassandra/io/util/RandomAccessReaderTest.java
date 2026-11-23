@@ -45,6 +45,7 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.BufferType;
@@ -1056,7 +1057,7 @@ public class RandomAccessReaderTest
         final File f = writeFile(params);
         FileHandle.Builder builder = new FileHandle.Builder(f).bufferType(params.bufferType)
                                                                      .bufferSize(params.bufferSize)
-                                                                     .mmapped(params.mmappedRegions);
+                                                                     .withDiskAccessMode(params.mmappedRegions ? DiskAccessMode.mmap : DiskAccessMode.standard);
         try (FileHandle fh = builder.complete();
              RandomAccessReader reader = fh.createReader())
         {
@@ -1106,7 +1107,7 @@ public class RandomAccessReaderTest
         for (boolean mmapped : new boolean[]{ false, true })
         {
             FileHandle.Builder builder = new FileHandle.Builder(f).bufferSize(bufferSize)
-                                                                  .mmapped(mmapped)
+                                                                  .withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard)
                                                                   .withLengthOverride(lengthOverride);
             try (FileHandle fh = builder.complete();
                  RandomAccessReader reader = fh.createReader())
@@ -1169,7 +1170,7 @@ public class RandomAccessReaderTest
                 try (MmappedRegionsCache regionsCache = new MmappedRegionsCache())
                 {
                     FileHandle.Builder builder = new FileHandle.Builder(f).bufferSize(bufferSize)
-                                                                          .mmapped(mmapped)
+                                                                          .withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard)
                                                                           .withMmappedRegionsCache(regionsCache);
                     FileHandle longHandle = null;
                     if (!shortFirst)

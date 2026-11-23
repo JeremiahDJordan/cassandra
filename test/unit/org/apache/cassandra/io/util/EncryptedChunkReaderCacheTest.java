@@ -42,6 +42,7 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.crypto.IKeyProvider;
 import org.apache.cassandra.crypto.IKeyProviderFactory;
@@ -219,7 +220,7 @@ public class EncryptedChunkReaderCacheTest
     private FileHandle.Builder handleBuilder(File file, ChunkCache chunkCache, CompressionMetadata metadata)
     {
         return new FileHandle.Builder(file).bufferSize(PageAware.PAGE_SIZE)
-                                           .mmapped(mmapped)
+                                           .withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard)
                                            .withChunkCache(chunkCache)
                                            .encryptionOnly()
                                            .withCompressionMetadata(metadata);

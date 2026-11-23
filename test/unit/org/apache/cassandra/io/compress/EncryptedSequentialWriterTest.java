@@ -32,6 +32,7 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.File;
@@ -232,7 +233,7 @@ public class EncryptedSequentialWriterTest extends SequentialWriterTest
              FileHandle fh = new FileHandle.Builder(f)
                                   .withCompressionMetadata(cm)
                                   .encryptionOnly()
-                                  .mmapped(useMemmap)
+                                  .withDiskAccessMode(useMemmap ? DiskAccessMode.mmap : DiskAccessMode.standard)
                                   .complete();
              RandomAccessReader reader = fh.createReader())
         {
