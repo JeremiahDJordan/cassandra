@@ -27,6 +27,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -95,7 +96,7 @@ public class FileHandleBuilderEncryptionTest
 
     private void assertReadable(CompressionMetadata metadata, boolean mmapped) throws IOException
     {
-        try (FileHandle fh = new FileHandle.Builder(file).mmapped(mmapped)
+        try (FileHandle fh = new FileHandle.Builder(file).withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard)
                                                          .withCompressionMetadata(metadata)
                                                          .encryptionOnly()
                                                          .complete();
@@ -174,7 +175,7 @@ public class FileHandleBuilderEncryptionTest
         {
             try (CompressionMetadata metadata = CompressionMetadata.encryptedOnly(params))
             {
-                FileHandle.Builder builder = new FileHandle.Builder(file).mmapped(mmapped).withCompressionMetadata(metadata);
+                FileHandle.Builder builder = new FileHandle.Builder(file).withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard).withCompressionMetadata(metadata);
                 assertThatThrownBy(builder::complete).isInstanceOf(IllegalStateException.class)
                                                      .hasMessageContaining("has encryption-only compression metadata but is not marked as encryption-only");
             }

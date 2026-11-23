@@ -171,7 +171,7 @@ public class CompressedRandomAccessReaderTest
             {
                 // what an early open does
                 try (CompressionMetadata metadata = writer.open(length);
-                     FileHandle fh = new FileHandle.Builder(f).mmapped(mmapped).withCompressionMetadata(metadata).complete();
+                     FileHandle fh = new FileHandle.Builder(f).withDiskAccessMode(mmapped ? DiskAccessMode.mmap : DiskAccessMode.standard).withCompressionMetadata(metadata).complete();
                      RandomAccessReader reader = fh.createReader())
                 {
                     assertEquals(length, reader.length());
