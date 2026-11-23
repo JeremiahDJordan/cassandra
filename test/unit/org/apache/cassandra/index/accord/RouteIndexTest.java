@@ -494,7 +494,7 @@ public class RouteIndexTest extends CQLTester
             try
             {
                 sut.cfs.enableAutoCompaction();
-                FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(sut.cfs));
+                FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(sut.cfs));
             }
             finally
             {

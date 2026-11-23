@@ -249,7 +249,7 @@ public class VerifyTest extends SAITester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
 
         // Force compaction
-        CompactionManager.instance.performMaximal(cfs, false);
+        CompactionManager.instance.performMaximal(cfs);
 
         // Verify the compacted SSTable
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();

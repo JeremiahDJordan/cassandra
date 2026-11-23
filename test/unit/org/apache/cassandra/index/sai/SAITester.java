@@ -644,7 +644,7 @@ public class SAITester extends CQLTester
         Iterable<ColumnFamilyStore> tables = StorageService.instance.getValidColumnFamilies(true, false, KEYSPACE, currentTable());
         tables.forEach(table ->
         {
-            long gcBefore = CompactionManager.getDefaultGcBefore(table, FBUtilities.nowInSeconds());
+            long gcBefore = table.getDefaultGcBefore(FBUtilities.nowInSeconds());
             CompactionManager.instance.submitMaximal(table, gcBefore, false);
         });
     }
