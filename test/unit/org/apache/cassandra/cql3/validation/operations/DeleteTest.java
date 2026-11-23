@@ -60,6 +60,23 @@ public class DeleteTest extends CQLTester
     }
 
     @Test
+    public void testDeleteWithEqualityAndMultiColumnNotEqual() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b, c))");
+        for (int b = 0; b < 3; b++)
+            for (int c = 0; c < 3; c++)
+                execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 0, b, c);
+
+        execute("DELETE FROM %s WHERE a = ? AND b = ? AND (b, c) != ?", 0, 1, tuple(1, 1));
+        execute("DELETE FROM %s WHERE a = ? AND (b, c) != ? AND (b, c) != ? AND b = ?", 0, tuple(0, 0), tuple(0, 2), 0);
+        execute("DELETE FROM %s WHERE a = ? AND (b, c) != ? AND (b, c) NOT IN (?) AND b = ?", 0, tuple(2, 0), tuple(2, 2), 2);
+        Object[][] rows = { row(0, 0, 0), row(0, 0, 2), row(0, 1, 1), row(0, 2, 0), row(0, 2, 2) };
+        assertRows(execute("SELECT * FROM %s"), rows);
+        flush();
+        assertRows(execute("SELECT * FROM %s"), rows);
+    }
+
+    @Test
     public void testDeleteRange() throws Throwable
     {
         testDeleteRange(true, true);

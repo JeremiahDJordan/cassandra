@@ -457,6 +457,24 @@ public class SelectMultiColumnRelationTest extends CQLTester
         assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b) = (?) AND (b, c) != ?", 0, 0, tuple(0, 1)),
                    row(0, 0, 0)
         );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) != ? AND b = ?", 0, tuple(0, 1), 0),
+                   row(0, 0, 0)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND b = ? AND (b, c) NOT IN (?, ?)", 0, 1, tuple(1, 1), tuple(0, 0)),
+                   row(0, 1, 0)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) NOT IN (?) AND b = ?", 0, tuple(0, 1), 0),
+                   row(0, 0, 0)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) != ? AND (b, c) != ? AND b = ?", 0, tuple(0, 1), tuple(1, 0), 0),
+                   row(0, 0, 0)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) != ? AND (b, c) NOT IN (?) AND b = ?", 0, tuple(0, 0), tuple(1, 1), 1),
+                   row(0, 1, 0)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) NOT IN (?) AND (b, c) NOT IN (?) AND b = ?", 0, tuple(0, 0), tuple(1, 0), 0),
+                   row(0, 0, 1)
+        );
         assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND b != ? AND (b, c) != ?", 0, 1, tuple(0, 1)),
                    row(0, 0, 0)
         );
@@ -490,6 +508,55 @@ public class SelectMultiColumnRelationTest extends CQLTester
         assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND (b, c) >= ? AND (b, c) != ?", 0, tuple(0, 1), tuple(1, 1)),
                    row(0, 0, 1),
                    row(0, 1, 0)
+        );
+    }
+
+    @Test
+    public void testEqualityAndMultiColumnNotEqualStartingAtAnotherColumn()
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b, c))");
+        assertInvalidMessage("Column \"c\" cannot be restricted by two inequalities not starting with the same column",
+                             "SELECT a, b, c FROM %s WHERE a = ? AND c = ? AND (b, c) != ? ALLOW FILTERING", 0, 1, tuple(0, 1));
+        assertInvalidMessage("Column \"c\" cannot be restricted by two inequalities not starting with the same column",
+                             "SELECT a, b, c FROM %s WHERE a = ? AND (b, c) != ? AND c = ? ALLOW FILTERING", 0, tuple(0, 1), 1);
+        assertInvalidMessage("Column \"c\" cannot be restricted by two inequalities not starting with the same column",
+                             "SELECT a, b, c FROM %s WHERE a = ? AND c = ? AND (b, c) NOT IN (?) ALLOW FILTERING", 0, 1, tuple(0, 1));
+    }
+
+    @Test
+    public void testEqualityAndMultiColumnNotEqualWithLegacyIndexes()
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, v int, PRIMARY KEY (a, b, c))");
+        createIndex("CREATE INDEX ON %s (b) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (a, b, c, v) VALUES (?, ?, ?, ?)", 0, 1, 1, 5);
+        execute("INSERT INTO %s (a, b, c, v) VALUES (?, ?, ?, ?)", 0, 1, 2, 5);
+        execute("INSERT INTO %s (a, b, c, v) VALUES (?, ?, ?, ?)", 0, 2, 1, 5);
+
+        assertRows(execute("SELECT a, b, c FROM %s WHERE a = ? AND b = ? AND (b, c) != ? AND v = ?", 0, 1, tuple(1, 2), 5),
+                   row(0, 1, 1)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE b = ? AND (b, c) != ? AND v = ? ALLOW FILTERING", 1, tuple(1, 2), 5),
+                   row(0, 1, 1)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE b = ? AND (b, c) NOT IN (?) AND v = ? ALLOW FILTERING", 1, tuple(1, 2), 5),
+                   row(0, 1, 1)
+        );
+        assertRows(execute("SELECT a, b, c FROM %s WHERE token(a) >= token(?) AND b = ? AND (b, c) != ? AND v = ? ALLOW FILTERING", 0, 1, tuple(1, 2), 5),
+                   row(0, 1, 1)
+        );
+
+        createTable("CREATE TABLE %s (a int, b int, c int, d int, PRIMARY KEY (a, b, c, d))");
+        createIndex("CREATE INDEX ON %s (b) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 1, 1, 5);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 1, 2, 5);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 1, 3, 6);
+
+        assertRows(execute("SELECT a, b, c, d FROM %s WHERE a = ? AND b = ? AND (b, c) != ? AND d = ? ALLOW FILTERING", 0, 1, tuple(1, 2), 5),
+                   row(0, 1, 1, 5)
+        );
+        assertRows(execute("SELECT a, b, c, d FROM %s WHERE a = ? AND b = ? AND (b, c) NOT IN (?) AND d = ? ALLOW FILTERING", 0, 1, tuple(1, 2), 5),
+                   row(0, 1, 1, 5)
         );
     }
 
