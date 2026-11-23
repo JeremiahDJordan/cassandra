@@ -344,13 +344,13 @@ public class WriteResponseHandlerTest
         assertThat(awr.isCompletedExceptionally()).isFalse();
 
         // LOCAL_QUORUM requires 2 failure to fail handler
-        awr.onFailure(targets.get(0).endpoint(), RequestFailureReason.UNKNOWN);
+        awr.onFailure(targets.get(0).endpoint(), RequestFailure.UNKNOWN);
         assertThat(awr.isCompleted()).isFalse();
         assertThat(awr.isCompletedExceptionally()).isFalse();
         assertThat(awr.failures()).isEqualTo(1);
         assertThat(awr.failureReasonByEndpoint()).hasSize(1);
 
-        awr.onFailure(targets.get(1).endpoint(), RequestFailureReason.UNKNOWN);
+        awr.onFailure(targets.get(1).endpoint(), RequestFailure.UNKNOWN);
         assertThat(awr.isCompleted()).isTrue();
         assertThat(awr.isCompletedExceptionally()).isTrue();
         assertThat(awr.failures()).isEqualTo(2);
