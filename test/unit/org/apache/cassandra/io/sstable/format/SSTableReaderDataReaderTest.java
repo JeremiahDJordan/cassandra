@@ -71,7 +71,7 @@ public class SSTableReaderDataReaderTest
                                     SchemaLoader.standardCFMD(KEYSPACE, CF_UNCOMPRESSED)
                                                 .compression(CompressionParams.noCompression()),
                                     SchemaLoader.standardCFMD(KEYSPACE, CF_COMPRESSED)
-                                                .compression(CompressionParams.DEFAULT));
+                                                .compression(CompressionParams.FAST));
         CompactionManager.instance.disableAutoCompaction();
     }
 

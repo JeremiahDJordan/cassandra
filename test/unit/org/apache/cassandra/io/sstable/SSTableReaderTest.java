@@ -1396,7 +1396,7 @@ public class SSTableReaderTest
         addPartitionsUnsafe(store, rowPerPartition, keys);
 
         store.forceBlockingFlush(UNIT_TESTS);
-        CompactionManager.instance.performMaximal(store, false);
+        CompactionManager.instance.performMaximal(store);
 
         SSTableReader sstable = store.getLiveSSTables().iterator().next();
 
