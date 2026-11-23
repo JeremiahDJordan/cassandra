@@ -1394,6 +1394,11 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             return prepare(state, bindVariables, keyspaceMapper);
         }
 
+        public ModificationStatement prepare(ClientState state, VariableSpecifications bindVariables)
+        {
+            return prepare(state, bindVariables, Constants.IDENTITY_STRING_MAPPER);
+        }
+
         public ModificationStatement prepare(ClientState state, VariableSpecifications bindVariables, UnaryOperator<String> keyspaceMapper)
         {
             String ks = keyspaceMapper.apply(keyspace());

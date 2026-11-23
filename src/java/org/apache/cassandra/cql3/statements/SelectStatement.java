@@ -1855,7 +1855,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         public SelectStatement prepare(VariableSpecifications variableSpecifications)
         {
-            return prepare(state, false, Constants.IDENTITY_STRING_MAPPER, variableSpecifications);
+            return prepare(variableSpecifications, Constants.IDENTITY_STRING_MAPPER);
+        }
+
+        public SelectStatement prepare(VariableSpecifications variableSpecifications, UnaryOperator<String> keyspaceMapper)
+        {
+            return prepare(state, false, keyspaceMapper, variableSpecifications);
         }
 
         public SelectStatement prepare(boolean forView)
