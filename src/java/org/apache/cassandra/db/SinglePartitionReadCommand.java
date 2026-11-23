@@ -1249,7 +1249,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         }
 
         if (metricsCollector.getMergedSSTables() > DatabaseDescriptor.getSSTablesPerReadLogThreshold())
-            noSpamLogger.info("The following query '{}' has read {} SSTables.", this.toCQLString(), metricsCollector.getMergedSSTables());
+            noSpamLogger.info("The following query '{}' has read {} SSTables.", this.toRedactedCQLString(), metricsCollector.getMergedSSTables());
 
         if (result == null || result.isEmpty())
         {
