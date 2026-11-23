@@ -22,7 +22,6 @@ import java.util.Map;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
 import org.apache.cassandra.io.compress.EncryptionConfig;
@@ -81,7 +80,7 @@ public class RowIndexEncryptedTest extends RowIndexTest
             FileHandle.Builder builder = new FileHandle.Builder(file)
                     .withCompressionMetadata(compressionMetadata)
                     .encryptionOnly()
-                    .mmapped(accessMode == Config.DiskAccessMode.mmap);
+                    .withDiskAccessMode(diskAccessMode);
 
             fh = builder.complete();
         }

@@ -98,7 +98,7 @@ public class PartitionIndexEncryptedTest extends PartitionIndexTest
         return COUNT / 4;
     }
 
-    @Parameterized.Parameters(name="accessMode {0} BC version {1} compressionParams {2} fromFile {3}")
+    @Parameterized.Parameters(name="diskAccessMode {0} BC version {1} compressionParams {2} fromFile {3}")
     public static Collection<Object[]> generateData()
     {
         return Arrays.asList(new Object[][]{
@@ -118,7 +118,7 @@ public class PartitionIndexEncryptedTest extends PartitionIndexTest
         });
     }
 
-    // Parameters 0 (accessMode) and 1 (version) are the fields of PartitionIndexTest, which its test methods read.
+    // Parameters 0 (diskAccessMode) and 1 (version) are the fields of PartitionIndexTest, which its test methods read.
     // Do not redeclare them here: JUnit matches @Parameter fields by name, so a redeclared field would be injected
     // instead and the base-class field would stay null.
 
@@ -189,7 +189,7 @@ public class PartitionIndexEncryptedTest extends PartitionIndexTest
     {
         return new FileHandle.Builder(file)
                 .bufferSize(PageAware.PAGE_SIZE)
-                .mmapped(accessMode == Config.DiskAccessMode.mmap)
+                .withDiskAccessMode(diskAccessMode)
                 .withChunkCache(ChunkCache.instance)
                 .encryptionOnly()
                 .withCompressionMetadata(compressionMetadata);
