@@ -24,9 +24,9 @@ import java.util.function.UnaryOperator;
 
 import com.google.common.base.Objects;
 
-import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.locator.InetAddressAndPort;
 
 import io.netty.buffer.ByteBuf;

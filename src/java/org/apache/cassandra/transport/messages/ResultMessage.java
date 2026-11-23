@@ -22,8 +22,8 @@ import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Message;
