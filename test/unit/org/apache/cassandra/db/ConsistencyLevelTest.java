@@ -23,66 +23,37 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
-import com.google.common.collect.HashMultimap;
-import com.google.common.collect.Multimap;
-import org.junit.After;
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
+import org.junit.Before;
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.CassandraTestBase;
+import org.apache.cassandra.CassandraTestBase.DDDaemonInitialization;
+import org.apache.cassandra.CassandraTestBase.UseOrderPreservingPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
-import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.locator.AbstractNetworkTopologySnitch;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.EverywhereStrategy;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.SimpleStrategy;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.Pair;
 
 import static org.junit.Assert.*;
 
-public class ConsistencyLevelTest
+@DDDaemonInitialization
+@UseOrderPreservingPartitioner
+public class ConsistencyLevelTest extends CassandraTestBase
 {
     private static final String KS = "test";
-    private static final Map<String, String> RACK = new HashMap<>(), DATACENTER = new HashMap<>();
-    private static final IEndpointSnitch SNITCH = new AbstractNetworkTopologySnitch()
-    {
-        @Override
-        public String getRack(InetAddressAndPort endpoint)
-        {
-            return RACK.getOrDefault(endpoint.getHostAddress(false), "RC1");
-        }
 
-        @Override
-        public String getDatacenter(InetAddressAndPort endpoint)
-        {
-            return DATACENTER.getOrDefault(endpoint.getHostAddress(false), "DC1");
-        }
-    };
-
-    @BeforeClass
-    public static void setSnitch()
+    @Before
+    public void resetClusterMetadata()
     {
-        DatabaseDescriptor.daemonInitialization();
-        DatabaseDescriptor.setEndpointSnitch(SNITCH);
-    }
-
-    @AfterClass
-    public static void resetSnitch()
-    {
-        DatabaseDescriptor.setEndpointSnitch(null);
-    }
-
-    @After
-    public void resetSnitchState()
-    {
-        RACK.clear();
-        DATACENTER.clear();
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(StubClusterMetadataService.forTesting());
     }
 
     @Test
@@ -118,12 +89,11 @@ public class ConsistencyLevelTest
     @Test
     public void allButOne_shouldBe_11_forEverywhereStrategyOnClusterOf_12() throws Exception
     {
-        testAllButOne(everywhereStrategy(
-                        dc(1, Pair.create("192.168.0.1", "A"), Pair.create("192.168.0.2", "E"), Pair.create("192.168.0.3", "H"),
-                                Pair.create("192.168.0.4", "C"), Pair.create("192.168.0.5", "I"), Pair.create("192.168.0.6", "J")),
-                        dc(2, Pair.create("192.168.1.1", "B"), Pair.create("192.168.1.2", "G"), Pair.create("192.168.1.3", "L"),
-                                Pair.create("192.168.1.4", "D"), Pair.create("192.168.1.5", "F"), Pair.create("192.168.1.6", "K"))),
-                11);
+        addDatacenter(1, Pair.create("192.168.0.1", "A"), Pair.create("192.168.0.2", "E"), Pair.create("192.168.0.3", "H"),
+                      Pair.create("192.168.0.4", "C"), Pair.create("192.168.0.5", "I"), Pair.create("192.168.0.6", "J"));
+        addDatacenter(2, Pair.create("192.168.1.1", "B"), Pair.create("192.168.1.2", "G"), Pair.create("192.168.1.3", "L"),
+                      Pair.create("192.168.1.4", "D"), Pair.create("192.168.1.5", "F"), Pair.create("192.168.1.6", "K"));
+        testAllButOne(everywhereStrategy(), 11);
     }
 
     private void testAllButOne(AbstractReplicationStrategy replicationStrategy, int expected)
@@ -142,39 +112,34 @@ public class ConsistencyLevelTest
         {
             config.put("DC" + i, Integer.toString(dc[i]));
         }
-        return new NetworkTopologyStrategy(KS, new TokenMetadata(), SNITCH, config);
+        return new NetworkTopologyStrategy(KS, config);
     }
 
     private static AbstractReplicationStrategy simpleStrategy(int replicationFactory)
     {
         Map<String, String> config = Collections.singletonMap("replication_factor", Integer.toString(replicationFactory));
-        return new SimpleStrategy(KS, new TokenMetadata(), SNITCH, config);
+        return new SimpleStrategy(KS, config);
     }
 
-    @SafeVarargs
-    private static AbstractReplicationStrategy everywhereStrategy(Multimap<InetAddressAndPort, Token>... dcs)
+    private static AbstractReplicationStrategy everywhereStrategy()
     {
-        TokenMetadata metadata = new TokenMetadata();
-        for (Multimap<InetAddressAndPort, Token> dc : dcs)
-        {
-            metadata.updateNormalTokens(dc);
-        }
-        return new EverywhereStrategy(KS, metadata, SNITCH, Collections.emptyMap());
+        return new EverywhereStrategy(KS, Collections.emptyMap());
     }
 
     private static AbstractReplicationStrategy localStrategy()
     {
-        return new LocalStrategy(KS, new TokenMetadata(), SNITCH, Collections.emptyMap());
+        return new LocalStrategy(KS, Collections.emptyMap());
     }
 
-    private static Multimap<InetAddressAndPort, Token> dc(int id, Pair<String, String>... addressToken) throws UnknownHostException
+    @SafeVarargs
+    private static void addDatacenter(int id, Pair<String, String>... addressToken) throws UnknownHostException
     {
-        Multimap<InetAddressAndPort, Token> dc = HashMultimap.create();
         for (Pair<String, String> pair : addressToken)
         {
-            DATACENTER.put(pair.left, "DC" + id);
-            dc.put(InetAddressAndPort.getByName(pair.left), new OrderPreservingPartitioner.StringToken(pair.right));
+            ClusterMetadataTestHelper.addEndpoint(InetAddressAndPort.getByName(pair.left),
+                                                  new OrderPreservingPartitioner.StringToken(pair.right),
+                                                  "DC" + id,
+                                                  "RC1");
         }
-        return dc;
     }
 }
