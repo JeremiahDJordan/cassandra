@@ -2359,19 +2359,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         {
             switch (state)
             {
-                case RELEASE_VERSION:
-                    SystemKeyspace.updatePeerInfo(endpoint, "release_version", value.value);
-                    break;
-                case RPC_ADDRESS:
-                    try
-                    {
-                        SystemKeyspace.updatePeerInfo(endpoint, "rpc_address", InetAddress.getByName(value.value));
-                    }
-                    catch (UnknownHostException e)
-                    {
-                        throw new RuntimeException(e);
-                    }
-                    break;
                 case NATIVE_ADDRESS_AND_PORT:
                     try
                     {
@@ -2396,9 +2383,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                         logger.info("Node {} state jump to shutdown", endpoint);
                     else if (moveName.equals(VersionedValue.STATUS_NORMAL))
                         logger.info("Node {} state jump to NORMAL", endpoint);
-                    break;
-                case SCHEMA:
-                    SystemKeyspace.updatePeerInfo(endpoint, "schema_version", UUID.fromString(value.value));
                     break;
             }
         }
