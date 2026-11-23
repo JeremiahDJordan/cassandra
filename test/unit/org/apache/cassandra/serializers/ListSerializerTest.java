@@ -19,6 +19,7 @@ package org.apache.cassandra.serializers;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 import org.junit.Test;
 
@@ -31,7 +32,8 @@ import static org.junit.Assert.assertTrue;
 public class ListSerializerTest
 {
     /**
-     * A null element of a serialized list matches no value, and the elements after it are still compared.
+     * A null element of a serialized list is given to the predicate as null, and the elements after it are still
+     * compared.
      */
     @Test
     public void testAnyMatchWithNullElements()
@@ -40,9 +42,10 @@ public class ListSerializerTest
         List<ByteBuffer> values = Arrays.asList(null, Int32Type.instance.decompose(1), null, Int32Type.instance.decompose(2));
         ByteBuffer list = serializer.pack(values);
 
-        assertTrue(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 1));
-        assertTrue(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 2));
-        assertFalse(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 3));
-        assertFalse(serializer.anyMatch(serializer.pack(Arrays.asList(null, null)), v -> true));
+        assertTrue(serializer.anyMatch(list, v -> v != null && Int32Type.instance.compose(v) == 1));
+        assertTrue(serializer.anyMatch(list, v -> v != null && Int32Type.instance.compose(v) == 2));
+        assertFalse(serializer.anyMatch(list, v -> v != null && Int32Type.instance.compose(v) == 3));
+        assertTrue(serializer.anyMatch(serializer.pack(Arrays.asList(null, null)), Objects::isNull));
+        assertFalse(serializer.anyMatch(serializer.pack(Arrays.asList(null, null)), Objects::nonNull));
     }
 }
