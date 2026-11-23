@@ -34,7 +34,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailure;
-import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.InternodeOutboundMetrics;
@@ -338,7 +337,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
         // fail the request right away rather than let it time out. Other failures, including the loss of the connection
         // while a message is written, are handled like timeouts, as the request may succeed if tried again.
         if (Throwables.isCausedBy(failure, IncompatibleMessagingVersionException.class))
-            removeAndFail(message, peer, RequestFailureReason.UNKNOWN);
+            removeAndFail(message, peer, RequestFailure.UNKNOWN);
         else
             removeAndExpire(message, peer);
     }
@@ -349,21 +348,21 @@ public class RequestCallbacks implements OutboundMessageCallbacks
         removeAndExpire(message, peer);
     }
 
-    private void removeAndFail(Message<?> message, InetAddressAndPort peer, RequestFailureReason reason)
+    private void removeAndFail(Message<?> message, InetAddressAndPort peer, RequestFailure failure)
     {
-        removeAndFail(message.id(), peer, reason);
+        removeAndFail(message.id(), peer, failure);
 
         /* in case of a write sent to a different DC, also fail all forwarding targets */
         ForwardingInfo forwardTo = message.forwardTo();
         if (null != forwardTo)
-            forwardTo.forEach((id, target) -> removeAndFail(id, target, reason));
+            forwardTo.forEach((id, target) -> removeAndFail(id, target, failure));
     }
 
-    private void removeAndFail(long id, InetAddressAndPort peer, RequestFailureReason reason)
+    private void removeAndFail(long id, InetAddressAndPort peer, RequestFailure failure)
     {
         CallbackInfo info = remove(id, peer);
         if (null != info && info.invokeOnFailure())
-            INTERNAL_RESPONSE.submit(() -> info.callback.onFailure(info.peer, reason));
+            INTERNAL_RESPONSE.submit(() -> info.callback.onFailure(info.peer, failure));
     }
 
     private void removeAndExpire(Message message, InetAddressAndPort peer)
