@@ -392,6 +392,8 @@ public class DatabaseDescriptor
         setConfig(config.get());
         clear();
         applyAll();
+        createAllDirectories();
+        applyGuardrails(); // GuardrailsOptions.validateDataDiskUsageMaxDiskSize requires created directories
         AuthConfig.applyAuth();
     }
 
