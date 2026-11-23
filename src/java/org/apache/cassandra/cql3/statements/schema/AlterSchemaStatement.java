@@ -210,7 +210,11 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         Keyspaces proposed = apply(metadata);
         KeyspacesDiff localDiff =  Keyspaces.diff(metadata.schema.getKeyspaces(), proposed);
         if (localDiff.isEmpty())
+        {
+            // a statement that changes nothing, such as the creation of an ignored DSE index, still warns the client
+            clientWarnings(localDiff).forEach(ClientWarn.instance::warn);
             return new ResultMessage.Void();
+        }
 
         ClusterMetadata result = commit(metadata);
 
