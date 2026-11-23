@@ -222,7 +222,7 @@ public class MessageTest
     }
 
     @Test
-    public void testNonStaticFailureResponse() throws IOException
+    public void testNonStaticFailureResponse() throws Exception
     {
         Message<String> incomingMessage = Message.builder(Verb.MUTATION_REQ, "some-payload").withId(1).build();
         Message<RequestFailure> msg = incomingMessage.failureResponse(RequestFailureReason.INCOMPATIBLE_SCHEMA);
