@@ -240,9 +240,9 @@ public class EntireSSTableStreamConcurrentComponentMutationTest
         {
             CassandraStreamHeader header = CassandraStreamHeader.serializer.deserialize(in, MessagingService.current_version);
             CassandraEntireSSTableStreamReader reader = new CassandraEntireSSTableStreamReader(messageHeader, header, session);
-            StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction();
+            StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction(store.metadata);
             SSTableTxnSingleStreamWriter writer = (SSTableTxnSingleStreamWriter) reader.read(in);
-            SSTableReader streamedSSTable = Iterables.getOnlyElement(writer.transferOwnershipTo(stt));
+            SSTableReader streamedSSTable = Iterables.getOnlyElement(writer.transferOwnershipTo(stt, store.getStorageHandler()));
             SSTableUtils.assertContentEquals(sstable, streamedSSTable);
             stt.abort();
         }

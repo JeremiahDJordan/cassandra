@@ -183,8 +183,8 @@ public class CassandraEntireSSTableStreamWriterTest
             CassandraEntireSSTableStreamReader reader = new CassandraEntireSSTableStreamReader(new StreamMessageHeader(sstable.metadata().id, peer, session.planId(), false, 0, 0, 0, null), header, session);
 
             SSTableTxnSingleStreamWriter sstableWriter = (SSTableTxnSingleStreamWriter) reader.read(new DataInputBuffer(serializedFile.nioBuffer(), false));
-            StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction();
-            Collection<SSTableReader> newSstables = sstableWriter.transferOwnershipTo(stt);
+            StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction(store.metadata);
+            Collection<SSTableReader> newSstables = sstableWriter.transferOwnershipTo(stt, store.getStorageHandler());
             assertEquals(1, newSstables.size());
             stt.abort();
         }
