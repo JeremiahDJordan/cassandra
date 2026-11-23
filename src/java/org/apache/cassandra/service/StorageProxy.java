@@ -167,6 +167,7 @@ import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.UnsupportedTransactionConsistencyLevel;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitConsumer;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitMutations;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingDecision;
@@ -303,50 +304,136 @@ public class StorageProxy implements StorageProxyMBean
         {
             Tracing.trace("Determining replicas for atomic batch");
             long startTime = nanoTime();
+            boolean attributeNonAccordLatency = true;
+            long nonAccordEndTime = -1;
 
             QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(clientState, true, mutations, consistencyLevel);
 
             if (mutations.stream().anyMatch(mutation -> Keyspace.open(mutation.getKeyspaceName()).getReplicationStrategy().hasTransientReplicas()))
                 throw new AssertionError("Logged batches are unsupported with transient replication");
 
+            List<Mutation> mutationList = mutations instanceof List ? (List<Mutation>) mutations : new ArrayList<>(mutations);
             try
             {
-
-                // If we are requiring quorum nodes for removal, we upgrade consistency level to QUORUM unless we already
-                // require ALL, or EACH_QUORUM. This is so that *at least* QUORUM nodes see the update.
-                ConsistencyLevel batchConsistencyLevel = requireQuorumForRemove
-                                                         ? ConsistencyLevel.QUORUM
-                                                         : consistencyLevel;
-
-                switch (consistencyLevel)
-                {
-                    case ALL:
-                    case EACH_QUORUM:
-                        batchConsistencyLevel = consistencyLevel;
-                }
-
-                ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forBatchlogWrite(batchConsistencyLevel == ConsistencyLevel.ANY,
-                                                                                 false,
-                                                                                 mutations.iterator().next().getKeyspaceName());
-
+                ConsistencyLevel batchConsistencyLevel = consistencyLevelForBatchLog(consistencyLevel, requireQuorumForRemove);
+                // This can't be updated for each iteration because cleanup has to go to the correct replicas which is where the batchlog is originally written
+                ReplicaPlan.ForWrite batchlogReplicaPlan = ReplicaPlans.forBatchlogWrite(batchConsistencyLevel == ConsistencyLevel.ANY,
+                                                                                         false,
+                                                                                         mutations.iterator().next().getKeyspaceName());
                 final TimeUUID batchUUID = nextTimeUUID();
-                BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
-                                                              () -> asyncRemoveFromBatchlog(replicaPlan, batchUUID, requestTime));
+                boolean wroteToBatchLog = false;
+                while (true)
+                {
+                    ClusterMetadata cm = ClusterMetadata.current();
+                    // In case we hit an error in before/during splitting
+                    attributeNonAccordLatency = true;
+                    List<WriteResponseHandlerWrapper> wrappers = new ArrayList<>(mutations.size());
+                    List<Mutation> accordMutations = new ArrayList<>(mutations.size());
+                    BatchlogCleanup cleanup = new BatchlogCleanup(() -> asyncRemoveFromBatchlog(batchlogReplicaPlan, batchUUID, requestTime));
 
-                // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
-                List<WriteResponseHandlerWrapper> wrappers = wrapBatchResponseHandlers(mutations, consistencyLevel, batchConsistencyLevel, cleanup, requestTime);
+                    // add a handler for each mutation that will not be written on Accord - includes checking availability, but doesn't initiate any writes, yet
+                    SplitConsumer<Mutation> splitConsumer = (accordMutation, normalMutation, originalMutations, mutationIndex) -> {
+                        if (accordMutation != null)
+                            accordMutations.add(accordMutation);
 
-                // write to the batchlog
-                syncWriteToBatchlog(mutations, replicaPlan, batchUUID, requestTime);
+                        if (normalMutation == null)
+                            return;
 
-                // now actually perform the writes and wait for them to complete
-                // note this is the actual change between CC and OSS - OSS uses syncWriteBatchedMutations and does not
-                // include waiting for the batched mutations to complete
-                asyncWriteBatchedMutations(wrappers, requestTime);
+                        wrappers.add(wrapBatchResponseHandler(cm, normalMutation, consistencyLevel, batchConsistencyLevel, WriteType.BATCH, cleanup, requestTime));
+                    };
+                    splitMutationsIntoAccordAndNormal(cm, mutationList, splitConsumer);
+                    attributeNonAccordLatency = !wrappers.isEmpty();
+                    cleanup.setMutationsWaitingFor(wrappers.size() + (accordMutations.isEmpty() ? 0 : 1));
+                    Tracing.trace("Split batch into Accord {} and normal {}", accordMutations, wrappers);
 
-                // wait for batched mutations to complete
-                for (StorageProxy.WriteResponseHandlerWrapper wrapper : wrappers)
-                    wrapper.handler.get();
+                    // If the entire batch can execute on Accord then we can skip the batch log entirely
+                    // Write to the batch log first in case it fails so we don't end up with Accord applying
+                    // part of the batch independently
+                    if (!wrappers.isEmpty() && !wroteToBatchLog)
+                    {
+                        // write to the batchlog, including writes that will be routed to Accord to preserve the behavior
+                        // of the batch log where if part of a batch is visible then eventually the entire batch is visible.
+                        // If the Accord routed mutations depend on the Accord txn succeeding then it is no longer consistent
+                        // with the mutations delivered by the batch log since an unacknowledged Accord txn won't be retried
+                        // unless those mutations are also written to the batch log
+                        // Only write to the log once and reuse the batchUUID for every attempt to route the mutations correctly
+                        syncWriteToBatchlog(mutations, batchlogReplicaPlan, batchUUID, requestTime);
+                        Tracing.trace("Successfully wrote to batchlog");
+                        wroteToBatchLog = true;
+                    }
+
+                    // Start Accord executing so it executes while the mutations are synchronously applied
+                    IAccordResult<TxnResult> accordResult = !accordMutations.isEmpty() ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, AccordTimestamps.DECLARED) : null;
+
+                    Throwable failure = null;
+                    try
+                    {
+                        // now actually perform the writes and wait for them to complete
+                        // note this is the actual change between CC and OSS - OSS uses syncWriteBatchedMutations and does not
+                        // include waiting for the batched mutations to complete
+                        if (!wrappers.isEmpty())
+                        {
+                            asyncWriteBatchedMutations(wrappers, requestTime);
+
+                            // wait for batched mutations to complete
+                            for (StorageProxy.WriteResponseHandlerWrapper wrapper : wrappers)
+                                wrapper.handler.get();
+                            Tracing.trace("Successfully wrote normal mutations");
+                        }
+                    }
+                    catch (RetryOnDifferentSystemException e)
+                    {
+                        metrics.writeMetrics.retryDifferentSystem.mark();
+                        metrics.writeMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
+                        logger.debug("Retrying batch txn on different system because some mutations were misrouted");
+                        Tracing.trace("Got {} from normal mutations, will retry", e);
+                        continue;
+                    }
+                    catch (CoordinatorBehindException e)
+                    {
+                        metrics.writeMetrics.retryCoordinatorBehind.mark();
+                        metrics.writeMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
+                        mutations.forEach(IMutation::clearCachedSerializationsForRetry);
+                        logger.debug("Retrying batch now that coordinator has caught up to cluster metadata");
+                        Tracing.trace("Got {} from normal mutations, will retry", e);
+                        continue;
+                    }
+                    catch (Exception e)
+                    {
+                        failure = Throwables.merge(failure, e);
+                    }
+                    finally
+                    {
+                        // Try to exclude most of the Accord time
+                        nonAccordEndTime = nanoTime();
+                    }
+
+                    // Check if the Accord mutations succeeded asynchronously
+                    try
+                    {
+                        // It's notable here that the Accord portion of the batch will not be hinted
+                        // while the regular mutations are hinted on failure and also going to be replayed later from
+                        // the batch log. It wouldn't be difficult to add hinting here, but it does seem redundant with
+                        // the batch log.
+                        if (accordResult != null)
+                        {
+                            TxnResult result = accordResult.awaitAndGet();
+                            TxnResult.Kind kind = result.kind();
+                            if (kind == retry_new_protocol && failure == null)
+                                continue;
+                            TxnValidationRejection.maybeThrow(result);
+                            Tracing.trace("Successfully wrote Accord mutations");
+                            cleanup.ackMutation();
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        failure = Throwables.merge(failure, e);
+                    }
+                    if (failure != null)
+                        throw unchecked(failure);
+                    break;
+                }
 
                 writeTracker.onDone();
             }
@@ -374,16 +461,26 @@ public class StorageProxy implements StorageProxyMBean
                 writeTracker.onError(e);
                 throw e;
             }
+            catch (RuntimeException e)
+            {
+                // Unexpected error so it would be helpful to have details
+                Tracing.trace("{}", getStackTraceAsToString(e));
+                throw e;
+            }
             finally
             {
-                long endTime = nanoTime();
-                long latency = endTime - startTime;
-                long serviceLatency = endTime - requestTime.startedAtNanos();
-                metrics.writeMetrics.executionTimeMetrics.addNano(latency);
-                metrics.writeMetrics.serviceTimeMetrics.addNano(serviceLatency);
-                metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
-                metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
-                StorageProxy.updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+                if (attributeNonAccordLatency)
+                {
+                    // On the exception path nonAccordEndTime will be -1
+                    long endTime = nonAccordEndTime != -1 ? nonAccordEndTime : nanoTime();
+                    long latency = endTime - startTime;
+                    long serviceLatency = endTime - requestTime.startedAtNanos();
+                    metrics.writeMetrics.executionTimeMetrics.addNano(latency);
+                    metrics.writeMetrics.serviceTimeMetrics.addNano(serviceLatency);
+                    metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+                    metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
+                    StorageProxy.updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+                }
             }
         }
 
@@ -2033,10 +2130,20 @@ public class StorageProxy implements StorageProxyMBean
                                                                                   WriteType writeType,
                                                                                   Dispatcher.RequestTime requestTime)
     {
+        return getWriteResponseHandler(ClusterMetadata.current(), mutation, consistencyLevel, callback, writeType, requestTime);
+    }
+
+    private static AbstractWriteResponseHandler<IMutation> getWriteResponseHandler(ClusterMetadata metadata,
+                                                                                   IMutation mutation,
+                                                                                   ConsistencyLevel consistencyLevel,
+                                                                                   @Nullable Runnable callback,
+                                                                                   WriteType writeType,
+                                                                                   Dispatcher.RequestTime requestTime)
+    {
         Keyspace keyspace = mutation.getKeyspace();
         Token tk = mutation.key().getToken();
 
-        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeNormal);
+        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(metadata, keyspace, consistencyLevel, tk, ReplicaPlans.writeNormal);
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspace.getName());
         if (replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
             metrics.writeMetrics.localRequests.mark();
@@ -2085,7 +2192,18 @@ public class StorageProxy implements StorageProxyMBean
                                                                        BatchlogResponseHandler.BatchlogCleanup cleanup,
                                                                        Dispatcher.RequestTime requestTime)
     {
-        AbstractWriteResponseHandler<IMutation> writeHandler = getWriteResponseHandler(mutation, consistencyLevel, null, writeType, requestTime);
+        return wrapBatchResponseHandler(ClusterMetadata.current(), mutation, consistencyLevel, batchConsistencyLevel, writeType, cleanup, requestTime);
+    }
+
+    private static WriteResponseHandlerWrapper wrapBatchResponseHandler(ClusterMetadata metadata,
+                                                                        Mutation mutation,
+                                                                        ConsistencyLevel consistencyLevel,
+                                                                        ConsistencyLevel batchConsistencyLevel,
+                                                                        WriteType writeType,
+                                                                        BatchlogResponseHandler.BatchlogCleanup cleanup,
+                                                                        Dispatcher.RequestTime requestTime)
+    {
+        AbstractWriteResponseHandler<IMutation> writeHandler = getWriteResponseHandler(metadata, mutation, consistencyLevel, null, writeType, requestTime);
         int batchlogBlockFor = batchConsistencyLevel.blockFor(writeHandler.replicaPlan().replicationStrategy());
         BatchlogResponseHandler<IMutation> batchHandler = new BatchlogResponseHandler<>(writeHandler, batchlogBlockFor, cleanup, requestTime);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
