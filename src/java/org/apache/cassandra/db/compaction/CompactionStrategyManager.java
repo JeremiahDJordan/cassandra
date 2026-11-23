@@ -509,13 +509,13 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
 
         params = compactionParams;
 
-        // full reload or switch from a strategy not managed by CompactionStrategyManager
-        if (metadataParams == null || reason == ReloadReason.FULL)
-            metadataParams = realm.metadata().params.compaction;
-        else if (reason == ReloadReason.METADATA_CHANGE)
+        if (reason == ReloadReason.METADATA_CHANGE)
             // metadataParams are aligned with compactionParams. We do not access TableParams.COMPACTION to avoid racing with
-            // concurrent ALTER TABLE metadata change.
+            // concurrent ALTER TABLE metadata change, and because the table metadata may not show the change yet.
             metadataParams = compactionParams;
+        // full reload or switch from a strategy not managed by CompactionStrategyManager
+        else if (metadataParams == null || reason == ReloadReason.FULL)
+            metadataParams = realm.metadata().params.compaction;
 
         // no-op for DISK_BOUNDARIES_UPDATED and JMX_REQUEST. DISK_BOUNDARIES_UPDATED does not change compaction params
         // and JMX changes do not affect table metadata
