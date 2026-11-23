@@ -2939,8 +2939,12 @@ max_security_label_length: 48
 # ** HCD_1:       Stays compatible with the HCD 1 (DataStax 4.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 1, or from HCD 2 nodes that still
 #                run in HCD_1.
-# ** CASSANDRA_5: Stays compatible with Apache Cassandra 5.0 in features, formats and component versions. Use it when
-#                upgrading from Apache Cassandra 5.0.
+# ** CASSANDRA_5: Stays compatible with Apache Cassandra 5.0 in features and in the formats of sstables, commit log,
+#                hints, batchlog and system_schema tables. Use it when upgrading from Apache Cassandra 5.0. It writes
+#                big sstables as oa and bti sstables as da, as Apache Cassandra 5.0 does; don't set
+#                -Dcassandra.trie_index_format_version to an earlier bti version, which Apache Cassandra 5.0 can't
+#                read. SAI indexes are written in this version's formats and must be rebuilt after a rollback to
+#                Apache Cassandra 5.0.
 # ** HCD_2:       Stays compatible with the HCD 2 (DataStax 5.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.

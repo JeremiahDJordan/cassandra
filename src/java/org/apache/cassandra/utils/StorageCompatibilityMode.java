@@ -54,7 +54,11 @@ public enum StorageCompatibilityMode
      * Similar to CASSANDRA_4.
      * The new features in 6.0 are
      * - ZSTD dictionary-based compression. Once SSTables are compressed with dictionary, they cannot be rolled back.
-     * Commit log, hints and batchlog are written at the Cassandra 5.0 messaging version.
+     * Commit log, hints and batchlog are written at the Cassandra 5.0 messaging version, and the system_schema tables
+     * have the Cassandra 5.0 columns, without fast_path and with auto_repair only if
+     * {@link org.apache.cassandra.config.CassandraRelevantProperties#AUTOREPAIR_ENABLE} is set.
+     * BTI sstables are written as da, the version Cassandra 5.0 writes.
+     * SAI indexes are written in DataStax's on-disk versions, so they must be rebuilt after a rollback to 5.0.
      */
     CASSANDRA_5(5),
 
@@ -109,7 +113,7 @@ public enum StorageCompatibilityMode
 
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
-        if (selectedFormat.name().equals(BtiFormat.NAME) && this == StorageCompatibilityMode.CASSANDRA_4)
+        if (selectedFormat.name().equals(BtiFormat.NAME) && this == CASSANDRA_4)
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available when in storage compatibility mode '%s'.",
                                                            selectedFormat.name(),
                                                            this));
