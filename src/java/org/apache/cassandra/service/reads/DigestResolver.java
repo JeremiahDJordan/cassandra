@@ -127,7 +127,7 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
     private PartitionIterator resolveDataResponses(Collection<Message<ReadResponse>> responses)
     {
         DataResolver<E, P> dataResolver
-                = new DataResolver<>(command, replicaPlan, NoopReadRepair.instance, requestTime, readTracker);
+                = new DataResolver<>(coordinator, command, replicaPlan, NoopReadRepair.instance, requestTime, readTracker);
         for (Message<ReadResponse> response : responses)
         {
             // these reads send no digest requests (see AbstractReadExecutor), and resolving fewer responses than the
