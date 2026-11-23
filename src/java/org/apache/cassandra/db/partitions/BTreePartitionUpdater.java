@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.db.partitions;
 
+import java.util.Iterator;
+
 import org.apache.cassandra.db.DeletionInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -93,8 +95,10 @@ public class BTreePartitionUpdater extends BasePartitionUpdater implements Updat
             // a typical case when all values in the update are used in the result of the merge
             // clustering key cloning is needed when we have an insert but not needed when we have an update,
             // so we may allocate a bit more than needed sometimes
-            for (Row row : update)
+            Iterator<Row> rows = update.rowIterator();
+            while (rows.hasNext())
             {
+                Row row = rows.next();
                 estimitedCloneSize += (int) row.accumulate((cd, v) -> v + cd.estimateCloneSize(cloner), 0);
                 estimitedCloneSize += cloner.estimateCloneSize(row.clustering());
             }
