@@ -66,6 +66,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWriter>
 {
     public static final String NAME = "big";
+    // the version written in the 4.x storage compatibility modes
+    public static final String STORAGE_COMPATIBILITY_4_VERSION = "nb";
 
     private final Version latestVersion = new BigVersion(this, BigVersion.current_version);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
@@ -334,18 +336,8 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     {
         public static final String current_version = currentVersion();
         public static final String earliest_supported_version = "ma";
-
-        private static final char newest_readable_version_family = newestReadableVersionFamily();
-
-        /**
-         * From the mode the process runs in, so a tool or client reads {@code oa} whatever it writes. While {@code me}
-         * is written, the {@code nb} and {@code oa} sstables of this software stay readable.
-         */
-        private static char newestReadableVersionFamily()
-        {
-            char family = versionWrittenIn(StorageCompatibilityMode.current()).charAt(0);
-            return family == 'm' ? 'o' : family;
-        }
+        // the newest version read except in the mode CASSANDRA_4, whatever version is written
+        public static final String latest_supported_version = "oa";
 
         /** Chosen when this class loads, from the mode that governs what is written on disk. */
         private static String currentVersion()
@@ -368,6 +360,7 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         //
         // NOTE: When adding a new version:
         //  - Please add it to LegacySSTableTest
+        //  - Please update latest_supported_version
         //  - Please maybe add it to hasOriginatingHostId's regexp
 
         private final boolean isLatestVersion;
@@ -554,8 +547,29 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         @Override
         public boolean isCompatible()
         {
-            return version.compareTo(earliest_supported_version) >= 0
-                   && version.charAt(0) <= newest_readable_version_family;
+            return isSupported() && !isRefusedByStorageCompatibilityMode();
+        }
+
+        @Override
+        public boolean isRefusedByStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
+        }
+
+        @Override
+        public boolean isNewerThanStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1;
+        }
+
+        private boolean isNewerThan4x()
+        {
+            return isSupported() && version.charAt(0) > STORAGE_COMPATIBILITY_4_VERSION.charAt(0);
+        }
+
+        private boolean isSupported()
+        {
+            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= latest_supported_version.charAt(0);
         }
 
         @Override
