@@ -30,7 +30,7 @@ import org.apache.cassandra.db.SystemKeyspace.BootstrapState;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.service.DecommissionHook;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
@@ -113,8 +113,8 @@ public class DecommissionHookTest extends TestBaseImpl
             // routes mutations here any more. This also transitively proves the batch log finished
             // its final replay -- batchlogReplay.get() is sequenced before leaveRing() inside
             // unbootstrap().
-            Observed.stillRingMember = StorageService.instance.getTokenMetadata()
-                                                              .isMember(FBUtilities.getBroadcastAddressAndPort());
+            ClusterMetadata metadata = ClusterMetadata.current();
+            Observed.stillRingMember = !metadata.tokenMap.tokens(metadata.myNodeId()).isEmpty();
             // ...but nothing is shut down yet, so we can still coordinate queries.
             Observed.nativeTransportRunning = StorageService.instance.isNativeTransportRunning();
             try
@@ -335,12 +335,10 @@ public class DecommissionHookTest extends TestBaseImpl
      * A hook that throws must not silently skip the hooks behind it, must be reported, and must
      * still leave the node fully decommissioned.
      *
-     * The node state is the subtle part. Hooks run after unbootstrap(), so the data has already
-     * streamed away and leaveRing() has run. Stopping at DECOMMISSION_FAILED there would strand the
-     * node for good: a retry is rejected by decommission()'s ring-membership check (leaveRing()
-     * removed us from TokenMetadata), and leaveRing() persisted NEEDS_BOOTSTRAP, so a restart would
-     * bootstrap the node back into the ring instead. So the decommission finishes and the failure
-     * is reported afterwards.
+     * The node state is the subtle part. Hooks run once the node has left the ring, so the data has
+     * already streamed away. Stopping at DECOMMISSION_FAILED there would strand the node for good: a
+     * retry starts a new leave, which the cluster metadata rejects for a node that is no longer
+     * joined. So the decommission finishes and the failure is reported afterwards.
      */
     @Test
     public void testFailingHookIsReportedButStillCompletesTheDecommission() throws Throwable
@@ -378,18 +376,16 @@ public class DecommissionHookTest extends TestBaseImpl
                 assertEquals(BootstrapState.DECOMMISSIONED.name(), StorageService.instance.getBootstrapState());
                 assertFalse(StorageService.instance.isDecommissioning());
 
-                // ...so the operator is not stuck. Reaching DECOMMISSIONED is what makes the repeat
-                // call hit decommission()'s existing early return instead of the ring-membership
-                // check that would reject it forever -- which is the whole reason a hook failure
-                // must not stop the decommission short. Hooks do not run a second time.
+                // A repeat decommission is refused for the DECOMMISSIONED state, without running the hooks again.
                 Observed.order.clear();
                 try
                 {
                     StorageService.instance.decommission(true);
+                    fail("decommissioning an already decommissioned node should be refused");
                 }
-                catch (Throwable t)
+                catch (UnsupportedOperationException e)
                 {
-                    fail("decommissioning an already decommissioned node should be a no-op, got: " + t);
+                    assertTrue(e.getMessage(), e.getMessage().contains(DECOMMISSIONED.name()));
                 }
                 assertEquals("a repeat decommission must not re-run the hooks",
                              Collections.emptyList(), Observed.order);
