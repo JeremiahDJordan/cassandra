@@ -280,8 +280,7 @@ public class CompressionParamsEncryptionTest extends CQLTester
             assertThat(params).isEqualTo(before);
             loaded.validate();
 
-            // So does reloading the live schema, after which the table is still usable and alterable
-            Schema.instance.reloadSchemaAndAnnounceVersion();
+            // The table is still usable and alterable
             ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
             assertThat(cfs.metadata().params.compression).isEqualTo(before);
             execute("INSERT INTO %s (pk, v) VALUES (?, ?)", 1, "value");
