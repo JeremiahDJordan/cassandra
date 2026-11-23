@@ -137,7 +137,8 @@ public class VerbTest
     public void decorateHandler() throws IOException
     {
         CountingVerbHandler handler = new CountingVerbHandler();
-        Verb decoratedVerb = addFakeVerb(23, "DECORATED_VERB", () -> handler);
+        Verb decoratedVerb = Verb.UNUSED_CUSTOM_VERB;
+        Verb.decorateHandler(Arrays.asList(decoratedVerb), (oldHandler) -> handler);
 
         Verb.decorateHandler(Arrays.asList(decoratedVerb), (oldHandler) -> new DoubleCaller((IVerbHandler<Integer>) oldHandler));
         decoratedVerb.handler().doVerb(null);
