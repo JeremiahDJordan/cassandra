@@ -23,6 +23,7 @@ import java.util.HashMap;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.index.sai.SAITester;
 
 import static org.junit.Assert.assertEquals;
@@ -285,7 +286,7 @@ public class CollectionIndexingTest extends SAITester.Versioned
     {
         createPopulatedFrozenMap();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertInvalidMessage("Map-entry equality predicates on frozen map column value are not supported",
+        assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "value"),
                 "SELECT * FROM %s WHERE value[1] = 'v1'");
     }
 
