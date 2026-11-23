@@ -25,9 +25,11 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.management.InstanceNotFoundException;
 
@@ -45,8 +47,11 @@ import org.apache.cassandra.tools.nodetool.layout.CassandraCliHelpLayout;
 import org.apache.cassandra.utils.FBUtilities;
 
 import picocli.CommandLine;
+import picocli.CommandLine.Model.CommandSpec;
 
 import static com.google.common.base.Throwables.getStackTraceAsString;
+import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_NODETOOL_EXTENSION_CLASSES;
 import static org.apache.cassandra.io.util.File.WriteMode.APPEND;
 import static org.apache.cassandra.tools.nodetool.PrintPortMixin.PRINT_PORT_LONG;
 import static org.apache.cassandra.tools.nodetool.PrintPortMixin.PRINT_PORT_SHORT;
@@ -99,7 +104,9 @@ public class NodeTool
     {
         try
         {
-            CommandLine commandLine = createCommandLine(new CassandraCliFactory(nodeProbeFactory, output));
+            CassandraCliFactory factory = new CassandraCliFactory(nodeProbeFactory, output);
+            CommandLine commandLine = createCommandLine(factory);
+            addExtensions(commandLine, factory);
             commandLine.setOut(new PrintWriter(output.out, true));
             commandLine.setErr(new PrintWriter(output.err, true));
 
@@ -197,6 +204,134 @@ public class NodeTool
     {
         return new CommandLine(new NodetoolCommand(), factory)
                    .addMixin(JmxConnect.MIXIN_KEY, factory.create(JmxConnect.class));
+    }
+
+    /**
+     * Adds the commands of the {@link NodeToolExtension}s listed in {@link CassandraRelevantProperties#CUSTOM_NODETOOL_EXTENSION_CLASSES},
+     * in the order they are listed. An extension that cannot be instantiated, is listed twice, or whose commands
+     * cannot be added is skipped alone, with a warning on the error output: a broken extension must never take the
+     * built-in commands down.
+     */
+    private void addExtensions(CommandLine commandLine, CommandLine.IFactory factory)
+    {
+        Set<String> loaded = new HashSet<>();
+        for (String classname : FBUtilities.splitCommaSeparated(CUSTOM_NODETOOL_EXTENSION_CLASSES.getString()))
+        {
+            if (!loaded.add(classname))
+            {
+                warnIgnoringExtension(classname, "listed twice in " + CUSTOM_NODETOOL_EXTENSION_CLASSES.getKey(), null);
+                continue;
+            }
+            try
+            {
+                NodeToolExtension extension = FBUtilities.construct(classname, NodeToolExtension.class,
+                                                                    "nodetool extension (set with " + CUSTOM_NODETOOL_EXTENSION_CLASSES.getKey() + ')');
+                addExtension(commandLine, factory, extension);
+            }
+            catch (RuntimeException | LinkageError e)
+            {
+                warnIgnoringExtension(classname, e);
+            }
+        }
+    }
+
+    /**
+     * Adds the commands of an extension to the top-level command, after validating all of them against the names
+     * already taken, so that an extension is added either completely or not at all.
+     *
+     * @throws ConfigurationException if the extension cannot be added, with the reason
+     */
+    private static void addExtension(CommandLine commandLine, CommandLine.IFactory factory, NodeToolExtension extension)
+    {
+        List<Class<?>> commands = extension.commands();
+        if (commands == null)
+            throw new ConfigurationException("it returned a null list of commands");
+
+        // commands and groups share the top-level namespace: the first argument of nodetool selects one of them
+        Set<String> names = new HashSet<>(commandLine.getSubcommands().keySet());
+        List<CommandLine> subcommands = new ArrayList<>(commands.size());
+        for (Class<?> command : commands)
+        {
+            if (command == null)
+                throw new ConfigurationException("it lists a null command class");
+            if (!isAnnotatedCommand(command))
+                throw new ConfigurationException(format("command class %s is not annotated with @%s", command.getName(), CommandLine.Command.class.getName()));
+
+            CommandLine subcommand = new CommandLine(command, factory);
+            CommandSpec spec = subcommand.getCommandSpec();
+            List<String> commandNames = new ArrayList<>();
+            commandNames.add(spec.name());
+            commandNames.addAll(Arrays.asList(spec.aliases()));
+            for (String name : commandNames)
+            {
+                checkName(name, "command (" + command.getName() + ')');
+                if (!names.add(name))
+                    throw new ConfigurationException(format("command '%s' (%s) has the name of an existing nodetool command or group", name, command.getName()));
+            }
+            subcommands.add(subcommand);
+        }
+
+        // picocli registers the names of a subcommand before it injects its parent and inherited options, which can fail
+        List<CommandLine> added = new ArrayList<>(subcommands.size());
+        try
+        {
+            for (CommandLine subcommand : subcommands)
+            {
+                added.add(subcommand);
+                commandLine.addSubcommand(subcommand);
+            }
+        }
+        catch (RuntimeException | LinkageError e)
+        {
+            for (CommandLine subcommand : added)
+                removeSubcommand(commandLine, subcommand);
+            throw e;
+        }
+    }
+
+    private static void removeSubcommand(CommandLine commandLine, CommandLine subcommand)
+    {
+        List<String> names = new ArrayList<>();
+        names.add(subcommand.getCommandSpec().name());
+        names.addAll(Arrays.asList(subcommand.getCommandSpec().aliases()));
+        for (String name : names)
+        {
+            if (commandLine.getSubcommands().get(name) == subcommand)
+                commandLine.getCommandSpec().removeSubcommand(name);
+        }
+    }
+
+    private static boolean isAnnotatedCommand(Class<?> command)
+    {
+        for (Class<?> cls = command; cls != null && cls != Object.class; cls = cls.getSuperclass())
+        {
+            if (cls.isAnnotationPresent(CommandLine.Command.class))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Rejects the names that could not be given on the command line: empty, with whitespace, or looking like an option.
+     */
+    private static void checkName(@Nullable String name, String what)
+    {
+        if (name == null || name.isEmpty() || name.startsWith("-") || name.chars().anyMatch(Character::isWhitespace))
+            throw new ConfigurationException(format("invalid %s name '%s': a name is not empty, has no whitespace and does not start with '-'", what, name));
+    }
+
+    private void warnIgnoringExtension(String extension, Throwable cause)
+    {
+        warnIgnoringExtension(extension, cause.getMessage() != null ? cause.getMessage() : cause.toString(), cause);
+    }
+
+    private void warnIgnoringExtension(String extension, String message, @Nullable Throwable cause)
+    {
+        StringBuilder warning = new StringBuilder("warning: ignoring nodetool extension ").append(extension).append(": ").append(message);
+        Throwable rootCause = cause == null ? null : Throwables.getRootCause(cause);
+        if (rootCause != null && rootCause != cause)
+            warning.append(" (caused by ").append(rootCause).append(')');
+        output.err.println(warning);
     }
 
     private static void configureCliLayout(CommandLine commandLine)

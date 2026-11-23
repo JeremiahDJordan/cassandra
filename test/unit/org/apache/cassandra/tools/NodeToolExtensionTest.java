@@ -31,16 +31,14 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import io.airlift.airline.Command;
-import io.airlift.airline.Option;
-import io.airlift.airline.OptionType;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.service.SampleNodeToolServerExtension;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmdRunnable;
-import org.apache.cassandra.tools.NodeToolExtension.CommandGroup;
 import org.apache.cassandra.tools.SampleNodeToolExtension.Echo;
 import org.apache.cassandra.tools.SampleNodeToolExtension.Ping;
+import org.apache.cassandra.tools.nodetool.AbstractCommand;
 import org.mockito.Mockito;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_NODETOOL_EXTENSION_CLASSES;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -115,8 +113,7 @@ public class NodeToolExtensionTest
     }
 
     /**
-     * Runs nodetool in-process, capturing what it writes to its {@link Output} and to {@code System.out/err}: the
-     * built-in help prints to the latter.
+     * Runs nodetool in-process, capturing what it writes to its {@link Output} and to {@code System.out/err}.
      */
     private Run nodetool(String... args)
     {
@@ -246,13 +243,13 @@ public class NodeToolExtensionTest
     }
 
     @Test
-    public void bareGroupPrintsTheNodetoolHelpWhenNoDefaultCommandIsGiven()
+    public void bareGroupWithoutDefaultCommandIsABadUse()
     {
         extensions(SampleNodeToolExtension.class);
         Run run = nodetool(SampleNodeToolExtension.GROUP);
-        assertSuccess(run);
+        assertBadUse(run);
         // same as the built-in "nodetool bootstrap"
-        assertThat(run.out).startsWith("usage: nodetool").containsPattern(GROUP_LISTED);
+        assertThat(run.out).isEqualTo(nodetool("bootstrap").out);
     }
 
     @Test
@@ -376,7 +373,8 @@ public class NodeToolExtensionTest
     public void groupClashingWithBuiltinGroupIsIgnored()
     {
         extensions(ClashingGroupExtension.class);
-        assertExtensionIgnored("group 'repair_admin'", "has the name of an existing nodetool command or group");
+        assertExtensionIgnored("command 'repair_admin'", ClashingGroupExtension.RepairAdmin.class.getName(),
+                               "has the name of an existing nodetool command or group");
         assertThat(nodetool("help", "repair_admin").out).doesNotContain(SampleNodeToolExtension.PING_COMMAND);
     }
 
@@ -384,7 +382,8 @@ public class NodeToolExtensionTest
     public void groupClashingWithBuiltinCommandIsIgnored()
     {
         extensions(GroupNamedLikeBuiltinCommandExtension.class);
-        assertExtensionIgnored("group 'status'", "has the name of an existing nodetool command or group");
+        assertExtensionIgnored("command 'status'", GroupNamedLikeBuiltinCommandExtension.Status.class.getName(),
+                               "has the name of an existing nodetool command or group");
     }
 
     @Test
@@ -402,7 +401,8 @@ public class NodeToolExtensionTest
     public void clashWithinAnExtensionIsIgnored()
     {
         extensions(SelfClashingExtension.class);
-        assertExtensionIgnored(SelfClashingExtension.class.getName(), "group '" + SampleNodeToolExtension.ECHO_COMMAND + "'");
+        assertExtensionIgnored(SelfClashingExtension.class.getName(),
+                               "command '" + SampleNodeToolExtension.ECHO_COMMAND + "' (" + SelfClashingExtension.EchoGroup.class.getName() + ')');
         assertBadUse(nodetool(SampleNodeToolExtension.ECHO_COMMAND, "hello"));
     }
 
@@ -410,17 +410,18 @@ public class NodeToolExtensionTest
     public void duplicateCommandInGroupIsIgnored()
     {
         extensions(DuplicateInGroupExtension.class);
-        assertExtensionIgnored("group 'dup'", "lists the command '" + SampleNodeToolExtension.PING_COMMAND + "' twice");
+        assertExtensionIgnored(DuplicateInGroupExtension.class.getName(),
+                               "subcommand named '" + SampleNodeToolExtension.PING_COMMAND + "' already exists for command 'dup'");
     }
 
     @Test
     public void invalidNamesAreIgnored()
     {
         extensions(BlankGroupExtension.class);
-        assertExtensionIgnored(BlankGroupExtension.class.getName(), "invalid group name ' '");
+        assertExtensionIgnored(BlankGroupExtension.class.getName(), "invalid command (" + BlankGroupExtension.Blank.class.getName() + ") name ' '");
 
         extensions(OptionLikeGroupExtension.class);
-        assertExtensionIgnored(OptionLikeGroupExtension.class.getName(), "invalid group name '-h'");
+        assertExtensionIgnored(OptionLikeGroupExtension.class.getName(), "invalid command (" + OptionLikeGroupExtension.OptionLike.class.getName() + ") name '-h'");
 
         extensions(WhitespaceCommandNameExtension.class);
         assertExtensionIgnored(WhitespaceCommandNameExtension.class.getName(), "invalid command (" + WhitespaceCommandNameExtension.BadName.class.getName() + ") name 'bad name'");
@@ -434,10 +435,10 @@ public class NodeToolExtensionTest
     }
 
     @Test
-    public void groupDefaultCommandWithoutAnnotationIsIgnored()
+    public void groupCommandWithoutAnnotationIsIgnored()
     {
-        extensions(NotAnnotatedDefaultExtension.class);
-        assertExtensionIgnored(NotAnnotatedExtension.NotAnnotated.class.getName(), "is not annotated with @" + Command.class.getName());
+        extensions(NotAnnotatedInGroupExtension.class);
+        assertExtensionIgnored(NotAnnotatedExtension.NotAnnotated.class.getName(), "is not a command");
     }
 
     @Test
@@ -465,14 +466,14 @@ public class NodeToolExtensionTest
     }
 
     @Test
-    public void conflictingGlobalOptionIsIgnored()
+    public void commandRejectedByPicocliIsIgnored()
     {
-        extensions(GlobalOptionExtension.class, SampleNodeToolExtension.class, SecondExtension.class);
-        // airline rejects the definitions of that extension alone: the ones before and after it are kept
-        assertExtensionIgnored(GlobalOptionExtension.class.getName(), "-p");
+        extensions(DuplicateOptionExtension.class, SampleNodeToolExtension.class, SecondExtension.class);
+        // picocli rejects the definitions of that extension alone: the ones after it are kept
+        assertExtensionIgnored(DuplicateOptionExtension.class.getName(), "Option name '-p'");
         assertThat(nodetool(SampleNodeToolExtension.ECHO_COMMAND, "hello").out).isEqualTo("hello" + System.lineSeparator());
         assertThat(nodetool("secondecho", "hello").out).isEqualTo("hello" + System.lineSeparator());
-        assertBadUse(nodetool("withglobalport"));
+        assertBadUse(nodetool("duplicateoption"));
     }
 
     // fixtures
@@ -485,7 +486,7 @@ public class NodeToolExtensionTest
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(SecondEcho.class);
         }
@@ -495,7 +496,7 @@ public class NodeToolExtensionTest
     public static class EchoAgainExtension implements NodeToolExtension
     {
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(Echo.class);
         }
@@ -504,23 +505,22 @@ public class NodeToolExtensionTest
     /** A group named like one of its own top-level commands. */
     public static class SelfClashingExtension implements NodeToolExtension
     {
-        @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        @Command(name = SampleNodeToolExtension.ECHO_COMMAND, subcommands = { Ping.class })
+        public static class EchoGroup
         {
-            return ImmutableList.of(Echo.class);
         }
 
         @Override
-        public List<CommandGroup> commandGroups()
+        public List<Class<?>> commands()
         {
-            return ImmutableList.of(new CommandGroup(SampleNodeToolExtension.ECHO_COMMAND, null, null, ImmutableList.of(Ping.class)));
+            return ImmutableList.of(Echo.class, EchoGroup.class);
         }
     }
 
     public static class GroupWithDefaultExtension implements NodeToolExtension
     {
         @Command(name = "pingdefault")
-        public static class PingDefault extends NodeTool.NodeToolCmd
+        public static class PingDefault extends AbstractCommand
         {
             @Override
             protected void execute(NodeProbe probe)
@@ -529,10 +529,24 @@ public class NodeToolExtensionTest
             }
         }
 
-        @Override
-        public List<CommandGroup> commandGroups()
+        /** Runs {@link PingDefault} when no command of the group is given, as the built-in groups run theirs. */
+        @Command(name = "sampledefault", subcommands = { PingDefault.class, Ping.class })
+        public static class SampleDefault extends AbstractCommand
         {
-            return ImmutableList.of(new CommandGroup("sampledefault", null, PingDefault.class, ImmutableList.of(PingDefault.class, Ping.class)));
+            @Override
+            protected void execute(NodeProbe probe)
+            {
+                AbstractCommand cmd = new PingDefault();
+                cmd.probe(probe);
+                cmd.logger(output);
+                cmd.run();
+            }
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(SampleDefault.class);
         }
     }
 
@@ -568,7 +582,7 @@ public class NodeToolExtensionTest
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(Version.class);
         }
@@ -582,7 +596,7 @@ public class NodeToolExtensionTest
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(RepairAdmin.class);
         }
@@ -590,46 +604,71 @@ public class NodeToolExtensionTest
 
     public static class ClashingGroupExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = "repair_admin", subcommands = { Ping.class })
+        public static class RepairAdmin
         {
-            return ImmutableList.of(new CommandGroup("repair_admin", null, null, ImmutableList.of(Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(RepairAdmin.class);
         }
     }
 
     public static class GroupNamedLikeBuiltinCommandExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = "status", subcommands = { Ping.class })
+        public static class Status
         {
-            return ImmutableList.of(new CommandGroup("status", null, null, ImmutableList.of(Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(Status.class);
         }
     }
 
     public static class DuplicateInGroupExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = "dup", subcommands = { Ping.class, Ping.class })
+        public static class Dup
         {
-            return ImmutableList.of(new CommandGroup("dup", null, null, ImmutableList.of(Ping.class, Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(Dup.class);
         }
     }
 
     public static class BlankGroupExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = " ", subcommands = { Ping.class })
+        public static class Blank
         {
-            return ImmutableList.of(new CommandGroup(" ", null, null, ImmutableList.of(Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(Blank.class);
         }
     }
 
     public static class OptionLikeGroupExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = "-h", subcommands = { Ping.class })
+        public static class OptionLike
         {
-            return ImmutableList.of(new CommandGroup("-h", null, null, ImmutableList.of(Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(OptionLike.class);
         }
     }
 
@@ -641,7 +680,7 @@ public class NodeToolExtensionTest
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(BadName.class);
         }
@@ -649,34 +688,39 @@ public class NodeToolExtensionTest
 
     public static class NotAnnotatedExtension implements NodeToolExtension
     {
-        public static class NotAnnotated implements NodeToolCmdRunnable
+        public static class NotAnnotated implements Runnable
         {
             @Override
-            public void run(INodeProbeFactory nodeProbeFactory, Output output)
+            public void run()
             {
             }
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return ImmutableList.of(NotAnnotated.class);
         }
     }
 
-    public static class NotAnnotatedDefaultExtension implements NodeToolExtension
+    public static class NotAnnotatedInGroupExtension implements NodeToolExtension
     {
-        @Override
-        public List<CommandGroup> commandGroups()
+        @Command(name = "notannotated", subcommands = { NotAnnotatedExtension.NotAnnotated.class })
+        public static class NotAnnotatedGroup
         {
-            return ImmutableList.of(new CommandGroup("notannotated", null, NotAnnotatedExtension.NotAnnotated.class, ImmutableList.of(Ping.class)));
+        }
+
+        @Override
+        public List<Class<?>> commands()
+        {
+            return ImmutableList.of(NotAnnotatedGroup.class);
         }
     }
 
     public static class ThrowingExtension implements NodeToolExtension
     {
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             throw new IllegalStateException("boom");
         }
@@ -686,7 +730,7 @@ public class NodeToolExtensionTest
     public static class MissingDependencyExtension implements NodeToolExtension
     {
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             throw new NoClassDefFoundError("com/example/Missing");
         }
@@ -695,7 +739,7 @@ public class NodeToolExtensionTest
     public static class NullExtension implements NodeToolExtension
     {
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return null;
         }
@@ -704,31 +748,34 @@ public class NodeToolExtensionTest
     public static class NullCommandExtension implements NodeToolExtension
     {
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
             return Arrays.asList(Echo.class, null);
         }
     }
 
-    /** A command declaring a global option that conflicts with the ones of {@link NodeTool.NodeToolCmd}. */
-    public static class GlobalOptionExtension implements NodeToolExtension
+    /** A command declaring the same option twice, which picocli rejects. */
+    public static class DuplicateOptionExtension implements NodeToolExtension
     {
-        @Command(name = "withglobalport")
-        public static class WithGlobalPort implements NodeToolCmdRunnable
+        @Command(name = "duplicateoption")
+        public static class DuplicateOption implements Runnable
         {
-            @Option(type = OptionType.GLOBAL, name = { "-p", "--port" }, description = "Conflicts with the built-in port option")
+            @Option(names = { "-p", "--port" }, description = "A port")
             private int port = 0;
 
+            @Option(names = "-p", description = "Another option with the same name")
+            private int other = 0;
+
             @Override
-            public void run(INodeProbeFactory nodeProbeFactory, Output output)
+            public void run()
             {
             }
         }
 
         @Override
-        public List<Class<? extends NodeToolCmdRunnable>> commands()
+        public List<Class<?>> commands()
         {
-            return ImmutableList.of(WithGlobalPort.class);
+            return ImmutableList.of(DuplicateOption.class);
         }
     }
 }

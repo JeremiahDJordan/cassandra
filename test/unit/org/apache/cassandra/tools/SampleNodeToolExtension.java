@@ -18,17 +18,18 @@ package org.apache.cassandra.tools;
 import java.util.ArrayList;
 import java.util.List;
 
+import javax.inject.Inject;
 import javax.management.JMX;
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
 
 import com.google.common.collect.ImmutableList;
 
-import io.airlift.airline.Arguments;
-import io.airlift.airline.Command;
 import org.apache.cassandra.service.SampleNodeToolServerExtension;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmdRunnable;
+import org.apache.cassandra.tools.nodetool.AbstractCommand;
+
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Parameters;
 
 /**
  * Sample client-side extension used by the nodetool extension tests: a top-level command that does not need the
@@ -43,36 +44,38 @@ public class SampleNodeToolExtension implements NodeToolExtension
     public static final String PING_COMMAND = "ping";
 
     @Override
-    public List<Class<? extends NodeToolCmdRunnable>> commands()
+    public List<Class<?>> commands()
     {
-        return ImmutableList.of(Echo.class);
-    }
-
-    @Override
-    public List<CommandGroup> commandGroups()
-    {
-        return ImmutableList.of(new CommandGroup(GROUP, GROUP_DESCRIPTION, null, ImmutableList.of(Ping.class)));
+        return ImmutableList.of(Echo.class, Group.class);
     }
 
     /** Prints its arguments without connecting to the node. */
     @Command(name = ECHO_COMMAND, description = "Prints its arguments")
-    public static class Echo implements NodeToolCmdRunnable
+    public static class Echo implements Runnable
     {
-        @Arguments(description = "The words to print")
+        @Inject
+        private Output output;
+
+        @Parameters(paramLabel = "words", description = "The words to print")
         private List<String> words = new ArrayList<>();
 
         @Override
-        public void run(INodeProbeFactory nodeProbeFactory, Output output)
+        public void run()
         {
             output.out.println(String.join(" ", words));
         }
     }
 
+    @Command(name = GROUP, description = GROUP_DESCRIPTION, subcommands = { Ping.class })
+    public static class Group
+    {
+    }
+
     /** Calls the sample MBean over the JMX connection of the probe. */
     @Command(name = PING_COMMAND, description = "Pings the MBean registered by the sample server-side extension")
-    public static class Ping extends NodeToolCmd
+    public static class Ping extends AbstractCommand
     {
-        @Arguments(title = "message", description = "The message to send", required = true)
+        @Parameters(paramLabel = "message", description = "The message to send", arity = "1")
         private String message;
 
         @Override
