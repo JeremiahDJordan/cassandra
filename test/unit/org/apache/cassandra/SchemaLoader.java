@@ -603,19 +603,19 @@ public class SchemaLoader
                                                        Views.none(),
                                                        Types.none(),
                                                        UserFunctions.none());
-        Schema.instance.transform(SchemaTransformations.addKeyspace(ksm, true));
+        Schema.instance.submit(SchemaTransformations.addKeyspace(ksm, true));
 
         for (String typeCQL : typesCQL)
         {
             Types types = Schema.instance.getKeyspaceMetadata(keyspace).types;
             SchemaTransformation t = SchemaTransformations.addOrUpdateType(CreateTypeStatement.parse(typeCQL,
                                                                                                      keyspace, types));
-            Schema.instance.transform(t);
+            Schema.instance.submit(t);
         }
 
         Types types = Schema.instance.getKeyspaceMetadata(keyspace).types;
         TableMetadata metadata = CreateTableStatement.parse(schemaCQL, keyspace, types).build();
-        Schema.instance.transform(SchemaTransformations.addTable(metadata, true));
+        Schema.instance.submit(SchemaTransformations.addTable(metadata, true));
     }
 
     public static CompressionParams compressionParams(int chunkLength)
