@@ -346,11 +346,13 @@ public class DatabaseDescriptor
         updateInitialized(false, false, false);
 
         setPartitionerUnsafe(null);
-        IEndpointSnitch oldSnitch = getEndpointSnitch();
-        if (oldSnitch instanceof DynamicEndpointSnitch)
-            ((DynamicEndpointSnitch)oldSnitch).close();
-        setEndpointSnitch(null);
+        if (nodeProximity instanceof DynamicEndpointSnitch)
+            ((DynamicEndpointSnitch) nodeProximity).close();
+        nodeProximity = null;
+        initializationLocator = null;
+        initialLocationProvider = null;
         EndpointSnitchInfo.unregisterMBean();
+        clearMBean("org.apache.cassandra.db:type=LocationInfo");
     }
 
     public static void daemonInitialization() throws ConfigurationException
