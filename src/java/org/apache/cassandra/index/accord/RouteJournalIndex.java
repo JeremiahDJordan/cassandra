@@ -55,11 +55,13 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
@@ -214,7 +216,8 @@ public class RouteJournalIndex implements Index, INotificationConsumer
             // stop in-progress compaction tasks to prevent compacted sstable not being indexed.
             CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
                                                               ssTableReader -> true,
-                                                              true);
+                                                              true,
+                                                              TableOperation.StopTrigger.INDEX_BUILD);
             // Force another flush to make sure on disk index is generated for memtable data before marking it queryable.
             // In the case of offline scrub, there are no live memtables.
             if (!baseCfs.getTracker().getView().liveMemtables.isEmpty())
@@ -390,7 +393,7 @@ public class RouteJournalIndex implements Index, INotificationConsumer
     @Override
     public Searcher searcherFor(ReadCommand command)
     {
-        List<RowFilter.Expression> expressions = new ArrayList<>(command.rowFilter().getExpressions());
+        List<RowFilter.Expression> expressions = new ArrayList<>(command.rowFilter().expressions());
         if (expressions.isEmpty())
             return null;
         ByteBuffer start = null;
@@ -441,7 +444,7 @@ public class RouteJournalIndex implements Index, INotificationConsumer
                 String cqlString;
                 try
                 {
-                    cqlString = e.toCQLString();
+                    cqlString = e.toCQLString(Redaction.NONE);
                 }
                 catch (Exception ex)
                 {

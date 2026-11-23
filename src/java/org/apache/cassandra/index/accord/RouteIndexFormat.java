@@ -51,6 +51,7 @@ import org.apache.cassandra.index.accord.IndexDescriptor.IndexComponent;
 import org.apache.cassandra.io.AsymmetricVersionedSerializer;
 import org.apache.cassandra.io.EmbeddedAsymmetricVersionedSerializer;
 import org.apache.cassandra.io.UnversionedSerializer;
+import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.util.ChecksumedRandomAccessReader;
 import org.apache.cassandra.io.util.ChecksumedSequentialWriter;
@@ -223,7 +224,7 @@ public class RouteIndexFormat
         }
 
         @Override
-        public void complete()
+        public void complete(SSTable ssTable)
         {
             try
             {
