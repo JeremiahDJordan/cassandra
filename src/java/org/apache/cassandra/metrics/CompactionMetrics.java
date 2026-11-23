@@ -80,8 +80,6 @@ public class CompactionMetrics
     public final Meter bytesCompactedThroughput;
     /** Time spent redistributing index summaries */
     public final Timer indexSummaryRedistributionTime;
-    /** Recent/current throughput of compactions take */
-    public final Meter bytesCompactedThroughput;
 
     /**
      * The compaction strategy information for each table. Cached, because its computation might be fairly expensive.
@@ -210,7 +208,6 @@ public class CompactionMetrics
         bytesCompacted = Metrics.counter(factory.createMetricName("BytesCompacted"));
         bytesCompactedThroughput = Metrics.meter(factory.createMetricName("BytesCompactedThroughput"));
         compressedBytesCompacted = Metrics.counter(factory.createMetricName("CompressedBytesCompacted"));
-        bytesCompactedThroughput = Metrics.meter(factory.createMetricName("BytesCompactedThroughput"));
 
         // compaction failure metrics
         compactionsReduced = Metrics.counter(factory.createMetricName("CompactionsReduced"));
