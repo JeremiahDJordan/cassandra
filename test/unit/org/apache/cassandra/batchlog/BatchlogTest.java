@@ -113,8 +113,6 @@ public class BatchlogTest
     @Test
     public void testDseDeserialization() throws IOException
     {
-        SchemaLoader.prepareServer();
-
         String keyspace = "testDseDeserialization";
 
         TableMetadata.Builder table = SchemaLoader.standardCFMD(keyspace, "batchlog", 1, BytesType.instance);
