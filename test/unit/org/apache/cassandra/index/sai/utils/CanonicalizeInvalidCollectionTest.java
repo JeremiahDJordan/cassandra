@@ -76,7 +76,7 @@ public class CanonicalizeInvalidCollectionTest
 
         // in a tuple, which canonicalize parses as a whole
         TupleType tuple = new TupleType(List.of(LIST, Int32Type.instance));
-        ByteBuffer tupleValue = TupleType.buildValue(LIST_OR_SET, Int32Type.instance.decompose(1));
+        ByteBuffer tupleValue = TupleType.pack(ByteBufferAccessor.instance, LIST_OR_SET, Int32Type.instance.decompose(1));
         assertSame(tupleValue, TypeUtil.canonicalize(tupleValue, tuple));
 
         // as the key of a map entry, whose components are canonicalized
