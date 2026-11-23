@@ -81,12 +81,12 @@ public class SAIUtilTest
     {
         // with a column belonging to a keyspace without a specific version
         ColumnMetadata column = ColumnMetadata.regularColumn("ks", "cf", "col", FloatType.instance, ColumnMetadata.NO_UNIQUE_ID);
-        Assertions.assertThat(new Ordering.Ann(column, null, null).isScored())
+        Assertions.assertThat(new Ordering.Ann(column, null, null, null).isScored())
                   .isEqualTo(Ordering.Ann.useSyntheticScore(currentVersion));
 
         // with a column belonging to the keyspace with a specific version
         column = ColumnMetadata.regularColumn(keyspaceWithVersion, "cf", "col", FloatType.instance, ColumnMetadata.NO_UNIQUE_ID);
-        Assertions.assertThat(new Ordering.Ann(column, null, null).isScored())
+        Assertions.assertThat(new Ordering.Ann(column, null, null, null).isScored())
                   .isEqualTo(Ordering.Ann.useSyntheticScore(keyspaceVersion));
     }
 }
