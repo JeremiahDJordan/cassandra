@@ -466,7 +466,7 @@ public class ComplexQueryTest extends SAITester
 
         // On a primary key column, a null element is rejected where the restriction selects the partitions or the
         // clustering, and matches nothing where the column is filtered.
-        String invalid = "Invalid null value in condition for column ";
+        String invalid = "Invalid null value for column ";
         createTable("CREATE TABLE %s (pk int, c1 int, c2 int, v int, PRIMARY KEY (pk, c1, c2))");
         execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 1, 1, 1)");
         execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 2, 2, 2)");

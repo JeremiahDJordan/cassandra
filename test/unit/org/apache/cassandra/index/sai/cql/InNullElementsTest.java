@@ -127,7 +127,7 @@ public class InNullElementsTest extends SAITester
                 assertRows(execute("SELECT c2 FROM %s WHERE (c2) IN ((?), (?), (?)) ALLOW FILTERING", 1, null, 2), row(1), row(2));
                 assertRows(execute("SELECT c2 FROM %s WHERE (c2) IN ((?), (?)) ALLOW FILTERING", null, null));
                 // an IN with a single element is an equality, which rejects a null value
-                assertInvalidMessage("Unsupported null value for column c2",
+                assertInvalidMessage("Invalid null value for c2 in tuple (c2)",
                                      "SELECT c2 FROM %s WHERE (c2) IN ((?)) ALLOW FILTERING", (Object) null);
                 assertRows(execute("SELECT c2 FROM %s WHERE (c2) IN ((1), (null)) ALLOW FILTERING"), row(1));
                 assertRows(execute("SELECT c2 FROM %s WHERE pk = 1 AND (c2) IN ((?), (?)) ALLOW FILTERING", null, 1), row(1));
@@ -136,14 +136,14 @@ public class InNullElementsTest extends SAITester
                     assertRows(execute("SELECT c2 FROM %s WHERE (c2) IN ((?), (?))", 1, null), row(1));
 
                 // the restriction selects the clustering: a null element is rejected
-                assertInvalidMessage("Invalid null value in condition for columns: [c1]",
+                assertInvalidMessage("Invalid null value for c1 in tuple (c1)",
                                      "SELECT c2 FROM %s WHERE pk = 1 AND (c1) IN ((?), (?))", 1, null);
-                assertInvalidMessage("Invalid null value in condition for columns: [c1, c2]",
+                assertInvalidMessage("Invalid null value for c2 in tuple (c1, c2)",
                                      "SELECT c2 FROM %s WHERE pk = 1 AND (c1, c2) IN ((?, ?), (?, ?))", 1, 1, 2, null);
 
                 // a null tuple is a tuple of null elements
                 assertRows(execute("SELECT c2 FROM %s WHERE (c2) IN (?, ?) ALLOW FILTERING", tuple(1), null), row(1));
-                assertInvalidMessage("Invalid null value in condition for columns: [c1, c2]",
+                assertInvalidMessage("Invalid null value for c1 in tuple (c1, c2)",
                                      "SELECT c2 FROM %s WHERE pk = 1 AND (c1, c2) IN (?, ?)", tuple(1, 1), null);
             });
         }

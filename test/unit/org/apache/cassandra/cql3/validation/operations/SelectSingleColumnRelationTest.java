@@ -1547,9 +1547,9 @@ public class SelectSingleColumnRelationTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE v IN (?, ?)", null, 1), row(1, 1, 1, 1, 1, 1, 1));
 
             // where IN selects the clustering, a null element is rejected
-            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+            assertInvalidThrowMessage("Invalid null value for column c1", InvalidRequestException.class,
                                       "SELECT * FROM %s WHERE c1 IN (1, null) ALLOW FILTERING");
-            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+            assertInvalidThrowMessage("Invalid null value for column c1", InvalidRequestException.class,
                                       "SELECT * FROM %s WHERE p1 = 1 AND p2 = 1 AND c1 IN (1, null)");
         });
     }
