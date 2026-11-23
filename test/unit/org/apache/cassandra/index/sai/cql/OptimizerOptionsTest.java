@@ -15,7 +15,11 @@
  */
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.function.DoubleSupplier;
+
+import org.junit.AfterClass;
 import org.junit.Assume;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -25,6 +29,7 @@ import org.apache.cassandra.db.filter.OptimizerOptions;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
@@ -63,6 +68,22 @@ public class OptimizerOptionsTest extends SAITester
                       .add(newInvokePoint().onClass(QueryController.class)
                                            .onMethod("estimateMatchingRowCountUsingIndex"))
                       .build();
+
+    private static DoubleSupplier hitRateSupplier;
+
+    @BeforeClass
+    public static void setUpHitRate()
+    {
+        // the plans compare row fetch costs, which depend on the chunk cache hit rate of the JVM
+        hitRateSupplier = Plan.setHitRateSupplier(() -> 1.0);
+    }
+
+    @AfterClass
+    public static void restoreHitRate()
+    {
+        if (hitRateSupplier != null)
+            Plan.setHitRateSupplier(hitRateSupplier);
+    }
 
     // -------------------------------------------------------------------------
     // Parsing and validation
