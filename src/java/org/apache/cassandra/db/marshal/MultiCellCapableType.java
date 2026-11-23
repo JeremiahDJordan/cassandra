@@ -41,7 +41,7 @@ import org.apache.cassandra.db.rows.CellPath;
  *
  * @param <T> the type of the values of this type.
  */
-public abstract class MultiCellCapableType<T> extends AbstractType<T>
+public abstract class MultiCellCapableType<T> extends MultiElementType<T>
 {
     protected MultiCellCapableType(ComparisonType comparisonType, boolean isMultiCell, ImmutableList<AbstractType<?>> subTypes)
     {
