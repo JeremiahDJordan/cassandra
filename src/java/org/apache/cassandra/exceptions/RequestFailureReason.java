@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
@@ -144,6 +146,12 @@ public enum RequestFailureReason
 
         // be forgiving and return UNKNOWN if we aren't aware of the code - for forward compatibility
         return codeToReasonMap.getOrDefault(code, UNKNOWN);
+    }
+
+    @VisibleForTesting
+    static Set<Class<? extends Throwable>> exceptionClasses()
+    {
+        return exceptionToReasonMap.keySet();
     }
 
     public static RequestFailureReason forException(Throwable t)
