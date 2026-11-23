@@ -25,7 +25,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.compaction.CompactionInfo;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -85,15 +84,14 @@ public class RouteSecondaryIndexBuilder extends SecondaryIndexBuilder
     }
 
     @Override
-    public CompactionInfo getCompactionInfo()
+    public OperationProgress getProgress()
     {
-        return new CompactionInfo(metadata,
-                                  OperationType.INDEX_BUILD,
-                                  bytesProcessed,
-                                  totalSizeInBytes,
-                                  totalCompressedSizeInBytes,
-                                  compactionId,
-                                  sstables);
+        return new OperationProgress(metadata,
+                                     OperationType.INDEX_BUILD,
+                                     bytesProcessed,
+                                     totalSizeInBytes,
+                                     compactionId,
+                                     sstables).withTotalCompressed(totalCompressedSizeInBytes);
     }
 
     @Override
@@ -143,7 +141,7 @@ public class RouteSecondaryIndexBuilder extends SecondaryIndexBuilder
                     if (isStopRequested())
                     {
                         logger.debug("Index build has been stopped");
-                        throw new CompactionInterruptedException(getCompactionInfo());
+                        throw new CompactionInterruptedException(getProgress(), trigger());
                     }
 
                     DecoratedKey key = keys.next();
@@ -214,7 +212,7 @@ public class RouteSecondaryIndexBuilder extends SecondaryIndexBuilder
 
     private void completeSSTable(IndexDescriptor indexDescriptor, SSTableFlushObserver indexWriter, SSTableReader sstable)
     {
-        indexWriter.complete();
+        indexWriter.complete(sstable);
 
         if (!validateIndexes())
         {
