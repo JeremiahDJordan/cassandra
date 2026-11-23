@@ -87,7 +87,7 @@ public class TxnConditionTest
     private static final UserType FROZEN_UDT = UDT.freeze();
 
     private static final SetType<Integer> SET = SetType.getInstance(Int32Type.instance, true);
-    private static final SetType<Integer> FROZEN_SET = SET.freeze();
+    private static final SetType<Integer> FROZEN_SET = SetType.getInstance(Int32Type.instance, false);
 
     private static ColumnIdentifier name(ColumnMetadata.Kind kind, int offset)
     {

@@ -31,6 +31,7 @@ import accord.utils.Property.Command;
 import accord.utils.RandomSource;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.schema.DistributedSchema;
@@ -218,7 +219,7 @@ public class DropAccordTableTest
         KeyspaceMetadata schema = KeyspaceMetadata.create(table.keyspace, KeyspaceParams.simple(3));
         Ref ref = new Ref();
         ref.types = schema.types;
-        CassandraGenerators.visitUDTs(table, udt -> ref.types = ref.types.with(udt.unfreeze()));
+        CassandraGenerators.visitUDTs(table, udt -> ref.types = ref.types.with((UserType) AbstractTypeGenerators.unfreeze(udt)));
         schema = schema.withSwapped(ref.types);
         schema = schema.withSwapped(schema.tables.with(table));
         Keyspaces keyspaces = prev.schema.getKeyspaces().withAddedOrUpdated(schema);
