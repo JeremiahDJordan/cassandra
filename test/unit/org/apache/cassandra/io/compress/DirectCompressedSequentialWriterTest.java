@@ -65,6 +65,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.utils.ChecksumType;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -183,7 +184,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, params, collector, null))
             {
                 int blockSize = FileUtils.getBlockSize(dataFile.parent());
@@ -210,7 +211,7 @@ public class DirectCompressedSequentialWriterTest
         withTempDataFile("metric", (dataFile, metadataFile) ->
         {
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null, SequentialWriterOption.DEFAULT, CompressionParams.lz4(), newCollector(), null))
+            dataFile, metadataFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, CompressionParams.lz4(), newCollector(), null))
             {
                 assertEquals("byte gauge must rise by the allocated buffer capacity",
                              bytes0 + writer.writeBuffer().capacity(), StorageMetrics.directWriteBufferBytes.getCount());
@@ -272,9 +273,9 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (SequentialWriter writer = direct
-                                           ? new DirectCompressedSequentialWriter(dataFile, metadataFile, digestFile,
+                                           ? new DirectCompressedSequentialWriter(dataFile, metadataFile, digestFile, ChecksumType.CRC32,
                                                                                   SequentialWriterOption.DEFAULT, params, collector, null)
-                                           : new CompressedSequentialWriter(dataFile, metadataFile, digestFile,
+                                           : new CompressedSequentialWriter(dataFile, metadataFile, digestFile, ChecksumType.CRC32,
                                                                             SequentialWriterOption.DEFAULT, params, collector))
             {
                 writer.write(data);
@@ -297,7 +298,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, CompressionParams.lz4(), collector, null))
             {
                 writer.write(new byte[100]);
@@ -320,7 +321,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, CompressionParams.lz4(), collector, null))
             {
                 writer.write(new byte[100]);
@@ -353,7 +354,7 @@ public class DirectCompressedSequentialWriterTest
 
             DirectCompressedSequentialWriter writerRef;
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             abortOnCloseOption, CompressionParams.lz4(), collector, null))
             {
                 writerRef = writer;
@@ -403,7 +404,7 @@ public class DirectCompressedSequentialWriterTest
 
             DirectCompressedSequentialWriter writerRef;
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             abortOnCloseOption, params, collector, null))
             {
                 writerRef = writer;
@@ -446,7 +447,7 @@ public class DirectCompressedSequentialWriterTest
 
             long memoryUsedBefore;
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                 dataFile, metadataFile, null, abortOnClose, CompressionParams.lz4(), collector, null))
+                 dataFile, metadataFile, null, ChecksumType.CRC32, abortOnClose, CompressionParams.lz4(), collector, null))
             {
                 writer.write(new byte[1024]);
                 memoryUsedBefore = directPool.getMemoryUsed();
@@ -519,7 +520,7 @@ public class DirectCompressedSequentialWriterTest
 
                 try
                 {
-                    new DirectCompressedSequentialWriter(dataFile, metadataFile, null,
+                    new DirectCompressedSequentialWriter(dataFile, metadataFile, null, ChecksumType.CRC32,
                                                          SequentialWriterOption.DEFAULT,
                                                          CompressionParams.lz4(), collector, null);
                     fail("Expected IllegalStateException for non-power-of-two block size");
@@ -552,7 +553,7 @@ public class DirectCompressedSequentialWriterTest
                     withTempDataFile(prefix, (dataFile, metadataFile) ->
                     {
                         try (DirectCompressedSequentialWriter w = new DirectCompressedSequentialWriter(
-                             dataFile, metadataFile, null, SequentialWriterOption.DEFAULT, CompressionParams.lz4(), newCollector(), null))
+                             dataFile, metadataFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, CompressionParams.lz4(), newCollector(), null))
                         {
                         }
                     });
@@ -587,7 +588,7 @@ public class DirectCompressedSequentialWriterTest
                                CompressionParams parameters,
                                MetadataCollector collector)
         {
-            super(file, offsetsFile, null, option, parameters, collector, null);
+            super(file, offsetsFile, null, ChecksumType.CRC32, option, parameters, collector, null);
         }
 
         @Override
@@ -614,14 +615,14 @@ public class DirectCompressedSequentialWriterTest
                     new Random(42).nextBytes(testData);
 
                     try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                    dataFile, metadataFile, digestFile,
+                    dataFile, metadataFile, digestFile, ChecksumType.CRC32,
                     SequentialWriterOption.DEFAULT, params, newCollector(), null))
                     {
                         writer.write(testData);
                         writer.finish();
                     }
 
-                    new DataIntegrityMetadata.FileDigestValidator(dataFile, digestFile).validate();
+                    new DataIntegrityMetadata.FileDigestValidator(dataFile, digestFile, ChecksumType.CRC32).validate();
                 }
                 finally
                 {
@@ -646,7 +647,7 @@ public class DirectCompressedSequentialWriterTest
         withTempDataFile("compressionFailure_direct", (dataFile, metadataFile) ->
         {
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, params, newCollector(), null))
             {
                 writer.write(testData);
@@ -719,7 +720,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 mocked.when(() -> FileUtils.getBlockSize(any())).thenReturn(blockSize);
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                dataFile, metadataFile, null, SequentialWriterOption.DEFAULT, params, newCollector(), null))
+                dataFile, metadataFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, newCollector(), null))
                 {
                     // Invariant: cap < blockSize. The channel is handed block-aligned flush buffers
                     // (always >= blockSize), so a sub-block cap forces every flush to split across calls.
@@ -754,7 +755,7 @@ public class DirectCompressedSequentialWriterTest
         withTempDataFile("onDiskPointer_direct", (dataFile, metadataFile) ->
         {
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, params, newCollector(), null))
             {
                 assertEquals("pointer must be 0 before any write", 0L, writer.getOnDiskFilePointer());
@@ -900,7 +901,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                dataFile, metadataFile, null, SequentialWriterOption.DEFAULT, params, collector, null))
+                dataFile, metadataFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, collector, null))
             {
                 // PREEMPTIVE binds to whatever offset the writer reports durable via the post-flush listener
                 // (the same hook that drives PartitionIndexBuilder.markDataSynced). Register before writing.
@@ -1090,7 +1091,7 @@ public class DirectCompressedSequentialWriterTest
         withTempDataFile(testName + "_direct", (dataFile, metadataFile) ->
         {
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-            dataFile, metadataFile, null,
+            dataFile, metadataFile, null, ChecksumType.CRC32,
             SequentialWriterOption.DEFAULT, params, newCollector(), null))
             {
                 writer.write(testData);
@@ -1141,7 +1142,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector dCollector = newCollector();
             try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                 directFile, directMeta, null, SequentialWriterOption.DEFAULT, params, dCollector, null))
+                 directFile, directMeta, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, dCollector, null))
             {
                 writer.write(payload);
                 writer.finish();
@@ -1151,7 +1152,7 @@ public class DirectCompressedSequentialWriterTest
 
             MetadataCollector sCollector = newCollector();
             try (CompressedSequentialWriter writer = new CompressedSequentialWriter(
-                 standardFile, standardMeta, null, SequentialWriterOption.DEFAULT, params, sCollector))
+                 standardFile, standardMeta, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, sCollector))
             {
                 writer.write(payload);
                 writer.finish();
@@ -1263,7 +1264,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 mocked.when(() -> FileUtils.getBlockSize(any())).thenReturn(blockSize);
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metaFile, null, SequentialWriterOption.DEFAULT, params, collector, null))
+                     dataFile, metaFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, collector, null))
                 {
                     recording = installRecordingChannel(writer, dataFile);
                     writer.finish();
@@ -1345,7 +1346,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 mocked.when(() -> FileUtils.getBlockSize(any())).thenReturn(blockSize);
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metaFile, null, SequentialWriterOption.DEFAULT, params, collector, null))
+                     dataFile, metaFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, collector, null))
                 {
                     RecordingFileChannel channel = installRecordingChannel(writer, dataFile);
                     recording = channel;
@@ -1456,7 +1457,7 @@ public class DirectCompressedSequentialWriterTest
                                                                                   .finishOnClose(false)
                                                                                   .build();
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metaFile, null, abortOnCloseOption, params, collector, null))
+                     dataFile, metaFile, null, ChecksumType.CRC32, abortOnCloseOption, params, collector, null))
                 {
                     channel = installFaultChannel(writer, dataFile).failOnWriteIndex(failOnWrite);
                     try
@@ -1509,7 +1510,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 FSWriteError observed = null;
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metadataFile, null, abortOnCloseOption, CompressionParams.lz4(), newCollector(), null))
+                     dataFile, metadataFile, null, ChecksumType.CRC32, abortOnCloseOption, CompressionParams.lz4(), newCollector(), null))
                 {
                     channel = installFaultChannel(writer, dataFile).failTruncate();
                     writer.write(compressible(1024)); // sub-block tail → finish() must pad, write, truncate
@@ -1554,7 +1555,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 FSReadError observed = null;
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metadataFile, null, abortOnCloseOption, params, newCollector(), null))
+                     dataFile, metadataFile, null, ChecksumType.CRC32, abortOnCloseOption, params, newCollector(), null))
                 {
                     channel = installFaultChannel(writer, dataFile).failOnPositionCall(1);
                     writer.setPostFlushListener(offset -> {});
@@ -1628,7 +1629,7 @@ public class DirectCompressedSequentialWriterTest
             {
                 mocked.when(() -> FileUtils.getBlockSize(any())).thenReturn(blockSize);
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metaFile, null, SequentialWriterOption.DEFAULT, params, collector, null))
+                     dataFile, metaFile, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, collector, null))
                 {
                     recording = installRecordingChannel(writer, dataFile);
                     for (byte[] slice : slices)
@@ -1680,7 +1681,7 @@ public class DirectCompressedSequentialWriterTest
         {
             MetadataCollector collector = newCollector();
             try (CompressedSequentialWriter writer = new CompressedSequentialWriter(
-                 file, meta, null, SequentialWriterOption.DEFAULT, params, collector))
+                 file, meta, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT, params, collector))
             {
                 writer.write(payload);
                 writer.finish();
