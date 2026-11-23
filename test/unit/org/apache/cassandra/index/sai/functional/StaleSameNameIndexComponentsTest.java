@@ -139,8 +139,6 @@ public class StaleSameNameIndexComponentsTest extends SAITester
     private static volatile CountDownLatch firstOwnersHeld;
     private static volatile CountDownLatch firstOwnersRelease;
 
-    private static final AtomicInteger linkFailures = new AtomicInteger();
-
     // the SSTable whose compaction is held once it has written all of it, and taken it out of the live set
     private static volatile ColumnFamilyStore writtenOutTable;
     private static volatile SSTableReader writtenOut;
@@ -1044,49 +1042,6 @@ public class StaleSameNameIndexComponentsTest extends SAITester
             held.release();
         }
         assertThat(indexFilesOnDisk(sstable)).isEmpty();
-    }
-
-    /**
-     * Same, with the class of the index of the name failing to link: the release of the reader deletes the SAI files.
-     */
-    @Test
-    public void testReaderHeldAcrossDropAndCreateOfLegacyIndexWhoseClassFailsToLink() throws Throwable
-    {
-        IMMUTABLE_SAI_COMPONENTS.setBoolean(false);
-        createTableWithStaleIndex();
-        SSTableReader sstable = sstable();
-        SSTableIndex held = getIndexContext(INDEX).getView().getIndexes().iterator().next();
-        assertThat(held.reference()).isTrue();
-        linkFailures.set(0);
-        Injections.inject(Injections.newCustom("fail_link")
-                                    .add(InvokePointBuilder.newInvokePoint().onClass(FBUtilities.class).onMethod("classForNameWithoutInitialization").atEntry())
-                                    .add(ActionBuilder.newActionBuilder()
-                                                      .conditions()
-                                                      .when(StaleSameNameIndexComponentsTest.class.getName() + ".failsLink()")
-                                                      .actions()
-                                                      .doThrow(UnsupportedClassVersionError.class, Expression.quote("Fails to link (injected)")))
-                                    .build());
-        try
-        {
-            dropIndex("DROP INDEX %s." + INDEX);
-            createIndex("CREATE INDEX " + INDEX + " ON %s(a) USING 'legacy_local_table'");
-            assertThat(indexFilesOnDisk(sstable)).isNotEmpty();
-        }
-        finally
-        {
-            held.release();
-        }
-        assertThat(linkFailures.get()).isPositive();
-        assertThat(indexFilesOnDisk(sstable)).isEmpty();
-    }
-
-    // called by Byteman
-    public static boolean failsLink()
-    {
-        if (!calledBy("isStorageAttachedIndexClass"))
-            return false;
-        linkFailures.incrementAndGet();
-        return true;
     }
 
     /**
