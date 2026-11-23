@@ -52,6 +52,7 @@ import org.apache.cassandra.io.compress.CorruptBlockException;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static accord.utils.Property.qt;
@@ -387,7 +388,7 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
 
     private static CompressedSequentialWriter getCompressedSequentialWriter(SequentialWriterOption option, CompressionParams params, File dataFile)
     {
-        return new CompressedSequentialWriter(dataFile, new File("file.offset"), new File("file.digest"), option, params, new MetadataCollector(new ClusteringComparator()));
+        return new CompressedSequentialWriter(dataFile, new File("file.offset"), new File("file.digest"), ChecksumType.CRC32, option, params, new MetadataCollector(new ClusteringComparator()));
     }
 
     /**
