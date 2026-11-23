@@ -671,9 +671,8 @@ public class DirectCompressedSequentialWriterTest
                 assertTrue("expected at least one chunk to take the uncompressed fallback path",
                            anyUncompressed);
 
-                // chunkOffsetsSize counts bytes, not chunks: one long offset per chunk.
                 assertEquals("metadata chunk count should match expected chunk count",
-                             chunks, (int) (metadata.chunkOffsetsSize / Long.BYTES));
+                             chunks, metadata.chunkCount());
 
                 // On-disk chunk offsets must strictly increase: each chunk is written after the prior.
                 long prevOffset = -1;
