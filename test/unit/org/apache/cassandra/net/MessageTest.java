@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
@@ -49,8 +54,10 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.tracing.Tracing.TraceType;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FreeRunningClock;
+import org.apache.cassandra.utils.RangesSerializer;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static com.google.common.base.Throwables.getStackTraceAsString;
@@ -222,6 +229,44 @@ public class MessageTest
         assertEquals(19, ParamType.REQUEST_VERB_NAME.idFor(VERSION_DS_21));
         assertEquals(ParamType.TRACE_KEYSPACE.id, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_30));
         assertEquals(18, ParamType.WRITE_SIZE_WARN.idFor(VERSION_60));
+    }
+
+    @Test
+    public void testSnapshotRangesParam() throws Exception
+    {
+        InetAddressAndPort from = FBUtilities.getLocalAddressAndPort();
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        List<Range<Token>> ranges = Collections.singletonList(new Range<>(partitioner.getToken(ByteBufferUtil.bytes(1)),
+                                                                          partitioner.getToken(ByteBufferUtil.bytes(2))));
+        Message<NoPayload> msg = Message.builder(Verb._TEST_1, noPayload)
+                                        .withEpoch(Epoch.EMPTY)
+                                        .from(from)
+                                        .withParam(ParamType.SNAPSHOT_RANGES, ranges)
+                                        .build();
+
+        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_20, VERSION_DS_21, VERSION_60, VERSION_DS_30 })
+        {
+            ByteBuffer bytes = serialize(msg, version);
+            assertEquals(bytes.remaining(), msg.serializedSize(version));
+            Map<ParamType, Object> params = serializer.extractHeader(bytes, from, approxTime.now(), version).params();
+            assertEquals(MessagingService.isVersion60OrLater(version) ? null : ranges, params.get(ParamType.SNAPSHOT_RANGES));
+        }
+
+        assertEquals(15, ParamType.SNAPSHOT_RANGES.idFor(VERSION_DS_21));
+        assertEquals(-1, ParamType.SNAPSHOT_RANGES.idFor(VERSION_60));
+        assertEquals(-1, ParamType.SNAPSHOT_RANGES.idFor(VERSION_DS_30));
+    }
+
+    @Test
+    public void testSnapshotRangesSizeWithTokensOfDifferentSizes() throws IOException
+    {
+        List<Range<Token>> ranges = List.of(new Range<>(new BytesToken(new byte[]{ 1 }), new BytesToken(new byte[]{ 1, 2, 3 })),
+                                            new Range<>(new BytesToken(new byte[]{ 4, 5 }), new BytesToken(new byte[]{ 6, 7, 8, 9 })));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            RangesSerializer.serializer.serialize(ranges, out, VERSION_DS_21);
+            assertEquals(out.getLength(), RangesSerializer.serializer.serializedSize(ranges, VERSION_DS_21));
+        }
     }
 
     private static int wireVerbId(ByteBuffer bytes, int version) throws IOException

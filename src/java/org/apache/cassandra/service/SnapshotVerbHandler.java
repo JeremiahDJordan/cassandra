@@ -17,10 +17,14 @@
  */
 package org.apache.cassandra.service;
 
+import java.util.List;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.SnapshotCommand;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -29,6 +33,7 @@ import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.service.snapshot.SnapshotType;
 import org.apache.cassandra.utils.DiagnosticSnapshotService;
 
+import static org.apache.cassandra.net.ParamType.SNAPSHOT_RANGES;
 
 public class SnapshotVerbHandler implements IVerbHandler<SnapshotCommand>
 {
@@ -44,7 +49,10 @@ public class SnapshotVerbHandler implements IVerbHandler<SnapshotCommand>
         }
         else if (DiagnosticSnapshotService.isDiagnosticSnapshotRequest(command))
         {
-            DiagnosticSnapshotService.snapshot(command, message.from());
+            List<Range<Token>> ranges = command.ranges;
+            if (ranges.isEmpty() && message.header.params().containsKey(SNAPSHOT_RANGES))
+                ranges = (List<Range<Token>>) message.header.params().get(SNAPSHOT_RANGES);
+            DiagnosticSnapshotService.snapshot(command, ranges, message.from());
         }
         else
         {

@@ -54,6 +54,7 @@ import org.apache.cassandra.service.snapshot.SnapshotType;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DIAGNOSTIC_SNAPSHOT_INTERVAL_NANOS;
+import static org.apache.cassandra.net.ParamType.SNAPSHOT_RANGES;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
@@ -118,10 +119,10 @@ public class DiagnosticSnapshotService
             || command.snapshot_name.startsWith(DUPLICATE_ROWS_DETECTED_SNAPSHOT_PREFIX);
     }
 
-    public static void snapshot(SnapshotCommand command, InetAddressAndPort initiator)
+    public static void snapshot(SnapshotCommand command, List<Range<Token>> ranges, InetAddressAndPort initiator)
     {
         Preconditions.checkArgument(isDiagnosticSnapshotRequest(command));
-        instance.maybeSnapshot(command, command.ranges, initiator);
+        instance.maybeSnapshot(command, ranges, initiator);
     }
 
     public static String getSnapshotName(String prefix)
@@ -157,6 +158,9 @@ public class DiagnosticSnapshotService
                                                                            ranges,
                                                                            getSnapshotName(prefix),
                                                                            false));
+
+            if (!ranges.isEmpty())
+                msg = msg.withParam(SNAPSHOT_RANGES, ranges);
 
             for (InetAddressAndPort replica : endpoints)
                 MessagingService.instance().send(msg, replica);
