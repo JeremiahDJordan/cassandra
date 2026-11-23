@@ -60,8 +60,10 @@ import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.WriteOptions;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.ParameterisedVersionedSerializer;
@@ -311,7 +313,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
          */
         public static PartitionUpdate normaliseBaseUpdateTimes(PartitionUpdate update)
         {
-            return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
+            return new BTreePartitionUpdate.Builder(BTreePartitionUpdate.asBTreeUpdate(update), 0).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
         }
 
         private static long encode(long timestamp, int ttl)
@@ -386,11 +388,10 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
 
             DecoratedKey key = baseUpdate.partitionKey();
             TableMetadata metadata = baseUpdate.metadata();
-            PartitionUpdate.Builder updateBuilder = new PartitionUpdate.Builder(metadata,
-                                                                                key,
-                                                                                columns(baseUpdate, referenceOps),
-                                                                                baseUpdate.rowCount(),
-                                                                                baseUpdate.canHaveShadowedData());
+            PartitionUpdate.Builder updateBuilder = new BTreePartitionUpdate.Builder(metadata,
+                                                                                     key,
+                                                                                     columns(baseUpdate, referenceOps),
+                                                                                     baseUpdate.rowCount());
 
             RowUpdateBuilder up = parameters.updateBuilder(metadata, key, index, timestamp(), ttl(metadata));
             TxnData data = parameters.getData();
@@ -628,7 +629,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         PartitionUpdate update = updates.size() == 1 ? updates.get(0) : PartitionUpdate.merge(updates);
 
         AccordExecutor executor = ((AccordCommandStore) commandStore).executor();
-        return executor.continuationChain(() -> new Mutation(update, PotentialTxnConflicts.ALLOW).apply(false, false));
+        return executor.continuationChain(() -> new Mutation(update, PotentialTxnConflicts.ALLOW).apply(WriteOptions.FOR_ACCORD_APPLY));
     }
 
     /**
@@ -639,12 +640,12 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
     @VisibleForTesting
     static boolean canDecodeNowInSecWithOffset(long nowInSec)
     {
-        return nowInSec + Attributes.MAX_TTL <= Cell.getVersionedMaxDeletionTime();
+        return nowInSec + Attributes.MAX_TTL <= CellData.getVersionedMaxDeletiontionTime();
     }
 
     private static PartitionUpdate rebase(PartitionUpdate update, long timestamp, long nowInSec)
     {
-        return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(timestamp, nowInSec).build();
+        return new BTreePartitionUpdate.Builder(BTreePartitionUpdate.asBTreeUpdate(update), 0).updateTimesForAccord(timestamp, nowInSec).build();
     }
 
     public long estimatedSizeOnHeap()
