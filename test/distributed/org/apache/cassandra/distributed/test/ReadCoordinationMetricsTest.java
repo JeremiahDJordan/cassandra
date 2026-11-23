@@ -26,8 +26,9 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
-import org.apache.cassandra.distributed.impl.DistributedTestSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.NetworkTopologyProximity;
+import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
 
@@ -37,6 +38,18 @@ import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 public class ReadCoordinationMetricsTest extends TestBaseImpl
 {
     private static final int NUM_ROWS = 100;
+
+    /** Sorts replicas by proximity to {@link #addressOverride} instead of the given address, when it is set. */
+    public static class OverridableProximity extends NetworkTopologyProximity
+    {
+        public static volatile InetAddressAndPort addressOverride = null;
+
+        @Override
+        public <C extends ReplicaCollection<? extends C>> C sortedByProximity(InetAddressAndPort address, C unsortedAddress)
+        {
+            return super.sortedByProximity(addressOverride != null ? addressOverride : address, unsortedAddress);
+        }
+    }
 
     private static long countNonreplicaRequests(IInvokableInstance node)
     {
@@ -97,6 +110,7 @@ public class ReadCoordinationMetricsTest extends TestBaseImpl
         try (Cluster cluster =  init(builder()
                                      .withNodes(2)
                                      .withConfig(config -> config.set("dynamic_snitch", false)
+                                                                 .set("node_proximity", OverridableProximity.class.getName())
                                      ).start(), 2))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))"));
@@ -105,13 +119,13 @@ public class ReadCoordinationMetricsTest extends TestBaseImpl
 
             long preferredOtherReplicas1 = countPreferredOtherReplicas(cluster.get(1));
 
-            // Replica nodes are normally sorted by distance from the coordinator; override the test snitch to
+            // Replica nodes are normally sorted by distance from the coordinator; override the test proximity to
             // sort with respect to another node so that the coordinator node is last in the list of replicas.
             // This will be used together with CL=1 to drop the coordinator node from the list of contacts, while
             // remaining in the list of candidates.
             InetAddress address2 = cluster.get(2).broadcastAddress().getAddress();
             cluster.get(1).acceptsOnInstance((IIsolatedExecutor.SerializableConsumer<InetAddress>) (ks) -> {
-                DistributedTestSnitch.sortByProximityAddressOverride = InetAddressAndPort.getByAddress(ks);
+                OverridableProximity.addressOverride = InetAddressAndPort.getByAddress(ks);
             }).accept(address2);
 
             for (int i = 0; i < NUM_ROWS; i++)
