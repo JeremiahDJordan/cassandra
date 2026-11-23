@@ -155,7 +155,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
     {
         // Because the partition index writer is one partition behind, we want the file to stop at the start of the
         // last partition that was written.
-        long dataLength = partitionWriter.getInitialPosition();
+        long dataLength = partitionWriter.getPartitionStartPosition();
         indexWriter.buildPartial(dataLength, partitionIndex ->
         {
             // openInternal takes ownership of the partial partition index and closes it if the open fails; the only
