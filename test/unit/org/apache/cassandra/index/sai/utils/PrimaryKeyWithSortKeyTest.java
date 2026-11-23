@@ -52,7 +52,7 @@ public class PrimaryKeyWithSortKeyTest
     @Before
     public void setUp()
     {
-        column = ColumnMetadata.regularColumn("ks", "table", "value", Int32Type.instance);
+        column = ColumnMetadata.regularColumn("ks", "table", "value", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         IndexContext context = mock(IndexContext.class);
         when(context.getDefinition()).thenReturn(column);
         SSTableId<?> source = mock(SSTableId.class);

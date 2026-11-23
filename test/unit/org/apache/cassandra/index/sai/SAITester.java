@@ -335,7 +335,7 @@ public class SAITester extends CQLTester
                                 cfs.metadata().id,
                                 UTF8Type.instance,
                                 new ClusteringComparator(),
-                                ColumnMetadata.regularColumn("sai", "internal", name, validator),
+                                ColumnMetadata.regularColumn("sai", "internal", name, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 IndexMetadata.fromSchemaMetadata(name, IndexMetadata.Kind.CUSTOM, null),
                                 cfs);
@@ -348,7 +348,7 @@ public class SAITester extends CQLTester
                                 TableId.generate(),
                                 UTF8Type.instance,
                                 new ClusteringComparator(),
-                                ColumnMetadata.regularColumn("sai", "internal", name, validator),
+                                ColumnMetadata.regularColumn("sai", "internal", name, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 IndexMetadata.fromSchemaMetadata(name, IndexMetadata.Kind.CUSTOM, null),
                                 MockSchema.newCFS("test_ks"));
@@ -361,7 +361,7 @@ public class SAITester extends CQLTester
                                 TableId.generate(),
                                 UTF8Type.instance,
                                 new ClusteringComparator(),
-                                ColumnMetadata.regularColumn("sai", "internal", columnName, validator),
+                                ColumnMetadata.regularColumn("sai", "internal", columnName, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 IndexMetadata.fromSchemaMetadata(indexName, IndexMetadata.Kind.CUSTOM, null),
                                 MockSchema.newCFS("test_ks"));
