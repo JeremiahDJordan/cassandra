@@ -82,7 +82,10 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
+import org.apache.cassandra.locator.InitialLocationProvider;
+import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.locator.SimpleSnitch;
+import org.apache.cassandra.locator.SnitchAdapter;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -769,18 +772,17 @@ public class StartupChecks
     };
 
     @VisibleForTesting
-    static List<String> findDirectIOUnsupportedLocations(String[] dataFileLocations)
+    static List<String> findDirectIOUnsupportedLocations(File[] dataFileLocations)
     {
         List<String> unsupportedLocations = new ArrayList<>();
 
-        for (String dataDir : dataFileLocations)
+        for (File dir : dataFileLocations)
         {
-            File dir = new File(dataDir);
             if (!dir.exists())
                 continue; // Directory doesn't exist yet, skip
 
             if (!FileUtils.isDirectIOSupported(dir))
-                unsupportedLocations.add(dataDir);
+                unsupportedLocations.add(dir.path());
         }
 
         return unsupportedLocations;
@@ -1133,16 +1135,24 @@ public class StartupChecks
     public static final StartupCheck checkYamlConfig = new StartupCheck()
     {
         @Override
-        public void execute(StartupChecksOptions options) throws StartupException
+        public String name()
         {
-            if (options.isDisabled(getStartupCheckType()))
+            return "yaml_config";
+        }
+
+        @Override
+        public void execute(StartupChecksConfiguration configuration) throws StartupException
+        {
+            if (configuration.isDisabled(name()))
                 return;
 
             if (Murmur3Partitioner.instance != DatabaseDescriptor.getPartitioner())
                 logger.warn("Not using murmur3 partitioner ({}). {}", DatabaseDescriptor.getPartitioner().getClass().getName(), WARN_SUFFIX);
 
-            if (DatabaseDescriptor.getEndpointSnitch() instanceof SimpleSnitch)
-                logger.warn("SimpleSnitch is only for dev/test environments. {}", WARN_SUFFIX);
+            InitialLocationProvider locationProvider = DatabaseDescriptor.getInitialLocationProvider();
+            if (locationProvider instanceof SimpleLocationProvider
+                || (locationProvider instanceof SnitchAdapter && ((SnitchAdapter) locationProvider).snitch instanceof SimpleSnitch))
+                logger.warn("SimpleSnitch and SimpleLocationProvider are only for dev/test environments. {}", WARN_SUFFIX);
 
             if (DatabaseDescriptor.getNumTokens() > 16)
                 logger.warn("num_tokens {} too high. Values over 16 poorly impact repairs and node bootstrapping/decommissioning. {}",
@@ -1219,19 +1229,22 @@ public class StartupChecks
     public static final StartupCheck checkTableSettings = new StartupCheck()
     {
         @Override
-        public void execute(StartupChecksOptions options)
+        public String name()
         {
-            if (options.isDisabled(getStartupCheckType()))
+            return "table_settings";
+        }
+
+        @Override
+        public void execute(StartupChecksConfiguration configuration)
+        {
+            if (configuration.isDisabled(name()))
                 return;
-                
+
             List<String> stcsOrLcsTables = new ArrayList<>();
             List<String> compactTables = new ArrayList<>();
             List<String> nonSAITables = new ArrayList<>();
-            for (String ksName : Schema.instance.getUserKeyspaces())
+            for (KeyspaceMetadata ks : Schema.instance.getUserKeyspaces())
             {
-                KeyspaceMetadata ks = Schema.instance.getKeyspaceMetadata(ksName);
-                if (ks == null)
-                    continue;
                 for (TableMetadata t : ks.tables)
                 {
                     if (SizeTieredCompactionStrategy.class == t.params.compaction.klass() || LeveledCompactionStrategy.class == t.params.compaction.klass())
