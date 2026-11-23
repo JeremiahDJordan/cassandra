@@ -23,18 +23,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import org.junit.After;
 import org.junit.Test;
 
-import org.apache.cassandra.config.Config;
+import org.apache.cassandra.CassandraTestBase;
+import org.apache.cassandra.CassandraTestBase.DDDaemonInitialization;
+import org.apache.cassandra.CassandraTestBase.UseMurmur3Partitioner;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.dht.tokenallocator.TokenAllocation;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
-import org.apache.cassandra.locator.RackInferringSnitch;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -42,8 +47,15 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-public class ShardManagerReplicaAwareTest
+@DDDaemonInitialization
+@UseMurmur3Partitioner
+public class ShardManagerReplicaAwareTest extends CassandraTestBase
 {
+    @After
+    public void after()
+    {
+        ClusterMetadataService.unsetInstance();
+    }
 
     @Test
     public void testRangeEndsForShardCountEqualtToNumTokensPlusOne() throws UnknownHostException
@@ -54,7 +66,7 @@ public class ShardManagerReplicaAwareTest
         for (int numTokens = 1; numTokens < 32; numTokens++)
         {
             var rs = buildStrategy(numTokens, 1, 1, 1);
-            var expectedTokens = rs.getTokenMetadata().sortedTokens();
+            var expectedTokens = ClusterMetadata.current().tokenMap.tokens();
             var shardManager = new ShardManagerReplicaAware(rs, mockCompationRealm);
 
             var shardCount = numTokens + 1;
@@ -86,7 +98,7 @@ public class ShardManagerReplicaAwareTest
                 {
                     // Testing with 1 rack, nodeCount nodes, and rf 1.
                     var rs = buildStrategy(numTokensPerNode, 1, nodeCount, 1);
-                    var initialSplitPoints = rs.getTokenMetadata().sortedTokens();
+                    var initialSplitPoints = ClusterMetadata.current().tokenMap.tokens();
                     // Confirm test set up is correct.
                     assertEquals(numTokensPerNode * nodeCount, initialSplitPoints.size());
                     // Use a shared instance to
@@ -139,37 +151,33 @@ public class ShardManagerReplicaAwareTest
 
     private AbstractReplicationStrategy buildStrategy(int numTokens, int numRacks, int numNodes, int rf) throws UnknownHostException
     {
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
-        DatabaseDescriptor.setEndpointSnitch(new RackInferringSnitch());
-        var config = new Config();
-        config.num_tokens = numTokens;
-        DatabaseDescriptor.setConfig(config);
-        var tokenMetadata = new TokenMetadata();
-        var snitch = DatabaseDescriptor.getEndpointSnitch();
-        var dc = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(ClusterMetadataTestHelper.syncInstanceForTest());
+        ClusterMetadataService.instance().log().unsafeBootstrapForTesting(FBUtilities.getBroadcastAddressAndPort());
+        DatabaseDescriptor.getRawConfig().num_tokens = numTokens;
+        var dc = ClusterMetadata.current().locator.local().datacenter;
         // Configure rf
         var options = Map.of(dc, Integer.toString(rf));
-        var networkTopology = new NetworkTopologyStrategy("0", tokenMetadata, snitch, options);
+        var networkTopology = new NetworkTopologyStrategy("0", options);
 
         for (int i = 0; i < numRacks; i++)
-            generateFakeEndpoints(tokenMetadata, networkTopology, 1, numNodes, numTokens, dc, Integer.toString(i));
+            generateFakeEndpoints(networkTopology, 1, numNodes, numTokens, dc, Integer.toString(i));
 
         return networkTopology;
     }
 
-    // Generates endpoints and adds them to the tmd and the rs.
-    private List<Token> generateFakeEndpoints(TokenMetadata tmd, AbstractReplicationStrategy rs, int firstNodeId, int lastNodId, int vnodes, String dc, String rack) throws UnknownHostException
+    // Generates endpoints and adds them to the cluster metadata.
+    private List<Token> generateFakeEndpoints(AbstractReplicationStrategy rs, int firstNodeId, int lastNodId, int vnodes, String dc, String rack) throws UnknownHostException
     {
         System.out.printf("Adding nodes %d through %d to dc=%s, rack=%s.%n", firstNodeId, lastNodId, dc, rack);
         var result = new ArrayList<Token>();
         for (int i = firstNodeId; i <= lastNodId; i++)
         {
             // leave .1 for myEndpoint
-            InetAddressAndPort addr = InetAddressAndPort.getByName("127." + dc + '.' + rack + '.' + (i + 1));
-            var tokens = TokenAllocation.allocateTokens(tmd, rs, addr, vnodes);
-            // TODO why don't we need addBootstrapTokens here? The test only passes with updateNormalTokens.
-            // tmd.addBootstrapTokens(tokens, addr);
-            tmd.updateNormalTokens(tokens, addr);
+            InetAddressAndPort addr = InetAddressAndPort.getByName("127.0." + rack + '.' + (i + 1));
+            ClusterMetadataTestHelper.register(addr, dc, rack);
+            var tokens = TokenAllocation.allocateTokens(ClusterMetadata.current(), rs, addr, vnodes);
+            ClusterMetadataTestHelper.join(addr, tokens);
             result.addAll(tokens);
         }
         return result;
