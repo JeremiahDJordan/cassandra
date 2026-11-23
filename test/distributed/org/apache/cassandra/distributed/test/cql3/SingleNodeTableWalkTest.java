@@ -817,7 +817,7 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
                 cluster.schemaChange(stmt);
 
                 //noinspection OptionalGetWithoutIsPresent
-                SAIUtil.waitForIndexQueryable(cluster, metadata.keyspace, ddl.name.get().name());
+                SAIUtil.waitForIndexQueryableOnFirstNode(cluster, metadata.keyspace, ddl.name.get().name());
 
                 indexed.put(symbol, new IndexedColumn(symbol, ddl));
             }
