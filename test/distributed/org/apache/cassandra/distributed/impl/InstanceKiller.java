@@ -55,5 +55,11 @@ public class InstanceKiller extends JVMStabilityInspector.Killer
         throw new InstanceShutdown();
     }
 
+    @Override
+    public void killJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
+    {
+        killJVM(t, quiet);
+    }
+
     public static final class InstanceShutdown extends RuntimeException { }
 }
