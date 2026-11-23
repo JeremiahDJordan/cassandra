@@ -49,6 +49,7 @@ import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -96,7 +97,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
         
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
         DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = 
-            new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker());
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = 
             new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
         
@@ -129,7 +130,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
         
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
         DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = 
-            new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker());
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = 
             new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
         
@@ -154,7 +155,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
     {
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.ONE, targetReplicas);
         DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = 
-            new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker());
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = 
             new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
         
@@ -185,7 +186,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
         
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
         DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = 
-            new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker());
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = 
             new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
         
@@ -225,7 +226,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
         
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
         DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = 
-            new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker());
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = 
             new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
         
@@ -339,7 +340,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
 
     private ReplicaPlan.SharedForTokenRead plan(Keyspace keyspace, ConsistencyLevel consistencyLevel, EndpointsForToken candidates, EndpointsForToken contacts)
     {
-        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, candidates, contacts));
+        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, candidates, contacts, candidates, null, (self) -> null, Epoch.EMPTY));
     }
     
     // Test implementation that doesn't support response size tracking

@@ -41,6 +41,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
 
@@ -139,25 +140,25 @@ public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
     {
         CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = replicaPlanIterator(command);
         DataLimits.Counter counter = DataLimits.NONE.newCounter(command.nowInSec(), true, command.selectsFullPartition(), true);
-        return new EndpointGroupingCoordinator(command, counter, replicaPlans, concurrencyFactor, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
+        return new EndpointGroupingCoordinator(command, ReadCoordinator.DEFAULT, counter, replicaPlans, concurrencyFactor, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
     }
 
     private static EndpointGroupingRangeCommandIterator endpointGroupingIterator(PartitionRangeReadCommand command, int vnodeCount, int concurrencyFactor, ReadTracker readTracker)
     {
         CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = replicaPlanIterator(command);
-        return new EndpointGroupingRangeCommandIterator(replicaPlans, command, concurrencyFactor, concurrencyFactor, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
+        return new EndpointGroupingRangeCommandIterator(replicaPlans, command, ReadCoordinator.DEFAULT, concurrencyFactor, concurrencyFactor, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
     }
 
     private static NonGroupingRangeCommandIterator tokenOrderIterator(PartitionRangeReadCommand command, int vnodeCount, int concurrencyFactor, ReadTracker readTracker)
     {
         CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = replicaPlanIterator(command);
-        return new NonGroupingRangeCommandIterator(replicaPlans, command, concurrencyFactor, 10000, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
+        return new NonGroupingRangeCommandIterator(replicaPlans, command, ReadCoordinator.DEFAULT, concurrencyFactor, 10000, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
     }
 
     private static CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlanIterator(PartitionRangeReadCommand command)
     {
         AbstractBounds<PartitionPosition> keyRange = command.dataRange().keyRange();
-        CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = new ReplicaPlanIterator(keyRange, null, keyspace, ConsistencyLevel.ONE);
-        return new ReplicaPlanMerger(replicaPlans, keyspace, ConsistencyLevel.ONE);
+        CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = new ReplicaPlanIterator(keyRange, null, keyspace, command.metadata().id, ConsistencyLevel.ONE);
+        return new ReplicaPlanMerger(replicaPlans, keyspace, command.metadata().id, ConsistencyLevel.ONE);
     }
 }

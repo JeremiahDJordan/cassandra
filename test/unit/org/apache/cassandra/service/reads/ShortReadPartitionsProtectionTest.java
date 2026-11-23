@@ -62,11 +62,12 @@ public class ShortReadPartitionsProtectionTest extends CQLTester
         {
             PartitionIterators.consume(partitions);
         }
-        assertThat(command.limits().isCounterBelowLimits(singleResultCounter)).isFalse();
+        assertThat(command.limits().isExhausted(singleResultCounter)).isFalse();
 
         DataLimits.Counter mergedResultCounter = command.limits().newCounter(command.nowInSec(), true, command.selectsFullPartition(), false).onlyCount();
 
-        ShortReadPartitionsProtection protection = new ShortReadPartitionsProtection(command,
+        ShortReadPartitionsProtection protection = new ShortReadPartitionsProtection(ReadCoordinator.DEFAULT,
+                                                                                     command,
                                                                                      ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()),
                                                                                      null,
                                                                                      () -> {},
