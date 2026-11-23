@@ -25,7 +25,7 @@ import java.nio.ByteOrder;
 import java.util.Set;
 
 import org.apache.cassandra.db.ClusteringComparator;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -118,21 +118,21 @@ public interface OnDiskFormat
     public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor) throws IOException;
 
     /**
-     * Create a new writer for the per-index on-disk components of an index. The {@link LifecycleNewTracker}
+     * Create a new writer for the per-index on-disk components of an index. The {@link ILifecycleTransaction}
      * is used to determine the type of index write about to happen this will either be an
      * {@code OperationType.FLUSH} indicating that we are about to flush a {@link TrieMemtableIndex}
      * or one of the other operation types indicating that we will be writing from an existing SSTable
      *
      * @param index           The {@link StorageAttachedIndex} holding the current index build status
      * @param indexDescriptor The {@link IndexDescriptor} for the SSTable
-     * @param tracker         The {@link LifecycleNewTracker} for index build operation.
+     * @param txn             The {@link ILifecycleTransaction} for index build operation.
      * @param rowMapping      The {@link RowMapping} that is used to map rowID to {@code PrimaryKey} during the write
      * @param keyCount
      * @return The {@link PerIndexWriter} that will write the per-index on-disk components
      */
     public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index,
                                             IndexDescriptor indexDescriptor,
-                                            LifecycleNewTracker tracker,
+                                            ILifecycleTransaction txn,
                                             RowMapping rowMapping, long keyCount);
 
     /**

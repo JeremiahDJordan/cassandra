@@ -39,7 +39,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -195,14 +195,14 @@ public class V1OnDiskFormat implements OnDiskFormat
     @Override
     public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index,
                                             IndexDescriptor indexDescriptor,
-                                            LifecycleNewTracker tracker,
+                                            ILifecycleTransaction txn,
                                             RowMapping rowMapping,
                                             long keyCount)
     {
         IndexContext context = index.getIndexContext();
         IndexComponents.ForWrite perIndexComponents = indexDescriptor.newPerIndexComponentsForWrite(context);
         // If we're not flushing or we haven't yet started the initialization build, flush from SSTable contents.
-        if (tracker.opType() != OperationType.FLUSH || !index.canFlushFromMemtableIndex())
+        if (txn.opType() != OperationType.FLUSH || !index.canFlushFromMemtableIndex())
         {
             NamedMemoryLimiter limiter = SEGMENT_BUILD_MEMORY_LIMITER;
             logger.debug(index.getIndexContext().logMessage("Starting a compaction index build. Global segment memory usage: {}"),
@@ -211,7 +211,7 @@ public class V1OnDiskFormat implements OnDiskFormat
             return new SSTableIndexWriter(perIndexComponents, limiter, index.isDropped(), index.isUnloaded(), keyCount);
         }
 
-        return new MemtableIndexWriter(context.getPendingMemtableIndex(tracker),
+        return new MemtableIndexWriter(context.getPendingMemtableIndex(txn),
                                        perIndexComponents,
                                        context.keyFactory(),
                                        rowMapping,
