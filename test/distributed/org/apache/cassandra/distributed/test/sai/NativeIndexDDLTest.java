@@ -193,16 +193,7 @@ public class NativeIndexDDLTest extends TestBaseImpl
             {
                 throw new RuntimeException(e);
             }
-        }, () -> cluster.get(2).runOnInstance(() -> {
-            try
-            {
-                StorageService.instance.decommission(false);
-            }
-            catch (InterruptedException e)
-            {
-                throw new RuntimeException(e);
-            }
-        }));
+        }, () -> cluster.get(2).runOnInstance(() -> StorageService.instance.decommission(false)));
 
         decommissionTest.start();
         cluster.get(2).shutdown().get();
