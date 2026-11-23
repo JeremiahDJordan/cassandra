@@ -66,10 +66,9 @@ public class MemtableThreadedTest extends CQLTester
     }
 
     @BeforeClass
-    public static void setUp()
+    public static void setUpClass()
     {
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         CQLTester.disablePreparedReuseForTest();
         System.err.println("setupClass done.");
     }

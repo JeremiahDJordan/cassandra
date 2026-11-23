@@ -39,7 +39,7 @@ import static org.junit.Assert.assertSame;
 public class CompressionSelectorTest extends CQLTester
 {
     @BeforeClass
-    public static void setupClass()
+    public static void setUpClass()
     {
         CQLTester.setUpClass();
     }

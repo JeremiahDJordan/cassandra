@@ -83,7 +83,7 @@ public class CompactionsCQLTest extends CQLTester
 
 
     @BeforeClass
-    public static void beforeClass()
+    public static void setUpClass()
     {
         CQLTester.setUpClass();
         StorageService.instance.initServer();

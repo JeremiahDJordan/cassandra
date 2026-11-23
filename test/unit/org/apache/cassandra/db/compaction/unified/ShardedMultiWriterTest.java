@@ -51,7 +51,7 @@ public class ShardedMultiWriterTest extends CQLTester
     }
 
     @BeforeClass
-    public static void beforeClass()
+    public static void setUpClass()
     {
         UCS_L0_SHARDS_ENABLED.setBoolean(true);
         CQLTester.setUpClass();

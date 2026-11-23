@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.cql3;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -26,6 +28,8 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.StorageService;
@@ -44,23 +48,20 @@ import static org.junit.Assert.fail;
 @RunWith(BMUnitRunner.class)
 public class CompactionOutOfSpaceTest extends CQLTester
 {
-    @BeforeClass
-    public static void setupClass()
-    {
-        CassandraDaemon d = new CassandraDaemon();
-        d.activate(false);
+    private static final AtomicBoolean compactionFailed = new AtomicBoolean();
+    private static volatile ColumnFamilyStore failingTable;
 
-        // these were moved after CassandraDaemon::activate to avoid
-        // race condition between compaction (triggered by setUpClass)
-        // and checkSSTablesFormat StartupCheck (and possible others that
-        // traverse the filesystem). See STAR-1294 for more info.
-        // If it turns out that CQLTester initialization must be run
-        // before activate() then perhaps we should try disabling
-        // compactions as the first step and enabling them only after activate();
-        // To disable compactions one may use ColumnFamilyStore::disableAutoCompaction
-        // (see also how compactions are being temporarily disabled in CassandraDaemon::setup
+    @BeforeClass
+    public static void setUpClass()
+    {
         CQLTester.setUpClass();
         CQLTester.requireNetwork();
+        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
+
+        CassandraDaemon d = new CassandraDaemon();
+        d.initializeClientTransports();
+        d.completeSetup();
+        StorageService.instance.registerDaemon(d);
     }
 
     @AfterClass
@@ -72,6 +73,8 @@ public class CompactionOutOfSpaceTest extends CQLTester
     @Before
     public void setup()
     {
+        compactionFailed.set(false);
+
         // restart the services in case a previous test has stopped them
 
         if (!StorageService.instance.isNativeTransportRunning())
@@ -86,7 +89,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testUcsBackgroundCompactionNoDiskSpaceIgnore() throws Throwable
     {
@@ -99,7 +102,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOException(\"No space left on device\")")
     public void testUcsBackgroundCompactionNoDiskSpaceIOExceptionIgnore() throws Throwable
     {
@@ -113,7 +116,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testUcsBackgroundCompactionNoDiskSpaceStop() throws Throwable
     {
@@ -126,7 +129,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOException(\"No space left on device\")")
     public void testUcsBackgroundCompactionNoDiskSpaceIOExceptionStop() throws Throwable
     {
@@ -139,7 +142,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testUcsBackgroundCompactionNoDiskSpaceDie() throws Throwable
     {
@@ -152,7 +155,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOException(\"No space left on device\")")
     public void testUcsBackgroundCompactionNoDiskSpacIOExceptioneDie() throws Throwable
     {
@@ -165,7 +168,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testStcsBackgroundCompactionNoDiskSpaceIgnore() throws Throwable
     {
@@ -178,7 +181,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testStcsBackgroundCompactionNoDiskSpaceStop() throws Throwable
     {
@@ -191,7 +194,7 @@ public class CompactionOutOfSpaceTest extends CQLTester
     targetClass = "CompactionTask",
     targetMethod = "runMayThrow",
     targetLocation = "AT ENTRY",
-    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.isKillerForTestsInstalled()",
+    condition = "org.apache.cassandra.cql3.CompactionOutOfSpaceTest.failFirstCompaction($0)",
     action = "throw new java.io.IOError(new java.io.IOException(\"No space left on device\"))")
     public void testStcsBackgroundCompactionNoDiskSpaceDie() throws Throwable
     {
@@ -219,12 +222,14 @@ public class CompactionOutOfSpaceTest extends CQLTester
         try
         {
             DatabaseDescriptor.setDiskFailurePolicy(policy);
+            failingTable = cfs;
             Assertions.assertThatExceptionOfType(Exception.class).isThrownBy(() -> cfs.enableAutoCompaction(true))
                       .withStackTraceContaining(msg);
             verifyDiskFailurePolicy(policy);
         }
         finally
         {
+            failingTable = null;
             DatabaseDescriptor.setDiskFailurePolicy(originalPolicy);
             JVMStabilityInspector.replaceKiller(originalKiller);
         }
@@ -306,9 +311,11 @@ public class CompactionOutOfSpaceTest extends CQLTester
             StorageService.instance.stopNativeTransport();
     }
 
-    public static boolean isKillerForTestsInstalled()
+    // Only the first compaction of the test's table fails: background compactions are resubmitted as soon as they
+    // fail, and a failure that repeats until the test restores the killer floods the log and the heap.
+    public static boolean failFirstCompaction(AbstractCompactionTask task)
     {
-        logger.info("Checking if killer for tests is installed: {}", JVMStabilityInspector.killer().getClass().getName());
-        return JVMStabilityInspector.killer().getClass().getName().contains("KillerForTests");
+        ColumnFamilyStore table = failingTable;
+        return table != null && task.affectsAny(table, sstable -> true) && compactionFailed.compareAndSet(false, true);
     }
 }
