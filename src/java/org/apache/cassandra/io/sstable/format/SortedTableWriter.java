@@ -218,11 +218,11 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
                 if (row.isStatic())
                     addStaticRow(requireNonNull(partitionWriter.getLastKey()), row);
                 else
-                    addRow(requireNonNull(partitionWriter.getLastKey()), row);
+                    addRow(requireNonNull(partitionWriter.getLastKey()), row, true);
             }
             else
             {
-                addRangeTomstoneMarker((RangeTombstoneMarker) unfiltered);
+                addRangeTomstoneMarker((RangeTombstoneMarker) unfiltered, true);
             }
         }
         catch (IOException | RuntimeException ex)
