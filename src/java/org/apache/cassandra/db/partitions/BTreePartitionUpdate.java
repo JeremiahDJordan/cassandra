@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
@@ -611,6 +612,15 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
             deletionInfo.updateAllTimestamp(newTimestamp - 1);
             tree = BTree.<Row, Row>transformAndFilter(tree, (x) -> x.updateAllTimestamp(newTimestamp));
             staticRow = this.staticRow.updateAllTimestamp(newTimestamp);
+            return this;
+        }
+
+        /** times for transactions are zero-initialised, and later derived from executeAt */
+        public Builder updateTimesForAccord(long newTimestamp, long nowInSec)
+        {
+            deletionInfo.updateAllTimestampAndLocalDeletionTime(newTimestamp - 1, nowInSec);
+            tree = BTree.<Row, Row>transformAndFilter(tree, (x) -> x.updateTimesForAccord(newTimestamp, nowInSec));
+            staticRow = this.staticRow.updateTimesForAccord(newTimestamp, nowInSec);
             return this;
         }
 
