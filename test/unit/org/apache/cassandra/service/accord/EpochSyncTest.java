@@ -368,7 +368,7 @@ public class EpochSyncTest
             ClusterMetadata current = cms.metadata();
             Tables tables = Tables.of(TableMetadata.minimal("test", "tb1").unbuild()
                                                    .partitioner(Murmur3Partitioner.instance)
-                                                   .params(TableParams.builder().transactionalMode(TransactionalMode.full).build())
+                                                   .params(TableParams.builder("test").transactionalMode(TransactionalMode.full).build())
                                                    .build());
             KeyspaceMetadata ks = KeyspaceMetadata.create("test", KeyspaceParams.simple(rf), tables);
 

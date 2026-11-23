@@ -414,7 +414,7 @@ public class SimulatedAccordCommandStore implements AutoCloseable
                 store.enableAutoCompaction();
                 try
                 {
-                    FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(store));
+                    FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(store));
                 }
                 finally
                 {
