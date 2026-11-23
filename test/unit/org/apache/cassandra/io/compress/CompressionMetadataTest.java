@@ -76,6 +76,11 @@ public class CompressionMetadataTest
 
     private CompressionMetadata newCompressionMetadata(CompressionMetadata.ChunkOffsetMemory memory)
     {
+        return newCompressionMetadata(memory, null);
+    }
+
+    private CompressionMetadata newCompressionMetadata(CompressionMetadata.ChunkOffsetMemory memory, CompressionDictionary dictionary)
+    {
         return new CompressionMetadata(chunksIndexFile,
                                        params,
                                        memory,
@@ -83,7 +88,7 @@ public class CompressionMetadataTest
                                        compressedFileLength,
                                        Integer.numberOfTrailingZeros(params.chunkLength()),
                                        0,
-                                       null);
+                                       dictionary);
     }
 
     @After
@@ -159,16 +164,8 @@ public class CompressionMetadataTest
         assertThat(dictionary.selfRef().globalCount()).isOne();
 
         // Step 2: Open SSTable with dictionary (simulating CompressionMetadata)
-        Memory memory = Memory.allocate(100);
-        CompressionMetadata metadata = new CompressionMetadata(
-        chunksIndexFile,
-        params,
-        memory,
-        memory.size(),
-        dataLength,
-        compressedFileLength,
-        dictionary  // CompressionMetadata takes a reference
-        );
+        CompressionMetadata metadata = newCompressionMetadata(new CompressionMetadata.ChunkOffsetMemory(10),
+                                                              dictionary); // CompressionMetadata takes a reference
         // RC is incremented
         assertThat(dictionary.selfRef().globalCount()).isEqualTo(2);
 
@@ -229,25 +226,13 @@ public class CompressionMetadataTest
         assertThat(dictionary.selfRef().globalCount()).isOne();
 
         // Create multiple CompressionMetadata instances (simulating multiple SSTables)
-        Memory memory1 = Memory.allocate(100);
-        CompressionMetadata metadata1 = new CompressionMetadata(
-        chunksIndexFile, params, memory1, memory1.size(),
-        dataLength, compressedFileLength, dictionary
-        );
+        CompressionMetadata metadata1 = newCompressionMetadata(new CompressionMetadata.ChunkOffsetMemory(10), dictionary);
         assertThat(dictionary.selfRef().globalCount()).isEqualTo(2);
 
-        Memory memory2 = Memory.allocate(100);
-        CompressionMetadata metadata2 = new CompressionMetadata(
-        chunksIndexFile, params, memory2, memory2.size(),
-        dataLength, compressedFileLength, dictionary
-        );
+        CompressionMetadata metadata2 = newCompressionMetadata(new CompressionMetadata.ChunkOffsetMemory(10), dictionary);
         assertThat(dictionary.selfRef().globalCount()).isEqualTo(3);
 
-        Memory memory3 = Memory.allocate(100);
-        CompressionMetadata metadata3 = new CompressionMetadata(
-        chunksIndexFile, params, memory3, memory3.size(),
-        dataLength, compressedFileLength, dictionary
-        );
+        CompressionMetadata metadata3 = newCompressionMetadata(new CompressionMetadata.ChunkOffsetMemory(10), dictionary);
         assertThat(dictionary.selfRef().globalCount()).isEqualTo(4);
 
         // All should be able to get compressors; a compressor references the dictionary only while it compresses or
@@ -292,7 +277,7 @@ public class CompressionMetadataTest
 
     private static Class<? extends Throwable> doubleFreeException()
     {
-        return Ref.DEBUG_ENABLED ? IllegalStateException.class : AssertionError.class;
+        return Ref.TRACE_ENABLED ? IllegalStateException.class : AssertionError.class;
     }
 
     @Test
@@ -406,7 +391,7 @@ public class CompressionMetadataTest
     {
         Path path = Files.createTempFile("compression_metadata", ".db");
         CompressionParams params = CompressionParams.snappy(chunkLength);
-        try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, new File(path)))
+        try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, new File(path), null))
         {
             for (long offset : offsets)
                 writer.addOffset(offset);
