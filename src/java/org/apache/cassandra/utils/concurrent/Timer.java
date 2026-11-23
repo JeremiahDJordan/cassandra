@@ -74,11 +74,12 @@ public class Timer
         TraceState traceState = executorLocals == null ? null : executorLocals.traceState;
         RequestSensors sensors = executorLocals == null ? null : executorLocals.sensors;
         OperationContext operationContext = executorLocals == null ? null : executorLocals.operationContext;
+        boolean eligibleForArtificialLatency = executorLocals != null && executorLocals.eligibleForArtificialLatency;
         AsyncPromise<Void> result = new AsyncPromise<>();
         Timeout handle = timer.newTimeout(ignored ->
                                           {
 
-                                              ExecutorLocals.Impl.set(traceState, clientWarnState, sensors, operationContext);
+                                              ExecutorLocals.Impl.set(traceState, clientWarnState, sensors, operationContext, eligibleForArtificialLatency);
                                               try
                                               {
                                                   task.run();
