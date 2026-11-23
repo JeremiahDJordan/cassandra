@@ -54,14 +54,14 @@ public class SSTablePipeBench extends SSTableAbstractPipeBench
     public void readAndWrite() throws Throwable
     {
         SSTableReader ssTableReader = SSTableReader.openNoValidation(null, desc, TableMetadataRef.forOfflineTools(metadata));
-        try (SSTableWriter ssTableWriter = CompactionManager.createWriter(cfs, new org.apache.cassandra.io.util.File(tmpDir), -1, -1, null, false, ssTableReader, LifecycleTransaction.offline(OperationType.COMPACTION));)
+        try (SSTableWriter ssTableWriter = CompactionManager.createWriter(cfs, new org.apache.cassandra.io.util.File(tmpDir), -1, -1, null, false, ssTableReader, LifecycleTransaction.offline(OperationType.COMPACTION, cfs.metadata));)
         {
             final ISSTableScanner currentScanner = ssTableReader.getScanner();
             Stream<UnfilteredRowIterator> partitions = Util.iterToStream(currentScanner);
             partitions.forEach(unfilteredRowIterator -> {
                 ssTableWriter.append(unfilteredRowIterator);
             });
-            ssTableWriter.finish(false);
+            ssTableWriter.finish(false, null);
         }
         ssTableReader.ref().close();
     }
