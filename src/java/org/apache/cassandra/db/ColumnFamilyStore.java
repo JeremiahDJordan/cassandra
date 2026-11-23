@@ -3963,7 +3963,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         Set<String> files = new HashSet<>();
 
         for (ColumnFamilyStore cfs : concatWithIndexes())
-            cfs.getTracker().getView().liveSSTables().forEach(s -> files.addAll(s.getAllFilePaths()));
+        {
+            for (SSTableReader sstable : cfs.getTracker().getView().liveSSTables())
+            {
+                for (Component component : sstable.components())
+                    files.add(sstable.descriptor.fileFor(component).absolutePath());
+            }
+        }
 
         return files;
     }
