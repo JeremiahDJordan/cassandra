@@ -24,10 +24,11 @@ import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
-import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -39,27 +40,26 @@ public class HintsRateLimiterFactoryTest
     @BeforeClass
     public static void setUp()
     {
-        DatabaseDescriptor.daemonInitialization();
+        ServerTestUtils.prepareServerNoRegister();
     }
 
     @After
     public void cleanup()
     {
-        members.forEach(StorageService.instance.getTokenMetadata()::removeEndpoint);
+        members.forEach(ClusterMetadataTestHelper::unregister);
+        members.clear();
     }
 
     @Test
     public void testTransferRateIsNotScaledByNodeCount() throws Exception
     {
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
         for (String address : new String[]{ "127.0.0.11", "127.0.0.12", "127.0.0.13" })
         {
             InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
-            tokenMetadata.updateHostId(UUID.randomUUID(), endpoint);
-            tokenMetadata.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), endpoint);
+            ClusterMetadataTestHelper.register(endpoint);
             members.add(endpoint);
         }
-        int nodes = tokenMetadata.getSizeOfAllEndpoints();
+        int nodes = ClusterMetadata.current().directory.allAddresses().size();
         assertTrue(nodes >= 3);
         double throttleInBytes = DatabaseDescriptor.getHintedHandoffThrottleInKiB() * 1024.0;
         assertTrue(throttleInBytes > 0);
