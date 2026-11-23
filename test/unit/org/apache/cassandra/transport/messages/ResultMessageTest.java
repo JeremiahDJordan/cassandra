@@ -30,9 +30,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
-import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CompositeType;
