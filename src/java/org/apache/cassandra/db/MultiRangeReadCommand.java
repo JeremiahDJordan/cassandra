@@ -53,6 +53,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 
@@ -68,9 +69,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
 
     private final List<DataRange> dataRanges;
 
-    private MultiRangeReadCommand(boolean isDigest,
+    private MultiRangeReadCommand(Epoch serializedAtEpoch,
+                                  boolean isDigest,
                                   int digestVersion,
                                   boolean acceptsTransient,
+                                  PotentialTxnConflicts potentialTxnConflicts,
                                   TableMetadata metadata,
                                   long nowInSec,
                                   ColumnFilter columnFilter,
@@ -80,7 +83,7 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
                                   Index.QueryPlan indexQueryPlan,
                                   boolean trackWarnings)
     {
-        super(Kind.MULTI_RANGE, isDigest, digestVersion, acceptsTransient, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, trackWarnings, null);
+        super(serializedAtEpoch, Kind.MULTI_RANGE, isDigest, digestVersion, acceptsTransient, potentialTxnConflicts, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, trackWarnings, null);
 
         assert dataRanges.size() > 0;
         this.dataRanges = dataRanges;
@@ -100,9 +103,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
         for (AbstractBounds<PartitionPosition> range : ranges)
             dataRanges.add(command.dataRange().forSubRange(range));
 
-        return new MultiRangeReadCommand(command.isDigestQuery(),
+        return new MultiRangeReadCommand(command.serializedAtEpoch(),
+                                         command.isDigestQuery(),
                                          command.digestVersion(),
                                          command.acceptsTransient(),
+                                         command.potentialTxnConflicts(),
                                          command.metadata(),
                                          command.nowInSec(),
                                          command.columnFilter(),
@@ -130,9 +135,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
             trackWarnings |= handler.command().isTrackingWarnings();
         }
 
-        return new MultiRangeReadCommand(command.isDigestQuery(),
+        return new MultiRangeReadCommand(command.serializedAtEpoch(),
+                                         command.isDigestQuery(),
                                          command.digestVersion(),
                                          command.acceptsTransient(),
+                                         command.potentialTxnConflicts(),
                                          command.metadata(),
                                          command.nowInSec(),
                                          command.columnFilter(),
@@ -220,6 +227,12 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     }
 
     @Override
+    protected void serializeSelectionWithoutKey(DataOutputPlus out, int version) throws IOException
+    {
+        serializeSelection(out, version);
+    }
+
+    @Override
     protected long selectionSerializedSize(int version)
     {
         int rangeCount = dataRanges.size();
@@ -252,9 +265,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     @Override
     public ReadCommand withUpdatedLimit(DataLimits newLimits)
     {
-        return new MultiRangeReadCommand(isDigestQuery(),
+        return new MultiRangeReadCommand(serializedAtEpoch(),
+                                         isDigestQuery(),
                                          digestVersion(),
                                          acceptsTransient(),
+                                         potentialTxnConflicts(),
                                          metadata(),
                                          nowInSec(),
                                          columnFilter(),
@@ -293,9 +308,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     @Override
     public ReadCommand copy()
     {
-        return new MultiRangeReadCommand(isDigestQuery(),
+        return new MultiRangeReadCommand(serializedAtEpoch(),
+                                         isDigestQuery(),
                                          digestVersion(),
                                          acceptsTransient(),
+                                         potentialTxnConflicts(),
                                          metadata(),
                                          nowInSec(),
                                          columnFilter(),
@@ -309,9 +326,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     @Override
     protected ReadCommand copyAsTransientQuery()
     {
-        return new MultiRangeReadCommand(false,
+        return new MultiRangeReadCommand(serializedAtEpoch(),
+                                          false,
                                           0,
                                           true,
+                                          potentialTxnConflicts(),
                                           metadata(),
                                           nowInSec(),
                                           columnFilter(),
@@ -467,9 +486,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
         @Override
         public ReadCommand deserialize(DataInputPlus in,
                                        int version,
+                                       Epoch serializedAtEpoch,
                                        boolean isDigest,
                                        int digestVersion,
                                        boolean acceptsTransient,
+                                       PotentialTxnConflicts potentialTxnConflicts,
                                        TableMetadata metadata,
                                        long nowInSec,
                                        ColumnFilter columnFilter,
@@ -484,9 +505,11 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
             for (int i = 0; i < rangeCount; i++)
                 ranges.add(DataRange.serializer.deserialize(in, version, metadata));
 
-            return new MultiRangeReadCommand(isDigest,
+            return new MultiRangeReadCommand(serializedAtEpoch,
+                                             isDigest,
                                              digestVersion,
                                              acceptsTransient,
+                                             potentialTxnConflicts,
                                              metadata,
                                              nowInSec,
                                              columnFilter,
