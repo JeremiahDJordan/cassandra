@@ -70,7 +70,10 @@ public class SAIUtil
             // update the index contexts for each keyspace
             for (String keyspaceName : Schema.instance.getKeyspaces())
             {
-                Keyspace keyspace = Keyspace.open(keyspaceName);
+                // only keyspaces that are already open can have index contexts to update
+                Keyspace keyspace = Schema.instance.getKeyspaceInstance(keyspaceName);
+                if (keyspace == null)
+                    continue;
                 Version version = versionSelector.select(keyspaceName);
 
                 for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
