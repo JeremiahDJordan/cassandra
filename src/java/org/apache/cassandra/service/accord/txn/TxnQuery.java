@@ -43,7 +43,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.metrics.ClientRequestsMetricsHolder;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind;
@@ -233,9 +233,9 @@ public abstract class TxnQuery implements Query
         if (transactionShouldBeBlocked(clusterMetadata, reads, keys, data, update))
         {
             if (txnId.isWrite())
-                ClientRequestsMetricsHolder.accordWriteMetrics.accordMigrationRejects.mark();
+                ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.accordMigrationRejects.mark();
             else
-                ClientRequestsMetricsHolder.accordReadMetrics.accordMigrationRejects.mark();
+                ClientRequestsMetricsProvider.instance.metrics(null).accordReadMetrics.accordMigrationRejects.mark();
             // Prevent writes from being applied
             if (update != null)
                 ((TxnUpdate)update).failCondition();

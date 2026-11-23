@@ -117,6 +117,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.AccordExecutorMetrics;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
 import org.apache.cassandra.metrics.AccordSystemMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
@@ -211,8 +213,6 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurab
 import static org.apache.cassandra.config.DatabaseDescriptor.getPartitioner;
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.DRAIN;
 import static org.apache.cassandra.db.SystemKeyspace.BootstrapState.COMPLETED;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordReadBookkeeping;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordWriteBookkeeping;
 import static org.apache.cassandra.service.accord.topology.AccordNodeInfos.Ready.READY;
 import static org.apache.cassandra.service.accord.topology.AccordNodeInfos.Ready.UNABLE_TO_CALCULATE_DEPS;
 import static org.apache.cassandra.service.accord.topology.AccordNodeInfos.Ready.UNREADABLE;
@@ -1294,7 +1294,8 @@ public class AccordService implements IAccordService, Shutdownable
     {
         TxnId txnId = node.nextTxnId(minEpoch, minHlc, txn);
         long timeout = txnId.isWrite() ? DatabaseDescriptor.getWriteRpcTimeout(NANOSECONDS) : DatabaseDescriptor.getReadRpcTimeout(NANOSECONDS);
-        ClientRequestBookkeeping bookkeeping = txn.isWrite() ? accordWriteBookkeeping : accordReadBookkeeping;
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(null);
+        ClientRequestBookkeeping bookkeeping = txn.isWrite() ? metrics.accordWriteBookkeeping : metrics.accordReadBookkeeping;
         bookkeeping.metrics.keySize.update(txn.keys().size());
         long deadlineNanos = requestTime.computeDeadline(timeout);
         Tracing tracing = agent().tracing().trace(txnId, txn.keys(), Client);

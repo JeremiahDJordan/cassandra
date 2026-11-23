@@ -77,8 +77,8 @@ public class ClientRequestBookkeeping extends RequestBookkeeping
 
     public final void markElapsedNanos(long nanos)
     {
-        metrics.addNano(nanos);
+        metrics.executionTimeMetrics.addNano(nanos);
         if (metrics.shared != null)
-            metrics.shared.addNano(nanos);
+            metrics.shared.executionTimeMetrics.addNano(nanos);
     }
 }

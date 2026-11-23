@@ -74,6 +74,8 @@ import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.AccordClientRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -100,8 +102,6 @@ import static accord.primitives.Txn.Kind.Write;
 import static accord.topology.SelectShards.LIVE;
 import static accord.utils.Invariants.illegalState;
 import static accord.utils.Invariants.requireArgument;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordReadMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordWriteMetrics;
 
 /*
  * The core interoperability problem between Accord and C* writes (regular, and read repair)
@@ -267,7 +267,8 @@ public class AccordInteropExecution implements ReadCoordinator
                              // because they haven't yet updated their cluster metadata.
                              // It would be harmless to do the read, because it will be rejected in `TxnQuery` anyways,
                              // but it's faster to skip the read
-                             AccordClientRequestMetrics metrics = txnId.isWrite() ? accordWriteMetrics : accordReadMetrics;
+                             ClientRequestsMetrics keyspaceMetrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace);
+                             AccordClientRequestMetrics metrics = txnId.isWrite() ? keyspaceMetrics.accordWriteMetrics : keyspaceMetrics.accordReadMetrics;
                              // TODO (required): This doesn't use the metadata from the correct epoch
                              if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(cm, command.metadata().id, command.partitionKey()))
                              {

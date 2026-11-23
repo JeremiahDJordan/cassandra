@@ -58,7 +58,8 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.Replica;
-import org.apache.cassandra.metrics.ClientRequestsMetricsHolder;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -308,8 +309,9 @@ public abstract class ConsensusKeyMigrationState
                                  boolean isForWrite)
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tableId);
-        if (isForWrite) ClientRequestsMetricsHolder.casWriteMetrics.accordKeyMigrations.mark();
-        else ClientRequestsMetricsHolder.casReadMetrics.accordKeyMigrations.mark();
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(cfs == null ? null : cfs.getKeyspaceName());
+        if (isForWrite) metrics.casWriteMetrics.accordKeyMigrations.mark();
+        else metrics.casReadMetrics.accordKeyMigrations.mark();
         // Global will always create a transaction to effect the barrier so all replicas
         // will soon be ready to execute, but only waits for the local replica to be ready
         // Local will only create a transaction if it can't find an existing one to wait on
@@ -345,9 +347,9 @@ public abstract class ConsensusKeyMigrationState
                                boolean isForWrite)
     {
         if (isForWrite)
-            ClientRequestsMetricsHolder.accordWriteMetrics.paxosKeyMigrations.mark();
+            ClientRequestsMetricsProvider.instance.metrics(cfs.getKeyspaceName()).accordWriteMetrics.paxosKeyMigrations.mark();
         else
-            ClientRequestsMetricsHolder.accordReadMetrics.paxosKeyMigrations.mark();
+            ClientRequestsMetricsProvider.instance.metrics(cfs.getKeyspaceName()).accordReadMetrics.paxosKeyMigrations.mark();
         TableMetadata tableMetadata = cfs.metadata();
         PaxosRepair repair = PaxosRepair.create(consistencyLevel, key, tableMetadata, timeoutNanos);
         long start = nanoTime();
