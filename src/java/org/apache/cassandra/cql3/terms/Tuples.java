@@ -49,6 +49,23 @@ public final class Tuples
     }
 
     /**
+     * Returns the receiver of the values of a multi-column relation, whose tuple literals must have one element per
+     * column. Other tuple literals can have fewer elements than their type, the missing ones being null.
+     */
+    public static ColumnSpecification multiColumnReceiver(String ksName, String cfName, ColumnIdentifier name, TupleType type)
+    {
+        return new MultiColumnReceiver(ksName, cfName, name, type);
+    }
+
+    private static class MultiColumnReceiver extends ColumnSpecification
+    {
+        private MultiColumnReceiver(String ksName, String cfName, ColumnIdentifier name, TupleType type)
+        {
+            super(ksName, cfName, name, type);
+        }
+    }
+
+    /**
      * A raw, literal tuple.  When prepared, this will become a Tuples.Value or Tuples.DelayedValue, depending
      * on whether the tuple holds NonTerminals.
      */
@@ -72,7 +89,7 @@ public final class Tuples
 
             TupleType tupleType = getTupleType(receiver.type);
 
-            if (elements.size() != tupleType.size())
+            if (elements.size() != tupleType.size() && receiver instanceof MultiColumnReceiver)
                 throw invalidRequest("Expected %d elements in value for tuple %s, but got %d: %s",
                                      tupleType.size(), receiver.name, elements.size(), this);
 

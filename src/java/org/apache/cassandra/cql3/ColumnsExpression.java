@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.terms.Term;
+import org.apache.cassandra.cql3.terms.Tuples;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -437,8 +438,12 @@ public final class ColumnsExpression
     public ColumnSpecification columnSpecification()
     {
         ColumnMetadata column = firstColumn();
-        return kind == Kind.SINGLE_COLUMN ? column
-                                          : new ColumnSpecification(column.ksName, column.cfName, new ColumnIdentifier(toCQLString(), true), type) ;
+        if (kind == Kind.SINGLE_COLUMN)
+            return column;
+
+        ColumnIdentifier name = new ColumnIdentifier(toCQLString(), true);
+        return kind == Kind.MULTI_COLUMN ? Tuples.multiColumnReceiver(column.ksName, column.cfName, name, (TupleType) type)
+                                         : new ColumnSpecification(column.ksName, column.cfName, name, type);
     }
 
     /**
