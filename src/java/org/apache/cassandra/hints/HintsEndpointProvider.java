@@ -52,9 +52,10 @@ public interface HintsEndpointProvider
     {
         // a node that has left the ring has no host id, but keeps its gossip state while it transfers its hints
         UUID hostId = hostForEndpoint(endpoint);
-        return hostId != null
-               ? isSameSchemaVersion(hostId)
-               : Schema.instance.isSameVersion(Gossiper.instance.getSchemaVersion(endpoint));
+        if (hostId != null)
+            return isSameSchemaVersion(hostId);
+        UUID peerVersion = Gossiper.instance.getSchemaVersion(endpoint);
+        return peerVersion != null && peerVersion.equals(Schema.instance.getVersion());
     }
 
     boolean isAlive(UUID hostId);
@@ -101,7 +102,8 @@ public interface HintsEndpointProvider
         public boolean isSameSchemaVersion(UUID hostId)
         {
             InetAddressAndPort peer = this.endpointForHost(hostId);
-            return peer != null && Schema.instance.isSameVersion(Gossiper.instance.getSchemaVersion(peer));
+            UUID peerVersion = peer == null ? null : Gossiper.instance.getSchemaVersion(peer);
+            return peerVersion != null && peerVersion.equals(Schema.instance.getVersion());
         }
 
         @Override
