@@ -44,10 +44,10 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.FBUtilities.updateChecksum;
@@ -113,7 +113,7 @@ public class HintsBufferTest
             load[i] = hostIds[random.nextInt(HOST_ID_COUNT)];
 
         // calculate the size of a single hint (they will all have an equal size in this test)
-        int hintSize = (int) Hint.serializer.serializedSize(createHint(0, System.currentTimeMillis()), MessagingService.current_version);
+        int hintSize = (int) Hint.serializer.serializedSize(createHint(0, System.currentTimeMillis()), StorageCompatibilityMode.current().storageMessagingVersion());
         int entrySize = hintSize + HintsBuffer.ENTRY_OVERHEAD_SIZE;
 
         // allocate a slab to fit *precisely* HINTS_COUNT hints
@@ -181,7 +181,7 @@ public class HintsBufferTest
         assertEquals((int) crc.getValue(), di.readInt());
 
         // read the hint and update/validate overall crc
-        Hint hint = Hint.serializer.deserialize(di, MessagingService.current_version);
+        Hint hint = Hint.serializer.deserialize(di, StorageCompatibilityMode.current().storageMessagingVersion());
         updateChecksum(crc, buffer, buffer.position() + 8, hintSize);
         assertEquals((int) crc.getValue(), di.readInt());
 

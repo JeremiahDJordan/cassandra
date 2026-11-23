@@ -230,6 +230,11 @@ public class HintsDescriptorTest
                     assertEquals("Mode " + mode + " should use VERSION_40 for hints storage",
                                  MessagingService.VERSION_40, expectedVersion);
                     break;
+                case HCD_2:
+                    assertEquals("Mode " + mode + " should use VERSION_DS_20 for hints storage",
+                                 MessagingService.VERSION_DS_20, expectedVersion);
+                    assertEquals(HintsDescriptor.VERSION_DS_20, HintsDescriptor.hintsVersionFromMessagingVersion(expectedVersion));
+                    break;
                 case CASSANDRA_5:
                 case UPGRADING:
                 case NONE:

@@ -48,6 +48,7 @@ import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_IGNORE_REPLAY_ERRORS;
 
@@ -102,6 +103,39 @@ public class CommitLogReaderTest extends CQLTester
                             1000, testHandler.seenMutationCount());
 
         confirmReadOrder(testHandler, 0);
+    }
+
+    @Test
+    public void testReadAllInEachStorageCompatibilityMode() throws Throwable
+    {
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                CommitLog.instance.resetUnsafe(true);
+
+                int samples = 100;
+                populateData(samples);
+
+                CommitLogReader reader = new CommitLogReader();
+                TestCLRHandler testHandler = new TestCLRHandler(currentTableMetadata());
+                for (File f : getCommitLogs())
+                    reader.readCommitLogSegment(testHandler, f, CommitLogReader.ALL_MUTATIONS, false);
+
+                Assert.assertEquals("Mutations read in mode " + mode, samples, testHandler.seenMutationCount());
+                confirmReadOrder(testHandler, 0);
+                Assert.assertEquals("Commit log version in mode " + mode,
+                                    CommitLogDescriptor.currentVersion(mode.storageMessagingVersion()),
+                                    testHandler.seenVersion);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+            CommitLog.instance.resetUnsafe(true);
+        }
     }
 
     @Test
@@ -289,6 +323,7 @@ public class CommitLogReaderTest extends CQLTester
     {
         public List<Mutation> seenMutations = new ArrayList<Mutation>();
         public boolean sawStopOnErrorCheck = false;
+        public int seenVersion = -1;
 
         private final TableMetadata metadata;
 
@@ -317,7 +352,10 @@ public class CommitLogReaderTest extends CQLTester
         public void handleMutation(Mutation m, int size, int entryLocation, CommitLogDescriptor desc)
         {
             if (metadata == null || m.getPartitionUpdate(metadata) != null)
+            {
                 seenMutations.add(m);
+                seenVersion = desc.version;
+            }
         }
 
         public void handleInvalidMutation(TableId id){}
