@@ -1311,9 +1311,17 @@ public class IndexContext
         AbstractType<?> validator = getValidator();
         if (operator == Expression.Op.IN)
             return true;
-        if (operator != Expression.Op.EQ && TypeUtil.isIn(validator, EQ_ONLY_TYPES)) return false;
+        if (operator != Expression.Op.EQ && isEqOnlyType(validator)) return false;
         // RANGE only applicable to non-literal indexes
         return (operator != null) && !(TypeUtil.isLiteral(validator) && operator == Expression.Op.RANGE);
+    }
+
+    /**
+     * Returns whether indexes on the given type support equality but no range or inequality searches.
+     */
+    public static boolean isEqOnlyType(AbstractType<?> type)
+    {
+        return TypeUtil.isIn(type, EQ_ONLY_TYPES);
     }
 
     public ByteBuffer getValueOf(DecoratedKey key, Row row, long nowInSecs)
