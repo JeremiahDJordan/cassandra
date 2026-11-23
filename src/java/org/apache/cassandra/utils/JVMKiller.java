@@ -41,4 +41,16 @@ public interface JVMKiller
      * @param quiet - whether the error should be logged verbosely
      */
     void killJVM(Throwable t, boolean quiet);
+
+    /**
+     * Kills the JVM.
+     *
+     * @param t - the error that has caused the JVM to be killed
+     * @param quiet - whether the error should be logged verbosely
+     * @param callShutDownOnLogger - whether to shut the logging system down before exiting
+     */
+    default void killJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
+    {
+        killJVM(t, quiet);
+    }
 }
