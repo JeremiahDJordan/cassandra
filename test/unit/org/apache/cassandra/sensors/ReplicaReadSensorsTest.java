@@ -135,7 +135,7 @@ public class ReplicaReadSensorsTest
         SensorsRegistry.instance.onCreateTable(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD_SECONDARY_INDEX).metadata());
 
         capturedOutboundMessages = new CopyOnWriteArrayList<>();
-        MessagingService.instance().outboundSink.add((message, to) ->
+        MessagingService.instance().outboundSink.add((message, to, type) ->
                                                      {
                                                          capturedOutboundMessages.add(message);
                                                          return false;

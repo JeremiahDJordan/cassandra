@@ -196,7 +196,7 @@ public class ReplicaWriteSensorsTest
         SensorsRegistry.instance.onCreateTable(Keyspace.open("system").getColumnFamilyStore(PAXOS).metadata());
 
         capturedOutboundMessages = new CopyOnWriteArrayList<>();
-        MessagingService.instance().outboundSink.add((message, to) ->
+        MessagingService.instance().outboundSink.add((message, to, type) ->
                                                      {
                                                          capturedOutboundMessages.add(message);
                                                          return false;
