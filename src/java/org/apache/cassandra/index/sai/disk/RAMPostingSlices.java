@@ -33,6 +33,7 @@ class RAMPostingSlices
 
     /** Pool of byte blocks storing the actual posting data */
     private final ByteBlockPool postingsPool;
+    private final ByteSlicePool slicePool;
     /** true if we're also writing term frequencies for an analyzed index */
     private final boolean includeFrequencies;
 
@@ -46,6 +47,7 @@ class RAMPostingSlices
     RAMPostingSlices(Counter memoryUsage, boolean includeFrequencies)
     {
         postingsPool = new ByteBlockPool(new ByteBlockPool.DirectTrackingAllocator(memoryUsage));
+        slicePool = new ByteSlicePool(postingsPool);
         this.includeFrequencies = includeFrequencies;
     }
 
@@ -132,12 +134,12 @@ class RAMPostingSlices
         }
 
         // the slice will not fit in the current block, create a new block
-        if ((ByteBlockPool.BYTE_BLOCK_SIZE - postingsPool.byteUpto) < ByteBlockPool.FIRST_LEVEL_SIZE)
+        if ((ByteBlockPool.BYTE_BLOCK_SIZE - postingsPool.byteUpto) < ByteSlicePool.FIRST_LEVEL_SIZE)
         {
             postingsPool.nextBuffer();
         }
 
-        final int upto = postingsPool.newSlice(ByteBlockPool.FIRST_LEVEL_SIZE);
+        final int upto = slicePool.newSlice(ByteSlicePool.FIRST_LEVEL_SIZE);
         postingStarts[termID] = upto + postingsPool.byteOffset;
         postingUptos[termID] = upto + postingsPool.byteOffset;
     }
@@ -179,13 +181,13 @@ class RAMPostingSlices
     private void writeByte(int termID, byte b)
     {
         int upto = postingUptos[termID];
-        byte[] block = postingsPool.buffers[upto >> ByteBlockPool.BYTE_BLOCK_SHIFT];
+        byte[] block = postingsPool.getBuffer(upto >> ByteBlockPool.BYTE_BLOCK_SHIFT);
         assert block != null;
         int offset = upto & ByteBlockPool.BYTE_BLOCK_MASK;
         if (block[offset] != 0)
         {
             // End of slice; allocate a new one
-            offset = postingsPool.allocSlice(block, offset);
+            offset = slicePool.allocSlice(block, offset);
             block = postingsPool.buffer;
             postingUptos[termID] = offset + postingsPool.byteOffset;
         }

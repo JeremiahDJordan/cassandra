@@ -52,6 +52,12 @@ public class SeekingRandomAccessInput implements RandomAccessInput
     }
 
     @Override
+    public long length()
+    {
+        return in.length();
+    }
+
+    @Override
     public byte readByte(long pos) throws IOException
     {
         in.seek(pos);

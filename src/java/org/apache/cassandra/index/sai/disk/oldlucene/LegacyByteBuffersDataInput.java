@@ -94,6 +94,12 @@ public final class LegacyByteBuffersDataInput extends DataInput implements Accou
     }
 
     @Override
+    public long length()
+    {
+        return size;
+    }
+
+    @Override
     public long ramBytesUsed()
     {
         // Return a rough estimation for allocated blocks. Note that we do not make
