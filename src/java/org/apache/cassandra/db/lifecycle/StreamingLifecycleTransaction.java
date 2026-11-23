@@ -22,6 +22,7 @@ import java.util.Collection;
 
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.TableMetadataRef;
 
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 
@@ -35,9 +36,9 @@ public class StreamingLifecycleTransaction
 {
     private final LifecycleTransaction sharedTxn;
 
-    public StreamingLifecycleTransaction()
+    public StreamingLifecycleTransaction(TableMetadataRef metadata)
     {
-        this.sharedTxn = LifecycleTransaction.offline(OperationType.STREAM);
+        this.sharedTxn = LifecycleTransaction.offline(OperationType.STREAM, metadata);
     }
 
     public synchronized Throwable commit(Throwable accumulate)
