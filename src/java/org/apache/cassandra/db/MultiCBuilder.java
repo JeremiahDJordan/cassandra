@@ -204,7 +204,7 @@ public final class MultiCBuilder
         if (clusterings.size() == 1)
             return BTreeSet.of(comparator, Clustering.make(clusterings.get(0).toArray(new ByteBuffer[comparator.size()])));
 
-        CBuilder builder = CBuilder.create(comparator);
+        ClusteringBuilder builder = ClusteringBuilder.create(comparator);
 
         BTreeSet.Builder<Clustering<?>> set = BTreeSet.builder(builder.comparator());
         for (ClusteringElements clustering : clusterings)
