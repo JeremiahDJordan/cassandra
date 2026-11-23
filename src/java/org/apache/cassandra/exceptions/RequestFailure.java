@@ -57,6 +57,10 @@ public class RequestFailure
     public static final RequestFailure RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM = new RequestFailure(RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM);
     public static final RequestFailure INDEX_BUILD_IN_PROGRESS = new RequestFailure(RequestFailureReason.INDEX_BUILD_IN_PROGRESS);
     public static final RequestFailure TRUNCATE_FAILED = new RequestFailure(RequestFailureReason.TRUNCATE_FAILED);
+    public static final RequestFailure UNKNOWN_COLUMN = new RequestFailure(RequestFailureReason.UNKNOWN_COLUMN);
+    public static final RequestFailure UNKNOWN_TABLE = new RequestFailure(RequestFailureReason.UNKNOWN_TABLE);
+    public static final RequestFailure REMOTE_STORAGE_FAILURE = new RequestFailure(RequestFailureReason.REMOTE_STORAGE_FAILURE);
+    public static final RequestFailure FEATURE_NEEDS_INDEX_REBUILD = new RequestFailure(RequestFailureReason.FEATURE_NEEDS_INDEX_REBUILD);
 
     static
     {
@@ -74,7 +78,7 @@ public class RequestFailure
         public void serialize(RequestFailure t, DataOutputPlus out, int version) throws IOException
         {
             RequestFailureReason.serializer.serialize(t.reason, out, version);
-            if (version >= MessagingService.VERSION_60)
+            if (includesFailure(version))
                 nullableRemoteExceptionSerializer.serialize(t.failure, out, version);
         }
 
@@ -83,7 +87,7 @@ public class RequestFailure
         {
             RequestFailureReason reason = RequestFailureReason.serializer.deserialize(in, version);
             Throwable failure = null;
-            if (version >= MessagingService.VERSION_60)
+            if (includesFailure(version))
                 failure = nullableRemoteExceptionSerializer.deserialize(in, version);
             if (failure == null)
                 return forReason(reason);
@@ -95,11 +99,23 @@ public class RequestFailure
         public long serializedSize(RequestFailure t, int version)
         {
             long size = RequestFailureReason.serializer.serializedSize(t.reason, version);
-            if (version >= MessagingService.VERSION_60)
+            if (includesFailure(version))
                 size += nullableRemoteExceptionSerializer.serializedSize(t.failure, version);
             return size;
         }
     };
+
+    /**
+     * Whether a failure response at the given messaging version has the serialized exception after the reason.
+     * DataStax versions up to {@link MessagingService#VERSION_DS_21} and DSE 6.8 are numbered above
+     * {@link MessagingService#VERSION_60} but send the reason only.
+     */
+    static boolean includesFailure(int version)
+    {
+        return version >= MessagingService.VERSION_60
+               && !(version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21)
+               && version != MessagingService.VERSION_DSE_68;
+    }
 
     @Nonnull
     public final RequestFailureReason reason;
@@ -109,6 +125,13 @@ public class RequestFailure
 
     public static RequestFailure forException(Throwable t)
     {
+        if (t instanceof InternalRequestExecutionException)
+        {
+            RequestFailureReason reason = ((InternalRequestExecutionException) t).getReason();
+            if (reason != RequestFailureReason.UNKNOWN)
+                return forReason(reason);
+        }
+
         if (t instanceof TombstoneOverwhelmingException)
             return READ_TOO_MANY_TOMBSTONES;
 
@@ -129,6 +152,10 @@ public class RequestFailure
 
         if (t instanceof TruncateException)
             return TRUNCATE_FAILED;
+
+        RequestFailureReason reason = RequestFailureReason.forException(t);
+        if (reason != RequestFailureReason.UNKNOWN)
+            return forReason(reason);
 
         return new RequestFailure(t);
     }
@@ -152,6 +179,10 @@ public class RequestFailure
             case INDEX_BUILD_IN_PROGRESS: return INDEX_BUILD_IN_PROGRESS;
             case RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM: return RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
             case TRUNCATE_FAILED: return TRUNCATE_FAILED;
+            case UNKNOWN_COLUMN: return UNKNOWN_COLUMN;
+            case UNKNOWN_TABLE: return UNKNOWN_TABLE;
+            case REMOTE_STORAGE_FAILURE: return REMOTE_STORAGE_FAILURE;
+            case FEATURE_NEEDS_INDEX_REBUILD: return FEATURE_NEEDS_INDEX_REBUILD;
         }
     }
 
