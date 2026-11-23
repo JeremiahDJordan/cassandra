@@ -31,7 +31,6 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.utils.FBUtilities;
 
 public class SchemaTestUtil
 {
@@ -58,16 +57,15 @@ public class SchemaTestUtil
     }
 
     /**
-     * Creates a table through a schema merge, as if received from a peer that has it, so that it can have types that
-     * CREATE TABLE rejects.
+     * Adds a table to the schema without validating it, as for a table that an earlier version accepted, so that it
+     * can have types that CREATE TABLE rejects.
      */
     public static void createTableFromPeer(String keyspace, String table, String columns)
     {
-        KeyspaceMetadata metadata = Schema.instance.getKeyspaceMetadata(keyspace);
+        KeyspaceMetadata ksm = Schema.instance.getKeyspaceMetadata(keyspace);
         String ddl = String.format("CREATE TABLE %s.%s (%s)", keyspace, table, columns);
-        TableMetadata tableMetadata = CreateTableStatement.parse(ddl, keyspace, metadata.types).build();
-        ((DefaultSchemaUpdateHandler) Schema.instance.updateHandler)
-        .applyMutations(Collections.singletonList(createTableMutation(metadata, tableMetadata, FBUtilities.timestampMicros())));
+        TableMetadata tableMetadata = CreateTableStatement.parse(ddl, keyspace, ksm.types).build();
+        submit((metadata) -> metadata.schema.getKeyspaces().withAddedOrUpdated(ksm.withSwapped(ksm.tables.with(tableMetadata))));
         Assert.assertNotNull(Schema.instance.getTableMetadata(keyspace, table));
     }
 

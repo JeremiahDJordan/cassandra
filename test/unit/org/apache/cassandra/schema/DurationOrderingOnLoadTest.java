@@ -177,8 +177,8 @@ public class DurationOrderingOnLoadTest extends CQLTester
     }
 
     /**
-     * Creates the table through a schema merge, as if received from a peer that has it, writes the rows with a flush
-     * after every second one, and checks that the values read back in the expected order: from the memtable and
+     * Adds the table to the schema without validating it, as an earlier version accepted it, writes the rows with a
+     * flush after every second one, and checks that the values read back in the expected order: from the memtable and
      * sstables, after a major compaction, and after the sstables are opened again from disk.
      */
     private void testSchemaMergeAndSSTables(String columns, String column, List<String> inserts, String select,
