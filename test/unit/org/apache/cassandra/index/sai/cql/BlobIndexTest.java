@@ -22,17 +22,32 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
+import org.apache.cassandra.tcm.transformations.ForceSnapshot;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
 import static org.apache.cassandra.utils.ByteBufferUtil.hexToBytes;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests SAI indexes on blob values, beyond the generic type tests of
@@ -44,6 +59,7 @@ public class BlobIndexTest extends SAITester
     private static final ByteBuffer B0001 = hexToBytes("0001");
     private static final ByteBuffer B01 = hexToBytes("01");
     private static final ByteBuffer BFF = hexToBytes("ff");
+    private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
 
     @Test
     public void testOperators() throws Throwable
@@ -148,8 +164,9 @@ public class BlobIndexTest extends SAITester
     }
 
     /**
-     * Indexes on blob values are only created once all the nodes support them, as their messaging versions say,
-     * whatever their release versions.
+     * Indexes on blob values are only created once all the nodes support them: the nodes on Apache Cassandra or
+     * DataStax 6.0, as their metadata versions say, and the others whose messaging versions say so, whatever their
+     * release versions.
      */
     @Test
     public void testCreationRequiresSupportingNodes() throws Throwable
@@ -157,21 +174,22 @@ public class BlobIndexTest extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob, l list<blob>, m map<int, blob>, " +
                     "f frozen<list<blob>>, t text)");
 
-        try (FakePeer peer = new FakePeer("127.0.0.2").alive(true))
+        try
         {
-            // a live peer whose messaging version isn't known isn't trusted
-            assertCreationRejected("b", "b", peer);
+            // a node not on 6.0 whose messaging version isn't known isn't trusted, even if it's down
+            setPeerVersion(new NodeVersion(new CassandraVersion("5.0.10.0"), Version.OLD));
+            assertCreationRejected("b", "b");
 
             // Apache Cassandra, DS Converged Cassandra 4.0, DSE 6.8 and earlier DataStax 5.0 messaging versions
             for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50,
                                           MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20,
                                           MessagingService.VERSION_DSE_68 })
             {
-                peer.messagingVersion(version).releaseVersion("5.0.10.0");
-                assertCreationRejected("b", "b", peer);
-                assertCreationRejected("l", "l", peer);
-                assertCreationRejected("VALUES(m)", "m", peer);
-                assertCreationRejected("ENTRIES(m)", "m", peer);
+                MessagingService.instance().versions.set(PEER, version);
+                assertCreationRejected("b", "b");
+                assertCreationRejected("l", "l");
+                assertCreationRejected("VALUES(m)", "m");
+                assertCreationRejected("ENTRIES(m)", "m");
             }
 
             // indexes that don't index blob values aren't affected: frozen collections were already supported
@@ -179,15 +197,50 @@ public class BlobIndexTest extends SAITester
             createIndex("CREATE INDEX ON %s(FULL(f)) USING 'sai'");
             createIndex("CREATE INDEX ON %s(t) USING 'sai'");
 
-            // a node that is down gets the schema when it comes back: one whose messaging version isn't known counts
-            // too, as after a restart of this node, which forgets the messaging versions
-            peer.alive(false).forgetMessagingVersion();
-            assertCreationRejected("b", "b", peer);
+            // a node on 6.0 supports them whatever its messaging version
+            setPeerVersion(NodeVersion.CURRENT);
+            MessagingService.instance().versions.reset(PEER);
+            createIndex("CREATE INDEX blob_idx ON %s(b) USING 'sai'");
+            dropIndex("DROP INDEX %s.blob_idx");
 
-            peer.messagingVersion(MessagingService.VERSION_DS_21).releaseVersion("5.0.7.0");
+            MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
+            setPeerVersion(new NodeVersion(new CassandraVersion("5.0.7.0"), Version.OLD));
             createIndex("CREATE INDEX ON %s(b) USING 'sai'");
             createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");
             createIndex("CREATE INDEX ON %s(ENTRIES(m)) USING 'sai'");
+        }
+        finally
+        {
+            removePeer();
+        }
+    }
+
+    /**
+     * A committed index on blob values is applied whatever this node knows of the other nodes, e.g. when it replays
+     * an entry committed while every node supported it, or by an Apache Cassandra node, which doesn't check them.
+     */
+    @Test
+    public void testCommittedCreationAppliedWithUnsupportingNodes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob)");
+        execute("INSERT INTO %s (k, b) VALUES (0, 0x00)");
+
+        try
+        {
+            setPeerVersion(new NodeVersion(new CassandraVersion("5.0.9.0"), Version.OLD));
+            assertCreationRejected("b", "b");
+
+            String cql = formatQuery("CREATE CUSTOM INDEX blob_idx ON %s (b) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'");
+            SchemaTransformation transformation = (SchemaTransformation) QueryProcessor.getStatement(cql, ClientState.forInternalCalls(KEYSPACE));
+            assertTrue(new AlterSchema(transformation).execute(ClusterMetadata.current()).isSuccess());
+
+            ClusterMetadataService.instance().commit(new AlterSchema(transformation));
+            waitForIndexQueryable("blob_idx");
+            assertRows(execute("SELECT k FROM %s WHERE b = 0x00"), row(0));
+        }
+        finally
+        {
+            removePeer();
         }
     }
 
@@ -201,30 +254,32 @@ public class BlobIndexTest extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob)");
 
         Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
-        try (FakePeer peer = new FakePeer("127.0.0.2", false))
+        try
         {
-            // a ring member that Nodes, gossip and messaging don't know
-            assertCheckRejects(peer, "messaging");
+            // a node not on 6.0 that messaging doesn't know
+            setPeerVersion(new NodeVersion(new CassandraVersion("5.0.10.0"), Version.OLD));
+            assertCheckRejects("messaging");
             assertCreationAccepted("none");
 
-            // a DataStax 5.0 node before 5.0.10, and an Apache Cassandra node
+            // a DataStax 5.0 node before 5.0.10, and an Apache Cassandra 5.0 node
             for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_50 })
             {
-                peer.messagingVersion(version).alive(true);
-                assertCheckRejects(peer, "messaging");
+                MessagingService.instance().versions.set(PEER, version);
+                assertCheckRejects("messaging");
                 assertCreationAccepted("none");
             }
         }
         finally
         {
             DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+            removePeer();
         }
     }
 
-    private void assertCheckRejects(FakePeer peer, String check)
+    private void assertCheckRejects(String check)
     {
         StorageService.instance.setNewFeaturePeerVersionCheck(check);
-        assertCreationRejected("b", "b", peer);
+        assertCreationRejected("b", "b");
     }
 
     private void assertCreationAccepted(String check)
@@ -234,12 +289,37 @@ public class BlobIndexTest extends SAITester
         dropIndex("DROP INDEX %s.blob_idx");
     }
 
-    private void assertCreationRejected(String target, String column, FakePeer peer)
+    private void assertCreationRejected(String target, String column)
     {
         assertThatThrownBy(() -> execute("CREATE INDEX ON %s(" + target + ") USING 'sai'"))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessage(String.format(StorageAttachedIndex.BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE,
-                                          column, Collections.singleton(peer.address)));
+                                          column, Collections.singleton(PEER)));
+    }
+
+    /**
+     * Registers {@link #PEER} in the cluster metadata with the given version, or changes its version.
+     */
+    private static void setPeerVersion(NodeVersion version)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId peer = metadata.directory.peerId(PEER);
+        Directory directory = peer == null
+                              ? metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), version)
+                              : metadata.directory.withNodeVersion(peer, version);
+        ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+    }
+
+    private static void removePeer()
+    {
+        MessagingService.instance().versions.reset(PEER);
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId peer = metadata.directory.peerId(PEER);
+        if (peer != null)
+        {
+            Directory directory = metadata.directory.without(metadata.nextEpoch(), peer);
+            ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        }
     }
 
     /**

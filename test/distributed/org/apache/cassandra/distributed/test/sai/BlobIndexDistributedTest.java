@@ -16,18 +16,18 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
-import org.junit.Test;
-
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+
+import org.junit.Test;
+
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.VersionGenerator;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.net.MessagingService;
-import org.assertj.core.api.Assertions;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
@@ -37,13 +37,10 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 /**
- * Tests that SAI indexes on blob values (CASSANDRA-20012) are only created while no node is on a messaging version
- * below DS 21, such as Apache Cassandra 5.0 nodes and DataStax nodes older than 5.0.10.
+ * Tests SAI indexes on blob values (CASSANDRA-20012) in clusters whose nodes speak different messaging versions.
  */
 public class BlobIndexDistributedTest extends TestBaseImpl
 {
-    private static final String REJECTION = "Cannot create a storage-attached index on the blob values of column b while there are nodes on a messaging version below DS 21";
-
     @Test
     public void testBlobIndexWithAllDataStaxNodes() throws Throwable
     {
@@ -64,54 +61,43 @@ public class BlobIndexDistributedTest extends TestBaseImpl
         }
     }
 
-    @Test
-    public void testBlobIndexWithApacheNode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(
-                                               SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob, f frozen<list<blob>>)"));
-
-            for (int i = 1; i <= cluster.size(); i++)
-            {
-                int node = i;
-                Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(b) USING 'sai'"), false, cluster.get(node)))
-                          .hasMessageContaining(REJECTION);
-            }
-
-            // frozen collections of blobs were already supported
-            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(FULL(f)) USING 'sai'"));
-        }
-    }
-
     /**
-     * A DataStax 5.0 node before 5.0.10, or a node of this release pinned to its messaging version, DS 20.
+     * A node registered in the cluster metadata at a 6.0 version supports blob indexes whatever messaging version it
+     * speaks, here Apache Cassandra 5.0's. Nodes that aren't on 6.0 are only met before the cluster metadata service
+     * is initialized; {@link org.apache.cassandra.index.sai.cql.BlobIndexTest} checks that they block blob indexes.
      */
     @Test
-    public void testBlobIndexWithOlderDataStaxNode() throws Throwable
+    public void testBlobIndexWithApacheMessagingVersion() throws Throwable
+    {
+        testBlobIndexWithPinnedNode(MessagingService.VERSION_50);
+    }
+
+    /**
+     * As {@link #testBlobIndexWithApacheMessagingVersion}, with the messaging version of DataStax 5.0 before 5.0.10.
+     */
+    @Test
+    public void testBlobIndexWithOlderDataStaxMessagingVersion() throws Throwable
+    {
+        testBlobIndexWithPinnedNode(MessagingService.VERSION_DS_20);
+    }
+
+    private static void testBlobIndexWithPinnedNode(int version) throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(
-                                               SAIUtil.pinMessagingVersion(MessagingService.VERSION_DS_20, 1))
+                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(version, 1))
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), 2))
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob)"));
-            for (int i = 1; i <= cluster.size(); i++)
-            {
-                int node = i;
-                Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(b) USING 'sai'"), false, cluster.get(node)))
-                          .hasMessageContaining(REJECTION);
-            }
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob, c blob, f frozen<list<blob>>)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(b) USING 'sai'"), false, cluster.get(1));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(c) USING 'sai'"), false, cluster.get(2));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(FULL(f)) USING 'sai'"), false, cluster.get(2));
         }
     }
 
     /**
-     * Only the messaging version tells what a node supports: a node on DS 21 that gossips the release version of an
-     * earlier DataStax 5.0 build doesn't block blob indexes.
+     * The gossiped release version doesn't count: a node that gossips the release version of an earlier DataStax 5.0
+     * build doesn't block blob indexes.
      */
     @Test
     public void testBlobIndexWithOlderReleaseVersion() throws Throwable

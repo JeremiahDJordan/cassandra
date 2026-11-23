@@ -17,6 +17,7 @@ package org.apache.cassandra.gms;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -28,6 +29,9 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 
 /**
@@ -109,13 +113,42 @@ public final class DataStaxFeatureSupport
         return nodes;
     }
 
+    /**
+     * Returns the nodes of the given directory that can't be relied on to support SAI indexes on blob values
+     * (CASSANDRA-20012), not counting the nodes that left. A node registered at a metadata version (Apache Cassandra or
+     * DataStax 6.0) supports them. Any other node supports them if it speaks a messaging version that does (see
+     * {@link MessagingService#supportsBlobIndexes}), as it announced it and on every connection we have to it; one whose
+     * messaging version isn't known counts as not supporting them, as the schema also reaches the nodes that are down.
+     */
+    public static Set<InetAddressAndPort> nodesNotSupportingBlobIndexes(Directory directory)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        MessagingService messaging = MessagingService.instance();
+        for (NodeId id : directory.peerIds())
+        {
+            if (directory.peerState(id) == NodeState.LEFT || directory.version(id).isUpgraded())
+                continue;
+
+            InetAddressAndPort node = directory.endpoint(id);
+            if (!supports(messaging, node, true, MessagingService::supportsBlobIndexes))
+                nodes.add(node);
+        }
+        return nodes;
+    }
+
     private static boolean supports(MessagingService messaging, InetAddressAndPort node, boolean unknownIsUnsupported)
     {
+        return supports(messaging, node, unknownIsUnsupported, MessagingService::isDataStax21OrLater);
+    }
+
+    private static boolean supports(MessagingService messaging, InetAddressAndPort node, boolean unknownIsUnsupported,
+                                    IntPredicate supportingVersion)
+    {
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
-        if (messagingVersion != null && !MessagingService.isDataStax21OrLater(messagingVersion))
+        if (messagingVersion != null && !supportingVersion.test(messagingVersion))
             return false;
 
-        if (messaging.hasConnectionWithVersionNotMatching(node, MessagingService::isDataStax21OrLater))
+        if (messaging.hasConnectionWithVersionNotMatching(node, supportingVersion))
             return false;
 
         if (messagingVersion != null)

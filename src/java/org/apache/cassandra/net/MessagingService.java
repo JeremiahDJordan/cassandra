@@ -383,6 +383,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes on the given messaging version support SAI indexes on blob values (CASSANDRA-20012): Apache
+     * Cassandra 6.0 nodes ({@link #VERSION_60}) and DataStax nodes on {@link #VERSION_DS_21} or a later DataStax version.
+     */
+    public static boolean supportsBlobIndexes(int version)
+    {
+        return version == VERSION_60 || isDataStax21OrLater(version);
+    }
+
+    /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_21} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. So data that is written for storage, and the
      * checks that need the same serialization on both sides, use this version.

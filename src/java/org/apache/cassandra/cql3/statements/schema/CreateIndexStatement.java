@@ -110,6 +110,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     private final IndexAttributes attrs;
     private final boolean ifNotExists;
     private String expandedCql;
+    // The SAI index created by the last apply(), checked by the coordinator before it commits it
+    private TableMetadata createdSaiIndexTable;
+    private IndexMetadata createdSaiIndex;
 
     private ClientState state;
     private static final String DSE_INDEX_WARNING = "Index %s was not created. DSE custom index (%s) is not " +
@@ -180,6 +183,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public Keyspaces apply(ClusterMetadata metadata)
     {
         Keyspaces schema = metadata.schema.getKeyspaces();
+        createdSaiIndexTable = null;
+        createdSaiIndex = null;
 
         if (isDseIndexCreateStatement())
         {
@@ -293,11 +298,23 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
 
-        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
         if (guardRails == IndexGuardrails.SAI)
-            StorageAttachedIndex.validateSupportedByAllNodes(table, index);
+        {
+            createdSaiIndexTable = table;
+            createdSaiIndex = index;
+        }
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
+    }
+
+    @Override
+    protected ClusterMetadata commit(ClusterMetadata metadata)
+    {
+        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
+        if (createdSaiIndex != null)
+            StorageAttachedIndex.validateSupportedByAllNodes(metadata, createdSaiIndexTable, createdSaiIndex);
+
+        return super.commit(metadata);
     }
 
     @Override

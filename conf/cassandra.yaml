@@ -2111,7 +2111,7 @@ transparent_data_encryption_options:
 # version below DS 21 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes before
 # 5.0.10, which may match them as a plain "contains" and return wrong rows (see NEWS.txt for the nodes a query can
 # contact). CREATE INDEX of a storage-attached index on blob values is rejected while any node, even down, is below
-# DS 21, as such nodes don't support blob indexes. This setting can also be set at runtime through the
+# DS 21 and not on Apache Cassandra 6.0, as such nodes don't support blob indexes. This setting can also be set at runtime through the
 # StorageService MBean (setNewFeaturePeerVersionCheck).
 # - messaging: the messaging versions of the nodes are checked.
 # - none: nothing is checked, and a DataStax node before 5.0.10 may return wrong rows for LIKE or fail to build a

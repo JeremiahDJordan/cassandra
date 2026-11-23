@@ -123,8 +123,6 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -132,6 +130,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
@@ -162,8 +161,8 @@ public class StorageAttachedIndex implements Index
     public static final int MAX_COMPOSITE_FIRST_COMPONENT_SIZE = FBUtilities.MAX_UNSIGNED_SHORT - 1;
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
-    "Cannot create a storage-attached index on the blob values of column %s while there are nodes on a messaging " +
-    "version below DS 21 (5.0.10): nodes %s don't support it";
+    "Cannot create a storage-attached index on the blob values of column %s while there are nodes before Apache " +
+    "Cassandra 6.0 or DataStax 5.0.10 (messaging version DS 21): nodes %s don't support it";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -457,12 +456,12 @@ public class StorageAttachedIndex implements Index
 
     /**
      * Rejects the creation of an index on blob values (CASSANDRA-20012), on a blob column or on the elements, keys,
-     * values or entries of a non-frozen collection of blobs, while some node of the cluster may not be able to build
-     * it: only DataStax nodes on messaging version DS 21 or later support them (see {@link DataStaxFeatureSupport}).
-     * Frozen ({@code FULL}) indexes of blobs aren't affected. Only checked when the index is created, so that an
-     * existing index doesn't block other schema changes.
+     * values or entries of a non-frozen collection of blobs, while some node of the given cluster metadata may not be
+     * able to build it (see {@link DataStaxFeatureSupport#nodesNotSupportingBlobIndexes}). Frozen ({@code FULL})
+     * indexes of blobs aren't affected. Only checked by the coordinator before the index is committed, so that applying
+     * a committed index, or a later schema change, never depends on what a node knows of the others.
      */
-    public static void validateSupportedByAllNodes(TableMetadata table, IndexMetadata index)
+    public static void validateSupportedByAllNodes(ClusterMetadata metadata, TableMetadata table, IndexMetadata index)
     {
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
         if (target == null || !indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right)))
@@ -471,15 +470,7 @@ public class StorageAttachedIndex implements Index
         if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
-        // The schema reaches every node: the endpoints with a host ID, which include the ring members, and the other
-        // peers known to Nodes, such as joining nodes. A node that is down gets it when it comes back, so a node whose
-        // version isn't known counts even when it's down.
-        Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
-                                                              Nodes.peers().get()
-                                                                   .filter(peer -> !peer.isRemoved())
-                                                                   .map(IPeerInfo::getPeerAddressAndPort)
-                                                                   .collect(Collectors.toList()));
-        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, true);
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupportingBlobIndexes(metadata.directory);
         if (!unsupported.isEmpty())
             throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
     }

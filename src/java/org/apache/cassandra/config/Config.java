@@ -1443,7 +1443,8 @@ public class Config
     public enum NewFeaturePeerVersionCheck
     {
         /**
-         * Every node involved must speak messaging version DS 21 or a later DataStax version.
+         * Every node involved must speak messaging version DS 21 or a later DataStax version (or, for blob indexes,
+         * run Apache Cassandra 6.0).
          */
         messaging,
         /**
