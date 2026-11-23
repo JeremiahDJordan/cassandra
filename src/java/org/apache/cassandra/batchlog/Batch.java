@@ -31,6 +31,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
@@ -146,10 +147,11 @@ public final class Batch
             long creationTime = in.readLong();
 
             /*
-             * If version doesn't match the current one, we cannot not just read the encoded mutations verbatim,
-             * so we decode them instead, to deal with compatibility.
+             * If version doesn't match the one batches are stored with, we cannot not just read the encoded mutations
+             * verbatim, so we decode them instead, to deal with compatibility.
              */
-            return MessagingService.isCurrentSerializationVersion(version)
+            int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
+            return MessagingService.serializationVersion(version) == MessagingService.serializationVersion(storageVersion)
                  ? createRemote(id, creationTime, readEncodedMutations(in))
                  : createLocal(id, creationTime, decodeMutations(in, version));
         }

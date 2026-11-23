@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.batchlog;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -52,8 +53,11 @@ import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.StorageMetrics;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -434,6 +438,46 @@ public class BatchlogManagerTest extends CassandraTestBase
 
         // Clean up
         BatchlogManager.remove(uuid);
+    }
+
+    @Test
+    public void testRemoteBatchStoredInStorageVersion() throws Exception
+    {
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1).metadata();
+        TimeUUID uuid = nextTimeUUID();
+        Mutation mutation = new RowUpdateBuilder(cfm, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(0))
+                            .clustering("name0")
+                            .add("val", "val0")
+                            .build();
+
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            // a batch received over a connection at the current messaging version, which differs from the storage version
+            int version = MessagingService.current_version;
+            DataOutputBuffer out = new DataOutputBuffer();
+            Batch.serializer.serialize(Batch.createLocal(uuid, currentTimeMillis(), Collections.singletonList(mutation)), out, version);
+            Batch received = Batch.serializer.deserialize(new DataInputBuffer(out.getData()), version);
+            BatchlogManager.store(received);
+
+            String query = String.format("SELECT version, mutations FROM %s.%s WHERE id = ?",
+                                         SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES);
+            UntypedResultSet.Row row = executeInternal(query, uuid).one();
+            int storedVersion = row.getInt("version");
+            assertEquals(MessagingService.VERSION_40, storedVersion);
+            List<ByteBuffer> stored = row.getList("mutations", BytesType.instance);
+            assertEquals(1, stored.size());
+            try (DataInputBuffer in = new DataInputBuffer(stored.get(0), true))
+            {
+                assertEquals(mutation.toString(), Mutation.serializer.deserialize(in, storedVersion).toString());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            BatchlogManager.remove(uuid);
+        }
     }
 
     @Test
