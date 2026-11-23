@@ -25,14 +25,14 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.service.DecommissionHook;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static org.apache.cassandra.distributed.action.GossipHelper.decommission;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -77,7 +77,7 @@ public class HintsTransferOnDecommissionTest extends TestBaseImpl
             long node4Rows = rowsReplicatedBy(cluster, 1, 4, 0, ROWS);
 
             // Decommission node 1: its hints for node 4 must be handed over to node 2 or 3...
-            cluster.run(decommission(), 1);
+            cluster.get(1).nodetoolResult("decommission").asserts().success();
             await().atMost(60, SECONDS).pollDelay(1, SECONDS).until(() -> endpointsKnownTo(cluster.get(2)) == 3);
             assertNoHintsLeftOn(cluster.get(1));
             for (int i = 0; i < ROWS; i++)
@@ -104,7 +104,7 @@ public class HintsTransferOnDecommissionTest extends TestBaseImpl
             IInvokableInstance leaving = cluster.get(1);
             leaving.runOnInstance(() -> StorageService.instance.registerDecommissionHook(new WriteHook()));
 
-            cluster.run(decommission(), 1);
+            cluster.get(1).nodetoolResult("decommission").asserts().success();
             await().atMost(60, SECONDS).pollDelay(1, SECONDS).until(() -> endpointsKnownTo(cluster.get(2)) == 3);
             assertNoHintsLeftOn(leaving);
 
@@ -133,8 +133,12 @@ public class HintsTransferOnDecommissionTest extends TestBaseImpl
 
     private Cluster startCluster() throws Exception
     {
+        // the decommission's progress barriers can't reach a quorum with node 4 down: relax them after a second
         return builder().withNodes(4)
-                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL))
+                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
+                                                    .set("progress_barrier_timeout", "1000ms")
+                                                    .set("progress_barrier_backoff", "100ms")
+                                                    .set("progress_barrier_min_consistency_level", ConsistencyLevel.ONE))
                         .withoutVNodes()
                         .start();
     }
@@ -143,6 +147,9 @@ public class HintsTransferOnDecommissionTest extends TestBaseImpl
     {
         cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TABLE + " (key int PRIMARY KEY, value int)"));
+        // node 4 needs a member of the metadata service other than node 1, which leaves, to catch up when it restarts
+        cluster.get(1).nodetoolResult("cms", "reconfigure", "2").asserts().success();
+        await().atMost(60, SECONDS).until(() -> cluster.get(4).callOnInstance(() -> ClusterMetadata.current().fullCMSMembers().size()) == 2);
         cluster.get(4).shutdown().get();
         assertEquals(4, endpointsKnownTo(cluster.get(2)));
     }
@@ -179,7 +186,7 @@ public class HintsTransferOnDecommissionTest extends TestBaseImpl
 
     private static int endpointsKnownTo(IInvokableInstance instance)
     {
-        return instance.callOnInstance(() -> StorageService.instance.getTokenMetadata().getAllEndpoints().size());
+        return instance.callOnInstance(() -> ClusterMetadata.current().directory.allJoinedEndpoints().size());
     }
 
     /** The decommissioned node must not keep hints behind: they would be lost when its process stops. */

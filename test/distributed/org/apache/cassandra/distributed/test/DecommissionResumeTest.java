@@ -31,7 +31,8 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -59,7 +60,7 @@ public class DecommissionResumeTest extends TestBaseImpl
         try (Cluster cluster = builder().withNodes(4)
                                         .withConfig(config -> config.with(NETWORK, GOSSIP)
                                                                     .set("hinted_handoff_enabled", false))
-                                        .withInstanceInitializer((cl, threadGroup, num, generation) -> {
+                                        .addInstanceInitializer((cl, threadGroup, num, generation) -> {
                                             if (num == 2)
                                                 BB.install(cl);
                                         })
@@ -72,7 +73,7 @@ public class DecommissionResumeTest extends TestBaseImpl
             leavingNode.nodetoolResult("decommission").asserts().failure();
             leavingNode.runOnInstance(() -> {
                 assertEquals(DECOMMISSION_FAILED, StorageService.Mode.valueOf(StorageService.instance.getOperationMode()));
-                assertTrue(StorageService.instance.getTokenMetadata().isLeaving(FBUtilities.getBroadcastAddressAndPort()));
+                assertEquals(NodeState.LEAVING, ClusterMetadata.current().myNodeState());
             });
             Object[][] ranges = leavingNode.executeInternal("SELECT keyspace_name FROM system." + TRANSFERRED_RANGES_V2);
             assertTrue("transferred ranges present for keyspace", Arrays.stream(ranges).anyMatch(x -> x[0].equals(KEYSPACE)));
