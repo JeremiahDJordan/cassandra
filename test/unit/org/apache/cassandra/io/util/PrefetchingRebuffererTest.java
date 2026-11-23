@@ -20,6 +20,7 @@ package org.apache.cassandra.io.util;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +36,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.mockito.Mockito;
 
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -137,6 +139,25 @@ public class PrefetchingRebuffererTest
 
         verify(source, atLeastOnce()).instantiateRebufferer(false);
         verify(source, never()).instantiateRebufferer(true);
+    }
+
+    @Test
+    public void testNoPrefetchingWhenReaderOwnsFile() throws IOException
+    {
+        File file = FileUtils.createTempFile("prefetching", "test");
+        Files.write(file.toPath(), new byte[PAGE_SIZE * 4]);
+        try (FileHandle handle = new FileHandle.Builder(file).bufferSize(PAGE_SIZE).complete())
+        {
+            try (RandomAccessReader reader = handle.createReader(null, true))
+            {
+                assertSame(PrefetchingRebufferer.class, reader.rebufferer.getClass());
+            }
+
+            try (RandomAccessReader reader = handle.sharedCopy().createReader(null, true, FileHandle.OnReaderClose.CLOSE_FILE))
+            {
+                assertNotSame(PrefetchingRebufferer.class, reader.rebufferer.getClass());
+            }
+        }
     }
 
     @Test
