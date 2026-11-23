@@ -124,7 +124,7 @@ public class CompressionChunkOffsetsBench
         {
             Path path = Files.createTempFile("compression_metadata_bench", ".db");
             CompressionParams params = CompressionParams.snappy(CHUNK_LENGTH);
-            try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, new File(path)))
+            try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, new File(path), null))
             {
                 long offset = 0;
                 for (int i = 0; i < chunkCount; i++)
