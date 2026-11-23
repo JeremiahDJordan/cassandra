@@ -1219,8 +1219,8 @@ public class TableMetrics
 
         viewSSTableIntervalTree = createLatencyMetrics("ViewSSTableIntervalTree", cfs.getKeyspaceMetrics().viewSSTableIntervalTree, Optional.empty());
 
-        writeSizeWarnings = createTableMeter("WriteSizeWarnings", cfs.keyspace.metric.writeSizeWarnings);
-        writeTombstoneWarnings = createTableMeter("WriteTombstoneWarnings", cfs.keyspace.metric.writeTombstoneWarnings);
+        writeSizeWarnings = createTableMeter("WriteSizeWarnings", cfs.getKeyspaceMetrics().writeSizeWarnings);
+        writeTombstoneWarnings = createTableMeter("WriteTombstoneWarnings", cfs.getKeyspaceMetrics().writeTombstoneWarnings);
 
         formatSpecificGauges = createFormatSpecificGauges(cfs);
     }
