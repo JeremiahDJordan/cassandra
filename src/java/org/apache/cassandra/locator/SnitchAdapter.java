@@ -21,6 +21,7 @@ package org.apache.cassandra.locator;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -94,5 +95,23 @@ public class SnitchAdapter implements InitialLocationProvider, NodeProximity, No
     public <C extends Sortable<? extends Endpoint, ? extends C>> Comparator<Endpoint> endpointComparator(InetAddressAndPort address, C addresses)
     {
         return snitch.endpointComparator(address, addresses);
+    }
+
+    @Override
+    public InetAddressAndPort getPreferredAddress(InetAddressAndPort remoteEndpoint)
+    {
+        return snitch.getPreferredAddress(remoteEndpoint);
+    }
+
+    @Override
+    public Predicate<Replica> filterByAffinityForReads(String keyspace)
+    {
+        return snitch.filterByAffinityForReads(keyspace);
+    }
+
+    @Override
+    public Predicate<InetAddressAndPort> filterByAffinityForWrites(String keyspace)
+    {
+        return snitch.filterByAffinityForWrites(keyspace);
     }
 }

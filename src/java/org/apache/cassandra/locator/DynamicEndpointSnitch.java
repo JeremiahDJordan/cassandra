@@ -465,24 +465,18 @@ public class DynamicEndpointSnitch implements NodeProximity, LatencySubscribers.
     @Override
     public InetAddressAndPort getPreferredAddress(InetAddressAndPort remoteEndpoint)
     {
-        return subsnitch.getPreferredAddress(remoteEndpoint);
-    }
-
-    @Override
-    public boolean acceptsNodesFromSameRack(int rf, int rackCount)
-    {
-        return subsnitch.acceptsNodesFromSameRack(rf, rackCount);
+        return delegate.getPreferredAddress(remoteEndpoint);
     }
 
     @Override
     public Predicate<Replica> filterByAffinityForReads(String keyspace)
     {
-        return subsnitch.filterByAffinityForReads(keyspace);
+        return delegate.filterByAffinityForReads(keyspace);
     }
 
     @Override
     public Predicate<InetAddressAndPort> filterByAffinityForWrites(String keyspace)
     {
-        return subsnitch.filterByAffinityForWrites(keyspace);
+        return delegate.filterByAffinityForWrites(keyspace);
     }
 }

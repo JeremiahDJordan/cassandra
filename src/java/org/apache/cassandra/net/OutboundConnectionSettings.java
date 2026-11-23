@@ -351,8 +351,8 @@ public class OutboundConnectionSettings
     public InetAddressAndPort from()
     {
         InetAddressAndPort from = this.from;
-        InetAddressAndPort preferredLocalAddress = DatabaseDescriptor.getEndpointSnitch() != null
-                                                   ? DatabaseDescriptor.getEndpointSnitch().getPreferredAddress(connectTo())
+        InetAddressAndPort preferredLocalAddress = DatabaseDescriptor.getNodeProximity() != null
+                                                   ? DatabaseDescriptor.getNodeProximity().getPreferredAddress(connectTo())
                                                    : null;
         if (!Objects.equals(preferredLocalAddress, from))
             from = preferredLocalAddress;

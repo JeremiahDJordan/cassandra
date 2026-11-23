@@ -380,7 +380,7 @@ final class HintsDispatcher implements AutoCloseable
 
     private boolean isWritable(String keyspace)
     {
-        return DatabaseDescriptor.getEndpointSnitch().filterByAffinityForWrites(keyspace).test(address);
+        return DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace).test(address);
     }
 
     private Callback sendHint(Hint hint)
