@@ -27,6 +27,7 @@ import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.harry.checker.TestHelper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class RandomPartitionerTest extends PartitionerTestCase
 {
@@ -121,8 +122,8 @@ public class RandomPartitionerTest extends PartitionerTestCase
         Token token = new RandomPartitioner.BigIntegerToken(BigInteger.ONE);
         assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.TWO));
 
-        token = RandomPartitioner.instance.getMaximumToken();
-        assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.ZERO));
+        Token maximum = RandomPartitioner.instance.getMaximumTokenForSplitting();
+        assertThatThrownBy(maximum::nextValidToken).isInstanceOf(IllegalArgumentException.class);
 
         token = RandomPartitioner.instance.getMinimumToken();
         assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.ZERO));

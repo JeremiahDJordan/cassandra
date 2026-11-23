@@ -62,6 +62,18 @@ public class LengthPartitioner extends AccordSplitter implements IPartitioner
         {
             return BigInteger.valueOf(((BigIntegerToken) token).getTokenValue());
         }
+
+        @Override
+        BigInteger minimumValue()
+        {
+            return BigInteger.valueOf(MINIMUM.getTokenValue());
+        }
+
+        @Override
+        BigInteger maximumValue()
+        {
+            return BigInteger.valueOf(MAXIMUM.getTokenValue());
+        }
     };
 
     public static LengthPartitioner instance = new LengthPartitioner();
