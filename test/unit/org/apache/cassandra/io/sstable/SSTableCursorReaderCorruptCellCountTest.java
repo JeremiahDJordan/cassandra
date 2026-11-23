@@ -142,7 +142,7 @@ public class SSTableCursorReaderCorruptCellCountTest extends CQLTester
             file.write(replacement);
         }
         if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFile(sstable.getDataChannel().file().toString());
+            ChunkCache.instance.invalidateFile(sstable.getDataChannel().file());
     }
 
     /** Walks every cell of every partition, driving the reader exactly as a merge consumer does. */
