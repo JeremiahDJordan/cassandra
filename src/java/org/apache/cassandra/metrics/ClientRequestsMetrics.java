@@ -23,6 +23,7 @@ import java.util.Map;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.service.accord.ClientRequestBookkeeping;
 
 public class ClientRequestsMetrics
 {
@@ -33,6 +34,10 @@ public class ClientRequestsMetrics
     public final CASClientRequestMetrics casReadMetrics;
     public final ViewWriteMetrics viewWriteMetrics;
     public final AllRequestsMetrics allRequestsMetrics;
+    public final AccordClientRequestMetrics accordReadMetrics;
+    public final AccordClientRequestMetrics accordWriteMetrics;
+    public final ClientRequestBookkeeping accordReadBookkeeping;
+    public final ClientRequestBookkeeping accordWriteBookkeeping;
     private final Map<ConsistencyLevel, ClientRequestMetrics> readMetricsMap;
     private final Map<ConsistencyLevel, ClientWriteRequestMetrics> writeMetricsMap;
 
@@ -54,6 +59,10 @@ public class ClientRequestsMetrics
         casReadMetrics = new CASClientRequestMetrics("CASRead", namePrefix);
         viewWriteMetrics = new ViewWriteMetrics("ViewWrite", namePrefix);
         allRequestsMetrics = new AllRequestsMetrics("All", namePrefix);
+        accordReadMetrics = new AccordClientRequestMetrics("AccordRead", namePrefix, readMetrics, false);
+        accordWriteMetrics = new AccordClientRequestMetrics("AccordWrite", namePrefix, writeMetrics, true);
+        accordReadBookkeeping = new ClientRequestBookkeeping(false, accordReadMetrics);
+        accordWriteBookkeeping = new ClientRequestBookkeeping(true, accordWriteMetrics);
         readMetricsMap = new EnumMap<>(ConsistencyLevel.class);
         writeMetricsMap = new EnumMap<>(ConsistencyLevel.class);
         for (ConsistencyLevel level : ConsistencyLevel.values())
@@ -87,6 +96,8 @@ public class ClientRequestsMetrics
         writeMetrics.release();
         casWriteMetrics.release();
         casReadMetrics.release();
+        accordReadMetrics.release();
+        accordWriteMetrics.release();
         readMetricsMap.values().forEach(ClientRequestMetrics::release);
         writeMetricsMap.values().forEach(ClientRequestMetrics::release);
     }
