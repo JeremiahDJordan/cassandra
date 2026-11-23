@@ -142,9 +142,11 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
                                                    Index.QueryPlan indexQueryPlan,
                                                    boolean trackWarnings)
     {
-        return new PartitionRangeReadCommand(false,
+        return new PartitionRangeReadCommand(metadata.epoch,
+                                             false,
                                              0,
                                              false,
+                                             PotentialTxnConflicts.DISALLOW,
                                              metadata,
                                              nowInSec,
                                              columnFilter,
