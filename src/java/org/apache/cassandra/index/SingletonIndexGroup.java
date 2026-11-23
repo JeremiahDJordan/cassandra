@@ -56,9 +56,7 @@ public class SingletonIndexGroup implements Index.Group
 
     protected SingletonIndexGroup(Index delegate)
     {
-        // This class does not work for SAI because the `componentsForNewBuid` method would be incorrect (so more
-        // generally, it does not work for indexes that use dedicated sstable components, which is only SAI). See
-        // comments on `componentsForNewBuid` for more details.
+        // SAI's per-sstable components are created at the group level, by StorageAttachedIndexGroup
         Preconditions.checkState(!(delegate instanceof StorageAttachedIndex), "This should not be used with SAI");
         this.delegate = Preconditions.checkNotNull(delegate);
     }
@@ -134,21 +132,13 @@ public class SingletonIndexGroup implements Index.Group
     @Override
     public Set<Component> componentsForNewSSTable()
     {
-        // This class is only used for indexes that don't use per-sstable components, aka not-SAI (note that SASI uses
-        // some "file" per sstable, but it is not a `Component` in practice). We could add an equivalent
-        // `componentsForNewSSTable` method in `Index`, so that we can call `delegate.componentsForNewBuild` here, but
-        // this would kind of weird for SAI because of the per-sstable components: should they be returned by such
-        // method on `Index` or not? Tldr, for SAI, it's cleaner to deal with components created at the group level,
-        // which is what `StorageAttachedIndexGroup.componentsForNewBuild` does, and it's simpler to always use
-        // `StorageAttachedIndexGroup` for SAI, which is the case. So at that point, adding an
-        // `Index.componentsForNewSSTable` method would just be dead code, so let's avoid it.
+        // A non-SAI index registers the components it writes on the sstable itself (see RouteIndexFormat)
         return Collections.emptySet();
     }
 
     @Override
     public Set<Component> activeComponents(SSTableReader sstable)
     {
-        // Same rermarks as for `componentsForNewBuid`.
         return Collections.emptySet();
     }
 }

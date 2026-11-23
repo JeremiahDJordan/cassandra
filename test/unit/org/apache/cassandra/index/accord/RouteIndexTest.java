@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.index.accord;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -67,6 +69,7 @@ import accord.primitives.SaveStatus;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.EpochReady;
+import accord.utils.DefaultRandom;
 import accord.utils.Gen;
 import accord.utils.Gens;
 import accord.utils.Property.Command;
@@ -86,6 +89,9 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
+import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.AccordKeyspace;
@@ -237,6 +243,51 @@ public class RouteIndexTest extends CQLTester
                                           .addIf(state -> !state.storeToTableToRangesToTxns.isEmpty(), RouteIndexTest::rangeSearchExisting)
                                           .addIf(state -> !state.storeToTableToRangesToTxns.isEmpty(), RouteIndexTest::keySearchExisting)
                                           .build());
+    }
+
+    /**
+     * The journal sstables list the route index files they have, written with them or by a compaction, and no other
+     * route index component.
+     */
+    @Test
+    public void testComponentsOfNewSSTables() throws Throwable
+    {
+        cfs().disableAutoCompaction();
+        RandomSource rs = new DefaultRandom(42);
+        State state = new State(rs);
+        try (Sut sut = new Sut(state))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                InsertTxn insert = (InsertTxn) insert(rs, state);
+                insert.applyUnit(state);
+                insert.runUnit(sut);
+                CLOSE.runUnit(sut);
+                COMPACTOR.runUnit(sut);
+            }
+            assertRouteIndexComponentsRegistered();
+
+            COMPACT.runUnit(sut);
+            assertRouteIndexComponentsRegistered();
+        }
+        finally
+        {
+            state.close();
+        }
+    }
+
+    private static void assertRouteIndexComponentsRegistered() throws IOException
+    {
+        Set<SSTableReader> sstables = cfs().getLiveSSTables();
+        Assertions.assertThat(sstables).isNotEmpty();
+        for (SSTableReader sstable : sstables)
+        {
+            Collection<Component> written = IndexDescriptor.create(sstable).getLiveSSTableComponents();
+            Assertions.assertThat(written).isNotEmpty();
+            Assertions.assertThat(sstable.components()).containsAll(written);
+            Assertions.assertThat(TOCComponent.loadTOC(sstable.descriptor)).containsAll(written);
+            Assertions.assertThat(sstable.components()).noneMatch(c -> c.name.startsWith("AccordRoute"));
+        }
     }
 
     private static class InsertTxn implements UnitCommand<State, Sut>
