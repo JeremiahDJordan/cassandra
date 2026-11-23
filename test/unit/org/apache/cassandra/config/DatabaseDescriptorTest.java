@@ -1224,8 +1224,10 @@ public class DatabaseDescriptorTest
         assertTrue(DatabaseDescriptor.isDaemonInitialized());
         assertFalse(DatabaseDescriptor.isClientOrToolInitialized());
         assertNotNull(DatabaseDescriptor.getPartitioner());
-        assertNotNull(DatabaseDescriptor.getEndpointSnitch());
+        assertNotNull(DatabaseDescriptor.getNodeProximity());
+        assertNotNull(DatabaseDescriptor.getLocator());
         assertTrue(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=EndpointSnitchInfo"));
+        assertTrue(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=LocationInfo"));
 
         try
         {
@@ -1234,13 +1236,20 @@ public class DatabaseDescriptorTest
             assertFalse(DatabaseDescriptor.isDaemonInitialized());
             assertFalse(DatabaseDescriptor.isClientOrToolInitialized());
             assertNull(DatabaseDescriptor.getPartitioner());
-            assertNull(DatabaseDescriptor.getEndpointSnitch());
+            assertNull(DatabaseDescriptor.getNodeProximity());
+            assertNull(DatabaseDescriptor.getLocator());
+            assertNull(DatabaseDescriptor.getInitialLocationProvider());
             assertFalse(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=EndpointSnitchInfo"));
+            assertFalse(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=LocationInfo"));
         }
         finally
         {
             DatabaseDescriptor.daemonInitialization();
         }
+
+        assertNotNull(DatabaseDescriptor.getNodeProximity());
+        assertTrue(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=EndpointSnitchInfo"));
+        assertTrue(MBeanWrapper.instance.isRegistered("org.apache.cassandra.db:type=LocationInfo"));
     }
 
     @Test
@@ -1308,12 +1317,13 @@ public class DatabaseDescriptorTest
     @Test
     public void testGetDirectIOWritePaths() throws IOException
     {
-        Config conf = DatabaseDescriptor.getRawConfig();
         Config.DiskAccessMode savedCommitLogMode = DatabaseDescriptor.getCommitLogWriteDiskAccessMode();
         Config.DiskAccessMode savedBgWriteMode = DatabaseDescriptor.getBackgroundWriteDiskAccessMode();
-        String savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
-        String[] savedDataDirs = conf.data_file_directories;
-        String savedLocalSystemDir = conf.local_system_data_file_directory;
+        File savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
+        File[] savedDataDirs = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File savedLocalSystemDir = DatabaseDescriptor.useSpecificLocationForLocalSystemData()
+                                   ? DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0]
+                                   : null;
         try
         {
             Path baseDir = Files.createTempDirectory("testGetDirectIOWritePaths");
@@ -1321,14 +1331,14 @@ public class DatabaseDescriptorTest
             String dataDir2 = baseDir.resolve("dio-data-2").toString();
             String commitLogDir = baseDir.resolve("dio-commitlog").toString();
 
-            conf.local_system_data_file_directory = null;
-            conf.data_file_directories = new String[]{ dataDir1, dataDir2 };
-            DatabaseDescriptor.setCommitLogLocation(commitLogDir);
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(null);
+            DatabaseDescriptor.setDataDirectories(new File[]{ new File(dataDir1), new File(dataDir2) });
+            DatabaseDescriptor.setCommitLogLocation(new File(commitLogDir));
 
             Path commitLogPath = new File(commitLogDir).toPath();
             Set<Path> dataPaths = new HashSet<>();
-            for (String dir : DatabaseDescriptor.getAllDataFileLocations())
-                dataPaths.add(new File(dir).toPath());
+            for (File dir : DatabaseDescriptor.getAllDataFileLocations())
+                dataPaths.add(dir.toPath());
 
             // Neither write path uses Direct I/O.
             DatabaseDescriptor.setCommitLogWriteDiskAccessMode(Config.DiskAccessMode.standard);
@@ -1357,8 +1367,8 @@ public class DatabaseDescriptorTest
             DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedCommitLogMode);
             DatabaseDescriptor.setBackgroundWriteDiskAccessMode(savedBgWriteMode);
             DatabaseDescriptor.setCommitLogLocation(savedCommitLogLocation);
-            conf.data_file_directories = savedDataDirs;
-            conf.local_system_data_file_directory = savedLocalSystemDir;
+            DatabaseDescriptor.setDataDirectories(savedDataDirs);
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(savedLocalSystemDir);
         }
     }
 
