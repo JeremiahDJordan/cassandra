@@ -85,8 +85,10 @@ public final class CreateViewStatement extends AlterSchemaStatement
     private final TableAttributes attrs;
 
     private final boolean ifNotExists;
+    private final boolean hasMemtableMap;
 
     private ClientState state;
+    private String expandedCql;
 
     public CreateViewStatement(String queryString,
                                String keyspaceName,
@@ -118,6 +120,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
         this.attrs = attrs;
 
         this.ifNotExists = ifNotExists;
+        this.hasMemtableMap = attrs.hasMemtableMap();
     }
 
     @Override
@@ -380,7 +383,26 @@ public final class CreateViewStatement extends AlterSchemaStatement
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
         view.metadata.validate(table);
 
+        // Cassandra 6.0 nodes replaying the statement from the metadata log can't read the map form of the memtable
+        // option, so the log gets the view with the options the guardrails left and the memtable in its string form
+        if (hasMemtableMap)
+        {
+            String options = attrs.toCqlWithMemtableKey();
+            expandedCql = options == null
+                          ? view.toCqlString(false, attrs.hasProperty(TableAttributes.ID), ifNotExists)
+                          : view.toCqlString(ifNotExists, options);
+            verifyExpandedCql(expandedCql);
+        }
+
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
+    }
+
+    @Override
+    public String cql()
+    {
+        if (expandedCql != null)
+            return expandedCql;
+        return super.cql();
     }
 
     SchemaChange schemaChangeEvent(KeyspacesDiff diff)

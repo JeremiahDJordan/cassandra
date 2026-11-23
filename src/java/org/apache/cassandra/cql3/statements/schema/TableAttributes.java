@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
@@ -29,6 +30,7 @@ import com.google.common.collect.Sets;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -140,6 +142,93 @@ public final class TableAttributes extends PropertyDefinitions
         return build(previous.unbuild());
     }
 
+    /**
+     * The memtable configuration named by the memtable option, or {@code null} for the default one. The map form, from
+     * Astra/CC 4.0 schemas, names a memtable class, translated to the configuration of that class.
+     */
+    public String memtableConfigurationKey()
+    {
+        if (!(properties.get(Option.MEMTABLE.toString()) instanceof Map))
+            return getString(Option.MEMTABLE);
+
+        String memtableClass = getMap(Option.MEMTABLE)
+                               .entrySet()
+                               .stream()
+                               .filter(e -> e.getKey().equals("class"))
+                               .map(Map.Entry::getValue)
+                               .findFirst()
+                               .orElse(null);
+
+        if (memtableClass == null)
+            return null;
+
+        // Only process as a known memtable if it's in the standard package or is a short name (no package qualifier)
+        if (!memtableClass.startsWith("org.apache.cassandra.db.memtable.") && memtableClass.contains("."))
+            // Custom fully qualified class name from a different package.
+            return memtableClass;
+
+        // Extract short class name for comparison against known types
+        String shortClassName = memtableClass.contains(".")
+                                ? memtableClass.substring(memtableClass.lastIndexOf('.') + 1)
+                                : memtableClass;
+
+        if ("SkipListMemtable".equalsIgnoreCase(shortClassName))
+            return "skiplist";
+        if ("PersistentMemoryMemtable".equalsIgnoreCase(shortClassName))
+            return "persistent_memory";
+        if ("TrieMemtable".equalsIgnoreCase(shortClassName))
+            return "trie";
+        if (shortClassName.matches("TrieMemtableStage\\d"))
+            return shortClassName.replaceFirst("TrieMemtableStage", "trie_stage");
+        if ("ShardedSkipListMemtable".equalsIgnoreCase(shortClassName))
+            return "skiplist_sharded";
+        // Unknown short name or unknown class in standard package - use as configuration key
+        return shortClassName;
+    }
+
+    /**
+     * Whether the memtable option has the map form, which Cassandra 6.0 nodes can't read.
+     */
+    boolean hasMemtableMap()
+    {
+        return properties.get(Option.MEMTABLE.toString()) instanceof Map;
+    }
+
+    /**
+     * The options as they follow {@code WITH} in CQL, with the memtable option in its string form and without the
+     * obsolete options, which are ignored; {@code null} if an option has a value that can't be written back.
+     */
+    String toCqlWithMemtableKey()
+    {
+        CqlBuilder builder = new CqlBuilder();
+        boolean first = true;
+        for (Map.Entry<String, Object> property : new TreeMap<>(properties).entrySet())
+        {
+            String name = property.getKey();
+            Object value = property.getValue();
+            if (obsoleteKeywords.contains(name))
+                continue;
+
+            if (!first)
+                builder.append(" AND ");
+            first = false;
+            builder.append(name).append(" = ");
+
+            if (name.equals(Option.MEMTABLE.toString()))
+            {
+                String key = memtableConfigurationKey();
+                builder.appendWithSingleQuotes(key == null ? MemtableParams.DEFAULT.configurationKey() : key);
+            }
+            else if (value instanceof String)
+                builder.appendWithSingleQuotes((String) value);
+            else if (value instanceof Map)
+                builder.append((Map<String, String>) value);
+            else
+                return null;
+        }
+        return builder.toString();
+    }
+
     public TableId getId() throws ConfigurationException
     {
         String id = getSimple(ID);
@@ -207,53 +296,7 @@ public final class TableAttributes extends PropertyDefinitions
             builder.compression(CompressionParams.fromMap(getMap(COMPRESSION)));
 
         if (hasOption(Option.MEMTABLE))
-        {
-            // Handle deserialization of Astra/CC 4.0 schema with memtable option as a map
-            if (properties.get(Option.MEMTABLE.toString()) instanceof Map)
-            {
-                String memtableClass = getMap(Option.MEMTABLE)
-                             .entrySet()
-                             .stream()
-                             .filter(e -> e.getKey().equals("class"))
-                             .map(Map.Entry::getValue)
-                             .findFirst()
-                             .orElse(null);
-
-                if (memtableClass == null)
-                {
-                    builder.memtable(MemtableParams.get(null));
-                }
-                // Only process as a known memtable if it's in the standard package or is a short name (no package qualifier)
-                else if (memtableClass.startsWith("org.apache.cassandra.db.memtable.") || !memtableClass.contains("."))
-                {
-                    // Extract short class name for comparison against known types
-                    String shortClassName = memtableClass.contains(".")
-                                            ? memtableClass.substring(memtableClass.lastIndexOf('.') + 1)
-                                            : memtableClass;
-
-                    if ("SkipListMemtable".equalsIgnoreCase(shortClassName))
-                        builder.memtable(MemtableParams.get("skiplist"));
-                    else if ("PersistentMemoryMemtable".equalsIgnoreCase(shortClassName))
-                        builder.memtable(MemtableParams.get("persistent_memory"));
-                    else if ("TrieMemtable".equalsIgnoreCase(shortClassName))
-                        builder.memtable(MemtableParams.get("trie"));
-                    else if (shortClassName.matches("TrieMemtableStage\\d"))
-                        builder.memtable(MemtableParams.get(shortClassName.replaceFirst("TrieMemtableStage", "trie_stage")));
-                    else if ("ShardedSkipListMemtable".equalsIgnoreCase(shortClassName))
-                        builder.memtable(MemtableParams.get("skiplist_sharded"));
-                    else
-                        // Unknown short name or unknown class in standard package - use as configuration key
-                        builder.memtable(MemtableParams.get(shortClassName));
-                }
-                else
-                {
-                    // Custom fully qualified class name from a different package.
-                    builder.memtable(MemtableParams.get(memtableClass));
-                }
-            }
-            else
-                builder.memtable(MemtableParams.getWithFallback(getString(Option.MEMTABLE)));
-        }
+            builder.memtable(MemtableParams.getWithFallback(memtableConfigurationKey()));
 
         if (hasOption(DEFAULT_TIME_TO_LIVE))
             builder.defaultTimeToLive(getInt(DEFAULT_TIME_TO_LIVE));

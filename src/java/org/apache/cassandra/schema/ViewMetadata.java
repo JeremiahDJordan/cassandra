@@ -19,6 +19,7 @@ package org.apache.cassandra.schema;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Optional;
 
 import javax.annotation.Nullable;
@@ -186,6 +187,43 @@ public final class ViewMetadata implements SchemaElement
                             boolean internals,
                             boolean ifNotExists)
     {
+        appendCreateTo(builder, ifNotExists);
+
+        builder.decreaseIndent()
+               .append(" WITH ")
+               .increaseIndent();
+
+        metadata.appendTableOptions(builder, internals, false);
+    }
+
+    /**
+     * Returns the CQL creating this view with its clustering order and the given options, as they follow {@code WITH},
+     * in place of the view's options.
+     */
+    public String toCqlString(boolean ifNotExists, String options)
+    {
+        CqlBuilder builder = new CqlBuilder(2048);
+        appendCreateTo(builder, ifNotExists);
+        builder.decreaseIndent();
+
+        List<ColumnMetadata> clusteringColumns = metadata.clusteringColumns();
+        if (!clusteringColumns.isEmpty())
+        {
+            builder.append(" WITH CLUSTERING ORDER BY (")
+                   .appendWithSeparators(clusteringColumns, (b, c) -> c.appendNameAndOrderTo(b), ", ")
+                   .append(')');
+            if (!options.isEmpty())
+                builder.append(" AND ").append(options);
+        }
+        else if (!options.isEmpty())
+        {
+            builder.append(" WITH ").append(options);
+        }
+        return builder.append(';').toString();
+    }
+
+    private void appendCreateTo(CqlBuilder builder, boolean ifNotExists)
+    {
         builder.append("CREATE MATERIALIZED VIEW ");
 
         if (ifNotExists)
@@ -217,12 +255,6 @@ public final class ViewMetadata implements SchemaElement
                .newLine();
 
         metadata.appendPrimaryKey(builder);
-
-        builder.decreaseIndent()
-               .append(" WITH ")
-               .increaseIndent();
-
-        metadata.appendTableOptions(builder, internals, false);
     }
 
     @Override

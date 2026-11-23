@@ -641,20 +641,42 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
     private static class AlterOptions extends AlterTableStatement
     {
         private final TableAttributes attrs;
+        private final boolean ifTableExists;
+        private final boolean hasMemtableMap;
 
         private AlterOptions(String queryString, String keyspaceName, String tableName, TableAttributes attrs, boolean ifTableExists)
         {
             super(queryString, keyspaceName, tableName, ifTableExists);
             this.attrs = attrs;
+            this.ifTableExists = ifTableExists;
+            this.hasMemtableMap = attrs.hasMemtableMap();
+        }
+
+        /**
+         * The statement is replayed from the metadata log as this text, so the map form of the memtable option, which
+         * Cassandra 6.0 nodes can't read, is written in its string form, and with the options the guardrails left.
+         */
+        @Override
+        public String cql()
+        {
+            String options = hasMemtableMap ? attrs.toCqlWithMemtableKey() : null;
+            if (options == null || options.isEmpty())
+                return super.cql();
+            return format("ALTER TABLE %s%s.%s WITH %s",
+                          ifTableExists ? "IF EXISTS " : "",
+                          ColumnIdentifier.maybeQuote(keyspaceName),
+                          ColumnIdentifier.maybeQuote(tableName),
+                          options);
         }
 
         @Override
         public void validate(ClientState state)
         {
             super.validate(state);
-            // If a memtable configuration is specified, validate it against config
+            // If a memtable configuration is specified, validate it against config; nodes replaying the change fall
+            // back to the default configuration if they don't have it
             if (attrs.hasOption(TableParams.Option.MEMTABLE))
-                MemtableParams.get(attrs.getString(TableParams.Option.MEMTABLE.toString()));
+                MemtableParams.get(attrs.memtableConfigurationKey());
             Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 
             TableParams paramsForValidation = attrs.asNewTableParams(keyspaceName);
