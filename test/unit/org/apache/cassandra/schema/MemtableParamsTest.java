@@ -21,7 +21,7 @@ package org.apache.cassandra.schema;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -34,6 +34,8 @@ import accord.utils.Gen;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.InheritingClass;
 import org.apache.cassandra.config.ParameterizedClass;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -369,9 +371,7 @@ public class MemtableParamsTest
     {
         ByteBuffer serialized = MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false)
                                        .decompose(cc4Map);
-        Map<String, ByteBuffer> data = new HashMap<>();
-        data.put("memtable", serialized);
-        return new UntypedResultSet.Row(data);
+        return memtableRow(serialized);
     }
 
     /**
@@ -380,9 +380,13 @@ public class MemtableParamsTest
     private UntypedResultSet.Row createCC5TextRow(String textValue)
     {
         ByteBuffer serialized = UTF8Type.instance.decompose(textValue);
-        Map<String, ByteBuffer> data = new HashMap<>();
-        data.put("memtable", serialized);
-        return new UntypedResultSet.Row(data);
+        return memtableRow(serialized);
+    }
+
+    private static UntypedResultSet.Row memtableRow(ByteBuffer value)
+    {
+        ColumnSpecification memtable = new ColumnSpecification("ks", "tbl", ColumnIdentifier.getInterned("memtable", true), UTF8Type.instance);
+        return UntypedResultSet.Row.fromByteBuffers(Collections.singletonList(memtable), Collections.singletonList(value));
     }
 
     /**
@@ -403,9 +407,7 @@ public class MemtableParamsTest
     public void testCC4EmptyMapUpgrade()
     {
         ByteBuffer emptyMap = ByteBuffer.wrap(new byte[]{ 0x00, 0x00, 0x00, 0x00});
-        Map<String, ByteBuffer> data = new HashMap<>();
-        data.put("memtable", emptyMap);
-        UntypedResultSet.Row row = new UntypedResultSet.Row(data);
+        UntypedResultSet.Row row = memtableRow(emptyMap);
 
         MemtableParams params = MemtableParams.getWithCC4Fallback(row, "memtable");
         assertEquals(MemtableParams.DEFAULT, params);
@@ -501,7 +503,7 @@ public class MemtableParamsTest
     @Test
     public void testMissingMemtableColumn()
     {
-        UntypedResultSet.Row row = new UntypedResultSet.Row(new HashMap<>());
+        UntypedResultSet.Row row = UntypedResultSet.Row.fromByteBuffers(Collections.emptyList(), Collections.emptyList());
         MemtableParams params = MemtableParams.getWithCC4Fallback(row, "memtable");
         assertEquals(MemtableParams.DEFAULT, params);
     }
@@ -512,9 +514,7 @@ public class MemtableParamsTest
     @Test
     public void testNullMemtableValue()
     {
-        Map<String, ByteBuffer> data = new HashMap<>();
-        data.put("memtable", null);
-        UntypedResultSet.Row row = new UntypedResultSet.Row(data);
+        UntypedResultSet.Row row = memtableRow(null);
 
         MemtableParams params = MemtableParams.getWithCC4Fallback(row, "memtable");
         assertEquals(MemtableParams.DEFAULT, params);
