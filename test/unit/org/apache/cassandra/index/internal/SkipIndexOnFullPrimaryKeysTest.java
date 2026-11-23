@@ -18,6 +18,7 @@ package org.apache.cassandra.index.internal;
 
 import org.junit.Test;
 
+import org.apache.cassandra.index.CustomIndexTest;
 import org.apache.cassandra.index.SkipIndexOnFullPrimaryKeysTester;
 
 /**
@@ -123,5 +124,16 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c >= 0 AND c <= 1 AND n = 0 WITH included_indexes = {n_idx}", row(0, 0));
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c >= 0 AND c <= 1 AND n = 1 WITH included_indexes = {n_idx}", row(0, 1));
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c >= 0 AND c <= 1 AND n = 3 WITH included_indexes = {n_idx}");
+    }
+
+    @Test
+    public void testKeepsIndexOfCustomExpression()
+    {
+        createTable("CREATE TABLE %s (k int, c int, n int, PRIMARY KEY(k, c))");
+        createIndex(String.format("CREATE CUSTOM INDEX custom_idx ON %%s() USING '%s'", CustomIndexTest.UTF8ExpressionIndex.class.getName()));
+        execute("INSERT INTO %s(k, c, n) VALUES (0, 0, 0)");
+
+        assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c = 0 AND expr(custom_idx, 'foo')", row(0, 0));
+        assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c IN (0, 1) AND expr(custom_idx, 'foo')", row(0, 0));
     }
 }
