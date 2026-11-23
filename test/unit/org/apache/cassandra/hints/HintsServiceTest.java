@@ -68,11 +68,11 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.locator.AbstractNetworkTopologySnitch;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.locator.NoOpProximity;
+import org.apache.cassandra.locator.NodeProximity;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.Message;
@@ -93,6 +93,7 @@ import org.apache.cassandra.service.accord.txn.TxnDataResult;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.MockFailureDetector;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -161,7 +162,7 @@ public class HintsServiceTest
     {
         MockMessagingService.cleanup();
         ConsensusMigrationMutationHelper.resetInstanceForTest();
-        members.forEach(StorageService.instance.getTokenMetadata()::removeEndpoint);
+        members.forEach(ClusterMetadataTestHelper::unregister);
         members.clear();
     }
 
@@ -640,12 +641,9 @@ public class HintsServiceTest
     private UUID addMember(String address) throws UnknownHostException
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
-        UUID hostId = UUID.randomUUID();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
-        tokenMetadata.updateHostId(hostId, endpoint);
-        tokenMetadata.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), endpoint);
+        NodeId nodeId = ClusterMetadataTestHelper.register(endpoint);
         members.add(endpoint);
-        return hostId;
+        return nodeId.toUUID();
     }
 
     private void restartWithLiveHosts(UUID... liveHosts) throws Exception
@@ -750,7 +748,7 @@ public class HintsServiceTest
     public void testHintsNeedingRehinting() throws Throwable
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
-        long startWrites =  cfs.metric.writeLatency.latency.getCount();
+        long startWrites =  cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getCount();
         HintsService.instance = spy(HintsService.instance);
         AtomicInteger accordTxnCount = new AtomicInteger();
         ConsensusMigrationMutationHelper.replaceInstanceForTest(
@@ -790,7 +788,7 @@ public class HintsServiceTest
         // An attempt should be made to write to all replicas
         verify(HintsService.instance, times(1)).writeForAllReplicas(notNull());
         // And it should be written locally
-        spinAssertEquals(startWrites + 1L, cfs.metric.writeLatency.latency::getCount, 10);
+        spinAssertEquals(startWrites + 1L, cfs.metric.writeLatency.tableOrKeyspaceMetric().latency::getCount, 10);
 
         // Hints that are rehinted are treated as succeeding immediately for the ACCORD_HINT_ENDPOINT
         assertEquals(3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
@@ -800,13 +798,9 @@ public class HintsServiceTest
     public void testDeleteHintsForEndpoint() throws UnknownHostException
     {
         int numHints = 10;
-        TokenMetadata tokenMeta = StorageService.instance.getTokenMetadata();
         InetAddressAndPort endpointToDeleteHints = InetAddressAndPort.getByName("1.1.1.1");
-        UUID hostIdToDeleteHints = UUID.randomUUID();
-        tokenMeta.updateHostId(hostIdToDeleteHints, endpointToDeleteHints);
-        InetAddressAndPort anotherEndpoint = InetAddressAndPort.getByName("1.1.1.2");
-        UUID anotherHostId = UUID.randomUUID();
-        tokenMeta.updateHostId(anotherHostId, anotherEndpoint);
+        UUID hostIdToDeleteHints = addMember("1.1.1.1");
+        UUID anotherHostId = addMember("1.1.1.2");
 
         HintsStore storeToDeleteHints = writeAndFlushHints(metadata, hostIdToDeleteHints, numHints);
         assertTrue(storeToDeleteHints.hasFiles());
@@ -836,11 +830,11 @@ public class HintsServiceTest
     {
         UUID hostId = StorageService.instance.getLocalHostUUID();
         InetAddressAndPort endpoint = HintsEndpointProvider.instance.endpointForHost(hostId);
-        IEndpointSnitch savedSnitch = DatabaseDescriptor.getEndpointSnitch();
+        NodeProximity savedProximity = DatabaseDescriptor.getNodeProximity();
 
         try
         {
-            DatabaseDescriptor.setEndpointSnitch(new WriteAffinityExcludingSnitch(endpoint));
+            DatabaseDescriptor.setNodeProximity(new WriteAffinityExcludingProximity(endpoint));
             HintsStore store = writeAndFlushHints(hostId, 1);
             MockMessagingSpy spy = MockMessagingService.when(verb(HINT_REQ))
                                                        .respond(Message.internalResponse(HINT_RSP, NoPayload.noPayload));
@@ -849,34 +843,24 @@ public class HintsServiceTest
             spy.interceptNoMsg(500, TimeUnit.MILLISECONDS).get();
             assertTrue(store.hasFiles());
 
-            DatabaseDescriptor.setEndpointSnitch(savedSnitch);
+            DatabaseDescriptor.setNodeProximity(savedProximity);
             HintsService.instance.dispatcherExecutor().dispatch(store).get();
             spy.interceptMessageOut(1).get();
             assertFalse(store.hasFiles());
         }
         finally
         {
-            DatabaseDescriptor.setEndpointSnitch(savedSnitch);
+            DatabaseDescriptor.setNodeProximity(savedProximity);
         }
     }
 
-    private static class WriteAffinityExcludingSnitch extends AbstractNetworkTopologySnitch
+    private static class WriteAffinityExcludingProximity extends NoOpProximity
     {
         private final InetAddressAndPort excluded;
 
-        WriteAffinityExcludingSnitch(InetAddressAndPort excluded)
+        WriteAffinityExcludingProximity(InetAddressAndPort excluded)
         {
             this.excluded = excluded;
-        }
-
-        public String getRack(InetAddressAndPort endpoint)
-        {
-            return "rack1";
-        }
-
-        public String getDatacenter(InetAddressAndPort endpoint)
-        {
-            return "datacenter1";
         }
 
         @Override
