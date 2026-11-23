@@ -37,6 +37,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.hints.HintsTestUtil.assertHintsEqual;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 
@@ -120,4 +121,30 @@ public class HintMessageTest
         assertHintsEqual(hint, deserializedMessage.hint());
     }
 
+    @Test
+    public void testEncodedSerializerRefusesAnotherSerializationVersion() throws IOException
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+        long now = FBUtilities.timestampMicros();
+        Hint hint = Hint.create(new RowUpdateBuilder(table, now, bytes("key")).clustering("column").add("val", "val").build(), now / 1000);
+        HintMessage.Encoded message;
+        try (DataOutputBuffer dob = new DataOutputBuffer())
+        {
+            Hint.serializer.serialize(hint, dob, MessagingService.VERSION_DS_20);
+            message = new HintMessage.Encoded(UUID.randomUUID(), dob.buffer(), MessagingService.VERSION_DS_20);
+        }
+
+        // VERSION_DS_21 serializes like VERSION_DS_20
+        try (DataOutputBuffer dob = new DataOutputBuffer())
+        {
+            HintMessage.serializer.serialize(message, dob, MessagingService.VERSION_DS_21);
+            assertEquals(HintMessage.serializer.serializedSize(message, MessagingService.VERSION_DS_21), dob.getLength());
+        }
+
+        // the outbound connection sizes every message at the current version
+        assertEquals(HintMessage.serializer.serializedSize(message, MessagingService.VERSION_DS_21),
+                     HintMessage.serializer.serializedSize(message, MessagingService.current_version));
+        assertThatThrownBy(() -> HintMessage.serializer.serialize(message, new DataOutputBuffer(), MessagingService.current_version))
+            .isInstanceOf(IllegalArgumentException.class);
+    }
 }

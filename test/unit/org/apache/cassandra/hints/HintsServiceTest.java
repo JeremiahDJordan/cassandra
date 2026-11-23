@@ -96,6 +96,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.MockFailureDetector;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -274,6 +275,24 @@ public class HintsServiceTest
            spy.interceptMessageOut(100).get();
            spy.interceptNoMsg(500, TimeUnit.MILLISECONDS).get();
        }
+    }
+
+    @Test
+    public void testDispatchDecodesHintsStoredBelowThePeerVersion() throws Exception
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // hints are stored at the HCD_2 storage version, the peer is at the current version
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+        try (MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, -1))
+        {
+            Message<?> message = spy.captureMessageOut().get(30, SECONDS);
+            assertTrue(message.payload instanceof HintMessage);
+            assertEquals(metadata.id, ((HintMessage) message.payload).hint().mutation().getTableIds().iterator().next());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

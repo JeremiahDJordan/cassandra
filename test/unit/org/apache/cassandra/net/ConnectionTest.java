@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -56,17 +57,24 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.Builder;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownColumnException;
+import org.apache.cassandra.hints.Hint;
+import org.apache.cassandra.hints.HintMessage;
+import org.apache.cassandra.hints.SerializableHintMessage;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.TlsTestUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -86,6 +94,8 @@ import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.NoPayload.noPayload;
@@ -601,9 +611,15 @@ public class ConnectionTest
     /** Sends a _TEST_1 message expiring in a minute and returns the reason its request callback fails with. */
     private static RequestFailureReason failureReasonOf(OutboundConnection outbound, InetAddressAndPort endpoint) throws Exception
     {
+        return failureReasonOf(outbound, endpoint, new Object(), Verb._TEST_1);
+    }
+
+    /** Sends the payload in a message expiring in a minute and returns the reason its request callback fails with. */
+    private static RequestFailureReason failureReasonOf(OutboundConnection outbound, InetAddressAndPort endpoint, Object payload, Verb verb) throws Exception
+    {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<RequestFailureReason> reason = new AtomicReference<>();
-        Message<?> message = Message.builder(Verb._TEST_1, new Object())
+        Message<?> message = Message.builder(verb, payload)
                                     .withExpiresAt(nanoTime() + SECONDS.toNanos(60L))
                                     .build();
         MessagingService.instance().callbacks.addWithExpiration(new RequestCallback<Object>()
@@ -630,6 +646,35 @@ public class ConnectionTest
         outbound.enqueue(message);
         Assert.assertTrue(done.await(30L, SECONDS));
         return reason.get();
+    }
+
+    /**
+     * The outbound connection sizes every message at the current version, so an encoded hint is sized whatever version
+     * it was encoded at; it is serialized only at its own serialization version, and fails its request otherwise.
+     */
+    @Test
+    public void testEncodedHint() throws Throwable
+    {
+        AcceptVersions ds21 = new AcceptVersions(minimum_version, VERSION_DS_21);
+        Settings settings = Settings.SMALL.outbound(outbound -> outbound.withAcceptVersions(ds21))
+                                          .inbound(inbound -> inbound.withAcceptMessaging(ds21));
+        doTest(settings, (inbound, outbound, endpoint) -> {
+            CountDownLatch received = new CountDownLatch(1);
+            unsafeSetHandler(Verb.HINT_REQ, () -> msg -> received.countDown());
+            outbound.enqueue(Message.out(Verb.HINT_REQ, encodedHint(VERSION_DS_20)));
+            Assert.assertTrue(received.await(10, SECONDS));
+            Assert.assertEquals(VERSION_DS_21, outbound.messagingVersion());
+
+            // the connection's version changed after the hint was encoded
+            Assert.assertEquals(RequestFailureReason.TIMEOUT, failureReasonOf(outbound, endpoint, encodedHint(VERSION_40), Verb.HINT_REQ));
+        });
+    }
+
+    private static SerializableHintMessage encodedHint(int version) throws IOException
+    {
+        TableMetadata table = TableMetadata.builder("ks", "tbl").addPartitionKeyColumn("pk", Int32Type.instance).build();
+        Mutation mutation = new Mutation(PartitionUpdate.emptyUpdate(table, table.partitioner.decorateKey(Int32Type.instance.decompose(0))));
+        return HintMessage.encoded(UUID.randomUUID(), Hint.create(mutation, FBUtilities.timestampMicros() / 1000), version);
     }
 
     @Test

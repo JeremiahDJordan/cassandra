@@ -149,10 +149,62 @@ public class HintsDispatcherTest
         }
     }
 
+    @Test
+    public void dispatchesEncodedHintWhenSerializationVersionsMatch() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_20);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_21))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesDecodedHintStoredBelowTheCurrentVersion() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_20);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.current_version))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage);
+            assertNotNull(((HintMessage) message.payload).hint());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
     private static File writeHint(File directory, String tableName) throws Exception
     {
+        return writeHint(directory, tableName, HintsDescriptor.VERSION_DS_12);
+    }
+
+    private static File writeHint(File directory, String tableName, int version) throws Exception
+    {
         HintsDescriptor descriptor = new HintsDescriptor(HOST_ID,
-                                                         HintsDescriptor.VERSION_DS_12,
+                                                         version,
                                                          System.currentTimeMillis(),
                                                          ImmutableMap.of());
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, tableName);
