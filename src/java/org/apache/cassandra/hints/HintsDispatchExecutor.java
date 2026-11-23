@@ -41,7 +41,6 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -493,10 +492,9 @@ final class HintsDispatchExecutor
                     return false;
                 }
 
-                // Use the minimum of peer's messaging version and storage compatibility mode's version.
-                // This ensures hints written with the storage-compatible version can be dispatched using the
-                // encoded path without deserialization, as long as the peer supports that version.
-                dispatchVersion = Math.min(optVersion.get(), StorageCompatibilityMode.current().storageMessagingVersion());
+                // The version of the connection to the peer, which the peer deserializes the hints with; hints
+                // stored at another version are re-encoded
+                dispatchVersion = Math.min(optVersion.get(), MessagingService.current_version);
             }
 
             try (HintsDispatcher dispatcher = HintsDispatcher.create(file, rateLimiter, address, descriptor.hostId, dispatchVersion, shouldAbort))

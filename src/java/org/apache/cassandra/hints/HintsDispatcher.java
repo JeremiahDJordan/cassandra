@@ -86,10 +86,10 @@ import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeConditio
 /**
  * Dispatches a single hints file to a specified node in a batched manner.
  *
- * For hints stored at the current messaging version, endpoint writability is checked by peeking at the
- * first few bytes of the buffer to extract the keyspace (via {@link Hint.Serializer#getKeyspaceFromBuffer})
- * rather than fully deserializing the hint. Full deserialization is only performed when the file's messaging
- * version differs from the current one and re-encoding is required.
+ * For hints stored at the serialization version of the connection to the node, endpoint writability is checked by
+ * peeking at the first few bytes of the buffer to extract the keyspace (via {@link Hint.Serializer#getKeyspaceFromBuffer})
+ * rather than fully deserializing the hint. Full deserialization is only performed when the file's version differs from
+ * the connection's and re-encoding is required.
  */
 final class HintsDispatcher implements AutoCloseable
 {
@@ -216,7 +216,8 @@ final class HintsDispatcher implements AutoCloseable
          */
         boolean isBatchLogHints = hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID);
         int fileVersion = reader.descriptor().messagingVersion();
-        boolean sendEncodedHints = fileVersion == messagingVersion && !isBatchLogHints && hintsFilter == null;
+        boolean sendEncodedHints = MessagingService.serializationVersion(fileVersion) == MessagingService.serializationVersion(messagingVersion)
+                                   && !isBatchLogHints && hintsFilter == null;
         // If the hints filter is set then splitting the hints is needed and encoded hints can't do that
         checkState(!sendEncodedHints || hintsFilter == null, "Should not send encoded hints if hints filter is set");
         // Peek at the buffer to get the keyspace without deserializing the hint.

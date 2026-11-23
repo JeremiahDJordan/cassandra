@@ -32,8 +32,10 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.UUIDSerializer;
 
@@ -112,11 +114,7 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                // UUID serialization is version-independent, VInt encoding is version-independent,
-                // and hint bytes are written verbatim. The size is the same regardless of the version
-                // passed, so we don't need to check for version mismatch here. This allows encoded
-                // hints written at the storage compatibility version to be dispatched correctly
-                // even when the peer is at a different (newer) messaging version.
+                // the size doesn't depend on the version, and the outbound connection computes it at the current version
                 long size = UUIDSerializer.serializer.serializedSize(message.hostId, version);
                 size += TypeSizes.sizeofUnsignedVInt(message.hint.remaining());
                 size += message.hint.remaining();
@@ -150,11 +148,9 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                // UUID serialization and VInt encoding are version-independent, and hint bytes are
-                // written verbatim (already encoded at message.version). This allows encoded hints
-                // written at the storage compatibility version to be dispatched correctly even when
-                // the peer is at a different (newer) messaging version. The receiver will deserialize
-                // the hint bytes using the appropriate version based on the hint file descriptor.
+                if (MessagingService.serializationVersion(version) != MessagingService.serializationVersion(message.version))
+                    throw new IllegalArgumentException("serialize() called with non-matching version " + version);
+
                 UUIDSerializer.serializer.serialize(message.hostId, out, version);
                 out.writeUnsignedVInt32(message.hint.remaining());
                 out.write(message.hint);
@@ -219,6 +215,16 @@ public final class HintMessage implements SerializableHintMessage
         UUID hostId()
         {
             return hostId;
+        }
+    }
+
+    @VisibleForTesting
+    public static SerializableHintMessage encoded(UUID hostId, Hint hint, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Hint.serializer.serialize(hint, out, version);
+            return new Encoded(hostId, out.buffer(), version);
         }
     }
 }
