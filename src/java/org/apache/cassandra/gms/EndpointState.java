@@ -588,7 +588,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         }
         if (version == MessagingService.VERSION_40)
             states = withApache40States(states);
-        if (version < MessagingService.VERSION_DS_20)
+        if (version < MessagingService.VERSION_DS_20 && !MessagingService.isVersion60OrLater(version))
             return withLegacyIndexStatus(states);
         return states;
     }
@@ -612,6 +612,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
      * Peers older than {@link MessagingService#VERSION_DS_20} (HCD 1.2) can only parse the legacy index status
      * format ("keyspace.index" -> status name), so the compact format is rewritten for them. The version of the
      * value is kept: both formats carry the same statuses, so whichever reaches a node first is equally valid.
+     * Apache Cassandra 6.0 ({@link MessagingService#VERSION_60}) parses the compact format.
      * <p>
      * This includes {@link MessagingService#VERSION_40} and {@link MessagingService#VERSION_50}: the latter is also
      * used by Apache Cassandra 5.0.3+, which parses the compact format, but it has the same value as the HCD 1.2
