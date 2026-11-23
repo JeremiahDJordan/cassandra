@@ -162,7 +162,7 @@ public class DroppedColumnClientReadTest extends CQLTester
             try (ReadExecutionController controller = command.executionController();
                  UnfilteredPartitionIterator partitions = command.executeLocally(controller))
             {
-                ReadResponse.createSimpleDataResponse(partitions, command.columnFilter());
+                ReadResponse.createDataResponse(partitions, command);
             }
         }
     }
