@@ -46,7 +46,6 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -1003,7 +1002,7 @@ public class ColumnFilterRowTest
         // row's primary key liveness; see ReadCommand#withoutSkippableCells.
         Row.Builder builder = newBuilder(clustering);
         builder.newRow(clustering);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(TIMESTAMP, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(TIMESTAMP));
         builder.addCell(cell(v1, 100, TIMESTAMP - 1));
         builder.addCell(cell(v2, cellPath(0), 200, TIMESTAMP - 1));
         builder.addCell(cell(v2, cellPath(1), 201, TIMESTAMP));

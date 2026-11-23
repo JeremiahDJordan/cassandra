@@ -296,7 +296,7 @@ public class RowFilterTest
                                         BTree.singleton(BufferCell.live(s, 1, Int32Type.instance.decompose(sValue))));
         Row.Builder builder = BTreeRow.unsortedBuilder();
         builder.newRow(Clustering.make(Int32Type.instance.decompose(0)));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1));
         builder.addCell(BufferCell.live(a, 1, Int32Type.instance.decompose(aValue)));
         builder.addCell(BufferCell.live(b, 1, Int32Type.instance.decompose(bValue)));
         Row row = builder.build();
