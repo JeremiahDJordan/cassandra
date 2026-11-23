@@ -113,7 +113,7 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     }
 
     @Override
-    public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
+    public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing)
     {
         // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update is
         // visible, for the reads that purge the tombstones older than it

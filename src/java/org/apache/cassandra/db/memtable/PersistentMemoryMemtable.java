@@ -31,6 +31,7 @@ import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -48,10 +49,10 @@ extends SkipListMemtable        // to test framework
     }
 
     @Override
-    public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
+    public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing)
     {
         // TODO: implement
-        return super.put(update, indexer, opGroup);
+        return super.put(update, indexer, opGroup, assumeMissing);
     }
 
     public MemtableUnfilteredPartitionIterator partitionIterator(ColumnFilter columnFilter, DataRange dataRange)
@@ -84,7 +85,7 @@ extends SkipListMemtable        // to test framework
         return super.getFlushSet(from, to);
     }
 
-    public boolean shouldSwitch(ColumnFamilyStore.FlushReason reason)
+    public boolean shouldSwitch(ColumnFamilyStore.FlushReason reason, TableMetadata latest)
     {
         // We want to avoid all flushing.
         switch (reason)
@@ -109,7 +110,7 @@ extends SkipListMemtable        // to test framework
             return false;
 
         case SCHEMA_CHANGE:
-            if (!(metadata().params.memtable.factory() instanceof Factory))
+            if (!(latest.params.memtable.factory() instanceof Factory))
                 return true;    // User has switched to a different memtable class. Flush and release all held data.
             // Otherwise, assuming we can handle the change, don't switch.
             // TODO: Handle

@@ -240,15 +240,15 @@ public class TrieMemtable extends AbstractShardedMemtable
     }
 
     @Override
-    public boolean shouldSwitch(ColumnFamilyStore.FlushReason reason)
+    public boolean shouldSwitch(ColumnFamilyStore.FlushReason reason, TableMetadata latest)
     {
-        if (super.shouldSwitch(reason))
+        if (super.shouldSwitch(reason, latest))
             return true;
         if (reason != ColumnFamilyStore.FlushReason.SCHEMA_CHANGE)
             return false;
         // Cells are keyed with the ids of this memtable's columns, so it has to be switched if the columns change
         // (super.shouldSwitch already switches for every schema change).
-        return !actualMetadata.regularAndStaticColumns().equals(withDroppedColumns(metadata.get()).regularAndStaticColumns());
+        return !actualMetadata.regularAndStaticColumns().equals(withDroppedColumns(latest).regularAndStaticColumns());
     }
 
     @Override
