@@ -93,7 +93,7 @@ public class SimplePartition extends AbstractBTreePartition
 
     public SimplePartition add(Row row)
     {
-        PartitionUpdate update = PartitionUpdate.singleRowUpdate(metadata(), partitionKey, row);
+        BTreePartitionUpdate update = BTreePartitionUpdate.singleRowUpdate(metadata(), partitionKey, row);
         try (OpOrder.Group group = writeOrder.start())
         {
             delegate.addAll(update, HeapCloner.instance, group, UpdateTransaction.NO_OP);
