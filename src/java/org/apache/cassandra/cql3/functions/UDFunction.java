@@ -867,7 +867,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             for (int i = 0; i < argumentTypeCount; i++)
                 argTypes.add(CQLTypeParser.parse(keyspace, in.readUTF(), types).udfType());
 
-            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body);
+            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body, false, false, Collections.emptyList());
         }
 
         public long serializedSize(UDFunction t, Version version)
