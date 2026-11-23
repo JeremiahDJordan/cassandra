@@ -1085,8 +1085,9 @@ public class Message<T> implements ResponseContext
             long expiresInMillis = getUnsignedVInt(buf, index);
             index += computeUnsignedVIntSize(expiresInMillis);
 
-            Verb verb = Verb.fromId(getUnsignedVInt32(buf, index));
-            index += computeUnsignedVIntSize(verb.id);
+            int verbId = getUnsignedVInt32(buf, index);
+            Verb verb = Verb.fromId(verbId, version);
+            index += computeUnsignedVIntSize(verbId);
 
             int flags = getUnsignedVInt32(buf, index);
             index += computeUnsignedVIntSize(flags);
@@ -1113,7 +1114,7 @@ public class Message<T> implements ResponseContext
             // the same between now and when the recipient reconstructs it.
             out.writeInt((int) approxTime.translate().toMillisSinceEpoch(header.createdAtNanos));
             out.writeUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
-            out.writeUnsignedVInt32(header.verb.id);
+            out.writeUnsignedVInt32(header.verb.idFor(version));
             out.writeUnsignedVInt32(header.flags);
             serializeParams(header.params, out, version);
         }
@@ -1128,7 +1129,7 @@ public class Message<T> implements ResponseContext
             MonotonicClockTranslation timeSnapshot = approxTime.translate();
             long creationTimeNanos = calculateCreationTimeNanos(in.readInt(), timeSnapshot, currentTimeNanos);
             long expiresAtNanos = getExpiresAtNanos(creationTimeNanos, TimeUnit.MILLISECONDS.toNanos(in.readUnsignedVInt()));
-            Verb verb = Verb.fromId(in.readUnsignedVInt32());
+            Verb verb = Verb.fromId(in.readUnsignedVInt32(), version);
             int flags = in.readUnsignedVInt32();
             Map<ParamType, Object> params = deserializeParams(in, version);
 
@@ -1155,7 +1156,7 @@ public class Message<T> implements ResponseContext
                 size += sizeofUnsignedVInt(header.epoch.getEpoch());
             size += CREATION_TIME_SIZE;
             size += sizeofUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
-            size += sizeofUnsignedVInt(header.verb.id);
+            size += sizeofUnsignedVInt(header.verb.idFor(version));
             size += sizeofUnsignedVInt(header.flags);
             size += serializedParamsSize(header.params, version);
             return Ints.checkedCast(size);
@@ -1215,12 +1216,16 @@ public class Message<T> implements ResponseContext
 
         private void serializeParams(Map<ParamType, Object> params, DataOutputPlus out, int version) throws IOException
         {
-            out.writeUnsignedVInt32(params.size());
+            out.writeUnsignedVInt32(sendableParamsCount(params, version));
 
             for (Map.Entry<ParamType, Object> kv : params.entrySet())
             {
                 ParamType type = kv.getKey();
-                out.writeUnsignedVInt32(type.id);
+                int id = type.idFor(version);
+                if (id < 0)
+                    continue;
+
+                out.writeUnsignedVInt32(id);
 
                 IVersionedSerializer serializer = type.serializer;
                 Object value = kv.getValue();
@@ -1243,7 +1248,7 @@ public class Message<T> implements ResponseContext
 
             for (int i = 0; i < count; i++)
             {
-                ParamType type = ParamType.lookUpById(in.readUnsignedVInt32());
+                ParamType type = ParamType.lookUpById(in.readUnsignedVInt32(), version);
 
                 int length = in.readUnsignedVInt32();
 
@@ -1291,18 +1296,33 @@ public class Message<T> implements ResponseContext
             }
         }
 
+        private static int sendableParamsCount(Map<ParamType, Object> params, int version)
+        {
+            int count = 0;
+            for (ParamType type : params.keySet())
+            {
+                if (type.idFor(version) >= 0)
+                    count++;
+            }
+            return count;
+        }
+
         private long serializedParamsSize(Map<ParamType, Object> params, int version)
         {
-            long size = computeUnsignedVIntSize(params.size());
+            long size = computeUnsignedVIntSize(sendableParamsCount(params, version));
 
             for (Map.Entry<ParamType, Object> kv : params.entrySet())
             {
                 ParamType type = kv.getKey();
+                int id = type.idFor(version);
+                if (id < 0)
+                    continue;
+
                 Object value = kv.getValue();
 
                 long valueLength = type.serializer.serializedSize(value, version);
 
-                size += sizeofUnsignedVInt(type.id) + sizeofUnsignedVInt(valueLength);
+                size += sizeofUnsignedVInt(id) + sizeofUnsignedVInt(valueLength);
 
                 size += valueLength;
             }

@@ -87,6 +87,10 @@ public enum ParamType
 
     private static final ParamType[] idToTypeMap;
 
+    /** The ids of {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} on DataStax 5.0-based nodes. */
+    private static final int DS_50_TRACE_KEYSPACE_ID = 18;
+    private static final int DS_50_REQUEST_VERB_NAME_ID = 19;
+
     static
     {
         ParamType[] types = values();
@@ -106,6 +110,49 @@ public enum ParamType
         }
 
         idToTypeMap = idMap;
+    }
+
+    /**
+     * The id of this param in messages to nodes on the given messaging version, or -1 if it can't be sent to them:
+     * nodes on versions without the 6.0 serialization changes (see {@link MessagingService#isVersion60OrLater}) don't
+     * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use the ids of
+     * {@link #WRITE_SIZE_WARN} and {@link #WRITE_TOMBSTONE_WARN} for {@link #TRACE_KEYSPACE} and
+     * {@link #REQUEST_VERB_NAME}.
+     */
+    int idFor(int version)
+    {
+        if (MessagingService.isVersion60OrLater(version))
+            return id;
+
+        switch (this)
+        {
+            case TRACE_KEYSPACE:
+                return DS_50_TRACE_KEYSPACE_ID;
+            case REQUEST_VERB_NAME:
+                return DS_50_REQUEST_VERB_NAME_ID;
+            case WRITE_SIZE_WARN:
+            case WRITE_TOMBSTONE_WARN:
+                return -1;
+            default:
+                return id;
+        }
+    }
+
+    /**
+     * The param with the given id in a message from a node on the given messaging version (see {@link #idFor}), or
+     * {@code null} if it's unknown.
+     */
+    @Nullable
+    static ParamType lookUpById(int id, int version)
+    {
+        if (!MessagingService.isVersion60OrLater(version))
+        {
+            if (id == DS_50_TRACE_KEYSPACE_ID)
+                return TRACE_KEYSPACE;
+            if (id == DS_50_REQUEST_VERB_NAME_ID)
+                return REQUEST_VERB_NAME;
+        }
+        return lookUpById(id);
     }
 
     @Nullable

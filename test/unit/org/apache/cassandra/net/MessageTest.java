@@ -20,8 +20,11 @@ package org.apache.cassandra.net;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import org.junit.AfterClass;
@@ -32,6 +35,7 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -39,6 +43,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService.Version;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
@@ -54,6 +59,7 @@ import static org.apache.cassandra.net.Message.serializer;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.apache.cassandra.net.NoPayload.noPayload;
@@ -63,6 +69,7 @@ import static org.apache.cassandra.net.ParamType.TRACE_TYPE;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -152,6 +159,82 @@ public class MessageTest
         // DataStax versions write the header of the Apache version with the same serialization changes
         assertEquals(serialize(msg, VERSION_50), serialize(msg, VERSION_DS_21));
         assertEquals(serialize(msg, VERSION_60), serialize(msg, VERSION_DS_30));
+    }
+
+    @Test
+    public void testVerbIdsForDataStax50() throws Exception
+    {
+        InetAddressAndPort from = FBUtilities.getLocalAddressAndPort();
+        Message<NoPayload> multiRange = Message.builder(Verb.MULTI_RANGE_RSP, noPayload).withEpoch(Epoch.EMPTY).from(from).build();
+        Message<NoPayload> lowBallot = Message.builder(Verb.PAXOS2_UPDATE_LOW_BALLOT_RSP, noPayload).withEpoch(Epoch.EMPTY).from(from).build();
+        Supplier<? extends IVersionedAsymmetricSerializer<?, ?>> original = Verb.MULTI_RANGE_RSP.unsafeSetSerializer(() -> NoPayload.serializer);
+        try
+        {
+            for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_21 })
+            {
+                assertEquals(67, wireVerbId(serialize(multiRange, version), version));
+                assertEquals(Verb.MULTI_RANGE_RSP, serializer.extractHeader(serialize(multiRange, version), from, approxTime.now(), version).verb);
+                assertEquals(serialize(multiRange, version).remaining(), multiRange.serializedSize(version));
+                try (DataOutputBuffer out = new DataOutputBuffer())
+                {
+                    assertThatThrownBy(() -> serializer.serialize(lowBallot, out, version)).isInstanceOf(IllegalArgumentException.class);
+                }
+            }
+            for (int version : new int[]{ VERSION_60, VERSION_DS_30 })
+            {
+                assertEquals(Verb.MULTI_RANGE_RSP.id, wireVerbId(serialize(multiRange, version), version));
+                assertEquals(Verb.MULTI_RANGE_RSP, serializer.extractHeader(serialize(multiRange, version), from, approxTime.now(), version).verb);
+                assertEquals(serialize(multiRange, version).remaining(), multiRange.serializedSize(version));
+                assertEquals(67, wireVerbId(serialize(lowBallot, version), version));
+                assertEquals(Verb.PAXOS2_UPDATE_LOW_BALLOT_RSP, serializer.extractHeader(serialize(lowBallot, version), from, approxTime.now(), version).verb);
+            }
+        }
+        finally
+        {
+            Verb.MULTI_RANGE_RSP.unsafeSetSerializer(original);
+        }
+    }
+
+    @Test
+    public void testParamIdsForDataStax50() throws Exception
+    {
+        InetAddressAndPort from = FBUtilities.getLocalAddressAndPort();
+        Map<TableId, Long> warnings = Collections.singletonMap(TableId.generate(), 1L);
+        Message<NoPayload> msg = Message.builder(Verb._TEST_1, noPayload)
+                                        .withEpoch(Epoch.EMPTY)
+                                        .from(from)
+                                        .withParam(ParamType.TRACE_KEYSPACE, "ks")
+                                        .withParam(ParamType.REQUEST_VERB_NAME, "READ_REQ")
+                                        .withParam(ParamType.WRITE_SIZE_WARN, warnings)
+                                        .build();
+
+        for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_21, VERSION_60, VERSION_DS_30 })
+        {
+            ByteBuffer bytes = serialize(msg, version);
+            assertEquals(bytes.remaining(), msg.serializedSize(version));
+            Map<ParamType, Object> params = serializer.extractHeader(bytes, from, approxTime.now(), version).params();
+            assertEquals("ks", params.get(ParamType.TRACE_KEYSPACE));
+            assertEquals("READ_REQ", params.get(ParamType.REQUEST_VERB_NAME));
+            assertEquals(MessagingService.isVersion60OrLater(version) ? warnings : null, params.get(ParamType.WRITE_SIZE_WARN));
+        }
+
+        assertEquals(18, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_21));
+        assertEquals(19, ParamType.REQUEST_VERB_NAME.idFor(VERSION_DS_21));
+        assertEquals(ParamType.TRACE_KEYSPACE.id, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_30));
+        assertEquals(18, ParamType.WRITE_SIZE_WARN.idFor(VERSION_60));
+    }
+
+    private static int wireVerbId(ByteBuffer bytes, int version) throws IOException
+    {
+        try (DataInputBuffer in = new DataInputBuffer(bytes, true))
+        {
+            in.readUnsignedVInt(); // id
+            if (MessagingService.isVersion60OrLater(version))
+                in.readUnsignedVInt(); // epoch
+            in.readInt(); // created at
+            in.readUnsignedVInt(); // expires in
+            return in.readUnsignedVInt32();
+        }
     }
 
     private static ByteBuffer serialize(Message<?> msg, int version) throws IOException
