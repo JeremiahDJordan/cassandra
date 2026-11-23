@@ -54,7 +54,7 @@ public class SensorsTraceWriteTest
         SchemaLoader.prepareServer();
         // system_traces is a distributed system keyspace not loaded by SchemaLoader.prepareServer(),
         // so register it explicitly so Keyspace.open(TRACE_KEYSPACE_NAME) works in the test.
-        Schema.instance.transform(SchemaTransformations.addKeyspace(TraceKeyspace.metadata(), true));
+        Schema.instance.submit(SchemaTransformations.addKeyspace(TraceKeyspace.metadata(), true));
     }
 
     @After
