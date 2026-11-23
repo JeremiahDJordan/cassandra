@@ -52,6 +52,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -563,7 +564,7 @@ final class LogFile implements AutoCloseable
         {
             if (record.type != Type.ADD)
                 throw new IllegalStateException("Can only transfer ADD records - not " + record + " - " + txnFile.records);
-            File directory = new File(record.absolutePath.get()).parent();
+            File directory = new File(PathUtils.getPath(record.absolutePath.get())).parent();
             String fileName = StringUtils.join(directory, File.pathSeparator(), getFileName());
             replicas.maybeCreateReplica(directory, fileName, onDiskRecords);
             addRecord(record);
