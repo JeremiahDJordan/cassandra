@@ -515,8 +515,8 @@ public class SerializationHeaderTest
                                               .addStaticColumn("s", Int32Type.instance)
                                               .addClusteringColumn("c", Int32Type.instance)
                                               .addRegularColumn("v", Int32Type.instance)
-                                              .recordColumnDrop(ColumnMetadata.regularColumn("ks", "tab", "dv", multicellTupleType), 0L)
-                                              .recordColumnDrop(ColumnMetadata.staticColumn("ks", "tab", "ds", multicellTupleType), 0L)
+                                              .recordColumnDrop(ColumnMetadata.regularColumn("ks", "tab", "dv", multicellTupleType, ColumnMetadata.NO_UNIQUE_ID), 0L)
+                                              .recordColumnDrop(ColumnMetadata.staticColumn("ks", "tab", "ds", multicellTupleType, ColumnMetadata.NO_UNIQUE_ID), 0L)
                                               .build();
 
         SerializationHeader.Component component = SerializationHeader.Component.buildComponentForTools(multicellTupleType,

@@ -71,7 +71,7 @@ public class ColumnMetadataValidateCellTest
     @Test
     public void testNonFrozenUserType()
     {
-        testMultiCell(ColumnMetadata.regularColumn("ks", "t", "c", userType(true)));
+        testMultiCell(ColumnMetadata.regularColumn("ks", "t", "c", userType(true), ColumnMetadata.NO_UNIQUE_ID));
     }
 
     @Test
@@ -83,7 +83,7 @@ public class ColumnMetadataValidateCellTest
     @Test
     public void testFrozenUserType()
     {
-        testFrozen(ColumnMetadata.regularColumn("ks", "t", "c", userType(false)));
+        testFrozen(ColumnMetadata.regularColumn("ks", "t", "c", userType(false), ColumnMetadata.NO_UNIQUE_ID));
     }
 
     private static void testMultiCell(ColumnMetadata column)
