@@ -63,14 +63,14 @@ import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.util.ColumnTypeUtil;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.gms.EndpointState;
-import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.execution.AccordCache;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeState;
 
 import static java.lang.System.currentTimeMillis;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -246,8 +246,7 @@ public class TestBaseImpl extends DistributedTestBase
     {
         IInvokableInstance newInstance = bootstrapAndJoinNodeNoWait(cluster);
 
-        // Wait until all the other live nodes on the cluster see this node as NORMAL.
-        // The old nodes will update their tokens only after the new node announces its NORMAL state through gossip.
+        // Wait until all the other live nodes on the cluster see this node as joined in their cluster metadata.
         // This is to avoid disagreements about ring ownership between nodes and sudden ownership changes
         // while running the tests.
         InetAddressAndPort address = nodeAddress(newInstance.broadcastAddress());
@@ -255,9 +254,9 @@ public class TestBaseImpl extends DistributedTestBase
             .atMost(90, TimeUnit.SECONDS)
             .untilAsserted(() -> {
                 assert cluster.stream().allMatch(node -> node.isShutdown() || node.callOnInstance(() -> {
-                    EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(address);
-                    return state != null && state.isNormalState();
-                })) : "New node should be seen in NORMAL state by the other nodes in the cluster";
+                    NodeState state = ClusterMetadata.current().directory.peerState(address);
+                    return state == NodeState.JOINED;
+                })) : "New node should be seen as joined by the other nodes in the cluster";
         });
         return newInstance;
     }
