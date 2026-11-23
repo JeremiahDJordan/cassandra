@@ -157,8 +157,8 @@ public class SerializationHeaderTest
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schema).toComponent();
         String expectedTypes = Int32Type.instance + ", " + LongType.instance;
         Assert.assertTrue(component.toString(), component.toString().contains("cks=[" + expectedTypes + ']'));
-        Assert.assertTrue(component.toHeader(schema).toString(),
-                          component.toHeader(schema).toString().contains("cks=[" + expectedTypes + ']'));
+        Assert.assertTrue(toHeader(component, schema).toString(),
+                          toHeader(component, schema).toString().contains("cks=[" + expectedTypes + ']'));
     }
 
     /**
@@ -174,7 +174,7 @@ public class SerializationHeaderTest
                 .build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schema).toComponent();
-        SerializationHeader header = component.toHeader(schema);
+        SerializationHeader header = toHeader(component, schema);
 
         ColumnMetadata v = schema.getColumn(ColumnIdentifier.getInterned("v", false));
         // typeMap == null => getType() returns exactly column.type (same object reference)
@@ -202,7 +202,7 @@ public class SerializationHeaderTest
                 .build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schemaAtWrite).toComponent();
-        SerializationHeader header = component.toHeader(schemaAfterAlter);
+        SerializationHeader header = toHeader(component, schemaAfterAlter);
 
         ColumnMetadata vNew = schemaAfterAlter.getColumn(v);
         // getType() must return the on-disk Int32Type, not the current LongType
@@ -225,7 +225,7 @@ public class SerializationHeaderTest
         TableMetadata schemaAfterDrop = schemaAtWrite.unbuild().recordColumnDrop(vColumn, 0L).build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schemaAtWrite).toComponent();
-        SerializationHeader header = component.toHeader(schemaAfterDrop);
+        SerializationHeader header = toHeader(component, schemaAfterDrop);
 
         ColumnMetadata vDropped = schemaAfterDrop.getDroppedColumn(vColumn.name.bytes);
         // disk type == dropped type => typeMap null => same reference
@@ -259,7 +259,7 @@ public class SerializationHeaderTest
                                                              .build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schemaAtWrite).toComponent();
-        SerializationHeader header = component.toHeader(schemaAfterDrop);
+        SerializationHeader header = toHeader(component, schemaAfterDrop);
 
         ColumnMetadata vDropped = schemaAfterDrop.getDroppedColumn(vLong.name.bytes);
         // disk type (Int32) != drop-record type (Long) => typeMap retained, returns Int32
@@ -288,7 +288,7 @@ public class SerializationHeaderTest
                 .build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schemaAtWrite).toComponent();
-        SerializationHeader header = component.toHeader(schemaAfterAlter);
+        SerializationHeader header = toHeader(component, schemaAfterAlter);
 
         ColumnMetadata sNew = schemaAfterAlter.getColumn(s);
         // getType() must return the on-disk Int32Type, not the current LongType
@@ -319,7 +319,7 @@ public class SerializationHeaderTest
                 .build();
 
         SerializationHeader.Component component = SerializationHeader.makeWithoutStats(schemaAtWrite).toComponent();
-        SerializationHeader header = component.toHeader(schemaAfterFreeze);
+        SerializationHeader header = toHeader(component, schemaAfterFreeze);
 
         ColumnMetadata vNew = schemaAfterFreeze.getColumn(v);
         // getType() must return the on-disk multi-cell list, not the frozen schema type
@@ -425,6 +425,11 @@ public class SerializationHeaderTest
         for (int i = 0; i < clusteringColumns; i++)
             builder.addClusteringColumn("c" + i, Int32Type.instance);
         return builder.build();
+    }
+
+    private static SerializationHeader toHeader(SerializationHeader.Component component, TableMetadata schema) throws UnknownColumnException
+    {
+        return component.toHeader("test", schema, DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion(), false);
     }
 
     private static SerializationHeader deserializeHeader(SerializationHeader header, TableMetadata schema) throws Exception
