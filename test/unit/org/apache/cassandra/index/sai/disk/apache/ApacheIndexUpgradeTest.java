@@ -53,6 +53,8 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -601,7 +603,7 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         assertThat(group.validateSSTableAttachedIndexes(cfs.getLiveSSTables(), true, true)).isTrue();
 
         // a snapshot carries them
-        TableSnapshot snapshot = cfs.snapshot("apache");
+        TableSnapshot snapshot = SnapshotManager.instance.takeSnapshot(SnapshotOptions.userSnapshot("apache", cfs.getKeyspaceTableName())).iterator().next();
         Set<String> snapshotFiles = new HashSet<>();
         for (File directory : snapshot.getDirectories())
             Arrays.stream(directory.tryList()).map(File::name).forEach(snapshotFiles::add);
