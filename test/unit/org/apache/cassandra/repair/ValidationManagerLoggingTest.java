@@ -81,7 +81,7 @@ public class ValidationManagerLoggingTest extends AbstractRepairTest
         logger.addAppender(appender);
         logger.setLevel(Level.ALL);
         // Swallow outbound VALIDATION_RSP messages that validator.complete() sends
-        MessagingService.instance().outboundSink.add((msg, to) -> true);
+        MessagingService.instance().outboundSink.add((msg, to, type) -> true);
     }
 
     @After

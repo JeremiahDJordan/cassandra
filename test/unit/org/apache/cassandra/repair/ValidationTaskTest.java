@@ -142,7 +142,7 @@ public class ValidationTaskTest
     public void run_logsInfoWithParentSessionAndEndpoint() throws Exception
     {
         // Swallow the outbound VALIDATION_REQ so run() doesn't throw
-        org.apache.cassandra.net.MessagingService.instance().outboundSink.add((msg, to) -> true);
+        org.apache.cassandra.net.MessagingService.instance().outboundSink.add((msg, to, type) -> true);
         try
         {
             InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.1");
@@ -172,7 +172,7 @@ public class ValidationTaskTest
     @Test
     public void run_sendLogNotAtWarn() throws Exception
     {
-        org.apache.cassandra.net.MessagingService.instance().outboundSink.add((msg, to) -> true);
+        org.apache.cassandra.net.MessagingService.instance().outboundSink.add((msg, to, type) -> true);
         try
         {
             InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.2");

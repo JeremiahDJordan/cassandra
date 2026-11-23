@@ -24,7 +24,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 import com.google.common.collect.ImmutableSet;
@@ -50,9 +49,9 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundSink;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.paxos.Ballot;
@@ -77,7 +76,7 @@ public class SensorsInternodeTest
 
     private ColumnFamilyStore store;
     private CopyOnWriteArrayList<Message> capturedOutboundMessages;
-    private BiPredicate<Message<?>, InetAddressAndPort> outboundSinkHandler;
+    private OutboundSink.Filter outboundSinkHandler;
 
     @BeforeClass
     public static void beforeClass() throws Exception
@@ -107,7 +106,7 @@ public class SensorsInternodeTest
         SensorsRegistry.instance.onCreateTable(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_COUTNER).metadata());
 
         capturedOutboundMessages = new CopyOnWriteArrayList<>();
-        outboundSinkHandler = (message, to) -> capturedOutboundMessages.add(message);
+        outboundSinkHandler = (message, to, type) -> capturedOutboundMessages.add(message);
         MessagingService.instance().outboundSink.add(outboundSinkHandler);
     }
 

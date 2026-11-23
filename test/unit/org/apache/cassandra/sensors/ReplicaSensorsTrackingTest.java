@@ -262,7 +262,7 @@ public class ReplicaSensorsTrackingTest
 
         // Capture the request sent to each endpoint, and drop it.
         Map<InetAddressAndPort, Message<?>> requests = new HashMap<>();
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (message.verb() != Verb.MULTI_RANGE_REQ)
                 return true;
             requests.put(to, message);
