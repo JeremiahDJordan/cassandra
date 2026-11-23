@@ -142,7 +142,7 @@ public abstract class CQLSSTableWriterTest
     private String keyspace;
     private String table;
     private String qualifiedTable;
-    private File dataDir;
+    protected File dataDir;
     protected boolean verifyDataAfterLoading = true;
 
     @Rule
