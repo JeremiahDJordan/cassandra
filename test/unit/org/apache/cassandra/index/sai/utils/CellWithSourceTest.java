@@ -59,7 +59,7 @@ public class CellWithSourceTest
     @Before
     public void setUp()
     {
-        column = ColumnMetadata.regularColumn("keyspace1", "table1", "name1", Int32Type.instance);
+        column = ColumnMetadata.regularColumn("keyspace1", "table1", "name1", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         wrappedCell = new ArrayCell(column, timestamp, Cell.NO_TTL, Cell.NO_DELETION_TIME, value, null);
         cellWithSource = new CellWithSource<>(wrappedCell, sourceTable);
     }
@@ -135,7 +135,7 @@ public class CellWithSourceTest
     public void testWithUpdatedColumn()
     {
         var originalColumn = cellWithSource.column();
-        var newColumn = ColumnMetadata.regularColumn("keyspace1", "table1", "name2", Int32Type.instance);
+        var newColumn = ColumnMetadata.regularColumn("keyspace1", "table1", "name2", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         var resultColumn = cellWithSource.withUpdatedColumn(newColumn).column();
         assertNotEquals(originalColumn, resultColumn);
         assertEquals(newColumn, resultColumn);

@@ -81,8 +81,8 @@ public abstract class AbstractTrieMemoryIndexBench
             randomChars[i] = (char)('a' + random.nextInt(26));
         }
 
-        ColumnMetadata string = ColumnMetadata.regularColumn(KEYSPACE, TABLE, STRING_COLUMN, UTF8Type.instance);
-        ColumnMetadata integer = ColumnMetadata.regularColumn(KEYSPACE, TABLE, INTEGER_COLUMN, Int32Type.instance);
+        ColumnMetadata string = ColumnMetadata.regularColumn(KEYSPACE, TABLE, STRING_COLUMN, UTF8Type.instance, ColumnMetadata.NO_UNIQUE_ID);
+        ColumnMetadata integer = ColumnMetadata.regularColumn(KEYSPACE, TABLE, INTEGER_COLUMN, Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         TableMetadata table = TableMetadata.builder(KEYSPACE, TABLE)
                 .addPartitionKeyColumn(PARTITION_KEY, UTF8Type.instance)
                 .addRegularColumn(STRING_COLUMN, UTF8Type.instance)

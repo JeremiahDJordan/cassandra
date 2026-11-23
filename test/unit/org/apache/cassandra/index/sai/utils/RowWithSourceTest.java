@@ -83,8 +83,8 @@ public class RowWithSourceTest {
     public void setUp()
     {
         var listType = ListType.getInstance(Int32Type.instance, true);
-        complexColumn = ColumnMetadata.regularColumn("keyspace1", "table1", "complex", listType);
-        column = ColumnMetadata.regularColumn("keyspace1", "table1", "name1", Int32Type.instance);
+        complexColumn = ColumnMetadata.regularColumn("keyspace1", "table1", "complex", listType, ColumnMetadata.NO_UNIQUE_ID);
+        column = ColumnMetadata.regularColumn("keyspace1", "table1", "name1", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         tableMetadata = TableMetadata.builder("keyspace1", "table1")
                                      .addPartitionKeyColumn("pk", Int32Type.instance)
                                      .addColumn(complexColumn)
@@ -208,7 +208,7 @@ public class RowWithSourceTest {
     @Test
     public void testGetCellWithMissingColumn()
     {
-        var diffCol = ColumnMetadata.regularColumn("keyspace1", "table1", "name2", Int32Type.instance);
+        var diffCol = ColumnMetadata.regularColumn("keyspace1", "table1", "name2", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         assertNull(rowWithSource.getCell(diffCol));
     }
 

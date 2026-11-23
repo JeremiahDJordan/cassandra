@@ -48,7 +48,7 @@ public class PostingListKeyRangeIteratorTest
         @SuppressWarnings("resource")
         var postingList = new IntArrayPostingList(new int[]{ 1, 1, 2, 2, 3});
         var mockIndexContext = mock(IndexContext.class);
-        var columnMetadata = ColumnMetadata.regularColumn("ks", "tbl", "col", Int32Type.instance);
+        var columnMetadata = ColumnMetadata.regularColumn("ks", "tbl", "col", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         when(mockIndexContext.getDefinition()).thenReturn(columnMetadata);
         var indexContext = new IndexSearcherContext(pkm.primaryKeyFromRowId(1),
                                                     pkm.primaryKeyFromRowId(3),
@@ -74,7 +74,7 @@ public class PostingListKeyRangeIteratorTest
         var postingList2 = new IntArrayPostingList(new int[]{ 1});
         var postingList3 = new IntArrayPostingList(new int[]{ 3});
         var mockIndexContext = mock(IndexContext.class);
-        var columnMetadata = ColumnMetadata.regularColumn("ks", "tbl", "col", Int32Type.instance);
+        var columnMetadata = ColumnMetadata.regularColumn("ks", "tbl", "col", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
         when(mockIndexContext.getDefinition()).thenReturn(columnMetadata);
         var mpl = MergePostingList.merge(Lists.newArrayList(postingList1, postingList2));
         var indexContext1 = buildIndexContext(1, 3, mpl);
