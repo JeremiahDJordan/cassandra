@@ -18,7 +18,11 @@
 
 package org.apache.cassandra.service.accord;
 
+import java.util.function.LongConsumer;
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.metrics.LatencyMetrics;
+import org.apache.cassandra.metrics.TableMetrics.TableLatencyMetrics;
 
 import static org.apache.cassandra.service.accord.RequestBookkeeping.ThrowsExceptionType.READ;
 
@@ -26,17 +30,27 @@ public abstract class TimeOnlyRequestBookkeeping extends RequestBookkeeping
 {
     public static class LatencyRequestBookkeeping extends TimeOnlyRequestBookkeeping
     {
-        final LatencyMetrics latency;
+        final LongConsumer latency;
 
         public LatencyRequestBookkeeping(LatencyMetrics latency)
         {
+            this(latency == null ? null : (LongConsumer) latency::addNano);
+        }
+
+        private LatencyRequestBookkeeping(@Nullable LongConsumer latency)
+        {
             this.latency = latency;
+        }
+
+        public static LatencyRequestBookkeeping forTable(@Nullable TableLatencyMetrics latency)
+        {
+            return new LatencyRequestBookkeeping(latency == null ? null : (LongConsumer) latency::addNano);
         }
 
         public final void markElapsedNanos(long nanos)
         {
             if (latency != null)
-                latency.addNano(nanos);
+                latency.accept(nanos);
         }
     }
 

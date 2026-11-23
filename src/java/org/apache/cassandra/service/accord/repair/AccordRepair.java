@@ -35,7 +35,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.metrics.LatencyMetrics;
+import org.apache.cassandra.metrics.TableMetrics.TableLatencyMetrics;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
@@ -165,7 +165,7 @@ public class AccordRepair
         if (shouldAbort != null)
             throw shouldAbort;
 
-        LatencyMetrics latency = null;
+        TableLatencyMetrics latency = null;
         {
             TableMetadata metadata = Schema.instance.getTableMetadata(range.table());
             if (metadata != null)
@@ -181,7 +181,7 @@ public class AccordRepair
             IAccordService service = AccordService.instance();
             Ranges ranges = AccordService.intersecting(Ranges.of(range));
             waiting = Thread.currentThread();
-            RequestBookkeeping bookkeeping = new LatencyRequestBookkeeping(latency);
+            RequestBookkeeping bookkeeping = LatencyRequestBookkeeping.forTable(latency);
             long timeoutNanos = getAccordRepairTimeoutNanos();
             long maxHlc = AccordService.getBlocking(service.maxConflict(ranges).flatMap(conflict -> {
                 TxnId conflictMax = mergeMax(TxnId.atLeast(conflict), TxnId.minForEpoch(this.minEpoch.getEpoch()), TxnId::fromValues);
