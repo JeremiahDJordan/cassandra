@@ -515,7 +515,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         initMessaging.run();
         try
         {
-            CommitLog.instance.recoverSegmentsOnDisk();
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
         }
         catch (IOException e)
         {
