@@ -726,7 +726,8 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             UNUSED_27,
             UNUSED_28,
             UNUSED_29,
-            PAGE_SIZE_IN_BYTES,
+            // DataStax drivers send PAGE_SIZE_IN_BYTES at this position
+            DSE_PAGE_SIZE_IN_BYTES,
             UNUSED_31;
 
             private final int mask;
@@ -795,7 +796,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             if (!Flag.isEmpty(flags))
             {
                 PageSize pageSize = Flag.contains(flags, Flag.PAGE_SIZE)
-                                          ? Flag.contains(flags, Flag.PAGE_SIZE_IN_BYTES)
+                                          ? (Flag.contains(flags, Flag.PAGE_SIZE_IN_BYTES) || Flag.contains(flags, Flag.DSE_PAGE_SIZE_IN_BYTES))
                                             ? PageSize.inBytes(body.readInt())
                                             : PageSize.inRows(body.readInt())
                                           : PageSize.NONE;
