@@ -290,34 +290,52 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
                                                                 this));
             }
         }
+        else if (command instanceof MultiRangeReadCommand)
+        {
+            // a range checked against older metadata is checked again if a later range needed newer metadata
+            Epoch checkedAt;
+            do
+            {
+                checkedAt = metadata.epoch;
+                for (DataRange dataRange : ((MultiRangeReadCommand) command).ranges())
+                    metadata = checkRangeOwnership(metadata, message, dataRange.keyRange());
+            }
+            while (metadata.epoch.isAfter(checkedAt));
+        }
         else
         {
-            AbstractBounds<PartitionPosition> range = ((PartitionRangeReadCommand) command).dataRange().keyRange();
+            metadata = checkRangeOwnership(metadata, message, ((PartitionRangeReadCommand) command).dataRange().keyRange());
+        }
+        return metadata;
+    }
 
-            // TODO: preexisting issue: for the range queries or queries that span multiple replicas, we can only make requests where the right token is owned, but not the left one
-            Replica maxTokenLocalReplica = getLocalReplica(metadata, range.right.getToken(), command.metadata().keyspace);
-            if (maxTokenLocalReplica == null)
-            {
-                metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, message.from(), message.epoch());
-                maxTokenLocalReplica = getLocalReplica(metadata, range.right.getToken(), command.metadata().keyspace);
-            }
-            if (maxTokenLocalReplica == null)
-            {
-                StorageService.instance.incOutOfRangeOperationCount();
-                Keyspace.open(command.metadata().keyspace).metric.outOfRangeTokenReads.inc();
-                throw InvalidRoutingException.forRangeRead(message.from(), range, metadata.epoch, message.payload);
-            }
+    private ClusterMetadata checkRangeOwnership(ClusterMetadata metadata, Message<ReadCommand> message, AbstractBounds<PartitionPosition> range)
+    {
+        ReadCommand command = message.payload;
+
+        // TODO: preexisting issue: for the range queries or queries that span multiple replicas, we can only make requests where the right token is owned, but not the left one
+        Replica maxTokenLocalReplica = getLocalReplica(metadata, range.right.getToken(), command.metadata().keyspace);
+        if (maxTokenLocalReplica == null)
+        {
+            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, message.from(), message.epoch());
+            maxTokenLocalReplica = getLocalReplica(metadata, range.right.getToken(), command.metadata().keyspace);
+        }
+        if (maxTokenLocalReplica == null)
+        {
+            StorageService.instance.incOutOfRangeOperationCount();
+            Keyspace.open(command.metadata().keyspace).metric.outOfRangeTokenReads.inc();
+            throw InvalidRoutingException.forRangeRead(message.from(), range, metadata.epoch, message.payload);
+        }
 
 
-            // TODO: preexisting issue: we should change the whole range for transient-ness, not just the right token
-            if (command.acceptsTransient() != maxTokenLocalReplica.isTransient())
-            {
-                MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
-                throw new InvalidRequestException(String.format("Attempted to serve %s data request from %s node in %s",
-                                                                command.acceptsTransient() ? "transient" : "full",
-                                                                maxTokenLocalReplica.isTransient() ? "transient" : "full",
-                                                                this));
-            }
+        // TODO: preexisting issue: we should change the whole range for transient-ness, not just the right token
+        if (command.acceptsTransient() != maxTokenLocalReplica.isTransient())
+        {
+            MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
+            throw new InvalidRequestException(String.format("Attempted to serve %s data request from %s node in %s",
+                                                            command.acceptsTransient() ? "transient" : "full",
+                                                            maxTokenLocalReplica.isTransient() ? "transient" : "full",
+                                                            this));
         }
         return metadata;
     }

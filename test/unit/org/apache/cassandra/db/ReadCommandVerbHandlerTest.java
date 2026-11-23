@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Random;
 import java.util.UUID;
@@ -35,6 +36,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -52,6 +54,7 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.net.Verb.MULTI_RANGE_REQ;
 import static org.apache.cassandra.net.Verb.READ_REQ;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertArrayEquals;
@@ -203,6 +206,22 @@ public class ReadCommandVerbHandlerTest
     {
         ReadCommand command = new TrackingSinglePartitionReadCommand(metadata_with_transient);
         handler.doVerb(Message.builder(READ_REQ, command)
+                              .from(peer())
+                              .withId(messageId())
+                              .build());
+    }
+
+    @Test
+    public void acceptsMultiRangeReadOfLocalRanges()
+    {
+        PartitionRangeReadCommand rangeCommand = PartitionRangeReadCommand.allDataRead(metadata, FBUtilities.nowInSeconds());
+        ReadCommand command = MultiRangeReadCommand.create(rangeCommand,
+                                                           Arrays.asList(new Range<>(key(metadata, 1).getToken().maxKeyBound(),
+                                                                                     key(metadata, 2).getToken().maxKeyBound()),
+                                                                         new Range<>(key(metadata, 2).getToken().maxKeyBound(),
+                                                                                     key(metadata, 3).getToken().maxKeyBound())),
+                                                           false);
+        handler.doVerb(Message.builder(MULTI_RANGE_REQ, command)
                               .from(peer())
                               .withId(messageId())
                               .build());

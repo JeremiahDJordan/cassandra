@@ -37,7 +37,9 @@ import accord.primitives.Txn.Kind;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.MultiRangeReadCommand;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -589,8 +591,13 @@ public class ConsensusRequestRouter
             }
         }
 
-        boolean isExclusivelyReadableFromAccord;
-        if (command.isRangeRequest())
+        boolean isExclusivelyReadableFromAccord = false;
+        if (command instanceof MultiRangeReadCommand)
+        {
+            for (DataRange dataRange : ((MultiRangeReadCommand) command).ranges())
+                isExclusivelyReadableFromAccord |= isBoundsExclusivelyManagedByAccordForRead(transactionalMode, transactionalMigrationFromMode, tms, dataRange.keyRange());
+        }
+        else if (command.isRangeRequest())
             isExclusivelyReadableFromAccord = isBoundsExclusivelyManagedByAccordForRead(transactionalMode, transactionalMigrationFromMode, tms, command.dataRange().keyRange());
         else
             isExclusivelyReadableFromAccord = isTokenExclusivelyManagedByAccordForRead(transactionalMode, transactionalMigrationFromMode, tms, ((SinglePartitionReadCommand)command).partitionKey().getToken());
