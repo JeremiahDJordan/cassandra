@@ -696,7 +696,7 @@ public final class TableParams
 
         public TableParams deserialize(DataInputPlus in, Version version) throws IOException
         {
-            TableParams.Builder builder = TableParams.builder();
+            TableParams.Builder builder = new TableParams.Builder();
             builder.comment(in.readUTF())
                    .bloomFilterFpChance(in.readDouble())
                    .crcCheckChance(in.readDouble())
