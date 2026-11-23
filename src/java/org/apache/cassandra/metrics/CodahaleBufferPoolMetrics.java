@@ -18,8 +18,8 @@
 package org.apache.cassandra.metrics;
 
 import com.codahale.metrics.Gauge;
-
 import com.codahale.metrics.Meter;
+
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.memory.BufferPool;
 

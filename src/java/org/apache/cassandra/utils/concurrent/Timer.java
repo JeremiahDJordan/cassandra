@@ -25,13 +25,14 @@ import java.util.concurrent.TimeoutException;
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 
-import io.netty.util.HashedWheelTimer;
-import io.netty.util.Timeout;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.context.OperationContext;
 import org.apache.cassandra.tracing.TraceState;
+
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
 
 /**
  * Timer implementation based on the hashed wheel algorithm with 100ms precision, using Netty's
