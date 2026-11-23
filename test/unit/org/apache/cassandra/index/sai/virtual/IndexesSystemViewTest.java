@@ -69,7 +69,7 @@ public class IndexesSystemViewTest extends SAITester
     {
         VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(SchemaConstants.VIRTUAL_VIEWS, ImmutableList.of(new IndexesSystemView(SchemaConstants.VIRTUAL_VIEWS))));
 
-        StorageService.instance.setNormalModeUnsafe(); // Ensure the node has advanced out of STARTING mode
+        StorageService.instance.unsafeSetInitialized(); // Ensure the node has advanced out of STARTING mode
     }
 
     @Test

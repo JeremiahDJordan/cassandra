@@ -42,7 +42,7 @@ public class FailureTest extends SAITester
     @BeforeClass
     public static void setup()
     {
-        StorageService.instance.setNormalModeUnsafe(); // Ensure the node has advanced out of STARTING mode
+        StorageService.instance.unsafeSetInitialized(); // Ensure the node has advanced out of STARTING mode
     }
 
     @Test

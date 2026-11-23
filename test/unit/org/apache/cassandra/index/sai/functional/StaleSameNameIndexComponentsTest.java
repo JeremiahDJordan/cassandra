@@ -403,14 +403,14 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         assertThat(indexComponents(sstable)).isEqualTo(stale);
         restoreFiles(sstable, saved, stale);
 
-        StorageService.instance.setStartingModeUnsafe();
+        StorageService.instance.unsafeSetUninitialized();
         try
         {
             simulateNodeRestart();
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
         }
         waitForTableIndexesQueryable();
         assertBuiltFromData();

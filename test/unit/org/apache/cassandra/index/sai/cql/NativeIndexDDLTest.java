@@ -681,7 +681,7 @@ public class NativeIndexDDLTest extends SAITester
         Injections.inject(delayInitialBuild);
 
         // at startup, the initialization task may validate the existing components itself
-        StorageService.instance.setStartingModeUnsafe();
+        StorageService.instance.unsafeSetUninitialized();
         try
         {
             cfs.indexManager.buildIndex(index);
@@ -689,7 +689,7 @@ public class NativeIndexDDLTest extends SAITester
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
             delayInitialBuild.countDown();
         }
         rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 5");
@@ -708,7 +708,7 @@ public class NativeIndexDDLTest extends SAITester
 
         Injections.Barrier delayInitialBuild = delayInitialBuild();
         Injections.inject(delayInitialBuild);
-        StorageService.instance.setStartingModeUnsafe();
+        StorageService.instance.unsafeSetUninitialized();
         try
         {
             String indexName = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
@@ -718,7 +718,7 @@ public class NativeIndexDDLTest extends SAITester
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
             delayInitialBuild.countDown();
         }
 
@@ -740,7 +740,7 @@ public class NativeIndexDDLTest extends SAITester
 
         Injections.Barrier delayInitialBuild = delayInitialBuild();
         Injections.inject(delayInitialBuild);
-        StorageService.instance.setStartingModeUnsafe();
+        StorageService.instance.unsafeSetUninitialized();
         try
         {
             String indexName = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
@@ -750,7 +750,7 @@ public class NativeIndexDDLTest extends SAITester
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
             delayInitialBuild.countDown();
         }
 
