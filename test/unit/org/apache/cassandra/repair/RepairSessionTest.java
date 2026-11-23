@@ -55,7 +55,9 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.repair.messages.SyncResponse;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationRepairResult;
 import org.apache.cassandra.streaming.PreviewKind;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -399,7 +401,8 @@ public class RepairSessionTest
 
         public void succeed()
         {
-            trySuccess(new RepairResult(jobDesc, Collections.emptyList()));
+            trySuccess(new RepairResult(jobDesc, Collections.emptyList(),
+                                         ConsensusMigrationRepairResult.fromRepair(Epoch.EMPTY, null, false, false, false, false, false)));
         }
 
         public void fail(Throwable t)
@@ -420,7 +423,7 @@ public class RepairSessionTest
                                 String keyspace, RepairOption options, String... cfnames)
         {
             super(SharedContext.Global.instance, Scheduler.build(0),
-                  parentSessionId, commonRange, keyspace, options, options.isIncremental(), cfnames);
+                  parentSessionId, commonRange, false, keyspace, options, false, options.isIncremental(), cfnames);
         }
 
         @Override

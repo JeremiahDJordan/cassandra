@@ -309,7 +309,7 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
         RepairJobDesc desc = makeDesc();
         // Override run() to avoid the real network send — we only test the log side here.
         // The actual send path is unchanged; only the log line is new.
-        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE)
+        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE, false)
         {
             @Override
             public void run()
@@ -341,7 +341,7 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     public void validationTask_treesReceived_logsWarnOnFailure()
     {
         RepairJobDesc desc = makeDesc();
-        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE);
+        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE, false);
 
         try { task.treesReceived(null); } catch (Exception ignored) { /* expected RepairException */ }
 
@@ -359,7 +359,7 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     public void validationTask_treesReceived_noWarnOnSuccess()
     {
         RepairJobDesc desc = makeDesc();
-        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE);
+        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, PARTICIPANT2, 0, PreviewKind.NONE, false);
 
         MerkleTrees trees = new MerkleTrees(Murmur3Partitioner.instance);
         task.treesReceived(trees);

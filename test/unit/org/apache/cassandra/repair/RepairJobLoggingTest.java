@@ -98,7 +98,7 @@ public class RepairJobLoggingTest extends AbstractRepairTest
 
     private static final List<Range<Token>> FULL_RANGE =
         Collections.singletonList(new Range<>(Murmur3Partitioner.instance.getMinimumToken(),
-                                              Murmur3Partitioner.instance.getMaximumToken()));
+                                              Murmur3Partitioner.instance.getMaximumTokenForSplitting()));
 
     private static InetAddressAndPort addr1;
     private static InetAddressAndPort addr2;
@@ -193,8 +193,10 @@ public class RepairJobLoggingTest extends AbstractRepairTest
                                  new Scheduler.NoopScheduler(),
                                  parentRepairSession,
                                  new CommonRange(neighbors, emptySet(), FULL_RANGE),
+                                 false,
                                  KEYSPACE,
                                  repairOption,
+                                 false,
                                  repairOption.isIncremental(),
                                  CF);
     }
@@ -479,8 +481,10 @@ public class RepairJobLoggingTest extends AbstractRepairTest
                                                   new Scheduler.NoopScheduler(),
                                                   parentRepairSession,
                                                   new CommonRange(neighbors, emptySet(), FULL_RANGE),
+                                                  false,
                                                   KEYSPACE,
                                                   repairOption2,
+                                                  false,
                                                   repairOption2.isIncremental(),
                                                   CF);
         RepairJob job = new RepairJob(session, CF);
