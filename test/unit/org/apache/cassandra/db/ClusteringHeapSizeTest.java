@@ -66,7 +66,7 @@ public class ClusteringHeapSizeTest
     public void testSingletonClusteringHeapSize()
     {
         ValueAccessor.ObjectFactory<?> factory = this.clustering.ensureAccessorFactorySupport().accessor().factory();
-        Clustering<?> clustering = factory.staticClustering();
+        Clustering<?> clustering = Clustering.STATIC_CLUSTERING;
         Assertions.assertThat(clustering.unsharedHeapSize())
                   .isEqualTo(0);
         Assertions.assertThat(clustering.unsharedHeapSizeExcludingData())
