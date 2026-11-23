@@ -1309,6 +1309,9 @@ public class SelectMultiColumnRelationTest extends CQLTester
                                                                  Int32Type.instance.decompose(1)))),
                        row(0, 1, 2, "b"),
                        row(0, 2, 1, "c"));
+            assertRows(execute("SELECT * FROM %s WHERE k = 0 AND (i, j) NOT IN ((1, null), (1, 1))"),
+                       row(0, 1, 2, "b"),
+                       row(0, 2, 1, "c"));
 
             // When used for filtering, a null tuple is handled like a tuple with a null element
             assertInvalidMessage("Invalid null value for j in tuple (j)",
