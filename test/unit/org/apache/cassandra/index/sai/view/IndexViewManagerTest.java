@@ -117,7 +117,7 @@ public class IndexViewManagerTest extends SAITester
         View initialView = columnContext.getView();
         assertEquals(2, initialView.getIndexes().size());
 
-        CompactionManager.instance.performMaximal(store, false);
+        CompactionManager.instance.performMaximal(store);
 
         View updatedView = columnContext.getView();
         assertNotEquals(initialView, updatedView);
@@ -156,7 +156,7 @@ public class IndexViewManagerTest extends SAITester
         assertEquals(2, store.getLiveSSTables().size());
         store.getLiveSSTables().forEach(reader -> copySSTable(reader, tmpDir));
         getCurrentColumnFamilyStore().getLiveSSTables().stream().map(t -> t.descriptor).forEach(descriptors::add);
-        CompactionManager.instance.performMaximal(store, false);
+        CompactionManager.instance.performMaximal(store);
 
         // create sstable 4 from flush
         execute("INSERT INTO %s(k, v) VALUES (5, 50)");
