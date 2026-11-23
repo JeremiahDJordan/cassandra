@@ -28,16 +28,6 @@ import java.util.function.IntFunction;
 
 import com.google.common.base.MoreObjects;
 
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.io.CryptoUtils;
-import org.apache.cassandra.index.sai.disk.io.IndexOutput;
-import org.apache.cassandra.index.sai.disk.oldlucene.ByteBuffersDataOutputAdapter;
-import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
-import org.apache.cassandra.index.sai.disk.oldlucene.ResettableByteBuffersIndexOutput;
-import org.apache.cassandra.index.sai.utils.SAICodecUtils;
-import org.apache.cassandra.io.compress.ICompressor;
-import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
-import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointsReaderUtils;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
@@ -45,6 +35,17 @@ import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntroSorter;
 import org.apache.lucene.util.LongBitSet;
 import org.apache.lucene.util.Sorter;
+
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.CryptoUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
+import org.apache.cassandra.index.sai.disk.oldlucene.ByteBuffersDataOutputAdapter;
+import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
+import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
+import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointsReaderUtils;
+import org.apache.cassandra.index.sai.disk.oldlucene.ResettableByteBuffersIndexOutput;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.io.compress.ICompressor;
 
 // TODO
 //   - allow variable length byte[] (across docs and dims), but this is quite a bit more hairy

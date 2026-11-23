@@ -26,10 +26,11 @@ import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import java.util.zip.Checksum;
 
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.DataInput;
+
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 
 /**
  * An {@link IndexOutput} writing to a {@link LegacyByteBuffersDataOutput}.

@@ -20,10 +20,11 @@ package org.apache.cassandra.index.sai.disk.v1.kdtree;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import org.apache.lucene.index.PointValues.Relation;
+
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.lucene.index.PointValues.Relation;
 
 import static org.apache.lucene.index.PointValues.Relation.CELL_INSIDE_QUERY;
 

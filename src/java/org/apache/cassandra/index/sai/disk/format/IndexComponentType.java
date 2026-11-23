@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.disk.format;
 
 import java.util.HashMap;
 import java.util.Map;
+
 import javax.annotation.Nullable;
 
 /**

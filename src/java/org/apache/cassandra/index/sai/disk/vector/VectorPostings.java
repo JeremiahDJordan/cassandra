@@ -24,14 +24,17 @@ import java.util.function.ToIntFunction;
 
 import com.google.common.base.Preconditions;
 
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.hash.serialization.BytesReader;
 import net.openhft.chronicle.hash.serialization.BytesWriter;
 import net.openhft.chronicle.map.MapEntry;
+
 import org.agrona.collections.Int2IntHashMap;
 import org.agrona.collections.IntArrayList;
+
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 
 public class VectorPostings<T>
 {

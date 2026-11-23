@@ -18,10 +18,11 @@ package org.apache.cassandra.index.sai.disk.oldlucene;
 
 import java.io.IOException;
 
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.IndexInput;
+
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 
 /**
  * A {@link ChecksumIndexInput} wrapper that changes the endianness of the provided index output.

@@ -19,9 +19,10 @@ package org.apache.cassandra.index.sai.disk.vector;
 import java.io.Closeable;
 import java.io.IOException;
 
+import org.apache.cassandra.io.util.File;
+
 import io.github.jbellis.jvector.disk.BufferedRandomAccessWriter;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import org.apache.cassandra.io.util.File;
 
 /**
  * Writes vectors to a file indexed by ordinal position.

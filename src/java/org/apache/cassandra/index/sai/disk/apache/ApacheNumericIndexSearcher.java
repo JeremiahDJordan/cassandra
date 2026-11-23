@@ -20,9 +20,13 @@ package org.apache.cassandra.index.sai.disk.apache;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+
 import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
+
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.PointValues.Relation;
 
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -48,8 +52,6 @@ import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
-import org.apache.lucene.index.CorruptIndexException;
-import org.apache.lucene.index.PointValues.Relation;
 
 /**
  * Searches a segment of a numeric index written by Apache Cassandra 5.0: a block balanced tree of Apache's fixed-length

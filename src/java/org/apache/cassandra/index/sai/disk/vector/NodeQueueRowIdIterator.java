@@ -16,9 +16,10 @@
 
 package org.apache.cassandra.index.sai.disk.vector;
 
-import io.github.jbellis.jvector.graph.NodeQueue;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
 import org.apache.cassandra.utils.AbstractIterator;
+
+import io.github.jbellis.jvector.graph.NodeQueue;
 
 /**
  * An iterator over {@link RowIdWithScore} that lazily consumes a {@link NodeQueue}.

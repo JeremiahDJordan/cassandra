@@ -20,8 +20,9 @@ package org.apache.cassandra.index.sai.disk.io;
 
 import java.nio.ByteBuffer;
 
-import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.lucene.util.BytesRefBuilder;
+
+import org.apache.cassandra.utils.FastByteOperations;
 
 public final class BytesRefUtil
 {

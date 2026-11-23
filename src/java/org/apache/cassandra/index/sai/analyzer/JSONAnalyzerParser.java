@@ -23,15 +23,17 @@ import java.util.Locale;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
-import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.index.sai.analyzer.filter.BuiltInAnalyzers;
-import org.apache.cassandra.utils.Pair;
+
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.CharFilterFactory;
 import org.apache.lucene.analysis.TokenFilterFactory;
 import org.apache.lucene.analysis.TokenizerFactory;
 import org.apache.lucene.analysis.custom.CustomAnalyzer;
 import org.apache.lucene.analysis.ngram.NGramTokenizerFactory;
+
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.analyzer.filter.BuiltInAnalyzers;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.utils.JsonUtils.JSON_OBJECT_MAPPER;
 

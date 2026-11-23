@@ -23,9 +23,10 @@ import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.Set;
 
-import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.RandomAccessInput;
+
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
 
 /**
  * An {@link IndexInput} implementing {@link RandomAccessInput} and backed

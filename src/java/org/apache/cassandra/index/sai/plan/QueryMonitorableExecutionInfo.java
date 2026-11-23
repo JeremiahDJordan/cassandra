@@ -16,11 +16,11 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.monitoring.Monitorable;
 import org.apache.cassandra.index.sai.QueryContext;
-
-import javax.annotation.Nullable;
 
 /**
  * {@link Monitorable.ExecutionInfo} implementation for SAI queries.

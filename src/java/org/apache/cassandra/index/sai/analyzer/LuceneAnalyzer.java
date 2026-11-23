@@ -26,9 +26,6 @@ import java.util.NoSuchElementException;
 
 import com.google.common.base.MoreObjects;
 
-import org.apache.cassandra.db.marshal.AbstractType;
-import org.apache.cassandra.index.sai.disk.io.BytesRefUtil;
-import org.apache.cassandra.utils.Throwables;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenFilterFactory;
 import org.apache.lucene.analysis.TokenStream;
@@ -43,6 +40,10 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.CharsRefBuilder;
+
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.sai.disk.io.BytesRefUtil;
+import org.apache.cassandra.utils.Throwables;
 
 public class LuceneAnalyzer extends AbstractAnalyzer
 {

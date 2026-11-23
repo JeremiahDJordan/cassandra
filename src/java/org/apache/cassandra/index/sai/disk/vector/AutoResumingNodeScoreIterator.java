@@ -22,12 +22,13 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.function.IntConsumer;
 
-import io.github.jbellis.jvector.graph.GraphSearcher;
-import io.github.jbellis.jvector.graph.SearchResult;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
+
+import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.graph.SearchResult;
 
 import static java.lang.Math.max;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;

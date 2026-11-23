@@ -20,9 +20,10 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.function.IntConsumer;
 
+import org.agrona.collections.IntIntConsumer;
+
 import io.github.jbellis.jvector.graph.NodeQueue;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
-import org.agrona.collections.IntIntConsumer;
 
 /**
  * A specialized data structure that stores segment row id to ordinal pairs efficiently. Implemented as an array of int
