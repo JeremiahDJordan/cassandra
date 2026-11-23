@@ -21,13 +21,18 @@ package org.apache.cassandra.locator;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
+import org.apache.cassandra.tcm.ownership.ReplicaGroups;
+import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 
 /**
  * Strategy that replicate data on every {@code live} node.
@@ -42,46 +47,57 @@ import org.apache.cassandra.exceptions.ConfigurationException;
  */
 public class EverywhereStrategy extends AbstractReplicationStrategy
 {
-    public EverywhereStrategy(String keyspaceName,
-                              TokenMetadata tokenMetadata,
-                              IEndpointSnitch snitch,
-                              Map<String, String> configOptions) throws ConfigurationException
+    public EverywhereStrategy(String keyspaceName, Map<String, String> configOptions) throws ConfigurationException
     {
-        super(keyspaceName, tokenMetadata, snitch, configOptions);
+        super(keyspaceName, configOptions);
     }
 
     @Override
-    public EndpointsForRange calculateNaturalReplicas(Token searchToken, TokenMetadata tokenMetadata)
+    public DataPlacement calculateDataPlacement(Epoch epoch, List<Range<Token>> ranges, ClusterMetadata metadata)
     {
+        ReplicaGroups.Builder builder = ReplicaGroups.builder();
+        for (Range<Token> range : ranges)
+            builder.withReplicaGroup(VersionedEndpoints.forRange(epoch, calculateNaturalReplicas(range.right, range, metadata)));
+
+        ReplicaGroups built = builder.build();
+        return new DataPlacement(built, built);
+    }
+
+    @Override
+    public EndpointsForRange calculateNaturalReplicas(Token searchToken, ClusterMetadata metadata)
+    {
+        List<Token> ring = metadata.tokenMap.tokens();
+        if (ring.isEmpty())
+            return EndpointsForRange.empty(new Range<>(metadata.tokenMap.partitioner().getMinimumToken(), metadata.tokenMap.partitioner().getMinimumToken()));
+
+        return calculateNaturalReplicas(searchToken, TokenRingUtils.getRange(ring, searchToken), metadata);
+    }
+
+    private static EndpointsForRange calculateNaturalReplicas(Token searchToken, Range<Token> replicaRange, ClusterMetadata metadata)
+    {
+        List<Token> ring = metadata.tokenMap.tokens();
+        if (ring.isEmpty())
+            return EndpointsForRange.empty(replicaRange);
+
         // Even if primary range repairs do not make a lot of sense for this strategy we want the behavior to be
         // correct if somebody use it.
         // Primary range repair expect the first endpoint of the list to be the primary range owner.
-        Set<Replica> replicas = new LinkedHashSet<>();
-        Iterator<Token> iter = TokenMetadata.ringIterator(tokenMetadata.sortedTokens(), searchToken, false);
-
-        if (iter.hasNext())
+        EndpointsForRange.Builder replicas = new EndpointsForRange.Builder(replicaRange);
+        Iterator<Token> iter = TokenRingUtils.ringIterator(ring, searchToken, false);
+        while (iter.hasNext())
         {
-            Token end = iter.next();
-            Token start = tokenMetadata.getPredecessor(end);
-            Range<Token> range = new Range<>(start, end);
-
-            InetAddressAndPort endpoint = tokenMetadata.getEndpoint(end);
-            replicas.add(Replica.fullReplica(endpoint, range));
-
-            while (iter.hasNext())
-            {
-                endpoint = tokenMetadata.getEndpoint(iter.next());
-                replicas.add(Replica.fullReplica(endpoint, range));
-            }
+            InetAddressAndPort endpoint = metadata.directory.endpoint(metadata.tokenMap.owner(iter.next()));
+            if (!replicas.endpoints().contains(endpoint))
+                replicas.add(Replica.fullReplica(endpoint, replicaRange));
         }
 
-        return EndpointsForRange.copyOf(replicas);
+        return replicas.build();
     }
 
     @Override
     public ReplicationFactor getReplicationFactor()
     {
-        return ReplicationFactor.fullOnly(getSizeOfRingMemebers());
+        return ReplicationFactor.fullOnly(ClusterMetadata.current().tokenMap.asMap().inverse().keySet().size());
     }
 
     @Override
@@ -97,7 +113,7 @@ public class EverywhereStrategy extends AbstractReplicationStrategy
     }
 
     @Override
-    public Collection<String> recognizedOptions()
+    public Collection<String> recognizedOptions(ClusterMetadata metadata)
     {
         return Collections.emptyList();
     }

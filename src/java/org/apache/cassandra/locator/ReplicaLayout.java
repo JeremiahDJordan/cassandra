@@ -36,6 +36,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -400,7 +401,12 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
         Preconditions.checkState(range.left.equals(DatabaseDescriptor.getPartitioner().getMinimumToken().minKeyBound()));
         Preconditions.checkState(range.right.equals(DatabaseDescriptor.getPartitioner().getMinimumToken().minKeyBound()));
 
-        EndpointsForRange replicas = replicationStrategy.getEndpointsForFullRange();
+        Range<Token> fullRange = new Range<>(range.left.getToken(), range.right.getToken());
+        ClusterMetadata metadata = ClusterMetadata.current();
+        EndpointsForRange.Builder builder = new EndpointsForRange.Builder(fullRange);
+        for (NodeId owner : metadata.tokenMap.asMap().inverse().keySet())
+            builder.add(Replica.fullReplica(metadata.directory.endpoint(owner), fullRange));
+        EndpointsForRange replicas = builder.build();
         replicas = DatabaseDescriptor.getNodeProximity().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         replicas = replicas.filter(IFailureDetector.isReplicaAlive);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);

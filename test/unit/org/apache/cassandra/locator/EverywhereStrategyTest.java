@@ -21,13 +21,14 @@ package org.apache.cassandra.locator;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 import com.google.common.collect.Sets;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -35,103 +36,104 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class EverywhereStrategyTest
 {
+    private static final String KEYSPACE = "keyspace";
+
     private final Random random = new Random();
 
     @BeforeClass
     public static void setup()
     {
         DatabaseDescriptor.daemonInitialization();
+        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
+    }
+
+    @Before
+    public void resetClusterMetadata()
+    {
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(ClusterMetadataTestHelper.syncInstanceForTest());
+        ClusterMetadataService.instance().log().unsafeBootstrapForTesting(FBUtilities.getBroadcastAddressAndPort());
     }
 
     @Test
     public void allRingMembersAreReplicas() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
+        populateRing(3, 1);
 
-        populateTokenMetadata(3, 1, metadata);
+        EverywhereStrategy strategy = createStrategy();
 
-        EverywhereStrategy strategy = createStrategy(metadata);
-
-        assertAllNodesCoverFullRing(strategy, metadata);
+        assertAllNodesCoverFullRing(strategy, ClusterMetadata.current());
     }
 
     @Test
     public void allRingMembersAreReplicasWithvnodes() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
-        populateTokenMetadata(5, 8, metadata);
+        populateRing(5, 8);
 
-        EverywhereStrategy strategy = createStrategy(metadata);
+        EverywhereStrategy strategy = createStrategy();
 
-        assertAllNodesCoverFullRing(strategy, metadata);
+        assertAllNodesCoverFullRing(strategy, ClusterMetadata.current());
     }
 
     @Test
     public void bootstrappingNodesAreNotIncludedAsReplicas() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
+        populateRing(3, 1);
 
-        populateTokenMetadata(3, 1, metadata);
+        startBootstrap(InetAddressAndPort.getByName("127.0.0.4"));
 
-        metadata.addBootstrapTokens(Arrays.asList(getRandomToken()),
-                                    InetAddressAndPort.getByName("127.0.0.4"));
+        EverywhereStrategy strategy = createStrategy();
 
-        EverywhereStrategy strategy = createStrategy(metadata);
-
-        assertAllNodesCoverFullRing(strategy, metadata);
+        assertAllNodesCoverFullRing(strategy, ClusterMetadata.current());
     }
 
     @Test
     public void leavingNodesDoNotAddPendingRanges() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
+        populateRing(3, 1);
+        ClusterMetadataTestHelper.createKeyspace(KEYSPACE, KeyspaceParams.everywhere());
+        InetAddressAndPort leavingEndpoint = ringMembers(ClusterMetadata.current()).iterator().next();
+        // forced: the replication factor check of PrepareLeave counts every ring member for EverywhereStrategy
+        ClusterMetadataTestHelper.lazyLeave(leavingEndpoint, true).prepareLeave().startLeave();
 
-        populateTokenMetadata(3, 1, metadata);
-        InetAddressAndPort leavingEndpoint = metadata.getAllRingMembers().iterator().next();
-        metadata.addLeavingEndpoint(leavingEndpoint);
-
-        EverywhereStrategy strategy = createStrategy(metadata);
-
-        metadata.calculatePendingRanges(strategy, strategy.keyspaceName);
-        PendingRangeMaps pendingRanges = metadata.getPendingRanges(strategy.keyspaceName);
-
-        assertFalse("pending ranges must be empty",
-                    pendingRanges.iterator().hasNext());
+        ClusterMetadata metadata = ClusterMetadata.current();
+        KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(KEYSPACE);
+        for (Token token : metadata.tokenMap.tokens())
+            assertTrue("pending endpoints must be empty", metadata.pendingEndpointsFor(keyspace, token).get().isEmpty());
     }
 
     @Test
     public void bootstrapNodesNeedFullRingOnPendingRangesCalculation() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
-
-        populateTokenMetadata(3, 1, metadata);
-
-        EverywhereStrategy strategy = createStrategy(metadata);
+        populateRing(3, 1);
+        ClusterMetadataTestHelper.createKeyspace(KEYSPACE, KeyspaceParams.everywhere());
 
         InetAddressAndPort bootstrapNode = InetAddressAndPort.getByName("127.0.0.4");
-        metadata.addBootstrapTokens(Arrays.asList(getRandomToken()), bootstrapNode);
+        startBootstrap(bootstrapNode);
 
-        metadata.calculatePendingRanges(strategy, strategy.keyspaceName);
-        PendingRangeMaps pendingRangeMaps = metadata.getPendingRanges(strategy.keyspaceName);
-
-        List<Range<Token>> pendingRanges = new ArrayList<>();
-        for (Map.Entry<Range<Token>, EndpointsForRange.Builder> pendingRangeEntry : pendingRangeMaps)
+        ClusterMetadata metadata = ClusterMetadata.current();
+        KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(KEYSPACE);
+        for (Token token : metadata.tokenMap.tokens())
         {
-            EndpointsForRange.Builder pendingNodes = pendingRangeEntry.getValue();
+            EndpointsForToken pendingNodes = metadata.pendingEndpointsFor(keyspace, token).get();
             // only the bootstrap node has pending ranges
             assertEquals(1, pendingNodes.size());
             assertTrue(pendingNodes.endpoints().contains(bootstrapNode));
-            pendingRanges.add(pendingRangeEntry.getKey());
         }
 
-        List<Range<Token>> normalizedRanges = Range.normalize(pendingRanges);
+        List<Range<Token>> normalizedRanges = Range.normalize(metadata.writeRanges(keyspace, bootstrapNode).ranges());
         assertEquals(1, normalizedRanges.size());
         Range<Token> tokenRange = normalizedRanges.get(0);
         // it must cover all ranges
@@ -141,10 +143,9 @@ public class EverywhereStrategyTest
     @Test
     public void allRingMembersContributeToReplicationFactor() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
-        populateTokenMetadata(10, 5, metadata);
+        populateRing(10, 5);
 
-        EverywhereStrategy strategy = createStrategy(metadata);
+        EverywhereStrategy strategy = createStrategy();
 
         assertEquals(10, strategy.getReplicationFactor().fullReplicas);
         assertEquals(10, strategy.getReplicationFactor().allReplicas);
@@ -153,49 +154,52 @@ public class EverywhereStrategyTest
     @Test
     public void noRecognizedOptions() throws Throwable
     {
-        TokenMetadata metadata = new TokenMetadata();
-        populateTokenMetadata(10, 5, metadata);
+        populateRing(10, 5);
 
-        EverywhereStrategy strategy = createStrategy(metadata);
+        EverywhereStrategy strategy = createStrategy();
 
-        assertTrue("EverywhereStrategy should have no options", strategy.recognizedOptions().isEmpty());
+        assertTrue("EverywhereStrategy should have no options", strategy.recognizedOptions(ClusterMetadata.current()).isEmpty());
     }
 
-    private EverywhereStrategy createStrategy(TokenMetadata tokenMetadata)
+    private EverywhereStrategy createStrategy()
     {
-        IEndpointSnitch snitch = new PropertyFileSnitch();
-        DatabaseDescriptor.setEndpointSnitch(snitch);
-
-        return new EverywhereStrategy("keyspace", tokenMetadata, snitch, Collections.emptyMap());
+        return new EverywhereStrategy(KEYSPACE, Collections.emptyMap());
     }
 
-    private void populateTokenMetadata(int nodeCount, int tokens, TokenMetadata metadata) throws UnknownHostException
+    private void populateRing(int nodeCount, int tokens) throws UnknownHostException
     {
-        List<InetAddressAndPort> nodes = new ArrayList<>();
         for (int i = 1; i <= nodeCount; i++)
         {
             InetAddress byName = InetAddress.getByName(String.format("127.0.0.%d", i));
-            InetAddressAndPort inetAddressAndPort = InetAddressAndPort.getByAddress(byName);
-            nodes.add(inetAddressAndPort);
-        }
-
-        for (int i = 0; i < tokens; i++)
-        {
-            for (InetAddressAndPort node : nodes)
-            {
-                Token randomToken = getRandomToken();
-                metadata.updateNormalToken(randomToken, node);
-            }
+            Set<Token> nodeTokens = new HashSet<>();
+            while (nodeTokens.size() < tokens)
+                nodeTokens.add(getRandomToken());
+            ClusterMetadataTestHelper.addEndpoint(InetAddressAndPort.getByAddress(byName), nodeTokens);
         }
     }
 
-    private void assertAllNodesCoverFullRing(AbstractReplicationStrategy strategy, TokenMetadata metadata)
+    private void startBootstrap(InetAddressAndPort endpoint)
     {
-        for (Token ringToken : metadata.sortedTokens())
+        ClusterMetadataTestHelper.register(endpoint);
+        ClusterMetadataTestHelper.lazyJoin(endpoint, getRandomToken()).prepareJoin().startJoin();
+    }
+
+    private static Set<InetAddressAndPort> ringMembers(ClusterMetadata metadata)
+    {
+        Set<InetAddressAndPort> members = new HashSet<>();
+        for (Token token : metadata.tokenMap.tokens())
+            members.add(metadata.directory.endpoint(metadata.tokenMap.owner(token)));
+        return members;
+    }
+
+    private void assertAllNodesCoverFullRing(AbstractReplicationStrategy strategy, ClusterMetadata metadata)
+    {
+        Set<InetAddressAndPort> ringMembers = ringMembers(metadata);
+        for (Token ringToken : metadata.tokenMap.tokens())
         {
             EndpointsForRange endpointsForRange = strategy.calculateNaturalReplicas(ringToken, metadata);
-            assertEquals(metadata.getAllRingMembers().size(), endpointsForRange.size());
-            assertEquals(Sets.newHashSet(metadata.getAllRingMembers()), Sets.newHashSet(endpointsForRange.endpoints()));
+            assertEquals(ringMembers.size(), endpointsForRange.size());
+            assertEquals(ringMembers, Sets.newHashSet(endpointsForRange.endpoints()));
         }
     }
 

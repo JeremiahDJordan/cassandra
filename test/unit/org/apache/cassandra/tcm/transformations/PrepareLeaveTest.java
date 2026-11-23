@@ -35,9 +35,11 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.schema.DistributedSchema;
@@ -67,7 +69,7 @@ import static org.junit.Assert.assertTrue;
 public class PrepareLeaveTest
 {
     private static final Map<InetAddress, String> hostDc = new HashMap<>();
-    private static KeyspaceMetadata KSM, KSM_NTS;
+    private static KeyspaceMetadata KSM, KSM_NTS, KSM_EVERYWHERE;
 
     @BeforeClass
     public static void setUpClass() throws Exception
@@ -82,6 +84,7 @@ public class PrepareLeaveTest
 
         KSM = KeyspaceMetadata.create("ks", KeyspaceParams.simple(3));
         KSM_NTS = KeyspaceMetadata.create("ks_nts", KeyspaceParams.nts("dc1", 3, "dc2", 3));
+        KSM_EVERYWHERE = KeyspaceMetadata.create("ks_everywhere", KeyspaceParams.everywhere());
     }
 
     @Test
@@ -108,6 +111,18 @@ public class PrepareLeaveTest
         // should be rejected because there are already only 3 replicas in dc2
         metadata = prepMetadata(kss, 4, 3);
         assertFalse(executeLeave(metadata));
+    }
+
+    @Test
+    public void testCheckRF_Everywhere() throws Throwable
+    {
+        // EverywhereStrategy's RF is the number of token owners in the current cluster metadata
+        for (int i = 21; i <= 25; i++)
+            ClusterMetadataTestHelper.addEndpoint(InetAddressAndPort.getByName("127.0.0." + i),
+                                                  DatabaseDescriptor.getPartitioner().getRandomToken());
+        Keyspaces kss = Keyspaces.of(DistributedMetadataLogKeyspace.initialMetadata(Sets.newHashSet(hostDc.values())), KSM_EVERYWHERE);
+        ClusterMetadata metadata = prepMetadata(kss, 2, 2);
+        assertTrue(executeLeave(metadata));
     }
 
     @Test
