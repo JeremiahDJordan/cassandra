@@ -325,8 +325,8 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
         List<SSTableReader> readers = readers(0, 4, cfs);
-        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN);
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN, cfs.metadata);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN, cfs.metadata);
         readers.forEach(txn::trackNew);
         txn.prepareToCommit();
         sharedTxn.takeOwnership(txn);
@@ -353,8 +353,8 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
         List<SSTableReader> readers = readers(0, 4, cfs);
-        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN);
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN, cfs.metadata);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN, cfs.metadata);
         readers.forEach(txn::trackNew);
         txn.prepareToCommit();
         txn.abort();
