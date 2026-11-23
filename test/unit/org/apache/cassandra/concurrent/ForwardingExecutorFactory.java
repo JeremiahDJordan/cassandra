@@ -117,6 +117,12 @@ public class ForwardingExecutorFactory implements ExecutorFactory
     }
 
     @Override
+    public ScheduledExecutorPlus scheduled(boolean executeOnShutdown, String name, int priority, SimulatorSemantics simulatorSemantics, int threads)
+    {
+        return delegate().scheduled(executeOnShutdown, name, priority, simulatorSemantics, threads);
+    }
+
+    @Override
     public Thread startThread(String name, Runnable runnable, SystemThreadTag systemTag, SimulatorThreadTag simulatorTag)
     {
         return delegate().startThread(name, runnable, systemTag, simulatorTag);
