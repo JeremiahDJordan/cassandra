@@ -36,7 +36,7 @@ public abstract class ToggleCDCOnRepair extends TestBaseImpl
     {
         return cluster -> {
             cluster.get(2).runOnInstance(() -> {
-                boolean containCDCInLog = CommitLog.instance.segmentManager
+                boolean containCDCInLog = CommitLog.instance.getSegmentManager()
                                           .getActiveSegments()
                                           .stream()
                                           .anyMatch(s -> s.getCDCState() == CommitLogSegment.CDCState.CONTAINS);
@@ -50,7 +50,7 @@ public abstract class ToggleCDCOnRepair extends TestBaseImpl
     {
         return cluster -> {
             cluster.get(2).runOnInstance(() -> {
-                boolean containCDCInLog = CommitLog.instance.segmentManager
+                boolean containCDCInLog = CommitLog.instance.getSegmentManager()
                                           .getActiveSegments()
                                           .stream()
                                           .allMatch(s -> s.getCDCState() != CommitLogSegment.CDCState.CONTAINS);
