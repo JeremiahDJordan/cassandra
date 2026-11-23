@@ -21,8 +21,8 @@ package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
 
-import org.apache.cassandra.cql3.Constants;
-import org.apache.cassandra.cql3.Term;
+import org.apache.cassandra.cql3.terms.Constants;
+import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.marshal.datetime.DateRange;
 import org.apache.cassandra.db.marshal.datetime.DateRangeUtil;
 import org.apache.cassandra.serializers.DateRangeSerializer;
