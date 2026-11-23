@@ -63,7 +63,7 @@ public class AlterSchemaStatementTest extends CQLTester
         {
             MD5Digest stmtId = QueryProcessor.instance.prepare(cql, clientState).statementId;
             QueryHandler.Prepared prepared = QueryProcessor.instance.getPrepared(stmtId);
-            assertEquals(prepared.rawCQLStatement, ((SchemaTransformation)prepared.statement).cql());
+            assertEquals(prepared.statement.getRawCQLStatement(), ((SchemaTransformation)prepared.statement).cql());
         }
     }
 }
