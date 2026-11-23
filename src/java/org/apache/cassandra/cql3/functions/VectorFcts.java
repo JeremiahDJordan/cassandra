@@ -35,7 +35,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.transport.ProtocolVersion;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
@@ -141,9 +140,9 @@ public class VectorFcts
                 private final Random random = new Random();
 
                 @Override
-                public Arguments newArguments(ProtocolVersion version)
+                public Arguments newArguments(FunctionContext context)
                 {
-                    return new FunctionArguments(version,
+                    return new FunctionArguments(context,
                                                  (v, b) -> Int32Type.instance.compose(b),
                                                  (v, b) -> {
                                                     if (b == null || !b.hasRemaining())
@@ -214,9 +213,9 @@ public class VectorFcts
             return new NativeScalarFunction(name.name, vectorType, vectorType)
             {
                 @Override
-                public Arguments newArguments(ProtocolVersion version)
+                public Arguments newArguments(FunctionContext context)
                 {
-                    return new FunctionArguments(version,
+                    return new FunctionArguments(context,
                                                  (v, b) -> {
                                                      if (b == null || !b.hasRemaining())
                                                          return null;
