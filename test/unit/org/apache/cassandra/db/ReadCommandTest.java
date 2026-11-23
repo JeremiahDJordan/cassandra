@@ -752,9 +752,9 @@ public class ReadCommandTest
 
         runTestWriteOperationsAndReadResults(cfs, operations, Config.TombstonesMetricGranularity.row);
 
-        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.cf.getCount());
-        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMin());
-        assertEquals(3, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getCount());
+        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMin());
+        assertEquals(3, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
     @Test
     public void testCountPurgeablePartitionTombstones() throws Exception
@@ -774,9 +774,9 @@ public class ReadCommandTest
         };
         runTestWriteOperationsAndReadResults(cfs, operations, Config.TombstonesMetricGranularity.row);
 
-        assertEquals(3, cfs.metric.purgeableTombstoneScannedHistogram.cf.getCount());
-        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMin());
-        assertEquals(1, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(3, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getCount());
+        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMin());
+        assertEquals(1, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
 
     @Test
@@ -797,9 +797,9 @@ public class ReadCommandTest
         };
         runTestWriteOperationsAndReadResults(cfs, operations, Config.TombstonesMetricGranularity.cell);
 
-        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.cf.getCount());
-        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMin());
-        assertEquals(1, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getCount());
+        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMin());
+        assertEquals(1, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
 
     }
 
@@ -826,9 +826,9 @@ public class ReadCommandTest
         };
         runTestWriteOperationsAndReadResults(cfs, operations, Config.TombstonesMetricGranularity.row);
 
-        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.cf.getCount());
-        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMin());
-        assertEquals(4, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getCount());
+        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMin());
+        assertEquals(4, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
 
     /**
@@ -870,8 +870,8 @@ public class ReadCommandTest
 
         runTestWriteOperationsAndReadResults(cfs, operations, Config.TombstonesMetricGranularity.row);
 
-        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMin());
-        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(0, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMin());
+        assertEquals(2, cfs.metric.purgeableTombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
 
 

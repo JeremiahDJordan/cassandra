@@ -272,11 +272,11 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
         {
             authenticate(client);
             String query = formatQuery("SELECT count(*) FROM %s WHERE k = 0");
-            long before = Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.getCount();
+            long before = Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount();
             ResultMessage.Rows result = rows(client.execute(new QueryMessage(query, options(PageSize.NONE, null))));
             assertThat(result.result.rows).hasSize(1);
             assertThat(ByteBufferUtil.toLong(ByteBuffer.wrap(result.result.rows.get(0).get(0)))).isEqualTo(5);
-            long reads = Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.getCount() - before;
+            long reads = Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount() - before;
             assertThat(reads).isEqualTo(3);
         }
     }
