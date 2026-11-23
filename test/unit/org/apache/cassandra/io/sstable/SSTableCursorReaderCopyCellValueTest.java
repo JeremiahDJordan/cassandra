@@ -210,7 +210,7 @@ public class SSTableCursorReaderCopyCellValueTest extends CQLTester
             file.setLength(shortened);
         }
         if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFile(sstable.getDataChannel().file().toString());
+            ChunkCache.instance.invalidateFile(sstable.getDataChannel().file());
     }
 
     /**
