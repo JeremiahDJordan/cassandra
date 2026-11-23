@@ -75,9 +75,9 @@ public final class SecurityLabelOnKeyspaceStatement extends SchemaDescriptionSta
 {
     private final String provider;
 
-    public SecurityLabelOnKeyspaceStatement(String keyspaceName, String securityLabel, String provider)
+    public SecurityLabelOnKeyspaceStatement(String queryString, String keyspaceName, String securityLabel, String provider)
     {
-        super(keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
+        super(queryString, keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
         this.provider = provider;
     }
 
@@ -141,7 +141,7 @@ public final class SecurityLabelOnKeyspaceStatement extends SchemaDescriptionSta
         @Override
         public SecurityLabelOnKeyspaceStatement prepare(ClientState state)
         {
-            return new SecurityLabelOnKeyspaceStatement(keyspaceName, securityLabel, provider);
+            return new SecurityLabelOnKeyspaceStatement(rawCQLStatement, keyspaceName, securityLabel, provider);
         }
     }
 }

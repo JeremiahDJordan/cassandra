@@ -80,9 +80,9 @@ public final class SecurityLabelOnUserTypeFieldStatement extends SchemaDescripti
     private final FieldIdentifier fieldName;
     private final String provider;
 
-    public SecurityLabelOnUserTypeFieldStatement(String keyspaceName, String typeName, FieldIdentifier fieldName, String securityLabel, String provider)
+    public SecurityLabelOnUserTypeFieldStatement(String queryString, String keyspaceName, String typeName, FieldIdentifier fieldName, String securityLabel, String provider)
     {
-        super(keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
+        super(queryString, keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
         this.typeName = typeName;
         this.fieldName = fieldName;
         this.provider = provider;
@@ -154,7 +154,7 @@ public final class SecurityLabelOnUserTypeFieldStatement extends SchemaDescripti
         public SecurityLabelOnUserTypeFieldStatement prepare(ClientState state)
         {
             String keyspaceName = typeName.hasKeyspace() ? typeName.getKeyspace() : state.getKeyspace();
-            return new SecurityLabelOnUserTypeFieldStatement(keyspaceName,
+            return new SecurityLabelOnUserTypeFieldStatement(rawCQLStatement, keyspaceName,
                                                              typeName.getStringTypeName(),
                                                              fieldName,
                                                              securityLabel,

@@ -78,9 +78,9 @@ public final class SecurityLabelOnUserTypeStatement extends SchemaDescriptionSta
     private final String typeName;
     private final String provider;
 
-    public SecurityLabelOnUserTypeStatement(String keyspaceName, String typeName, String securityLabel, String provider)
+    public SecurityLabelOnUserTypeStatement(String queryString, String keyspaceName, String typeName, String securityLabel, String provider)
     {
-        super(keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
+        super(queryString, keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
         this.typeName = typeName;
         this.provider = provider;
     }
@@ -146,7 +146,7 @@ public final class SecurityLabelOnUserTypeStatement extends SchemaDescriptionSta
         public SecurityLabelOnUserTypeStatement prepare(ClientState state)
         {
             String keyspaceName = typeName.hasKeyspace() ? typeName.getKeyspace() : state.getKeyspace();
-            return new SecurityLabelOnUserTypeStatement(keyspaceName,
+            return new SecurityLabelOnUserTypeStatement(rawCQLStatement, keyspaceName,
                                                         typeName.getStringTypeName(),
                                                         securityLabel,
                                                         provider);

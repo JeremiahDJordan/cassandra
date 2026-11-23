@@ -79,9 +79,9 @@ public final class SecurityLabelOnTableStatement extends SchemaDescriptionStatem
     private final String tableName;
     private final String provider;
 
-    public SecurityLabelOnTableStatement(String keyspaceName, String tableName, String securityLabel, String provider)
+    public SecurityLabelOnTableStatement(String queryString, String keyspaceName, String tableName, String securityLabel, String provider)
     {
-        super(keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
+        super(queryString, keyspaceName, securityLabel, DescriptionType.SECURITY_LABEL);
         this.tableName = tableName;
         this.provider = provider;
     }
@@ -150,7 +150,7 @@ public final class SecurityLabelOnTableStatement extends SchemaDescriptionStatem
         public SecurityLabelOnTableStatement prepare(ClientState state)
         {
             String keyspaceName = tableName.hasKeyspace() ? tableName.getKeyspace() : state.getKeyspace();
-            return new SecurityLabelOnTableStatement(keyspaceName,
+            return new SecurityLabelOnTableStatement(rawCQLStatement, keyspaceName,
                                                      tableName.getName(),
                                                      securityLabel,
                                                      provider);

@@ -73,7 +73,8 @@ public final class CopyTableStatement extends AlterSchemaStatement
     private final TableAttributes attrs;
     private final Set<CreateLikeOption> createLikeOptions;
 
-    public CopyTableStatement(String sourceKeyspace,
+    public CopyTableStatement(String queryString,
+                              String sourceKeyspace,
                               String targetKeyspace,
                               String sourceTableName,
                               String targetTableName,
@@ -81,7 +82,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
                               Set<CreateLikeOption> createLikeOptions,
                               TableAttributes attrs)
     {
-        super(targetKeyspace);
+        super(queryString, targetKeyspace);
         this.sourceKeyspace = sourceKeyspace;
         this.targetKeyspace = targetKeyspace;
         this.sourceTableName = sourceTableName;
@@ -236,7 +237,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
         super.validate(state);
         // validate attributes to avoid silently accepting following statements
         // create table ... like ... with security_label='xxx';
-        attrs.validate();
+        attrs.validate(targetKeyspace);
 
         // If a memtable configuration is specified, validate it against config
         if (attrs.hasOption(TableParams.Option.MEMTABLE))
@@ -280,7 +281,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
         {
             String oldKeyspace = oldName.hasKeyspace() ? oldName.getKeyspace() : state.getKeyspace();
             String newKeyspace = newName.hasKeyspace() ? newName.getKeyspace() : state.getKeyspace();
-            return new CopyTableStatement(oldKeyspace, newKeyspace, oldName.getName(), newName.getName(), ifNotExists, createLikeOptions, attrs);
+            return new CopyTableStatement(rawCQLStatement, oldKeyspace, newKeyspace, oldName.getName(), newName.getName(), ifNotExists, createLikeOptions, attrs);
         }
 
         public void addLikeOption(CreateLikeOption option)

@@ -50,9 +50,9 @@ import org.apache.cassandra.transport.Event.SchemaChange.Change;
  */
 public final class CommentOnKeyspaceStatement extends SchemaDescriptionStatement
 {
-    public CommentOnKeyspaceStatement(String keyspaceName, String comment)
+    public CommentOnKeyspaceStatement(String queryString, String keyspaceName, String comment)
     {
-        super(keyspaceName, comment, DescriptionType.COMMENT);
+        super(queryString, keyspaceName, comment, DescriptionType.COMMENT);
     }
 
     @Override
@@ -109,7 +109,7 @@ public final class CommentOnKeyspaceStatement extends SchemaDescriptionStatement
         @Override
         public CommentOnKeyspaceStatement prepare(ClientState state)
         {
-            return new CommentOnKeyspaceStatement(keyspaceName, comment);
+            return new CommentOnKeyspaceStatement(rawCQLStatement, keyspaceName, comment);
         }
     }
 }
