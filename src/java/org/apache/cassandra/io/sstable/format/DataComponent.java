@@ -86,6 +86,20 @@ public class DataComponent
         m.put(OperationType.ROW_CACHE_SAVE, NOT_A_WRITER);
         m.put(OperationType.COUNTER_CACHE_SAVE, NOT_A_WRITER);
 
+        // DataStax operations stay on buffered writes until each one is checked under O_DIRECT.
+        m.put(OperationType.RESTORE, UNSUPPORTED_POLICY);
+        m.put(OperationType.REMOTE_RELOAD, UNSUPPORTED_POLICY);
+        m.put(OperationType.REMOTE_COMPACTION, UNSUPPORTED_POLICY);
+        m.put(OperationType.REMOTE_RELOAD_FOR_REPAIR, UNSUPPORTED_POLICY);
+        m.put(OperationType.TRUNCATE_TABLE, UNSUPPORTED_POLICY);
+        m.put(OperationType.DROP_TABLE, UNSUPPORTED_POLICY);
+        m.put(OperationType.REMOVE_UNREADEABLE, UNSUPPORTED_POLICY);
+        m.put(OperationType.REGION_BOOTSTRAP, UNSUPPORTED_POLICY);
+        m.put(OperationType.REGION_DECOMMISSION, UNSUPPORTED_POLICY);
+        m.put(OperationType.REGION_REPAIR, UNSUPPORTED_POLICY);
+        m.put(OperationType.SSTABLE_DISCARD, UNSUPPORTED_POLICY);
+        m.put(OperationType.INITIAL_LOAD, UNSUPPORTED_POLICY);
+
         // Total over the enum so a newly-added OperationType fails here at class-load instead of throwing
         // from buildWriter() in production (CASSANDRA-21134: RELOCATE slipped through the old writesData gate).
         for (OperationType op : OperationType.values())
