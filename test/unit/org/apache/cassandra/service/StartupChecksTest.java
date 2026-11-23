@@ -68,8 +68,6 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
@@ -79,6 +77,7 @@ import org.apache.cassandra.io.filesystem.ForwardingPath;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileSystems;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DataResurrectionCheck.Heartbeat;
 import org.apache.cassandra.utils.Clock;
@@ -749,8 +748,21 @@ public class StartupChecksTest
     {
         // Non-existent directories should be skipped, not added to unsupported list
         List<String> unsupported = StartupChecks.findDirectIOUnsupportedLocations(
-            new String[] { "/this/path/does/not/exist/for/testing" });
+            new File[] { new File("/this/path/does/not/exist/for/testing") });
         assertThat(unsupported).isEmpty();
+    }
+
+    @Test
+    public void testFindDirectIOUnsupportedLocationsChecksTheDirectoryFileSystem() throws IOException
+    {
+        // the directory exists only on its own file system, which doesn't support Direct I/O
+        try (FileSystem fs = FileSystems.jimfs())
+        {
+            Path dir = fs.getPath("/startup-checks-test/data");
+            Files.createDirectories(dir);
+            List<String> unsupported = StartupChecks.findDirectIOUnsupportedLocations(new File[] { new File(dir) });
+            assertThat(unsupported).containsExactly(dir.toString());
+        }
     }
 
     @Test(expected = StartupException.class)
@@ -918,22 +930,13 @@ public class StartupChecksTest
     @Test
     public void checkTableSettingsWarn() throws Exception
     {
-        IPartitioner previous = DatabaseDescriptor.getPartitioner();
-        try
-        {
-            DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
-            QueryProcessor.executeInternal("CREATE KEYSPACE IF NOT EXISTS startupcheckstest WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
-            QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c2(pk int, ck int, v int, PRIMARY KEY(pk, ck)) WITH compaction={'class': 'SizeTieredCompactionStrategy'}");
-            QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c3(pk int PRIMARY KEY, v int) WITH COMPACT STORAGE");
-            startupChecks = startupChecks.withTest(StartupChecks.checkTableSettings);
-            startupChecks.verify(options);
-            assertWarningLogged("The following tables using STCS and LCS should be altered to use UnifiedCompactionStrategy (UCS): startupcheckstest.c2");
-            assertWarningLogged("The following tables are `WITH COMPACT STORAGE` and need to be manually migrated to normal tables (Avoid using `DROP COMPACT STORAGE`): startupcheckstest.c3");
-        }
-        finally
-        {
-            DatabaseDescriptor.setPartitionerUnsafe(previous);
-        }
+        QueryProcessor.executeInternal("CREATE KEYSPACE IF NOT EXISTS startupcheckstest WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c2(pk int, ck int, v int, PRIMARY KEY(pk, ck)) WITH compaction={'class': 'SizeTieredCompactionStrategy'}");
+        QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c3(pk int PRIMARY KEY, v int) WITH COMPACT STORAGE");
+        startupChecks = startupChecks.withTest(StartupChecks.checkTableSettings);
+        startupChecks.verify(options);
+        assertWarningLogged("The following tables using STCS and LCS should be altered to use UnifiedCompactionStrategy (UCS): startupcheckstest.c2");
+        assertWarningLogged("The following tables are `WITH COMPACT STORAGE` and need to be manually migrated to normal tables (Avoid using `DROP COMPACT STORAGE`): startupcheckstest.c3");
     }
 
     private void assertWarningLogged(String expectedMessage)
