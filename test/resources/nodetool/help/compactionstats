@@ -6,14 +6,27 @@ SYNOPSIS
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
                 [(-u <username> | --username <username>)] compactionstats
-                [(-H | --human-readable)] [(-V | --vtable)]
+                [(-A | --aggregate)] [(-H | --human-readable)] [(-O | --overlap)]
+                [(-V | --vtable)] [--] [<keyspace> <tables>...]
 
 OPTIONS
+        -A, --aggregate
+            Show the compaction aggregates for the compactions in progress, e.
+            g. the levels for LCS or the buckets for STCS and TWCS.
+
         -h <host>, --host <host>
             Node hostname or ip address
 
         -H, --human-readable
             Display bytes in human readable form, i.e. KiB, MiB, GiB, TiB
+
+        -O, --overlap
+            Show a map of the maximum sstable overlap per compaction region.
+
+            Note: This map includes all sstables in the system, including ones
+            that are currently being compacted, and also takes into account
+            early opened sstables. Overlaps per level may be greater than the
+            values the --aggregate option reports.
 
         -p <port>, --port <port>
             Remote jmx agent port number
@@ -29,3 +42,12 @@ OPTIONS
 
         -V, --vtable
             Display fields matching vtable output
+
+        --
+            This option can be used to separate command-line options from the
+            list of argument, (useful when arguments might be mistaken for
+            command-line options
+
+        [<keyspace> <tables>...]
+            With --aggregate or --overlap, optionally list only the data for
+            the specified keyspace and tables.

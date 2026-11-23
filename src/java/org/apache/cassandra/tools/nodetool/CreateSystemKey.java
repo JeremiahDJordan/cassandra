@@ -24,27 +24,31 @@ import java.util.ArrayList;
 import java.util.List;
 import javax.crypto.NoSuchPaddingException;
 
-import io.airlift.airline.Arguments;
-import io.airlift.airline.Command;
-import io.airlift.airline.Option;
 import org.apache.cassandra.crypto.LocalSystemKey;
 import org.apache.cassandra.tools.NodeProbe;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
+import org.apache.cassandra.tools.nodetool.layout.CassandraUsage;
+
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
 
 @Command(name = "createsystemkey", description = "Creates a system key for sstable encryption")
-public class CreateSystemKey extends NodeToolCmd
+public class CreateSystemKey extends AbstractCommand
 {
-    @Arguments(usage = "[<algorithm> <key strength> [<filename>]", description = "<algorithm[/mode/padding]>\n" +
-                                                                                 "<key strength>\n" +
-                                                                                 "[<file>]\n" +
-                                                                                 "Key strength not required for Hmac algorithms. <file> will be appended to the directory defined in system_key_directory.")
+    private static final String ARGS_DESCRIPTION = "<algorithm[/mode/padding]>\n" +
+                                                   "<key strength>\n" +
+                                                   "[<file>]\n" +
+                                                   "Key strength not required for Hmac algorithms. <file> will be appended to the directory defined in system_key_directory.";
+
+    @CassandraUsage(usage = "[<algorithm> <key strength> [<filename>]", description = ARGS_DESCRIPTION)
+    @Parameters(paramLabel = "args", description = ARGS_DESCRIPTION, arity = "0..*")
     private List<String> args = new ArrayList<>();
 
-    @Option(title = "directory", name = "-d", description = "Output directory")
+    @Option(paramLabel = "directory", names = "-d", description = "Output directory")
     private String directoryOption = null;
 
     @Override
-    public void execute(NodeProbe probe)
+    protected void execute(NodeProbe probe)
     {
         if (args.size() < 2)
         {
@@ -56,8 +60,8 @@ public class CreateSystemKey extends NodeToolCmd
 
         Path directory = directoryOption != null ? Path.of(directoryOption) : null;
         String keyLocation = null;
-        PrintStream out = probe.output().out;
-        PrintStream err = probe.output().err;
+        PrintStream out = output.out;
+        PrintStream err = output.err;
 
         try
         {

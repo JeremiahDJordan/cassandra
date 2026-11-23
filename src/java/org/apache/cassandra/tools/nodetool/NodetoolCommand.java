@@ -73,6 +73,7 @@ import static org.apache.cassandra.tools.nodetool.Help.printTopCommandUsage;
                          CompactionStats.class,
                          CompressionDictionaryCommandGroup.class,
                          ConsensusMigrationAdmin.class,
+                         CreateSystemKey.class,
                          DataPaths.class,
                          Decommission.Abort.class,
                          Decommission.class,
