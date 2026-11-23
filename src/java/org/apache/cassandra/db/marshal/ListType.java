@@ -133,10 +133,11 @@ public class ListType<T> extends CollectionType<List<T>>
         return fromComparableBytesListOrSet(accessor, comparableBytes, version, getElementsType());
     }
 
-    static <V> ByteSource asComparableBytesListOrSet(AbstractType<?> elementsComparator,
-                                                     ValueAccessor<V> accessor,
-                                                     V data,
-                                                     Version version)
+    @Override
+    <V> ByteSource asComparableBytesListOrSet(AbstractType<?> elementsComparator,
+                                              ValueAccessor<V> accessor,
+                                              V data,
+                                              Version version)
     {
         if (accessor.isEmpty(data))
             return null;
@@ -158,10 +159,11 @@ public class ListType<T> extends CollectionType<List<T>>
         return ByteSource.withTerminatorMaybeLegacy(version, 0x00, srcs);
     }
 
-    static <V> V fromComparableBytesListOrSet(ValueAccessor<V> accessor,
-                                              ByteSource.Peekable comparableBytes,
-                                              Version version,
-                                              AbstractType<?> elementType)
+    @Override
+    <V> V fromComparableBytesListOrSet(ValueAccessor<V> accessor,
+                                       ByteSource.Peekable comparableBytes,
+                                       Version version,
+                                       AbstractType<?> elementType)
     {
         if (comparableBytes == null)
             return accessor.empty();
@@ -179,7 +181,7 @@ public class ListType<T> extends CollectionType<List<T>>
                 buffers.add(null);
             separator = comparableBytes.next();
         }
-        return CollectionSerializer.pack(buffers, accessor, buffers.size());
+        return getSerializer().pack(buffers, accessor);
     }
 
     @Override

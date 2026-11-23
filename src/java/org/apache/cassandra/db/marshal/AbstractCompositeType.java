@@ -350,7 +350,7 @@ public abstract class AbstractCompositeType extends AbstractType<ByteBuffer>
         while (!accessor.isEmptyFromOffset(input, offset))
         {
             AbstractType<?> comparator = getComparator(i, input, accessor, offset);
-            offset += getComparatorSize(i, input, accessor, offset);
+            offset += getComparatorSize(input, accessor, offset);
 
             int length = accessor.getUnsignedShort(input, offset);
             offset += 2;

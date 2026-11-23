@@ -412,7 +412,7 @@ public class UserType extends TupleType implements SchemaElement
         // UserTypes in different keyspaces for validation in CopyTableStatement
         return name.equals(other.name)
             && fieldNames.equals(other.fieldNames)
-            && types.equals(other.types)
+            && subTypes.equals(other.subTypes)
             && isMultiCell == other.isMultiCell;
     }
 
