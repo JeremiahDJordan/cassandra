@@ -19,19 +19,16 @@
 package org.apache.cassandra.cql3.statements;
 
 
-import org.junit.BeforeClass;
+import org.junit.Before;
 import org.junit.Test;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.exceptions.InvalidConfigurationInQueryException;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
-import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.index.Index;
-import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
 
@@ -44,11 +41,11 @@ import static org.junit.Assert.fail;
 public class CreateIndexStatementTest extends CQLTester
 {
 
-    @BeforeClass
-    public static void setup() throws Exception
+    @Before
+    public void setup() throws Throwable
     {
-        SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1));
-        QueryProcessor.executeOnceInternal("CREATE TABLE ks.tbl (k int, c int, v int, primary key (k, c))");
+        schemaChange("CREATE KEYSPACE IF NOT EXISTS ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}");
+        schemaChange("CREATE TABLE IF NOT EXISTS ks.tbl (k int, c int, v int, primary key (k, c))");
     }
 
     private void assertNoIndex(String indexName, String indexClass) throws Throwable

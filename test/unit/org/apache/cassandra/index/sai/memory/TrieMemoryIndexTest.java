@@ -31,7 +31,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.function.IntFunction;
 
-import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
@@ -79,8 +79,8 @@ public class TrieMemoryIndexTest
 
     private TableMetadata table;
 
-    @Before
-    public void setup()
+    @BeforeClass
+    public static void setup()
     {
         SchemaLoader.prepareServer();
     }
