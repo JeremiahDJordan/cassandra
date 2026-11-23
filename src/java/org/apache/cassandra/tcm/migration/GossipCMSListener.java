@@ -38,6 +38,7 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
 
 public class GossipCMSListener implements IEndpointStateChangeSubscriber
 {
@@ -76,21 +77,26 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
                 return;
             }
         }
-        // only thing that can change is the release version and addresses
+        // only thing that can change is the version and addresses
         CassandraVersion gossipVersion = epState.getReleaseVersion();
+        boolean hasNetVersion = epState.getApplicationState(ApplicationState.NET_VERSION) != null;
         NodeAddresses newAddresses = GossipHelper.getAddressesFromEndpointState(endpoint, epState);
         while (true)
         {
             NodeVersion cmVersion = metadata.directory.versions.get(nodeId);
-            if (cmVersion.cassandraVersion.equals(gossipVersion) && newAddresses.equals(metadata.directory.getNodeAddresses(nodeId)))
+            // until gossip has the release version, the messaging version updates the recorded release's node version
+            NodeVersion gossipNodeVersion = gossipVersion != null ? GossipHelper.getNodeVersion(gossipVersion, epState)
+                                          : hasNetVersion ? GossipHelper.getNodeVersion(cmVersion.cassandraVersion, epState)
+                                          : null;
+            if (cmVersion.equals(gossipNodeVersion) && newAddresses.equals(metadata.directory.getNodeAddresses(nodeId)))
             {
                 return;
             }
             else
             {
                 ClusterMetadata.Transformer transformer = metadata.transformer();
-                if (gossipVersion != null && !cmVersion.cassandraVersion.equals(gossipVersion))
-                    transformer = transformer.withVersion(nodeId, NodeVersion.fromCassandraVersion(gossipVersion));
+                if (gossipNodeVersion != null && !cmVersion.equals(gossipNodeVersion))
+                    transformer = transformer.withVersion(nodeId, gossipNodeVersion);
 
                 if (!newAddresses.equals(metadata.directory.getNodeAddresses(nodeId)))
                 {
@@ -116,5 +122,18 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
     public void onAlive(InetAddressAndPort endpoint, EndpointState state)
     {
         onJoin(endpoint, state);
+    }
+
+    @Override
+    public void onChange(InetAddressAndPort endpoint, ApplicationState state, VersionedValue value)
+    {
+        if (state != ApplicationState.NET_VERSION && state != ApplicationState.RELEASE_VERSION)
+            return;
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return;
+
+        EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        if (epState != null)
+            onJoin(endpoint, epState);
     }
 }

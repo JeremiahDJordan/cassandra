@@ -33,6 +33,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
@@ -50,6 +52,7 @@ import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.TokenSerializer;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -77,6 +80,7 @@ import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.sequences.Move;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -85,6 +89,7 @@ import static org.apache.cassandra.gms.ApplicationState.HOST_ID;
 import static org.apache.cassandra.gms.ApplicationState.INTERNAL_ADDRESS_AND_PORT;
 import static org.apache.cassandra.gms.ApplicationState.INTERNAL_IP;
 import static org.apache.cassandra.gms.ApplicationState.NATIVE_ADDRESS_AND_PORT;
+import static org.apache.cassandra.gms.ApplicationState.NET_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.RACK;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.RPC_ADDRESS;
@@ -282,9 +287,37 @@ public class GossipHelper
     private static NodeVersion getVersionFromEndpointState(InetAddressAndPort endpoint, EndpointState epState)
     {
         if (endpoint.equals(getBroadcastAddressAndPort()))
-            return NodeVersion.CURRENT;
-        CassandraVersion cassandraVersion = epState.getReleaseVersion();
-        return NodeVersion.fromCassandraVersion(cassandraVersion);
+            return nodeVersion(NodeVersion.CURRENT.cassandraVersion, MessagingService.current_version);
+        return getNodeVersion(epState.getReleaseVersion(), epState);
+    }
+
+    /**
+     * The version of a node in gossip mode: its release version, and the current metadata serialization version if it
+     * announces a messaging version with cluster metadata (see {@link MessagingService#isVersion60OrLater}), or
+     * {@link Version#OLD} if it announces another one or none yet.
+     */
+    public static NodeVersion getNodeVersion(@Nullable CassandraVersion releaseVersion, EndpointState epState)
+    {
+        CassandraVersion cassandraVersion = releaseVersion == null ? NodeVersion.CURRENT.cassandraVersion : releaseVersion;
+        VersionedValue netVersion = epState.getApplicationState(NET_VERSION);
+        if (netVersion == null)
+            return new NodeVersion(cassandraVersion, Version.OLD);
+
+        try
+        {
+            return nodeVersion(cassandraVersion, Integer.parseInt(netVersion.value));
+        }
+        catch (NumberFormatException e)
+        {
+            return new NodeVersion(cassandraVersion, Version.OLD);
+        }
+    }
+
+    private static NodeVersion nodeVersion(CassandraVersion cassandraVersion, int messagingVersion)
+    {
+        return new NodeVersion(cassandraVersion, MessagingService.isVersion60OrLater(messagingVersion)
+                                                 ? NodeVersion.CURRENT_METADATA_VERSION
+                                                 : Version.OLD);
     }
 
     public static ClusterMetadata emptyWithSchemaFromSystemTables()

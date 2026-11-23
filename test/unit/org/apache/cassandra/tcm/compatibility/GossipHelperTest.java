@@ -20,6 +20,7 @@ package org.apache.cassandra.tcm.compatibility;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -38,12 +39,14 @@ import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -53,6 +56,7 @@ import static org.apache.cassandra.gms.ApplicationState.DC;
 import static org.apache.cassandra.gms.ApplicationState.HOST_ID;
 import static org.apache.cassandra.gms.ApplicationState.INTERNAL_ADDRESS_AND_PORT;
 import static org.apache.cassandra.gms.ApplicationState.NATIVE_ADDRESS_AND_PORT;
+import static org.apache.cassandra.gms.ApplicationState.NET_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.RACK;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.STATUS_WITH_PORT;
@@ -156,6 +160,46 @@ public class GossipHelperTest
         }
         ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
         verifyPlacements(endpoints, metadata);
+    }
+
+    @Test
+    public void versionFromMessagingVersionTest() throws UnknownHostException
+    {
+        Object[][] expected = { { "5.0.4", MessagingService.VERSION_50, Version.OLD },
+                                { "6.0.0", MessagingService.VERSION_60, NodeVersion.CURRENT_METADATA_VERSION },
+                                { "5.0.10.1", MessagingService.VERSION_DS_21, Version.OLD },
+                                { "6.0.0.0", MessagingService.VERSION_DS_21, Version.OLD },
+                                { "6.0.0.0", MessagingService.VERSION_DS_30, NodeVersion.CURRENT_METADATA_VERSION },
+                                { "5.0.10.1", MessagingService.VERSION_DS_30, NodeVersion.CURRENT_METADATA_VERSION } };
+        for (Object[] row : expected)
+        {
+            InetAddressAndPort endpoint = getByName("127.0.0.2");
+            EndpointState epstate = epstate(endpoint, endpoint, t(0), UUID.randomUUID(), "dc1");
+            epstate.addApplicationState(RELEASE_VERSION, vvf.releaseVersion((String) row[0]));
+            epstate.addApplicationState(NET_VERSION, vvf.networkVersion((Integer) row[1]));
+
+            NodeVersion version = GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate);
+            assertEquals(new CassandraVersion((String) row[0]), version.cassandraVersion);
+            assertEquals(Arrays.toString(row), row[2], version.serializationVersion());
+
+            ClusterMetadata metadata = fromEndpointStates(Collections.singletonMap(endpoint, epstate),
+                                                          Murmur3Partitioner.instance,
+                                                          new DistributedSchema(Keyspaces.NONE.with(KSM)));
+            assertEquals(version, metadata.directory.versions.get(metadata.directory.peerId(endpoint)));
+        }
+
+        // without a messaging version, a node isn't upgraded whatever its release version
+        EndpointState epstate = epstate(getByName("127.0.0.2"), getByName("127.0.0.2"), t(0), UUID.randomUUID(), "dc1");
+        epstate.addApplicationState(RELEASE_VERSION, vvf.releaseVersion("6.0.0"));
+        assertEquals(Version.OLD, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate).serializationVersion());
+
+        // without a release version, the messaging version decides
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_21));
+        epstate = new EndpointState(new HeartBeatState(1, 1), states);
+        assertEquals(Version.OLD, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate).serializationVersion());
+        epstate.addApplicationState(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_30));
+        assertEquals(NodeVersion.CURRENT, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate));
     }
 
     @Test
