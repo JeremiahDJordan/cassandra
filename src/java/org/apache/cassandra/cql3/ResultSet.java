@@ -30,6 +30,7 @@ import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.CBCodec;

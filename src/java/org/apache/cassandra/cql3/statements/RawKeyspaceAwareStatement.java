@@ -21,7 +21,7 @@ package org.apache.cassandra.cql3.statements;
 import java.util.function.UnaryOperator;
 
 import org.apache.cassandra.cql3.CQLStatement;
-import org.apache.cassandra.cql3.Constants;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.service.ClientState;
 
 /**
