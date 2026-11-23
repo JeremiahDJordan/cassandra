@@ -200,7 +200,7 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
 
                 ByteBuffer readBuffer = ByteBuffer.allocateDirect(metadata.chunkLength());
                 try (ChannelProxy channel = new ChannelProxy(dataFile, ChannelProxy.IOMode.DIRECT);
-                     CompressedChunkReader reader = new CompressedChunkReader.Direct(channel, metadata, () -> 1d);
+                     CompressedChunkReader reader = new CompressedChunkReader.Direct(channel, metadata, () -> 1d, 0);
                      metadata)
                 {
                     // The scan reader's read-ahead buffer captures the file size when it is created, so truncating
@@ -320,7 +320,7 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
         ByteBuffer readBuffer = ByteBuffer.allocateDirect(metadata.chunkLength());
 
         try (ChannelProxy channel = new ChannelProxy(file, ChannelProxy.IOMode.DIRECT);
-             CompressedChunkReader reader = new CompressedChunkReader.Direct(channel, metadata, () -> 1d);
+             CompressedChunkReader reader = new CompressedChunkReader.Direct(channel, metadata, () -> 1d, 0);
              metadata)
         {
             // forScan() returns a per-scan reader that owns its read-ahead buffer; use it, then close it.
@@ -418,7 +418,7 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
         try
         {
             // Create metadata indicating uncompressed position 0 maps to compressed offset at chunkOffset
-            try (ChannelProxy channelProxy = new ChannelProxy(tmpFile, fakeChannel); CompressionMetadata metadata = createLargeFileMetadata(0, chunkLength, chunkOffset, compressedData.length, params); CompressedChunkReader directReader = new CompressedChunkReader.Direct(channelProxy, metadata, () -> 0d))
+            try (ChannelProxy channelProxy = new ChannelProxy(tmpFile, fakeChannel); CompressionMetadata metadata = createLargeFileMetadata(0, chunkLength, chunkOffset, compressedData.length, params); CompressedChunkReader directReader = new CompressedChunkReader.Direct(channelProxy, metadata, () -> 0d, 0))
             {
                 // Read uncompressed position 0, which will read from the large compressed file offset
                 ByteBuffer readBuffer = ByteBuffer.allocateDirect(chunkLength);
@@ -453,11 +453,11 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
                                                                 int compressedLength, CompressionParams params)
     {
         // Allocate space for chunk offset index: need current offset + next offset to calculate length
-        Memory chunkOffsets = Memory.allocate(2 * Long.BYTES);
+        CompressionMetadata.ChunkOffsetMemory chunkOffsets = new CompressionMetadata.ChunkOffsetMemory(2);
 
         // Chunk offset index stores where each compressed chunk starts in the file
-        chunkOffsets.setLong(0, chunkOffset);                                    // This chunk's compressed offset
-        chunkOffsets.setLong(8, chunkOffset + compressedLength + CHECKSUM_LENGTH); // Next chunk offset (current + data + checksum)
+        chunkOffsets.set(0, chunkOffset);                                    // This chunk's compressed offset
+        chunkOffsets.set(1, chunkOffset + compressedLength + CHECKSUM_LENGTH); // Next chunk offset (current + data + checksum)
 
         long dataLength = (chunkIndex + 1) * chunkLength;                 // Total uncompressed data (one chunk = 16KB)
         long compressedFileLength = chunkOffset + compressedLength + CHECKSUM_LENGTH; // Total compressed file size
@@ -467,9 +467,10 @@ public class DirectCompressedChunkReaderTest extends CompressedChunkReaderTestBa
         return new CompressionMetadata(chunksIndexFile,
                                        params,
                                        chunkOffsets,
-                                       chunkOffsets.size(),
                                        dataLength,
                                        compressedFileLength,
+                                       Integer.numberOfTrailingZeros(chunkLength),
+                                       0,
                                        null);
     }
 
