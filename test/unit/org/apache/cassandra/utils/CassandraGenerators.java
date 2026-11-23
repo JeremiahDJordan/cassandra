@@ -73,7 +73,8 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SchemaCQLHelper;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
-import org.apache.cassandra.db.compaction.AbstractCompactionStrategy;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
+import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategyOptions;
@@ -555,9 +556,9 @@ public final class CassandraGenerators
         SizeTiered(SizeTieredCompactionStrategy.class),
         Leveled(LeveledCompactionStrategy.class),
         Unified(UnifiedCompactionStrategy.class);
-        private final Class<? extends AbstractCompactionStrategy> klass;
+        private final Class<? extends CompactionStrategy> klass;
 
-        KnownCompactionAlgo(Class<? extends AbstractCompactionStrategy> klass)
+        KnownCompactionAlgo(Class<? extends CompactionStrategy> klass)
         {
             this.klass = klass;
         }
@@ -693,17 +694,17 @@ public final class CassandraGenerators
                 Map<String, String> options = new HashMap<>();
                 if (nextBoolean(rnd))
                     options.put(CompactionParams.Option.PROVIDE_OVERLAPPING_TOMBSTONES.toString(), tombstoneOptionGen.generate(rnd).name());
-                if (CompactionParams.supportsThresholdParams(algo.klass) && nextBoolean(rnd))
+                if (CompactionStrategyOptions.supportsThresholdParams(algo.klass) && nextBoolean(rnd))
                 {
                     options.put(CompactionParams.Option.MIN_THRESHOLD.toString(), Long.toString(rnd.next(Constraint.between(2, 4))));
                     options.put(CompactionParams.Option.MAX_THRESHOLD.toString(), Long.toString(rnd.next(Constraint.between(5, 32))));
                 }
                 if (nextBoolean(rnd))
-                    options.put(AbstractCompactionStrategy.TOMBSTONE_THRESHOLD_OPTION, tombstoneThreshold.generate(rnd).toString());
+                    options.put(CompactionStrategyOptions.TOMBSTONE_THRESHOLD_OPTION, tombstoneThreshold.generate(rnd).toString());
                 if (nextBoolean(rnd))
-                    options.put(AbstractCompactionStrategy.UNCHECKED_TOMBSTONE_COMPACTION_OPTION, uncheckedTombstoneCompaction.generate(rnd).toString());
+                    options.put(CompactionStrategyOptions.UNCHECKED_TOMBSTONE_COMPACTION_OPTION, uncheckedTombstoneCompaction.generate(rnd).toString());
                 if (nextBoolean(rnd))
-                    options.put(AbstractCompactionStrategy.ONLY_PURGE_REPAIRED_TOMBSTONES, onlyPurgeRepairedTombstones.generate(rnd).toString());
+                    options.put(CompactionStrategyOptions.ONLY_PURGE_REPAIRED_TOMBSTONES, onlyPurgeRepairedTombstones.generate(rnd).toString());
                 switch (algo)
                 {
                     case SizeTiered:
