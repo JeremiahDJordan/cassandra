@@ -278,18 +278,24 @@ public class FileHandle extends SharedCloseableImpl
             Rebufferer.BufferHolder bufferHolder = sliceDescriptor.dataStart > 0
                                                    ? Rebufferer.emptyBufferHolderAt(sliceDescriptor.dataStart)
                                                    : Rebufferer.EMPTY;
+            // Not prefetched: prefetch reads can still run after close() releases this handle.
             return new RandomAccessReader.RandomAccessReaderWithOwnFile(instantiateRebufferer(limiter, isScan, ReadPattern.RANDOM), order, bufferHolder, this);
         }
         else if (onReaderClose == OnReaderClose.RETAIN_FILE_OPEN)
         {
-            return createReader(limiter, isScan, sliceDescriptor.dataStart, ReadPattern.RANDOM);
+            return createReader(limiter, isScan, sliceDescriptor.dataStart, readPattern(isScan));
         }
         throw new IllegalArgumentException("Unknown close policy: " + onReaderClose);
     }
 
     public RandomAccessReader createReader(long position, boolean isScan)
     {
-        return createReader(null, isScan, position, ReadPattern.RANDOM);
+        return createReader(null, isScan, position, readPattern(isScan));
+    }
+
+    private static ReadPattern readPattern(boolean isScan)
+    {
+        return isScan ? ReadPattern.SEQUENTIAL : ReadPattern.RANDOM;
     }
 
     /**

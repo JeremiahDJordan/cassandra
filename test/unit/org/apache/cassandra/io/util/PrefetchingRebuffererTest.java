@@ -20,6 +20,7 @@ package org.apache.cassandra.io.util;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +41,7 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.mockito.Mockito;
 
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -179,6 +181,25 @@ public class PrefetchingRebuffererTest
         assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
         rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
         rebufferer.close();
+    }
+
+    @Test
+    public void testNoPrefetchingWhenReaderOwnsFile() throws IOException
+    {
+        File file = FileUtils.createTempFile("prefetching", "test");
+        Files.write(file.toPath(), new byte[PAGE_SIZE * 4]);
+        try (FileHandle handle = new FileHandle.Builder(file).bufferSize(PAGE_SIZE).complete())
+        {
+            try (RandomAccessReader reader = handle.createReader(null, true))
+            {
+                assertSame(PrefetchingRebufferer.class, reader.rebufferer.getClass());
+            }
+
+            try (RandomAccessReader reader = handle.sharedCopy().createReader(null, true, FileHandle.OnReaderClose.CLOSE_FILE))
+            {
+                assertNotSame(PrefetchingRebufferer.class, reader.rebufferer.getClass());
+            }
+        }
     }
 
     @Test
