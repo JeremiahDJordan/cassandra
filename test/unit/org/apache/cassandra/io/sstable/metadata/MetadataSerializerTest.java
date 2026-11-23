@@ -337,7 +337,7 @@ public class MetadataSerializerTest
 
     private static void writeCompressionInfo(Descriptor desc, CompressionParams params)
     {
-        try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, desc.fileFor(Components.COMPRESSION_INFO)))
+        try (CompressionMetadata.Writer writer = CompressionMetadata.Writer.open(params, desc.fileFor(Components.COMPRESSION_INFO), null))
         {
             writer.finalizeLength(0, 0).prepareToCommit();
             Throwable t = writer.commit(null);
