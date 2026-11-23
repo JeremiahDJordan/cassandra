@@ -803,7 +803,7 @@ public class SchemaChangesTest
 
         // when
         SchemaTransformation transformation = SchemaTransformations.updateSystemKeyspace(currentKeyspace, 1);
-        Keyspaces after = transformation.apply(Keyspaces.of(previousKeyspace));
+        Keyspaces after = transformation.apply(ClusterMetadataTestHelper.minimalForTesting(Keyspaces.of(previousKeyspace)));
 
         // then
         KeyspaceMetadata keyspaceAfterTransformation = after.getNullable("ks2");
