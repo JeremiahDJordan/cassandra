@@ -200,13 +200,74 @@ public class StatementRestrictions
     {
         this.table = table;
         this.indexHints = indexHints;
-        this.partitionKeyRestrictions = PartitionKeySingleRestrictionSet.builder(table.partitionKeyAsClusteringComparator())
-                                                                        .build(IndexRegistry.obtain(table));
-        this.clusteringColumnsRestrictions = ClusteringColumnRestrictions.builder(table, allowFiltering).build();
-        this.nonPrimaryKeyRestrictions = RestrictionSet.builder().build();
+        this.partitionKeyRestrictions = new PartitionKeyRestrictions(table.partitionKeyAsClusteringComparator());
+        this.clusteringColumnsRestrictions = new ClusteringColumnRestrictions(table, allowFiltering);
+        this.nonPrimaryKeyRestrictions = RestrictionSet.empty();
         this.notNullColumns = ImmutableSet.of();
         this.filterRestrictions = IndexRestrictions.of();
         this.children = Collections.emptyList();
+    }
+
+    public StatementRestrictions(ClientState state,
+                                 StatementType type,
+                                 TableMetadata table,
+                                 IndexHints indexHints,
+                                 WhereClause whereClause,
+                                 VariableSpecifications boundNames,
+                                 List<Ordering> orderings,
+                                 Object owner,
+                                 boolean selectsOnlyStaticColumns,
+                                 boolean allowFiltering,
+                                 boolean forView)
+    {
+        this(state, type, table, indexHints, whereClause, boundNames, orderings, owner, selectsOnlyStaticColumns, type.allowUseOfSecondaryIndices(), allowFiltering, forView);
+    }
+
+    /*
+     * We want to override allowUseOfSecondaryIndices flag from the StatementType for MV statements
+     * to avoid initing the Keyspace and SecondaryIndexManager.
+     */
+    public StatementRestrictions(ClientState state,
+                                 StatementType type,
+                                 TableMetadata table,
+                                 IndexHints indexHints,
+                                 WhereClause whereClause,
+                                 VariableSpecifications boundNames,
+                                 List<Ordering> orderings,
+                                 Object owner,
+                                 boolean selectsOnlyStaticColumns,
+                                 boolean allowUseOfSecondaryIndices,
+                                 boolean allowFiltering,
+                                 boolean forView)
+    {
+        this(new Builder(state,
+                         type,
+                         table,
+                         whereClause,
+                         boundNames,
+                         orderings,
+                         indexHints,
+                         owner,
+                         selectsOnlyStaticColumns,
+                         allowUseOfSecondaryIndices,
+                         allowFiltering,
+                         forView).build());
+    }
+
+    private StatementRestrictions(StatementRestrictions restrictions)
+    {
+        this(restrictions.table,
+             restrictions.indexHints,
+             restrictions.partitionKeyRestrictions,
+             restrictions.clusteringColumnsRestrictions,
+             restrictions.nonPrimaryKeyRestrictions,
+             restrictions.notNullColumns,
+             restrictions.isDisjunction,
+             restrictions.usesSecondaryIndexing,
+             restrictions.isKeyRange,
+             restrictions.hasRegularColumnsRestrictions,
+             restrictions.filterRestrictions,
+             restrictions.children);
     }
 
     /**
@@ -290,55 +351,6 @@ public class StatementRestrictions
         this.children = children;
     }
 
-    public static StatementRestrictions create(ClientState state,
-                                               StatementType type,
-                                               TableMetadata table,
-                                               WhereClause whereClause,
-                                               VariableSpecifications boundNames,
-                                               List<Ordering> orderings,
-                                               IndexHints indexHints,
-                                               boolean selectsOnlyStaticColumns,
-                                               boolean allowFiltering,
-                                               boolean forView)
-    {
-        return new Builder(state,
-                           type,
-                           table,
-                           whereClause,
-                           boundNames,
-                           orderings,
-                           indexHints,
-                           selectsOnlyStaticColumns,
-                           type.allowUseOfSecondaryIndices(),
-                           allowFiltering,
-                           forView).build();
-    }
-
-    public static StatementRestrictions create(ClientState state,
-                                               StatementType type,
-                                               TableMetadata table,
-                                               WhereClause whereClause,
-                                               VariableSpecifications boundNames,
-                                               List<Ordering> orderings,
-                                               IndexHints indexHints,
-                                               boolean selectsOnlyStaticColumns,
-                                               boolean allowUseOfSecondaryIndices,
-                                               boolean allowFiltering,
-                                               boolean forView)
-    {
-        return new Builder(state,
-                           type,
-                           table,
-                           whereClause,
-                           boundNames,
-                           orderings,
-                           indexHints,
-                           selectsOnlyStaticColumns,
-                           allowUseOfSecondaryIndices,
-                           allowFiltering,
-                           forView).build();
-    }
-
     /**
      * Build a <code>StatementRestrictions</code> from a <code>WhereClause</code> for a given
      * <code>StatementType</code>, <code>TableMetadata</code> and <code>VariableSpecifications</code>
@@ -357,6 +369,7 @@ public class StatementRestrictions
 
         private final List<Ordering> orderings;
         private final IndexHints indexHints;
+        private final Object owner;
         private final boolean selectsOnlyStaticColumns;
         private final boolean allowUseOfSecondaryIndices;
         private final boolean allowFiltering;
@@ -369,6 +382,7 @@ public class StatementRestrictions
                        VariableSpecifications boundNames,
                        List<Ordering> orderings,
                        IndexHints indexHints,
+                       Object owner,
                        boolean selectsOnlyStaticColumns,
                        boolean allowUseOfSecondaryIndices,
                        boolean allowFiltering,
@@ -381,6 +395,7 @@ public class StatementRestrictions
             this.boundNames = boundNames;
             this.orderings = orderings;
             this.indexHints = indexHints;
+            this.owner = owner;
             this.selectsOnlyStaticColumns = selectsOnlyStaticColumns;
             this.allowUseOfSecondaryIndices = allowUseOfSecondaryIndices;
             this.allowFiltering = allowFiltering;
@@ -416,9 +431,9 @@ public class StatementRestrictions
             assert element instanceof WhereClause.AndElement || nestingLevel > 0:
                     "Root of the WHERE clause expression tree must be a conjunction";
 
-            PartitionKeySingleRestrictionSet.Builder partitionKeyRestrictionSet = PartitionKeySingleRestrictionSet.builder(table.partitionKeyAsClusteringComparator());
-            ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);
-            RestrictionSet.Builder nonPrimaryKeyRestrictionSet = RestrictionSet.builder();
+            PartitionKeyRestrictions partitionKeyRestrictions = new PartitionKeyRestrictions(table.partitionKeyAsClusteringComparator());
+            ClusteringColumnRestrictions clusteringColumnsRestrictions = new ClusteringColumnRestrictions(table, allowFiltering);
+            RestrictionSet nonPrimaryKeyRestrictions = RestrictionSet.empty();
             ImmutableSet.Builder<ColumnMetadata> notNullColumnsBuilder = ImmutableSet.builder();
 
 
@@ -426,7 +441,7 @@ public class StatementRestrictions
             // and by adding first, we ensure that merging restrictions works as expected.
             // The long term solution will break ordering out into its own abstraction.
             if (nestingLevel == 0)
-                addOrderingRestrictions(orderings, indexRegistry, nonPrimaryKeyRestrictionSet);
+                nonPrimaryKeyRestrictions = addOrderingRestrictions(orderings, indexRegistry, nonPrimaryKeyRestrictions);
 
             /*
              * WHERE clause. For a given entity, rules are:
@@ -451,11 +466,11 @@ public class StatementRestrictions
                     if (!forView)
                         throw invalidRequest("Unsupported restriction: %s", relation);
 
-                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, indexHints).getColumnDefs());
+                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, owner, allowFiltering, indexHints).columns());
                 }
                 else
                 {
-                    Restriction restriction = relation.toRestriction(table, boundNames, indexHints);
+                    SingleRestriction restriction = relation.toRestriction(table, boundNames, owner, allowFiltering, indexHints);
 
                     // A LIKE restriction that no index supports is filtered on string columns of a SELECT, which
                     // requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks that the replicas support it.
@@ -464,7 +479,7 @@ public class StatementRestrictions
                         && (!type.allowUseOfSecondaryIndices()
                             || forView
                             || (!restriction.hasSupportingIndex(indexRegistry, indexHints)
-                                && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn()))))
+                                && !LikeRestriction.supportsFiltering(restriction.firstColumn()))))
                     {
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
@@ -472,7 +487,7 @@ public class StatementRestrictions
                         }
                         else
                         {
-                            throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, restriction.getFirstColumn());
+                            throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, restriction.firstColumn());
                         }
                     }
                     if (relation.operator() == Operator.ANALYZER_MATCHES)
@@ -489,12 +504,12 @@ public class StatementRestrictions
                             }
                             else
                             {
-                                throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE, restriction.getFirstColumn());
+                                throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE, restriction.firstColumn());
                             }
                         }
                     }
     
-                    ColumnMetadata def = restriction.getFirstColumn();
+                    ColumnMetadata def = restriction.firstColumn();
                     if (def.isPartitionKey())
                     {
                         // All partition key restrictions must be a part of the top-level AND operation.
@@ -505,7 +520,7 @@ public class StatementRestrictions
                         if (nestingLevel > 0)
                             throw invalidRequest(StatementRestrictions.PARTITION_KEY_RESTRICTION_MUST_BE_TOP_LEVEL, def);
 
-                        partitionKeyRestrictionSet.addRestriction(restriction);
+                        partitionKeyRestrictions = partitionKeyRestrictions.mergeWith(restriction);
                     }
                     // If a clustering column restriction is nested (under OR operator),
                     // we can't treat it as a real clustering column,
@@ -517,18 +532,15 @@ public class StatementRestrictions
                         // we can't treat it as a real clustering column,
                         // but instead we treat it as a regular column and use
                         // index (if we have one) or use row filtering on it; hence we require nestingLevel == 0 check here
-                        clusteringColumnsRestrictionSet.addRestriction(restriction);
+                        clusteringColumnsRestrictions = clusteringColumnsRestrictions.mergeWith(restriction, indexRegistry, indexHints);
                     }
                     else
                     {
-                        nonPrimaryKeyRestrictionSet.addRestriction((SingleRestriction) restriction, element.isDisjunction());
+                        nonPrimaryKeyRestrictions = nonPrimaryKeyRestrictions.addRestriction(restriction, element.isDisjunction());
                     }
                 }
             }
 
-            PartitionKeyRestrictions partitionKeyRestrictions = partitionKeyRestrictionSet.build(indexRegistry);
-            ClusteringColumnRestrictions clusteringColumnsRestrictions = clusteringColumnsRestrictionSet.build();
-            RestrictionSet nonPrimaryKeyRestrictions = nonPrimaryKeyRestrictionSet.build();
             ImmutableSet<ColumnMetadata> notNullColumns = notNullColumnsBuilder.build();
             boolean hasRegularColumnsRestrictions = nonPrimaryKeyRestrictions.hasRestrictionFor(ColumnMetadata.Kind.REGULAR);
             boolean usesSecondaryIndexing = false;
@@ -562,7 +574,7 @@ public class StatementRestrictions
                 checkFalse(partitionKeyRestrictions.isOnToken(),
                            "The token function cannot be used in WHERE clauses for %s statements", type);
     
-                if (partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents(table))
+                if (partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents())
                     throw invalidRequest("Some partition key parts are missing: %s",
                                          Joiner.on(", ").join(getPartitionKeyUnrestrictedComponents(partitionKeyRestrictions)));
 
@@ -577,7 +589,7 @@ public class StatementRestrictions
                 if (partitionKeyRestrictions.isOnToken())
                     isKeyRange = true;
     
-                if (partitionKeyRestrictions.isEmpty() && partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents(table))
+                if (partitionKeyRestrictions.isEmpty() && partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents())
                 {
                     isKeyRange = true;
                     usesSecondaryIndexing = hasQueryableIndex;
@@ -590,7 +602,7 @@ public class StatementRestrictions
                 // If a component of the partition key is restricted by a relation, all preceding
                 // components must have a EQ. Only the last partition key component can be in IN relation.
                 // If partition key restrictions exist and this is a disjunction then we may need filtering
-                if (partitionKeyRestrictions.needFiltering(table) || (!partitionKeyRestrictions.isEmpty() && element.isDisjunction()))
+                if (partitionKeyRestrictions.needFiltering() || (!partitionKeyRestrictions.isEmpty() && element.isDisjunction()))
                 {
                     if (!allowFiltering && !forView && !hasQueryableIndex && requiresAllowFilteringIfNotSpecified(table))
                         throw new InvalidRequestException(allowFilteringMessage(state));
@@ -602,7 +614,7 @@ public class StatementRestrictions
 
             // Some but not all of the partition key columns have been specified or they form part of a disjunction;
             // hence we need turn these restrictions into a row filter.
-            if (usesSecondaryIndexing || partitionKeyRestrictions.needFiltering(table) || element.isDisjunction())
+            if (usesSecondaryIndexing || partitionKeyRestrictions.needFiltering() || element.isDisjunction())
                 filterRestrictionsBuilder.add(partitionKeyRestrictions);
 
             if (selectsOnlyStaticColumns && !clusteringColumnsRestrictions.isEmpty())
@@ -656,7 +668,7 @@ public class StatementRestrictions
                     else if (!allowFiltering)
                     {
                         List<ColumnMetadata> clusteringColumns = table.clusteringColumns();
-                        List<ColumnMetadata> restrictedColumns = clusteringColumnsRestrictions.getColumnDefs();
+                        List<ColumnMetadata> restrictedColumns = clusteringColumnsRestrictions.columns();
     
                         for (int i = 0, m = restrictedColumns.size(); i < m; i++)
                         {
@@ -703,7 +715,7 @@ public class StatementRestrictions
                 if (!type.allowNonPrimaryKeyInWhereClause())
                 {
                     Collection<ColumnIdentifier> nonPrimaryKeyColumns =
-                            ColumnMetadata.toIdentifiers(nonPrimaryKeyRestrictions.getColumnDefs());
+                            ColumnMetadata.toIdentifiers(nonPrimaryKeyRestrictions.columns());
     
                     throw invalidRequest("Non PRIMARY KEY columns found in where clause: %s ",
                                          Joiner.on(", ").join(nonPrimaryKeyColumns));
@@ -712,7 +724,7 @@ public class StatementRestrictions
                     usesSecondaryIndexing = true;
                 else
                 {
-                    Optional<ColumnMetadata> vectorColumn = nonPrimaryKeyRestrictions.getColumnDefs().stream().filter(c -> c.type.isVector()).findFirst();
+                    Optional<ColumnMetadata> vectorColumn = nonPrimaryKeyRestrictions.columns().stream().filter(c -> c.type.isVector()).findFirst();
                     if (vectorColumn.isPresent())
                     {
                         var vc = vectorColumn.get();
@@ -782,8 +794,8 @@ public class StatementRestrictions
             if (isKeyRange
                 || clusteringColumnsRestrictions.isEmpty()
                 || clusteringColumnsRestrictions.needFiltering()
-                || partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents(table)
-                || partitionKeyRestrictions.needFiltering(table))
+                || partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents()
+                || partitionKeyRestrictions.needFiltering())
                 return false;
 
             for (Restriction restriction : clusteringColumnsRestrictions.restrictions())
@@ -815,9 +827,10 @@ public class StatementRestrictions
          *
          * @param orderings orderings from the select statement
          * @param indexRegistry used to check if the ordering is supported by an index
-         * @param receiver target restriction builder to receive the additional restrictions
+         * @param receiver target restriction set to receive the additional restrictions
+         * @return the restriction set with the additional restrictions
          */
-        private void addOrderingRestrictions(List<Ordering> orderings, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
+        private RestrictionSet addOrderingRestrictions(List<Ordering> orderings, IndexRegistry indexRegistry, RestrictionSet receiver)
         {
             List<Ordering> indexOrderings = orderings.stream().filter(o -> o.expression.hasNonClusteredOrdering()).collect(Collectors.toList());
 
@@ -836,7 +849,7 @@ public class StatementRestrictions
 
                 SingleRestriction restriction = ordering.expression.toRestriction();
 
-                ColumnMetadata column = restriction.getFirstColumn();
+                ColumnMetadata column = restriction.firstColumn();
 
                 if (!restriction.hasSupportingIndex(indexRegistry, indexHints))
                 {
@@ -857,8 +870,9 @@ public class StatementRestrictions
                                                                     column.kind.name().toLowerCase().replace("_", " "),
                                                                     column.name));
 
-                receiver.addRestriction(restriction, false);
+                return receiver.addRestriction(restriction, false);
             }
+            return receiver;
         }
 
         private CustomIndexExpression prepareCustomIndexExpression(List<CustomIndexExpression> expressions,
@@ -886,7 +900,7 @@ public class StatementRestrictions
             if (expressionType == null)
                 throw IndexRestrictions.customExpressionNotSupported(expression.targetIndex);
 
-            expression.prepareValue(table, expressionType, boundNames);
+            expression.prepareValue(table, expressionType, boundNames, owner);
             return expression;
         }
 
@@ -897,7 +911,7 @@ public class StatementRestrictions
         private Collection<ColumnIdentifier> getPartitionKeyUnrestrictedComponents(PartitionKeyRestrictions partitionKeyRestrictions)
         {
             List<ColumnMetadata> list = new ArrayList<>(table.partitionKeyColumns());
-            list.removeAll(partitionKeyRestrictions.getColumnDefs());
+            list.removeAll(partitionKeyRestrictions.columns());
             return ColumnMetadata.toIdentifiers(list);
         }
 
@@ -908,7 +922,7 @@ public class StatementRestrictions
         private Collection<ColumnIdentifier> getUnrestrictedClusteringColumns(ClusteringColumnRestrictions clusteringColumnsRestrictions)
         {
             List<ColumnMetadata> missingClusteringColumns = new ArrayList<>(table.clusteringColumns());
-            missingClusteringColumns.removeAll(clusteringColumnsRestrictions.getColumnDefs());
+            missingClusteringColumns.removeAll(clusteringColumnsRestrictions.columns());
             return ColumnMetadata.toIdentifiers(missingClusteringColumns);
         }
     }
@@ -1036,7 +1050,7 @@ public class StatementRestrictions
         if (notNullColumns().contains(column))
             return true;
 
-        if (getRestrictions(column.kind).getColumnDefs().contains(column))
+        if (getRestrictions(column.kind).columns().contains(column))
             return true;
 
         for (StatementRestrictions child : children)
@@ -1402,7 +1416,7 @@ public class StatementRestrictions
                 for (Index index : indexRegistry.listNotExcludedIndexes(indexHints))
                 {
                     // If a column restriction has an index which was not picked up by hasSupportingIndex, it means it's an unsupported restriction
-                    for (ColumnMetadata column : restriction.getColumnDefs())
+                    for (ColumnMetadata column : restriction.columns())
                     {
                         if (index.dependsOn(column))
                         {
