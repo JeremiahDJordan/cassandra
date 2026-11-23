@@ -56,7 +56,7 @@ public class DistributedSchemaTest
         TableMetadata nonstandard = TableMetadata.builder(SchemaConstants.AUTH_KEYSPACE_NAME, "nonstandard")
                                                  .addPartitionKeyColumn("pk", Int32Type.instance)
                                                  .comment("A non-standard table that should be preserved")
-                                                 .params(TableParams.builder().readRepair(ReadRepairStrategy.NONE).build())
+                                                 .params(TableParams.builder(SchemaConstants.AUTH_KEYSPACE_NAME).readRepair(ReadRepairStrategy.NONE).build())
                                                  .build();
         KeyspaceMetadata km = KeyspaceMetadata.create(SchemaConstants.AUTH_KEYSPACE_NAME,
                                                       KeyspaceParams.simple(3),
