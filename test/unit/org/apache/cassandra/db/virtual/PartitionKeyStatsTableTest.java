@@ -46,6 +46,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -245,6 +246,15 @@ public class PartitionKeyStatsTableTest extends CQLTester
         List<Row> all = rs.all();
         assertEquals(0, all.size());
         assertEquals(0, scanned.get());
+    }
+
+    @Test
+    public void testKeyInDisjunction()
+    {
+        assertThatThrownBy(() -> executeNetWithPaging("SELECT * FROM vts.partition_key_statistics WHERE keyspace_name = ? AND table_name = ? AND (key = '00' OR key = '01')",
+                                                      10, KEYSPACE, table))
+        .isInstanceOf(InvalidQueryException.class)
+        .hasMessageContaining("can't be used in an OR");
     }
 
     @Test

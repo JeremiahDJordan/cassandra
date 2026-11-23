@@ -129,8 +129,9 @@ public abstract class AbstractMutableLazyVirtualTable extends AbstractLazyVirtua
         }
         else
         {
-            for (Row row : update)
-                applyRow(pks, row);
+            Iterator<Row> rows = update.rowIterator();
+            while (rows.hasNext())
+                applyRow(pks, rows.next());
             if (!update.staticRow().isEmpty())
                 applyRow(pks, update.staticRow());
         }

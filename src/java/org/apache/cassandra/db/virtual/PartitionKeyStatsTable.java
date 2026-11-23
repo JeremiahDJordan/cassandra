@@ -21,6 +21,7 @@ package org.apache.cassandra.db.virtual;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -114,6 +115,7 @@ public class PartitionKeyStatsTable implements VirtualTable
     private static final String KEYSPACE_NOT_EXIST_ERROR = "The keyspace '%s' does not exist.";
     private static final String TABLE_NOT_EXIST_ERROR = "The table '%s' does not exist in the keyspace '%s'.";
     private static final String KEY_ONLY_EQUALS_ERROR = "The 'key' column can only be used in an equality query for this virtual table.";
+    private static final String KEY_IN_DISJUNCTION_ERROR = "The 'key' column can't be used in an OR for this virtual table.";
     private static final String KEY_NOT_WITHIN_BOUNDS_ERROR = "The specified 'key' is not within the provided token value bounds.";
     private static final String PARTITIONER_NOT_SUPPORTED = "Partitioner '%s' for table '%s' in keyspace '%s' is not supported.";
 
@@ -307,7 +309,14 @@ public class PartitionKeyStatsTable implements VirtualTable
         }
 
         // override min/max of token if the `key` is specified
-        for (RowFilter.Expression expression : rowFilter.getExpressions())
+        RowFilter.FilterElement root = rowFilter.root();
+        List<RowFilter.Expression> conjuncts = root.isDisjunction() ? Collections.emptyList() : root.expressions();
+        for (RowFilter.Expression expression : rowFilter.expressions())
+        {
+            if (expression.column().name.toString().equals(COLUMN_KEY) && !conjuncts.contains(expression))
+                throw new InvalidRequestException(KEY_IN_DISJUNCTION_ERROR);
+        }
+        for (RowFilter.Expression expression : conjuncts)
         {
             if (expression.column().name.toString().equals(COLUMN_KEY))
             {
