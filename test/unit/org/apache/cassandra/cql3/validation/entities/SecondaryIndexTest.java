@@ -52,6 +52,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
@@ -576,7 +577,7 @@ public class SecondaryIndexTest extends CQLTester
                              "CREATE INDEX ON %s (KEYS(non_frozen_list))");
         assertInvalidMessage("Cannot create index on entries of column non_frozen_list with non-map type",
                              "CREATE INDEX ON %s (ENTRIES(non_frozen_list))");
-        assertInvalidMessage("full() indexes can only be created on frozen collections",
+        assertInvalidMessage("full() non-SAI indexes can only be created on frozen collections",
                              "CREATE INDEX ON %s (FULL(non_frozen_list))");
 
         // Unsupported index types for non-frozen set
@@ -584,11 +585,11 @@ public class SecondaryIndexTest extends CQLTester
                              "CREATE INDEX ON %s (KEYS(non_frozen_set))");
         assertInvalidMessage("Cannot create index on entries of column non_frozen_set with non-map type",
                              "CREATE INDEX ON %s (ENTRIES(non_frozen_set))");
-        assertInvalidMessage("full() indexes can only be created on frozen collections",
+        assertInvalidMessage("full() non-SAI indexes can only be created on frozen collections",
                              "CREATE INDEX ON %s (FULL(non_frozen_set))");
 
         // Unsupported index types for non-frozen map
-        assertInvalidMessage("full() indexes can only be created on frozen collections",
+        assertInvalidMessage("full() non-SAI indexes can only be created on frozen collections",
                              "CREATE INDEX ON %s (FULL(non_frozen_map))");
 
         // Unsupported index types for frozen list
@@ -1245,7 +1246,7 @@ public class SecondaryIndexTest extends CQLTester
         indexName = createIndexAsync("CREATE CUSTOM INDEX ON %s (value) USING '" + ReadOnlyOnFailureIndex.class.getName() + "'");
         index = (ReadOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         waitForIndexBuilds(indexName);
-        assertInvalidThrow(IndexBuildInProgressException.class, "SELECT value FROM %s WHERE value = 1");
+        assertInvalidThrow(IndexNotAvailableException.class, "SELECT value FROM %s WHERE value = 1");
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 1, 1, 1);
         assertEquals(0, index.rowsInserted.size());
 
@@ -1288,7 +1289,7 @@ public class SecondaryIndexTest extends CQLTester
         waitForIndexBuilds(indexName);
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 1, 1, 1);
         assertEquals(1, index.rowsInserted.size());
-        assertInvalidThrow(IndexBuildInProgressException.class, "SELECT value FROM %s WHERE value = 1");
+        assertInvalidThrow(IndexNotAvailableException.class, "SELECT value FROM %s WHERE value = 1");
 
         // Upon recovery, we can query data again
         index.reset();
