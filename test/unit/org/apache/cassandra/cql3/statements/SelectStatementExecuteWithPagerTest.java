@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.cql3.statements;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -32,6 +31,7 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -129,7 +129,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
      * wire format between pages and the group is rebuilt implicitly (same instance) each time.
      */
     private <T> List<T> pageAll(SelectStatement select, SinglePartitionReadCommand.Group group, int pageRows,
-                                java.util.function.Function<List<ByteBuffer>, T> decoder)
+                                java.util.function.Function<List<byte[]>, T> decoder)
     {
         List<T> got = new ArrayList<>();
         PagingState state = null;
@@ -138,7 +138,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         {
             ResultMessage.Rows msg = onePage(select, group, options(PageSize.inRows(pageRows), state));
             assertTrue("page exceeded requested size", msg.result.rows.size() <= pageRows);
-            for (List<ByteBuffer> row : msg.result.rows)
+            for (List<byte[]> row : msg.result.rows)
                 got.add(decoder.apply(row));
             state = roundTrip(msg.result.metadata.getPagingState());
             assertTrue("paging did not terminate", ++guard < 1000);
@@ -147,9 +147,9 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         return got;
     }
 
-    private static int intCol(List<ByteBuffer> row, int i)
+    private static int intCol(List<byte[]> row, int i)
     {
-        return Int32Type.instance.compose(row.get(i));
+        return Int32Type.instance.compose(row.get(i), ByteArrayAccessor.instance);
     }
 
     @Test
@@ -187,7 +187,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         // One big page: everything comes back at once and there is no continuation.
         ResultMessage.Rows msg = onePage(select, group, options(PageSize.inRows(1000), null));
         List<Integer> got = new ArrayList<>();
-        for (List<ByteBuffer> row : msg.result.rows) got.add(intCol(row, 0));
+        for (List<byte[]> row : msg.result.rows) got.add(intCol(row, 0));
 
         assertEquals(List.of(4, 3, 2, 1, 0), got);
         assertNull("no continuation expected for a complete single page", msg.result.metadata.getPagingState());
@@ -227,7 +227,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         // OFFSET disables user-facing paging (readAll), so the answer arrives in one response.
         ResultMessage.Rows msg = onePage(select, group, options(PageSize.inRows(1000), null));
         List<Integer> got = new ArrayList<>();
-        for (List<ByteBuffer> row : msg.result.rows) got.add(intCol(row, 0));
+        for (List<byte[]> row : msg.result.rows) got.add(intCol(row, 0));
 
         assertEquals(List.of(9, 0, 5, 1), got);
     }
@@ -298,7 +298,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         ResultMessage.Rows msg = onePage(select, group, options(PageSize.inRows(2), null));
 
         assertEquals(1, msg.result.rows.size());
-        assertEquals(6L, (long) LongType.instance.compose(msg.result.rows.get(0).get(0)));
+        assertEquals(6L, (long) LongType.instance.compose(msg.result.rows.get(0).get(0), ByteArrayAccessor.instance));
     }
 
     @Test
@@ -317,7 +317,7 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
 
         assertEquals(4, msg.result.rows.size());
         List<Integer> pks = new ArrayList<>();
-        for (List<ByteBuffer> row : msg.result.rows)
+        for (List<byte[]> row : msg.result.rows)
         {
             pks.add(intCol(row, 0));
             assertNotNull("writetime column must be present", row.get(1));

@@ -200,8 +200,9 @@ public class BatchTest
         assertThat(queryOptions.getVariables()).isEmpty();
 
         List<List<ByteBuffer>> variables = Collections.singletonList(Collections.singletonList(ByteBufferUtil.bytes(1)));
+        List<byte[][]> values = Collections.singletonList(new byte[][]{ ByteBufferUtil.getArray(ByteBufferUtil.bytes(1)) });
         List<Object> queryOrIdList = Collections.singletonList(1);
-        queryOptions = BatchQueryOptions.withPerStatementVariables(QueryOptions.DEFAULT, variables, queryOrIdList);
+        queryOptions = BatchQueryOptions.withPerStatementVariables(QueryOptions.DEFAULT, values, queryOrIdList);
         assertThat(queryOptions.getVariables()).isEqualTo(variables);
         assertThat(queryOptions.getQueryOrIdList()).isEqualTo(queryOrIdList);
     }

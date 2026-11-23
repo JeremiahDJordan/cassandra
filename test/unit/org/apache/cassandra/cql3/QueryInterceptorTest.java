@@ -39,6 +39,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
 
@@ -213,7 +214,8 @@ public class QueryInterceptorTest extends CQLTester
         for (int index = 0; index < rows.length; index++)
         {
             Object[] row = rows[index];
-            resultSet.addRow(Arrays.asList(Int32Type.instance.decompose((Integer)row[0]), Int32Type.instance.decompose((Integer)row[1])));
+            resultSet.addRow(Arrays.asList(ByteBufferUtil.getArray(Int32Type.instance.decompose((Integer)row[0])),
+                                           ByteBufferUtil.getArray(Int32Type.instance.decompose((Integer)row[1]))));
         }
         return new ResultMessage.Rows(resultSet);
     }
