@@ -205,8 +205,13 @@ final class LogTransaction extends AbstractLogTransaction
         }
     }
 
-    void takeOwnership(LogTransaction log)
+    @Override
+    public void takeOwnership(AbstractLogTransaction other)
     {
+        if (!(other instanceof LogTransaction))
+            throw new IllegalArgumentException("Cannot take ownership of the files of a " + other.getClass().getName());
+
+        LogTransaction log = (LogTransaction) other;
         synchronized (lock)
         {
             if (state() != State.IN_PROGRESS)

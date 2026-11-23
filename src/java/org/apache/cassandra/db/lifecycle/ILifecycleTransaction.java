@@ -33,6 +33,26 @@ import org.apache.cassandra.utils.concurrent.Transactional;
 public interface ILifecycleTransaction extends Transactional
 {
     void trackNew(SSTable sstable);
+
+    /**
+     * Called when a new sstable and its indexes have been fully written.
+     * Implementation must be thread safe and not alter the state of the transaction.
+     *
+     * @param table - the newly written sstable to be tracked
+     */
+    default void trackNewWritten(SSTable table)
+    {
+    }
+
+    /**
+     * Track new index files attached to the given sstable. Used by CNDB to upload new archive file
+     *
+     * @param table on which index files should be tracked
+     */
+    default void trackNewAttachedIndexFiles(SSTable table)
+    {
+    }
+
     void untrackNew(SSTable sstable);
     OperationType opType();
     void checkpoint();

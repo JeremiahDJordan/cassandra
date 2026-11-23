@@ -23,6 +23,7 @@ import java.util.Set;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.validation.CompactionValidationMetrics;
 import org.apache.cassandra.db.compaction.validation.CompactionValidationTask;
+import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -34,8 +35,44 @@ import static org.apache.cassandra.db.compaction.OperationType.COMPACTION;
  * if the transaction succeeds the old files should be deleted and the new ones kept;
  * vice-versa if it fails.
  */
-public abstract class AbstractLogTransaction extends Transactional.AbstractTransactional implements Transactional, LifecycleNewTracker
+public abstract class AbstractLogTransaction extends Transactional.AbstractTransactional implements Transactional
 {
+    public abstract void trackNew(SSTable table);
+
+    /**
+     * See {@link ILifecycleTransaction#trackNewWritten(SSTable)}.
+     */
+    public void trackNewWritten(SSTable table)
+    {
+    }
+
+    /**
+     * See {@link ILifecycleTransaction#trackNewAttachedIndexFiles(SSTable)}.
+     */
+    public void trackNewAttachedIndexFiles(SSTable table)
+    {
+    }
+
+    public abstract void untrackNew(SSTable table);
+
+    public abstract OperationType opType();
+
+    /**
+     * Takes over the new files of the given transaction, which only adds files, is ready to commit and comes from the
+     * same {@link ILogTransactionsFactory}, see {@link LifecycleTransaction#takeOwnership(ILifecycleTransaction)}.
+     * Afterwards committing {@code log} must leave the files to this transaction, and aborting this transaction must
+     * remove them, including what {@code log} was told through {@link #trackNewWritten} and
+     * {@link #trackNewAttachedIndexFiles}.
+     * <p>
+     * Streaming needs this: a node receiving a stream writes each file in its own transaction and hands its files to
+     * the stream's transaction. A log transaction that doesn't implement it can't receive streams.
+     */
+    public void takeOwnership(AbstractLogTransaction log)
+    {
+        throw new UnsupportedOperationException("Receiving streams is not supported by " + getClass().getName() +
+                                                ": it can't take over another transaction's files");
+    }
+
     public abstract OperationType type();
 
     public abstract TimeUUID id();
