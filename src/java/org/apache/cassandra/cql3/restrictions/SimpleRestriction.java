@@ -455,7 +455,7 @@ public final class SimpleRestriction implements SingleRestriction
 
     private List<ClusteringElements> bindAndGetMultiTermClusteringElements(FunctionContext context)
     {
-        List<List<ByteBuffer>> values = bindAndGetElements(context);
+        List<List<ByteBuffer>> values = operator == Operator.NOT_IN ? bindAndGetExcludedElements(context) : bindAndGetElements(context);
         if (values.isEmpty())
             return Collections.emptyList();
 
@@ -508,6 +508,39 @@ public final class SimpleRestriction implements SingleRestriction
         return elementsList;
     }
 
+    /**
+     * Binds the tuples of a multi-column NOT IN, leaving out the null tuples and the tuples with a null element, which
+     * match no row, so they exclude no row, as in DataStax 5.0.
+     */
+    private List<List<ByteBuffer>> bindAndGetExcludedElements(FunctionContext context)
+    {
+        List<List<ByteBuffer>> elementsList = values.bindAndGetElements(context);
+        validate(elementsList);
+        List<List<ByteBuffer>> excluded = new ArrayList<>(elementsList.size());
+        for (List<ByteBuffer> elements : elementsList)
+        {
+            if (elements == Term.UNSET_LIST)
+                throw invalidRequest("Invalid unset value for %s", columnsExpression);
+            if (elements == null)
+                continue;
+
+            boolean hasNull = false;
+            List<ColumnMetadata> columns = columns();
+            for (int i = 0, m = columns.size(); i < m; i++)
+            {
+                ByteBuffer element = element(elements, i);
+                if (element == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                    throw invalidRequest("Invalid unset value for %s in %s",
+                                         columns.get(i).name.toCQLString(), columnsExpression);
+                hasNull |= element == null;
+            }
+
+            if (!hasNull)
+                excluded.add(elements);
+        }
+        return excluded;
+    }
+
     private void validate(List<?> list)
     {
         if (list == null)
@@ -532,7 +565,7 @@ public final class SimpleRestriction implements SingleRestriction
         for (int i = 0, m = columns.size(); i < m; i++)
         {
             ColumnMetadata column = columns.get(i);
-            ByteBuffer element = elements.get(i);
+            ByteBuffer element = element(elements, i);
             if (element == null)
                 throw invalidRequest("Invalid null value for %s in %s",
                                      column.name.toCQLString(), columnsExpression);
@@ -540,6 +573,15 @@ public final class SimpleRestriction implements SingleRestriction
                 throw invalidRequest("Invalid unset value for %s in %s",
                                      column.name.toCQLString(), columnsExpression);
         }
+    }
+
+    /**
+     * Returns the element at the given position of a tuple value, the elements missing from a null or shorter tuple
+     * being null.
+     */
+    private static ByteBuffer element(List<ByteBuffer> elements, int position)
+    {
+        return elements != null && position < elements.size() ? elements.get(position) : null;
     }
 
     @Override
@@ -624,8 +666,9 @@ public final class SimpleRestriction implements SingleRestriction
                         List<ByteBuffer> nonNullValues = new ArrayList<>(elementsList.size());
                         for (List<ByteBuffer> elements : elementsList)
                         {
-                            validate(elements);
-                            ByteBuffer element = elements.get(0);
+                            if (elements == Term.UNSET_LIST)
+                                throw invalidRequest("Invalid unset value for %s", columnsExpression);
+                            ByteBuffer element = element(elements, 0);
                             if (element == ByteBufferUtil.UNSET_BYTE_BUFFER)
                                 throw invalidRequest("Invalid unset value for %s in %s",
                                                      firstColumn().name.toCQLString(), columnsExpression);
