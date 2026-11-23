@@ -147,7 +147,7 @@ public class ValidationTaskTest
         {
             InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.1");
             RepairJobDesc desc = makeDesc(endpoint);
-            ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, endpoint, 0, PreviewKind.NONE);
+            ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, endpoint, 0, PreviewKind.NONE, false);
 
             task.run();
 
@@ -177,7 +177,7 @@ public class ValidationTaskTest
         {
             InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.2");
             ValidationTask task = new ValidationTask(SharedContext.Global.instance,
-                                                     makeDesc(endpoint), endpoint, 0, PreviewKind.NONE);
+                                                     makeDesc(endpoint), endpoint, 0, PreviewKind.NONE, false);
             task.run();
 
             assertTrue("run() send log must not appear at WARN",
@@ -197,7 +197,7 @@ public class ValidationTaskTest
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.3");
         RepairJobDesc desc = makeDesc(endpoint);
-        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, endpoint, 0, PreviewKind.NONE);
+        ValidationTask task = new ValidationTask(SharedContext.Global.instance, desc, endpoint, 0, PreviewKind.NONE, false);
 
         try { task.treesReceived(null); } catch (Exception ignored) { /* RepairException expected */ }
 
@@ -219,7 +219,7 @@ public class ValidationTaskTest
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName("10.0.5.4");
         ValidationTask task = new ValidationTask(SharedContext.Global.instance,
-                                                 makeDesc(endpoint), endpoint, 0, PreviewKind.NONE);
+                                                 makeDesc(endpoint), endpoint, 0, PreviewKind.NONE, false);
 
         task.treesReceived(new MerkleTrees(Murmur3Partitioner.instance));
 
@@ -230,7 +230,7 @@ public class ValidationTaskTest
     private static RepairJobDesc makeDesc(InetAddressAndPort endpoint)
     {
         IPartitioner p = Murmur3Partitioner.instance;
-        Range<Token> range = new Range<>(p.getMinimumToken(), p.getMaximumToken());
+        Range<Token> range = new Range<>(p.getMinimumToken(), p.getMaximumTokenForSplitting());
         return new RepairJobDesc(nextTimeUUID(), nextTimeUUID(),
                                  "ks_vt", endpoint.toString(),
                                  Collections.singletonList(range));
