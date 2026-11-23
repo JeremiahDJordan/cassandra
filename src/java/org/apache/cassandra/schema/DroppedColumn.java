@@ -106,7 +106,7 @@ public final class DroppedColumn
         {
             long droppedTime = in.readLong();
             ColumnMetadata column = ColumnMetadata.serializer.deserialize(in, types, functions, version);
-            return new DroppedColumn(column, droppedTime);
+            return new DroppedColumn(column.markDropped(), droppedTime);
         }
 
         public long serializedSize(DroppedColumn t, Version version)

@@ -553,6 +553,15 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                                   null);
     }
 
+    /**
+     * Returns this column marked as dropped, otherwise unchanged. For dropped column records read back from the
+     * metadata serializer, which doesn't record {@link #isDropped}.
+     */
+    ColumnMetadata markDropped()
+    {
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, true, sythenticSourceColumn);
+    }
+
     public boolean isPartitionKey()
     {
         return kind == Kind.PARTITION_KEY;
