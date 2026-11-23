@@ -91,7 +91,7 @@ public class CoordinatorReadLatencyMetricTest extends TestBaseImpl
         try (Cluster cluster = init(builder().withNodes(1).start()))
         {
             // CC only supports paging in bytes. Set the smallest page size allowed.
-            cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getRawConfig().aggregation_subpage_size = new DataStorageSpec.IntKibibytesBound(1));
+            cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getRawConfig().aggregation_subpage_size = new DataStorageSpec.IntBytesBound(1, DataStorageSpec.DataStorageUnit.KIBIBYTES));
 
             // Create rows greater than the 1kb subpage size
             String payload = StringUtils.repeat('1', 1024 * 2);
@@ -193,7 +193,7 @@ public class CoordinatorReadLatencyMetricTest extends TestBaseImpl
     private static void verifyTableLatency(Cluster cluster, int expectedQueries, Runnable query)
     {
         IInvokableInstance inst = cluster.get(1);
-        LongSupplier tableMetric = () -> inst.callOnInstance(() -> Keyspace.open("distributed_test_keyspace").getColumnFamilyStore("tbl").getMetrics().readLatency.latency.getCount());
+        LongSupplier tableMetric = () -> inst.callOnInstance(() -> Keyspace.open("distributed_test_keyspace").getColumnFamilyStore("tbl").getMetrics().readLatency.tableOrKeyspaceMetric().latency.getCount());
 
         long tableBefore = tableMetric.getAsLong();
         query.run();
