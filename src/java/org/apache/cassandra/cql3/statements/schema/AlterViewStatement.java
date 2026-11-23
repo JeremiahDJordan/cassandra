@@ -22,6 +22,7 @@ import java.util.function.UnaryOperator;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -44,6 +45,7 @@ public final class AlterViewStatement extends AlterSchemaStatement
     private final TableAttributes attrs;
     private ClientState state;
     private final boolean ifExists;
+    private final boolean hasMemtableMap;
 
     public AlterViewStatement(String queryString, String keyspaceName, String viewName,
             TableAttributes attrs, boolean ifExists)
@@ -52,6 +54,24 @@ public final class AlterViewStatement extends AlterSchemaStatement
         this.viewName = viewName;
         this.attrs = attrs;
         this.ifExists = ifExists;
+        this.hasMemtableMap = attrs.hasMemtableMap();
+    }
+
+    /**
+     * The statement is replayed from the metadata log as this text, so the map form of the memtable option, which
+     * Cassandra 6.0 nodes can't read, is written in its string form, and with the options the guardrails left.
+     */
+    @Override
+    public String cql()
+    {
+        String options = hasMemtableMap ? attrs.toCqlWithMemtableKey() : null;
+        if (options == null || options.isEmpty())
+            return super.cql();
+        return String.format("ALTER MATERIALIZED VIEW %s%s.%s WITH %s",
+                             ifExists ? "IF EXISTS " : "",
+                             ColumnIdentifier.maybeQuote(keyspaceName),
+                             ColumnIdentifier.maybeQuote(viewName),
+                             options);
     }
 
     @Override

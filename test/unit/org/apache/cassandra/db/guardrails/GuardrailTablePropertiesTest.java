@@ -32,10 +32,17 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.GuardrailsOptions;
+import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterTableStatement;
+import org.apache.cassandra.cql3.statements.schema.AlterViewStatement;
+import org.apache.cassandra.cql3.statements.schema.CreateViewStatement;
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 /**
  * Tests the guardrail for table properties, {@link Guardrails#tableProperties}.
@@ -191,6 +198,37 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         assertValid(() -> alterViewWithProperties("gc_grace_seconds = 1000"));
         assertFails(() -> alterViewWithProperties("compaction = { 'class': 'SizeTieredCompactionStrategy' } AND crc_check_chance = 1"),
                     "[compaction, crc_check_chance]");
+    }
+
+    /** The metadata log holds the options the guardrail leaves, so an ignored memtable option in map form isn't in it. */
+    @Test
+    public void testIgnoredMemtableMap() throws Throwable
+    {
+        guardrails().setTablePropertiesDisallowed(Collections.emptySet());
+        guardrails().setTablePropertiesIgnored("memtable");
+        String memtableMap = "memtable = {'class': 'SkipListMemtable'}";
+        createTableWithProperties();
+
+        AlterTableStatement alter = prepareForUser(format("ALTER TABLE %s.%s WITH %s AND gc_grace_seconds = 1000", keyspace(), currentTable(), memtableMap));
+        alter.validate(userClientState);
+        assertEquals(format("ALTER TABLE %s.%s WITH gc_grace_seconds = '1000'", keyspace(), currentTable()), alter.cql());
+
+        createViewWithProperties("");
+        AlterViewStatement alterView = prepareForUser(format(ALTER_VIEW, keyspace(), currentView(), memtableMap + " AND gc_grace_seconds = 1000"));
+        alterView.validate(userClientState);
+        alterView.apply(ClusterMetadata.current());
+        assertEquals(format("ALTER MATERIALIZED VIEW %s.%s WITH gc_grace_seconds = '1000'", keyspace(), currentView()), alterView.cql());
+
+        CreateViewStatement createView = prepareForUser(format(CREATE_VIEW, keyspace(), createViewName(), keyspace(), currentTable(), "WITH " + memtableMap));
+        createView.validate(userClientState);
+        createView.apply(ClusterMetadata.current());
+        assertFalse(createView.cql(), createView.cql().contains("memtable = {"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends CQLStatement> T prepareForUser(String query)
+    {
+        return (T) QueryProcessor.getStatement(query, userClientState);
     }
 
     @Test

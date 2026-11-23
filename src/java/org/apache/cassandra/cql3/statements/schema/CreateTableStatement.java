@@ -229,9 +229,10 @@ public final class CreateTableStatement extends AlterSchemaStatement
     {
         super.validate(state);
 
-        // If a memtable configuration is specified, validate it against config
+        // If a memtable configuration is specified, validate it against config; nodes replaying the change fall
+        // back to the default configuration if they don't have it
         if (attrs.hasOption(TableParams.Option.MEMTABLE))
-            MemtableParams.get(attrs.getString(TableParams.Option.MEMTABLE.toString()));
+            MemtableParams.get(attrs.memtableConfigurationKey());
         if (!state.isInternal && tableName.length() > SchemaConstants.NAME_LENGTH - keyspaceName.length())
             throw ire("Table name is too long, it needs to fit %s characters (got table name of %s chars for %s.%s)",
                       SchemaConstants.NAME_LENGTH - keyspaceName.length(), tableName.length(), keyspaceName, tableName);

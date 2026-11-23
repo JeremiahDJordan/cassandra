@@ -25,6 +25,11 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
+import org.apache.cassandra.cql3.statements.schema.AlterTableStatement;
+import org.apache.cassandra.cql3.statements.schema.AlterViewStatement;
+import org.apache.cassandra.cql3.statements.schema.CreateViewStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -38,11 +43,15 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableParams;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_MEMTABLE_SHARD_COUNT;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -781,6 +790,85 @@ public class AlterTest extends CQLTester
                                         "Memtable configuration \"unknown\" not found.",
                                         "ALTER TABLE %s"
                                            + " WITH memtable = 'unknown';");
+    }
+
+    @Test
+    public void testAlterTableWithMemtableMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a text, b int, c int, primary key (a, b))");
+        alterTable("ALTER TABLE %s WITH memtable = {'class': 'SkipListMemtable'};");
+        assertSame(SkipListMemtable.FACTORY, getCurrentColumnFamilyStore().metadata().params.memtable.factory());
+
+        String unknown = "ALTER TABLE %s WITH memtable = {'class': 'unknown'};";
+        assertAlterTableThrowsException(ConfigurationException.class, "Memtable configuration \"unknown\" not found.", unknown);
+
+        // a node replaying the change without the configuration uses the default one
+        AlterTableStatement statement = (AlterTableStatement) QueryProcessor.parseStatement(formatQuery(unknown))
+                                                                            .prepare(ClientState.forInternalCalls());
+        MemtableParams replayed = statement.apply(ClusterMetadata.current())
+                                           .getNullable(keyspace())
+                                           .getTableOrViewNullable(currentTable())
+                                           .params.memtable;
+        assertEquals("unknown", replayed.configurationKey());
+        assertSame(MemtableParams.DEFAULT.factory(), replayed.factory());
+
+        // the metadata log holds the string form, which Cassandra 6.0 nodes can read
+        AlterTableStatement map = (AlterTableStatement) QueryProcessor.parseStatement(formatQuery("ALTER TABLE %s WITH memtable = {'class': 'SkipListMemtable'} AND gc_grace_seconds = 100"))
+                                                                      .prepare(ClientState.forInternalCalls());
+        String logged = map.cql();
+        assertEquals(format("ALTER TABLE %s.%s WITH gc_grace_seconds = '100' AND memtable = 'skiplist'", keyspace(), currentTable()), logged);
+        AlterTableStatement fromLog = (AlterTableStatement) QueryProcessor.parseStatement(logged).prepare(ClientState.forInternalCalls());
+        TableParams params = fromLog.apply(ClusterMetadata.current())
+                                    .getNullable(keyspace())
+                                    .getTableOrViewNullable(currentTable())
+                                    .params;
+        assertEquals("skiplist", params.memtable.configurationKey());
+        assertEquals(100, params.gcGraceSeconds);
+    }
+
+    @Test
+    public void testViewWithMemtableMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        String view = createViewName();
+        String create = format("CREATE MATERIALIZED VIEW %s.%s AS SELECT * FROM %s.%s WHERE a IS NOT NULL AND b IS NOT NULL " +
+                               "PRIMARY KEY (b, a) WITH CLUSTERING ORDER BY (a DESC) AND memtable = {'class': 'SkipListMemtable'} " +
+                               "AND gc_grace_seconds = 100", keyspace(), view, keyspace(), currentTable());
+
+        // the metadata log holds the string form, which Cassandra 6.0 nodes can read, whatever the compatibility mode
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        String logged;
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            CreateViewStatement createView = (CreateViewStatement) QueryProcessor.getStatement(create, ClientState.forInternalCalls());
+            createView.apply(ClusterMetadata.current());
+            logged = createView.cql();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+        assertFalse(logged, logged.contains("memtable = {"));
+        TableParams created = replayedParams(logged, view);
+        assertEquals("skiplist", created.memtable.configurationKey());
+        assertEquals(100, created.gcGraceSeconds);
+
+        schemaChange(create);
+        String alter = format("ALTER MATERIALIZED VIEW %s.%s WITH memtable = {'class': 'SkipListMemtable'} AND gc_grace_seconds = 100", keyspace(), view);
+        AlterViewStatement alterView = (AlterViewStatement) QueryProcessor.getStatement(alter, ClientState.forInternalCalls());
+        alterView.apply(ClusterMetadata.current());
+        logged = alterView.cql();
+        assertEquals(format("ALTER MATERIALIZED VIEW %s.%s WITH gc_grace_seconds = '100' AND memtable = 'skiplist'", keyspace(), view), logged);
+        TableParams params = replayedParams(logged, view);
+        assertEquals("skiplist", params.memtable.configurationKey());
+        assertEquals(100, params.gcGraceSeconds);
+    }
+
+    private TableParams replayedParams(String cql, String table)
+    {
+        AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.getStatement(cql, ClientState.forInternalCalls());
+        return statement.apply(ClusterMetadata.current()).getNullable(keyspace()).getTableOrViewNullable(table).params;
     }
 
     /**
