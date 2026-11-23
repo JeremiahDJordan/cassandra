@@ -24,7 +24,7 @@ import java.io.UncheckedIOException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.INativeLibrary;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordJournalDirectory;
 
@@ -89,8 +89,8 @@ public class ReplayMarkers
 
     private static void trySyncDirectory(String path)
     {
-        int fd = NativeLibrary.tryOpenDirectory(path);
-        NativeLibrary.trySync(fd);
+        int fd = INativeLibrary.instance.tryOpenDirectory(path);
+        INativeLibrary.instance.trySync(fd);
     }
 
     public static File saveDirectory()
