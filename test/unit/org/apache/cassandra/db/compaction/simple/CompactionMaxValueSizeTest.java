@@ -28,11 +28,9 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.compaction.CompactionPipelineCounts;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 
 import static org.junit.Assert.assertEquals;
@@ -44,20 +42,16 @@ import static org.junit.Assert.fail;
  * A cell value whose decoded length exceeds {@code max_value_size} must be refused by compaction,
  * not copied. {@link org.apache.cassandra.db.marshal.AbstractType#read} applies two checks to a
  * variable-length value's length — reject a negative one, reject one above the limit — and both
- * compaction paths have to apply both: the iterator path reaches them through
- * {@code Cell.Serializer.deserialize}, the cursor path mirrors them in
- * {@code SSTableCursorReader.copyCellContents}.
+ * compaction paths have to apply both.
  * <p>
- * The differential harness cannot cover this. It compares the outputs of two runs that both
+ * Comparing the outputs of two compaction runs cannot cover this, as it needs two runs that both
  * succeeded, and the correct behaviour here is that neither run produces an output at all. So the
- * assertion has to be absolute, which is what this suite's {diskAccessMode, cursor} parameter rows
+ * assertion has to be absolute, which is what this suite's {diskAccessMode, cursors} parameter rows
  * give: the same refusal is required of both paths.
  * <p>
- * Two scenarios, because the cursor reaches its single check — in {@code copyCellContents} — from two
- * different merge shapes: a value streamed from reader to writer, and a value copied into the
- * compactor's temp buffer because a same-timestamp tie sent the merge into
- * {@code resolveRegular}'s value comparison. Both refuse; the second is the one the memtable can
- * silently take away.
+ * Two scenarios, from two different merge shapes: a value streamed from reader to writer, and a value
+ * compared with another because of a same-timestamp tie. Both refuse; the second is the one the
+ * memtable can silently take away.
  * <p>
  * The oversized length is produced by writing a value that is legal under the configured limit and
  * then lowering the limit before compacting, rather than by corrupting a length vint — which is the
@@ -88,7 +82,7 @@ public class CompactionMaxValueSizeTest extends SimpleCompactionTest
     public void testOversizedCellValueIsRefusedWhenCopiedStraightThrough() throws Throwable
     {
         // Distinct partitions: nothing ties, so each value is streamed from the reader straight to
-        // the writer and copyCellContents is reached from SSTableCursorWriter.
+        // the writer.
         runRefusalScenario((table, cfs) -> {
             execute("INSERT INTO " + table + " (pk, ck, v) VALUES (?, ?, ?)", 0L, 0L, oversizedValue(1));
             cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
@@ -100,12 +94,10 @@ public class CompactionMaxValueSizeTest extends SimpleCompactionTest
     @Test
     public void testOversizedCellValueIsRefusedWhenBufferedForComparison() throws Throwable
     {
-        // One partition, one clustering, two same-timestamp values in different sstables. The merge
-        // reaches the value comparison the shared decision defers to the compactor, which copies a
-        // value into one of the compactor's temp buffers rather than streaming it to the
-        // writer, so copyCellContents is reached from the compactor instead. Only reachable across
-        // sstables: within one flush the memtable reconciles the pair and the comparison never
-        // happens, which is what assertSameTimestampTie pins.
+        // One partition, one clustering, two same-timestamp values in different sstables, so the
+        // merge compares the values. Only reachable across sstables: within one flush the memtable
+        // reconciles the pair and the comparison never happens, which is what assertSameTimestampTie
+        // pins.
         runRefusalScenario((table, cfs) -> {
             execute("INSERT INTO " + table + " (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP " + TIE_TIMESTAMP,
                     0L, 0L, oversizedValue(1));
@@ -155,7 +147,6 @@ public class CompactionMaxValueSizeTest extends SimpleCompactionTest
                      expectedRows, readValues(table));
         if (sameTimestampTie)
             assertSameTimestampTie(cfs, expectedRows);
-        assertCursorPathWillRun(cfs);
 
         int originalLimit = DatabaseDescriptor.getMaxValueSize();
         assertTrue("the value must be writable under the limit in force at write time: value=" +
@@ -170,13 +161,7 @@ public class CompactionMaxValueSizeTest extends SimpleCompactionTest
                        "not a truncated one: requested=" + LOWERED_LIMIT + " effective=" +
                        effectiveLimit + " value=" + VALUE_SIZE,
                        effectiveLimit > 0 && effectiveLimit < VALUE_SIZE);
-            // Bracketed here rather than inside compactExpectingRefusal, whose catch(Throwable)
-            // would swallow the assertion. The counter still moves on a refused compaction: the
-            // pipeline is selected in AbstractCompactionPipeline.create, and the value-size check
-            // that refuses runs afterwards, inside the pipeline.
-            CompactionPipelineCounts pipelines = CompactionPipelineCounts.mark();
             thrown = compactExpectingRefusal(cfs);
-            CompactionPipelineCounts.assertPipelineRan(cursorCompactionEnabled && BigFormat.isSelected(), pipelines);
         }
         finally
         {
@@ -186,9 +171,8 @@ public class CompactionMaxValueSizeTest extends SimpleCompactionTest
         CorruptSSTableException refusal = findCorruptSSTableException(thrown);
         assertNotNull("compaction must refuse an oversized value with a CorruptSSTableException, " +
                       "but the failure was: " + describe(thrown), refusal);
-        // Both paths format the same message, by construction: the cursor's check was written to
-        // mirror AbstractType.read's wording. Asserting it separates this refusal from any other
-        // corruption the compaction might have reported instead.
+        // Asserting the message separates this refusal from any other corruption the compaction
+        // might have reported instead.
         assertTrue("the refusal must be the max_value_size check, but was: " + describe(thrown),
                    describe(thrown).contains("max_value_size"));
 

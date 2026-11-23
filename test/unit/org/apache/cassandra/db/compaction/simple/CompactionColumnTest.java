@@ -18,8 +18,6 @@
 
 package org.apache.cassandra.db.compaction.simple;
 
-
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.Iterator;
 
@@ -154,7 +152,7 @@ public class CompactionColumnTest extends SimpleCompactionTest
         testPartialColoumnsCompaction(columnCount);
     }
 
-    private void testPartialColoumnsCompaction(int columnCount) throws IOException
+    private void testPartialColoumnsCompaction(int columnCount) throws Throwable
     {
         String keyspace = createKeyspace("CREATE KEYSPACE %s with replication = { 'class' : 'SimpleStrategy', 'replication_factor' : 1 } and durable_writes = false");
         String createTable = "CREATE TABLE %s ( pk bigint, ck1 bigint";

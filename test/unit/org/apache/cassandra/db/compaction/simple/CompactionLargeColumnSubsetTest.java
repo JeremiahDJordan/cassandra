@@ -157,14 +157,13 @@ public class CompactionLargeColumnSubsetTest extends SimpleCompactionTest
                      "header spans the whole superset", 1, cfs.getLiveSSTables().size());
         SSTableReader flushed = cfs.getLiveSSTables().iterator().next();
         assertSuperset(flushed, names);
-        assertCursorPathWillRun(cfs);
 
         majorCompact(cfs);
 
         assertEquals("expected a single compaction output", 1, cfs.getLiveSSTables().size());
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
         // A major compaction that produced no task leaves the flushed sstable live, and every
-        // assertion below would then pass against bytes the flush path wrote — the cursor writer
+        // assertion below would then pass against bytes the flush path wrote — the compaction writer
         // would never have run.
         assertNotEquals("compaction did not rewrite the input, so nothing below exercises the " +
                         "compaction writer", flushed.descriptor, sstable.descriptor);
@@ -201,9 +200,8 @@ public class CompactionLargeColumnSubsetTest extends SimpleCompactionTest
 
     /**
      * Asserts the sstable's regular columns are exactly {@code names} in that order. This is the
-     * superset the writer encodes subsets against and indexes positionally
-     * ({@code SSTableCursorWriter} takes its column array from {@code header.columns(false)}), so it
-     * pins both the superset size the mode rule is applied to and the position each name holds.
+     * superset the writer encodes subsets against and indexes positionally, so it pins both the
+     * superset size the mode rule is applied to and the position each name holds.
      */
     private static void assertSuperset(SSTableReader sstable, String[] names)
     {

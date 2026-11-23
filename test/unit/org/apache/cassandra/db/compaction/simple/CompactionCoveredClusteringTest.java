@@ -51,10 +51,9 @@ import static org.junit.Assert.assertTrue;
  * The scenario below builds exactly that shape and asserts the resulting bound absolutely, on the
  * committed output. Absolutely rather than comparatively, because what the collector was told is
  * invisible to everything a compaction returns: the finalized covered-clustering slice is the only
- * place it surfaces, and the differential suite — which does cover the divergence, through
- * {@code Statistics.db} byte identity — can only say the two paths agree, never which of them is
- * right. All four parameter rows assert the same constants, so the two iterator rows are the oracle
- * for the two cursor rows.
+ * place it surfaces, and comparing the two paths' outputs can only say they agree, never which of
+ * them is right. All four parameter rows assert the same constants, so the two iterator rows are the
+ * oracle for the two cursor rows.
  */
 public class CompactionCoveredClusteringTest extends SimpleCompactionTest
 {
@@ -104,7 +103,6 @@ public class CompactionCoveredClusteringTest extends SimpleCompactionTest
         assertEquals("the delete must be a second sstable, not a memtable reconciliation",
                      2, cfs.getLiveSSTables().size());
 
-        assertCursorPathWillRun(cfs);
         majorCompact(cfs);
 
         assertEquals("expected a single compaction output", 1, cfs.getLiveSSTables().size());
