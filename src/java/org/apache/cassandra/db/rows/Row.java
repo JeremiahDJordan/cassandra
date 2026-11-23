@@ -43,6 +43,7 @@ import org.apache.cassandra.utils.BulkIterator;
 import org.apache.cassandra.utils.ComplexCellMergeIterator;
 import org.apache.cassandra.utils.LongAccumulator;
 import org.apache.cassandra.utils.ObjectSizes;
+import org.apache.cassandra.utils.Reducer;
 import org.apache.cassandra.utils.RowMergeIterator;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.btree.UpdateFunction;
@@ -863,7 +864,7 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
             return rows;
         }
 
-        private static class ColumnDataReducer extends RowMergeIterator.Reducer<ColumnData, ColumnData>
+        private static class ColumnDataReducer extends Reducer<ColumnData, ColumnData>
         {
             private ColumnMetadata column;
             private final ColumnData[] versions;
@@ -976,7 +977,7 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
             }
         }
 
-        private static class CellReducer extends ComplexCellMergeIterator.Reducer<Cell<?>, Cell<?>>
+        private static class CellReducer extends Reducer<Cell<?>, Cell<?>>
         {
             private DeletionTime activeDeletion;
             private Cell<?> merged;
