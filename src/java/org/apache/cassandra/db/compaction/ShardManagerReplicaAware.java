@@ -30,7 +30,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.dht.tokenallocator.IsolatedTokenAllocator;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ownership.TokenMap;
 
 /**
  * A {@link ShardManager} implementation that aligns UCS and replica shards to limit the amount of sstables that are
@@ -49,7 +50,7 @@ public class ShardManagerReplicaAware implements ShardManager
     private static final Logger logger = LoggerFactory.getLogger(ShardManagerReplicaAware.class);
     public static final Token[] EMPTY_TOKENS = new Token[0];
     private final AbstractReplicationStrategy rs;
-    private final TokenMetadata tokenMetadata;
+    private final TokenMap tokenMap;
     private final IPartitioner partitioner;
     private final ConcurrentHashMap<Integer, Token[]> splitPointCache;
     private final CompactionRealm realm;
@@ -57,11 +58,11 @@ public class ShardManagerReplicaAware implements ShardManager
     public ShardManagerReplicaAware(AbstractReplicationStrategy rs, CompactionRealm realm)
     {
         this.rs = rs;
-        // Clone the map to ensure it has a consistent view of the tokenMetadata. UCS creates a new instance of the
-        // ShardManagerTokenAware class when the token metadata changes.
-        this.tokenMetadata = rs.getTokenMetadata().cloneOnlyTokenMap();
+        // The token map is immutable, so this has a consistent view of the tokens. UCS creates a new instance of the
+        // ShardManagerTokenAware class when the cluster metadata changes.
+        this.tokenMap = ClusterMetadata.current().tokenMap;
         this.splitPointCache = new ConcurrentHashMap<>();
-        this.partitioner = tokenMetadata.partitioner;
+        this.partitioner = tokenMap.partitioner();
         this.realm = realm;
     }
 
@@ -114,9 +115,9 @@ public class ShardManagerReplicaAware implements ShardManager
         if (splitPointCount == 0)
             return new Token[]{partitioner.getMinimumToken()};
 
-        // Copy array list. The current token allocation logic doesn't consider our copy of tokenMetadata, so
+        // Copy array list. The current token allocation logic doesn't consider our token map, so
         // modifying the sorted tokens here won't give us much benefit.
-        var sortedTokensList = new ArrayList<>(tokenMetadata.sortedTokens());
+        var sortedTokensList = new ArrayList<>(tokenMap.tokens());
         if (splitPointCount > sortedTokensList.size())
         {
             // Not enough tokens, allocate them.
@@ -202,7 +203,7 @@ public class ShardManagerReplicaAware implements ShardManager
         {
             // Multiply the step by the index + 1 to get the ratio to the left of the minimum token.
             var ratioToLeft = rangeStep * (i + 1);
-            tokens[i] = partitioner.split(partitioner.getMinimumToken(), partitioner.getMaximumToken(), ratioToLeft);
+            tokens[i] = partitioner.split(partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), ratioToLeft);
         }
         return tokens;
     }
