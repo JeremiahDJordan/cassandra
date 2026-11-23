@@ -265,11 +265,7 @@ public abstract class CassandraIndex implements Index
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(baseCfs.metadata(), indexDef);
         functions = getFunctions(indexDef, target);
         TableMetadata tm = indexCfsMetadata(baseCfs.metadata(), indexDef);
-        indexCfs = ColumnFamilyStore.createColumnFamilyStore(baseCfs.keyspace,
-                                                             tm.name,
-                                                             tm,
-                                                             baseCfs.getTracker().loadsstables,
-                                                             true);
+        indexCfs = ColumnFamilyStore.createIndexColumnFamilyStore(baseCfs, tm);
         indexedColumn = target.left;
     }
 

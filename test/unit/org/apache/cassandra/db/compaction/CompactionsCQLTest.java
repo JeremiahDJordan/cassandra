@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.lang3.StringUtils;
 import org.assertj.core.api.Assertions;
@@ -47,6 +46,7 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.db.compaction.unified.Controller;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -566,6 +566,23 @@ public class CompactionsCQLTest extends CQLTester
     public void testABAReloadLCS()
     {
         testABAReload(LeveledCompactionStrategy.class);
+    }
+
+    @Test
+    public void testAddVectorColumnReloadsUCS()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class':'UnifiedCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertFalse(ucsController(cfs).hasVectorType());
+        alterTable("ALTER TABLE %s ADD vec vector<float, 3>");
+        assertTrue(ucsController(cfs).hasVectorType());
+        alterTable("ALTER TABLE %s DROP vec");
+        assertFalse(ucsController(cfs).hasVectorType());
+    }
+
+    private static Controller ucsController(ColumnFamilyStore cfs)
+    {
+        return ((UnifiedCompactionStrategy) cfs.getCompactionStrategyContainer().getStrategies().get(0)).getController();
     }
 
     private void testABAReload(Class<? extends CompactionStrategy> strategyClass)

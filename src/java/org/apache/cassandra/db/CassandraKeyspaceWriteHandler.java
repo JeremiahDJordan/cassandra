@@ -72,7 +72,7 @@ public class CassandraKeyspaceWriteHandler implements KeyspaceWriteHandler
             CommitLogPosition position = null;
             if (writeOptions.shouldWriteCommitLog(mutation.getKeyspaceName()))
             {
-                position = addToCommitLog(mutation);
+                position = addToCommitLog(mutation, group);
             }
             return new CassandraWriteContext(group, position, writeOptions, mutation.origin(), prepared);
         }
@@ -128,39 +128,45 @@ public class CassandraKeyspaceWriteHandler implements KeyspaceWriteHandler
         return prepared;
     }
 
-    private CommitLogPosition addToCommitLog(Mutation mutation)
+    private CommitLogPosition addToCommitLog(Mutation mutation, OpOrder.Group group)
     {
-        // Usually one of these will be true, so first check if that's the case.
-        boolean allSkipCommitlog = true;
-        boolean noneSkipCommitlog = true;
+        // Usually none or all of the updates skip the commit log. Each update is checked once, as the answer can
+        // change while the write runs.
+        Set<TableId> skipped = null;
         for (PartitionUpdate update : mutation.getPartitionUpdates())
         {
-            if (update.metadata().params.memtable.factory().writesShouldSkipCommitLog())
-                noneSkipCommitlog = false;
-            else
-                allSkipCommitlog = false;
+            if (skipsCommitLog(update, group))
+            {
+                if (skipped == null)
+                    skipped = new HashSet<>();
+                skipped.add(update.metadata().id);
+            }
         }
 
-        if (!noneSkipCommitlog)
+        if (skipped != null)
         {
-            if (allSkipCommitlog)
+            if (skipped.size() == mutation.getPartitionUpdates().size())
                 return null;
-            else
-            {
-                Set<TableId> ids = new HashSet<>();
-                for (PartitionUpdate update : mutation.getPartitionUpdates())
-                {
-                    if (!update.metadata().params.memtable.factory().writesShouldSkipCommitLog())
-                        ids.add(update.metadata().id);
-                }
-                mutation = mutation.filter(ids::contains);
-            }
+            Set<TableId> skippedIds = skipped;
+            mutation = mutation.filter(id -> !skippedIds.contains(id));
         }
         // Note: It may be a good idea to precalculate none/all for the set of all tables in the keyspace,
         // or memoize the mutation.getTableIds()->ids map (needs invalidation on schema version change).
 
         Tracing.trace("Appending to commitlog");
         return CommitLog.instance.add(mutation);
+    }
+
+    /**
+     * An update skips the commit log if the memtable factory of its table skips it, and so does the factory of the
+     * memtable it is applied to, which can be another one while the table's memtable configuration changes.
+     */
+    private boolean skipsCommitLog(PartitionUpdate update, OpOrder.Group group)
+    {
+        if (!update.metadata().params.memtable.factory().writesShouldSkipCommitLog())
+            return false;
+        ColumnFamilyStore cfs = keyspace.getIfExists(update.metadata().id);
+        return cfs == null || cfs.writesShouldSkipCommitLog(group);
     }
 
     private WriteContext createEmptyContext()

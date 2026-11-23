@@ -406,6 +406,27 @@ public class UserTypesTest extends CQLTester
     }
 
     @Test
+    public void testAlteringUserTypeAsNonFrozenMapKey() throws Throwable
+    {
+        String ut1 = createType("CREATE TYPE %s (a int)");
+        String columnType = KEYSPACE + "." + ut1;
+
+        createTable("CREATE TABLE %s (x int PRIMARY KEY, y map<frozen<" + columnType + ">, int>)");
+
+        execute("INSERT INTO %s (x, y) VALUES(1, {{a: 1}: 1})");
+        flush();
+
+        execute("ALTER TYPE " + columnType + " ADD b int");
+        execute("UPDATE %s SET y[{a: 2, b: 2}] = 2 WHERE x = 1");
+
+        beforeAndAfterFlush(() ->
+                            assertRows(execute("SELECT * FROM %s"),
+                                       row(1, map(userType("a", 1), 1,
+                                                  userType("a", 2, "b", 2), 2)))
+        );
+    }
+
+    @Test
     public void testAlteringUserTypeNestedWithinSet() throws Throwable
     {
         // test frozen and non-frozen collections
@@ -1021,6 +1042,27 @@ public class UserTypesTest extends CQLTester
     private String typeWithKs(String type1)
     {
         return keyspace() + '.' + type1;
+    }
+
+    /** The table of a legacy secondary index has the base table's clustering columns as clustering columns too. */
+    @Test
+    public void testAlteringUserTypeAsClusteringWithLegacyIndex() throws Throwable
+    {
+        String columnType = KEYSPACE + '.' + createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (k int, c frozen<" + columnType + ">, v int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1}, 1)");
+        flush();
+
+        execute("ALTER TYPE " + columnType + " ADD b int");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1, b: 2}, 1)");
+
+        beforeAndAfterFlush(() ->
+                            assertRows(execute("SELECT k, c FROM %s WHERE v = 1"),
+                                       row(0, userType("a", 1)),
+                                       row(0, userType("a", 1, "b", 2)))
+        );
     }
 
     @Test

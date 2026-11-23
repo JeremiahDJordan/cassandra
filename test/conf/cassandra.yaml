@@ -100,6 +100,10 @@ memtable:
             class_name: SkipListMemtable
         persistent_memory:
             class_name: PersistentMemoryMemtable
+        persistent_memory_skipping_commitlog:
+            class_name: PersistentMemoryMemtable
+            parameters:
+                skipCommitLog: true
         trie:
             class_name: TrieMemtable
             parameters:

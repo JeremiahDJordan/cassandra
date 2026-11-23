@@ -20,8 +20,10 @@ package org.apache.cassandra.schema;
 
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.tcm.Epoch;
 
 import static java.lang.String.format;
 
@@ -86,6 +88,105 @@ public class TableMetadataRef
                 return wrapped.getOrDefault(dflt);
             }
         };
+    }
+
+    /**
+     * Returns a ref to the table of {@code published} that can be given a pending update of the table, see
+     * {@link PendingUpdates}.
+     */
+    public static PendingUpdates withPendingUpdates(TableMetadataRef published)
+    {
+        return new PendingUpdates(published);
+    }
+
+    /**
+     * A ref that returns a pending update of the table until the schema holds the update, or a later version, of the
+     * table the update belongs to. {@code ColumnFamilyStore.reload} runs before a schema change is published and sets
+     * the updated table, so that the store, and the memtables any thread creates for it, use the updated table from
+     * then on.
+     */
+    public static final class PendingUpdates extends TableMetadataRef
+    {
+        private static final AtomicReferenceFieldUpdater<PendingUpdates, Pending> pendingUpdater =
+            AtomicReferenceFieldUpdater.newUpdater(PendingUpdates.class, Pending.class, "pending");
+
+        private final TableMetadataRef published;
+        private volatile Pending pending;
+
+        private PendingUpdates(TableMetadataRef published)
+        {
+            super(null, published.keyspace, published.name, published.id);
+            this.published = published;
+        }
+
+        /** Sets an update of this table, pending until the schema holds it or a later version of the table. */
+        public void setPendingUpdate(TableMetadata updated)
+        {
+            setPendingUpdate(updated, this, updated.epoch);
+        }
+
+        /**
+         * Sets an update of this table that is part of the given epoch's change of the table of {@code base}, e.g. the
+         * table of a legacy index, pending until the schema holds that epoch's or a later version of the base table.
+         */
+        public void setPendingUpdate(TableMetadata updated, PendingUpdates base, Epoch epoch)
+        {
+            // nothing is pending if the schema holds that version already, e.g. a reload with the published table
+            pending = base.published.get().epoch.isBefore(epoch) ? new Pending(updated, base.published, epoch) : null;
+        }
+
+        /**
+         * Sets an update of this table that is part of the pending update of the table of {@code base}, if it has one,
+         * e.g. the table of a legacy index created by a reload of the base table.
+         */
+        public void setPendingUpdate(TableMetadata updated, PendingUpdates base)
+        {
+            Pending basePending = base.pending;
+            if (basePending != null)
+                setPendingUpdate(updated, base, basePending.epoch);
+        }
+
+        @Override
+        public TableMetadata get()
+        {
+            TableMetadata updated = pendingUpdate();
+            return updated != null ? updated : published.get();
+        }
+
+        @Override
+        public TableMetadata getOrDefault(TableMetadata dflt)
+        {
+            TableMetadata updated = pendingUpdate();
+            return updated != null ? updated : published.getOrDefault(dflt);
+        }
+
+        private TableMetadata pendingUpdate()
+        {
+            Pending current = pending;
+            if (current == null)
+                return null;
+
+            TableMetadata base = current.base.getOrDefault(null);
+            if (base != null && base.epoch.isBefore(current.epoch))
+                return current.updated;
+
+            pendingUpdater.compareAndSet(this, current, null);
+            return null;
+        }
+
+        private static final class Pending
+        {
+            private final TableMetadata updated;
+            private final TableMetadataRef base;
+            private final Epoch epoch;
+
+            private Pending(TableMetadata updated, TableMetadataRef base, Epoch epoch)
+            {
+                this.updated = updated;
+                this.base = base;
+                this.epoch = epoch;
+            }
+        }
     }
 
     /**
