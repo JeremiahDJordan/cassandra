@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.distributed.test;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,6 +26,7 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -91,8 +91,8 @@ public class SelectStatementExecuteWithPagerDistributedTest extends TestBaseImpl
                                                                          Dispatcher.RequestTime.forImmediateExecution());
                     if (msg.result.rows.size() > 5)
                         throw new AssertionError("page exceeded requested size: " + msg.result.rows.size());
-                    for (List<ByteBuffer> row : msg.result.rows)
-                        got.add(Int32Type.instance.compose(row.get(0)));
+                    for (List<byte[]> row : msg.result.rows)
+                        got.add(Int32Type.instance.compose(row.get(0), ByteArrayAccessor.instance));
 
                     PagingState next = msg.result.metadata.getPagingState();
                     state = next == null ? null

@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
@@ -275,8 +276,8 @@ public class CoordinatorSensorRegistrySyncTest extends TestBaseImpl
             ResultMessage<?> result = executeWithResult(withKeyspace("UPDATE %s." + tbl + " SET v1 = 'after' WHERE pk = 1 IF v1 = 'before'"));
             if (!(result instanceof ResultMessage.Rows))
                 throw new AssertionError("CAS UPDATE expected ResultMessage.Rows but got: " + result);
-            List<java.nio.ByteBuffer> firstRow = ((ResultMessage.Rows) result).result.rows.get(0);
-            boolean wasApplied = BooleanType.instance.compose(firstRow.get(0));
+            List<byte[]> firstRow = ((ResultMessage.Rows) result).result.rows.get(0);
+            boolean wasApplied = BooleanType.instance.compose(firstRow.get(0), ByteArrayAccessor.instance);
             if (!wasApplied)
                 throw new AssertionError("CAS UPDATE expected [applied]=true but got false");
             r.set(new double[]{ registryValueOnNode(tbl, Type.WRITE_BYTES),
