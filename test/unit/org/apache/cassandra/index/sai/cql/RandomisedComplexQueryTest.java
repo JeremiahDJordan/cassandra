@@ -36,10 +36,9 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
-import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.Relation;
-import org.apache.cassandra.cql3.SingleColumnRelation;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.index.sai.SAITester;
 import org.assertj.core.util.Lists;
 
@@ -327,10 +326,9 @@ public class RandomisedComplexQueryTest extends SAITester
 
             Expression(RandomSchema schema, Relation relation)
             {
-                assert relation instanceof SingleColumnRelation;
-                SingleColumnRelation singleColumnRelation = (SingleColumnRelation)relation;
-                column = singleColumnRelation.getEntity();
-                value = ((Constants.Literal)singleColumnRelation.getValue()).getRawText();
+                assert !relation.onToken();
+                column = relation.column();
+                value = ((Constants.Literal)relation.rawTerms().asList().get(0)).getRawText();
                 bindPosition = schema.columnMap.get(column.toString()).bindPosition;
             }
 
