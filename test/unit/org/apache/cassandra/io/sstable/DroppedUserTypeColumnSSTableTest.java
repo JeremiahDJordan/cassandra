@@ -118,7 +118,7 @@ public class DroppedUserTypeColumnSSTableTest extends CQLTester
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ISSTableScanner scanner = sstable.getScanner())
         {
-            JsonTransformer.toJson(scanner, Util.iterToStream(scanner), false, metadata, out);
+            JsonTransformer.toJson(scanner, Util.iterToStream(scanner), false, false, metadata, FBUtilities.nowInSeconds(), out);
         }
         finally
         {
