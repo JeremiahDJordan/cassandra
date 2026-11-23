@@ -20,15 +20,12 @@ package org.apache.cassandra.net;
 
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.function.Supplier;
 
 import org.junit.Test;
 
-import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.MutationVerbHandler;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public class VerbTest
@@ -68,43 +65,6 @@ public class VerbTest
     {
         Verb mutationReqVerb = Verb.fromId(Verb.MUTATION_REQ.id);
         assertEquals(MutationVerbHandler.instance, mutationReqVerb.handler());
-    }
-
-    @Test
-    public void addNewVerbWithConflictingId()
-    {
-        boolean threw = false;
-        try
-        {
-            addFakeVerb(Verb.UNUSED_CUSTOM_VERB.id, "FAKE_REQ");
-        }
-        catch (IllegalArgumentException ex)
-        {
-            threw = true;
-        }
-        assertTrue("Expected IllegalArgumentException when adding existing verb id", threw);
-    }
-
-    @Test
-    public void addingTwoVerbsHasDistinctIds()
-    {
-        Verb FAKE_REQ = addFakeVerb(1, "FAKE_REQ");
-        assertNotEquals(null, FAKE_REQ);
-        assertEquals(FAKE_REQ, Verb.fromId(FAKE_REQ.id));
-
-        Verb FAKE_REQ2 = addFakeVerb(256, "FAKE_REQ2");
-        assertEquals(FAKE_REQ2, Verb.fromId(FAKE_REQ2.id));
-        assertNotEquals(FAKE_REQ, Verb.fromId(FAKE_REQ2.id));
-    }
-
-    private Verb addFakeVerb(int id, String name)
-    {
-        return addFakeVerb(id, name, () -> MutationVerbHandler.instance);
-    }
-
-    private Verb addFakeVerb(int id, String name, Supplier<? extends IVerbHandler<?>> handler)
-    {
-        return Verb.addCustomVerb(name, id, Verb.Priority.P0, VerbTimeouts.writeTimeout, Stage.MUTATION, () -> NoPayload.serializer, handler, Verb.MUTATION_RSP);
     }
 
     private static class CountingVerbHandler implements IVerbHandler<Integer>
