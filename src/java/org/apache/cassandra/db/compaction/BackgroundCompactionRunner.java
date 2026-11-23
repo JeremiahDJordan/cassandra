@@ -358,7 +358,7 @@ public class BackgroundCompactionRunner implements Runnable
             return null;
 
         Collection<AbstractCompactionTask> compactionTasks = cfs.getCompactionStrategy()
-                                                                .getNextBackgroundTasks(CompactionManager.getDefaultGcBefore(cfs, FBUtilities.nowInSeconds()));
+                                                                .getNextBackgroundTasks(cfs.getDefaultGcBefore(FBUtilities.nowInSeconds()));
 
         // Re-check if we are in a paused state (this status may have changed between the time the next tasks call
         // was initiated and now). If so, we shouldn't modify sstable lists until the pause is done.
