@@ -27,7 +27,7 @@ import org.apache.cassandra.service.ClientState;
 /**
  * Abstract class for statements that work on sub-keyspace level (tables, views, indexes, functions, etc.)
  */
-public abstract class QualifiedStatement<R extends CQLStatement.SingleKeyspaceCqlStatement> extends RawKeyspaceAwareStatement<R>
+public abstract class QualifiedStatement<R extends CQLStatement> extends RawKeyspaceAwareStatement<R>
 {
     final QualifiedName qualifiedName;
 
@@ -79,7 +79,7 @@ public abstract class QualifiedStatement<R extends CQLStatement.SingleKeyspaceCq
         return ToStringBuilder.reflectionToString(this, ToStringStyle.SHORT_PREFIX_STYLE);
     }
 
-    public static abstract class Composite extends QualifiedStatement
+    public static abstract class Composite<R extends CQLStatement> extends QualifiedStatement<R>
     {
         Composite()
         {

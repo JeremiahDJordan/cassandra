@@ -757,7 +757,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         return String.format("BatchStatement(type=%s, statements=%s)", type, statements);
     }
 
-    public static class Parsed extends QualifiedStatement.Composite
+    public static class Parsed extends QualifiedStatement.Composite<BatchStatement>
     {
         private final Type type;
         private final Attributes.Raw attrs;
