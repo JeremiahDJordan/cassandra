@@ -341,7 +341,7 @@ public class EphemeralSnapshotTest extends TestBaseImpl
 
                 for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
                 {
-                    for (String dataDir : DatabaseDescriptor.getAllDataFileLocations())
+                    for (File dataDir : DatabaseDescriptor.getAllDataFileLocations())
                     {
                         File snapshotDir = new File(dataDir, format("%s/%s-%s/snapshots/%s", keyspace.getName(), cfs.name, cfs.metadata().id.toHexString(), name));
                         if (snapshotDir.exists())
