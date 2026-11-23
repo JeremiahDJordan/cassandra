@@ -521,7 +521,7 @@ public class SSTableReaderTest
         List<Token> tokens = new ArrayList<>();
         tokens.add(partitioner.getMinimumToken());
         if (partitioner.splitter().isPresent())
-            tokens.add(partitioner.getMaximumToken());
+            tokens.add(partitioner.getMaximumTokenForSplitting());
 
         for (int j = 0; j < 100; j++)
         {

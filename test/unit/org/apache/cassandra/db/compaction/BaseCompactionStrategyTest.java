@@ -294,7 +294,7 @@ public class BaseCompactionStrategyTest
     List<SSTableReader> mockSSTables(int numSSTables, long bytesOnDisk, double hotness, long timestamp, int diskIndex, boolean repaired, TimeUUID pendingRepair)
     {
         final Token minimumToken = partitioner.getMinimumToken();
-        final Token maximumToken = partitioner.getMaximumToken();
+        final Token maximumToken = partitioner.getMaximumTokenForSplitting();
         DecoratedKey first = new BufferDecoratedKey(partitioner.split(minimumToken, maximumToken, 0.000001 + random.nextDouble() * 0.0002),
                                                     ByteBuffer.allocate(0));
         DecoratedKey last = new BufferDecoratedKey(partitioner.split(minimumToken, maximumToken, 0.999999 - random.nextDouble() * 0.0002),
@@ -335,7 +335,7 @@ public class BaseCompactionStrategyTest
 
     private Token boundary(int numSSTables, double i)
     {
-        return partitioner.split(partitioner.getMinimumToken(), partitioner.getMaximumToken(), i / numSSTables);
+        return partitioner.split(partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), i / numSSTables);
     }
 
     CompactionProgress mockCompletedCompactionProgress(Set<SSTableReader> compacting, TimeUUID id)

@@ -1184,7 +1184,7 @@ public class CompactionSimulationTest extends BaseCompactionStrategyTest
                     {
                         counters.numFlushed.addAndGet(numToFlush);
                         lastFlushed = i;
-                        generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumToken(), "preload", true);
+                        generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), "preload", true);
 
                         cardinality = newCardinality();
                     }
@@ -1199,7 +1199,7 @@ public class CompactionSimulationTest extends BaseCompactionStrategyTest
                 if ((numToFlush = cardinality.cardinality()) > 0)
                 {
                     counters.numFlushed.addAndGet(numToFlush);
-                    generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumToken(), "preload", true);
+                    generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), "preload", true);
                 }
             }
             catch (Exception e)
@@ -1329,7 +1329,7 @@ public class CompactionSimulationTest extends BaseCompactionStrategyTest
 
                     long numToFlush = cardinality.cardinality();
                     counters.numFlushed.addAndGet(numToFlush);
-                    generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumToken(), "flushing", true);
+                    generateSSTables(cardinality, numToFlush, partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), "flushing", true);
                 }
             }
             catch (InterruptedException e)

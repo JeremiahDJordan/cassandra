@@ -34,6 +34,6 @@ public class SimpleShardTrackerTest {
     @Test(expected = AssertionError.class)
     public void testNonMinimumFirstToken()
     {
-        new SimpleShardTracker(new Token[] { Murmur3Partitioner.instance.getMaximumToken() });
+        new SimpleShardTracker(new Token[] { Murmur3Partitioner.instance.getMaximumTokenForSplitting() });
     }
 }
