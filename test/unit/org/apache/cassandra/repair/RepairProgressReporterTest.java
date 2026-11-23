@@ -26,7 +26,6 @@ import java.util.stream.Stream;
 
 import com.google.common.collect.Sets;
 import org.junit.After;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -37,12 +36,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.messages.RepairOption;
-import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaTransformations;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.schema.SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
@@ -76,14 +70,6 @@ public class RepairProgressReporterTest extends CQLTester
     private static final String keyspace = "ks";
     private static final String[] cfs = { "table" };
     private static final CommonRange commonRange = new CommonRange(Sets.newHashSet(COORDINATOR, PARTICIPANT1), Collections.emptySet(), Collections.singleton(RANGE1));
-
-    @BeforeClass
-    public static void init()
-    {
-        // required to access distributed keyspace
-        Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(SystemDistributedKeyspace.metadata(), SystemDistributedKeyspace.GENERATION));
-        StorageService.instance.getTokenMetadata().updateNormalToken(t(1), FBUtilities.getBroadcastAddressAndPort());
-    }
 
     @After
     public void after()
