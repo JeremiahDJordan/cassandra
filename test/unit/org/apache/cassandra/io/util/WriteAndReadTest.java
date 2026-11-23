@@ -40,6 +40,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.AbstractLogTransaction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.compress.BufferType;
@@ -48,6 +49,7 @@ import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.io.sstable.IVerifier;
+import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
@@ -146,7 +148,19 @@ public class WriteAndReadTest
         }
 
         @Override
-        public KeyReader keyReader() throws IOException
+        public KeyReader keyReader(boolean detailed) throws IOException
+        {
+            return null;
+        }
+
+        @Override
+        public KeyReader keyReader(PartitionPosition key) throws IOException
+        {
+            return null;
+        }
+
+        @Override
+        public KeyIterator keyIterator(AbstractBounds<PartitionPosition> range) throws IOException
         {
             return null;
         }
@@ -204,7 +218,7 @@ public class WriteAndReadTest
         try (SequentialWriter writer = new SequentialWriter(descriptor.fileFor(BtiFormat.Components.PARTITION_INDEX),
                 SequentialWriterOption.newBuilder()
                         .trickleFsync(DatabaseDescriptor.getTrickleFsync())
-                        .trickleFsyncByteInterval(DatabaseDescriptor.getTrickleFsyncIntervalInKiB() * 1024)
+                        .trickleFsyncByteInterval(DatabaseDescriptor.getTrickleFsyncIntervalInBytes())
                         .bufferType(BufferType.OFF_HEAP)
                         .finishOnClose(true)
                         .build()))
@@ -225,7 +239,7 @@ public class WriteAndReadTest
         try (SequentialWriter writer = new SequentialWriter(descriptor.fileFor(SSTableFormat.Components.DATA),
                 SequentialWriterOption.newBuilder()
                         .trickleFsync(DatabaseDescriptor.getTrickleFsync())
-                                      .trickleFsyncByteInterval(DatabaseDescriptor.getTrickleFsyncIntervalInKiB() * 1024)
+                                      .trickleFsyncByteInterval(DatabaseDescriptor.getTrickleFsyncIntervalInBytes())
                                       .bufferType(BufferType.OFF_HEAP)
                                       .finishOnClose(true)
                                       .build()))
