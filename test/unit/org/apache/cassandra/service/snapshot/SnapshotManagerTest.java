@@ -61,7 +61,7 @@ public class SnapshotManagerTest
     private static File rootDir1;
     private static File rootDir2;
 
-    private static String[] dataDirs;
+    private static File[] dataDirs;
 
     @BeforeClass
     public static void beforeClass() throws Exception
@@ -72,9 +72,9 @@ public class SnapshotManagerTest
         rootDir1 = new File(temporaryFolder.getRoot());
         rootDir2 = new File(temporaryFolder2.getRoot());
 
-        dataDirs = new String[]{
-        rootDir1.toPath().toAbsolutePath().toString(),
-        rootDir2.toPath().toAbsolutePath().toString()
+        dataDirs = new File[]{
+        rootDir1.toAbsolute(),
+        rootDir2.toAbsolute()
         };
     }
 
@@ -155,7 +155,7 @@ public class SnapshotManagerTest
         try (MockedStatic<DatabaseDescriptor> mockedDD = Mockito.mockStatic(DatabaseDescriptor.class))
         {
             mockedDD.when(() -> DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations()).thenReturn(dataDirs);
-            mockedDD.when(() -> DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()).thenReturn(new String[]{});
+            mockedDD.when(() -> DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()).thenReturn(new File[]{});
             mockedDD.when(() -> DatabaseDescriptor.getAllDataFileLocations()).thenReturn(dataDirs);
             mockedDD.when(() -> DatabaseDescriptor.getDumpHeapOnUncaughtException()).thenReturn(false);
 
