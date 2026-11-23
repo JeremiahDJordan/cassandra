@@ -802,7 +802,7 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
                 String name = "tbl_" + col.name;
 
                 Map<String, String> indexOptions = Collections.emptyMap();
-                // If indexer is of Kind SAI, we want to randomize shards for testing the ShardedMemtableIndex implementation.
+                // If indexer is of Kind SAI, randomize the shards option, which DataStax SAI accepts and ignores.
                 if (indexer.kind() == CreateIndexDDL.Indexer.Kind.sai )
                     indexOptions = rs.pick(SHARD_OPTIONS);
 
