@@ -366,12 +366,12 @@ public class CreateLikeTest extends CQLTester
         TableParams paramsSetLCSCompaction = getTableMetadata(targetKs, tableCopyAndSetLCSCompaction).params;
         TableParams paramsSetAllParams = getTableMetadata(targetKs, tableCopyAndSetAllParams).params;
 
-        assertEquals(paramsSetCompression, TableParams.builder().compression(CompressionParams.snappy(64 * 1024, 0.0)).build());
-        assertEquals(paramsSetLCSCompaction, TableParams.builder().compaction(CompactionParams.create(LeveledCompactionStrategy.class,
+        assertEquals(paramsSetCompression, TableParams.builder(targetKs).compression(CompressionParams.snappy(64 * 1024, 0.0)).build());
+        assertEquals(paramsSetLCSCompaction, TableParams.builder(targetKs).compaction(CompactionParams.create(LeveledCompactionStrategy.class,
                                                                                                       Map.of("sstable_size_in_mb", "10",
                                                                                                              "fanout_size", "16")))
                                                         .build());
-        assertEquals(paramsSetAllParams, TableParams.builder().bloomFilterFpChance(0.75)
+        assertEquals(paramsSetAllParams, TableParams.builder(targetKs).bloomFilterFpChance(0.75)
                                                     .caching(new CachingParams(false, 10))
                                                     .cdc(true)
                                                     .comment("test for create like and set params")
