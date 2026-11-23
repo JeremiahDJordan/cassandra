@@ -5,12 +5,27 @@ SYNOPSIS
         nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
-                [(-u <username> | --username <username>)] scrub
+                [(-u <username> | --username <username>)] scrub [--bump-ttl-timestamp]
                 [(-j <jobs> | --jobs <jobs>)] [(-n | --no-validate)]
-                [(-ns | --no-snapshot)] [(-r | --reinsert-overflowed-ttl)]
-                [(-s | --skip-corrupted)] [--] [<keyspace> <tables>...]
+                [(-ns | --no-snapshot)]
+                [(-o <overwrite-ttl> | --overwrite-ttl <overwrite-ttl>)]
+                [(-r | --reinsert-overflowed-ttl)] [(-s | --skip-corrupted)] [--]
+                [<keyspace> <tables>...]
 
 OPTIONS
+        --bump-ttl-timestamp
+            Only with '--overwrite-ttl NO_TTL': rewrite cells whose TTL is
+            removed with their original
+timestamp incremented by one, so that
+            they supersede un-scrubbed expiring copies and
+expiration
+            tombstones of the same cells. Use it when the data can be read or
+            compacted
+before every copy is scrubbed. It changes writetime() and
+            can override a write or delete
+made at exactly timestamp + 1.
+            (default false)
+
         -h <host>, --host <host>
             Node hostname or ip address
 
@@ -24,6 +39,23 @@ OPTIONS
         -ns, --no-snapshot
             Scrubbed CFs will be snapshotted first, if disableSnapshot is
             false. (default false)
+
+        -o <overwrite-ttl>, --overwrite-ttl <overwrite-ttl>
+            Overwrite TTL info. Possible argument values:
+- NONE: does nothing
+
+            - NO_TTL: removes TTL from all cells, including already expired
+            ones (resurrected).
+Cells keep their original timestamp, so this is
+            only safe if every copy of the data is
+scrubbed before anything
+            reads or compacts it (e.g. restoring a backup); otherwise
+
+            un-scrubbed expiring copies and expiration tombstones at the same
+            timestamp win over
+the scrubbed cells. See --bump-ttl-timestamp
+-
+            REINSERT_OVERFLOWED_TTL: same as --reinsert-overflowed-ttl option
 
         -p <port>, --port <port>
             Remote jmx agent port number

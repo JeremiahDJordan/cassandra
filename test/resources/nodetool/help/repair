@@ -18,7 +18,7 @@ SYNOPSIS
                 [(-local | --in-local-dc)] [(-os | --optimise-streams)]
                 [(-paxos-only | --paxos-only)]
                 [(-permit-no-quorum | --permit-no-quorum)] [(-pl | --pull)]
-                [(-pr | --partitioner-range)] [(-prv | --preview)]
+                [(-pr | --partitioner-range)] [(-prv | --preview)] [(-ps | --push)]
                 [(-seq | --sequential)] [(-skip-accord | --skip-accord)]
                 [(-skip-paxos | --skip-paxos)]
                 [(-st <start_token> | --start-token <start_token>)] [(-tr | --trace)]
@@ -92,6 +92,10 @@ OPTIONS
         -prv, --preview
             Determine ranges and amount of data to be streamed, but don't
             actually perform repair
+
+        -ps, --push
+            Use --push to perform a one way repair where data is only streamed
+            from local node to remote node.
 
         -pw <password>, --password <password>
             Remote jmx agent password

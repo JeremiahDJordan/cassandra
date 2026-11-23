@@ -8,8 +8,8 @@ SYNOPSIS
                 [(-u <username> | --username <username>)] verify
                 [(-c | --check-version)] [(-d | --dfp)] [(-e | --extended-verify)]
                 [(-f | --force)] [(-i | --include-sai)] [(-q | --quick)] [(-r | --rsc)]
-                [(-s | --sai-only)] [(-t | --check-tokens)] [--] [<keyspace>
-                <tables>...]
+                [(-s | --sai-only)] [(-t | --check-tokens)]
+                [(-v | --validate-all-rows)] [--] [<keyspace> <tables>...]
 
 OPTIONS
         -c, --check-version
@@ -19,7 +19,7 @@ OPTIONS
             Invoke the disk failure policy if a corrupt sstable is found
 
         -e, --extended-verify
-            Verify each cell data, beyond simply checking sstable checksums
+            Verify each partition data, beyond simply checking sstable checksums
 
         -f, --force
             Override disabling of verify tool - see CASSANDRA-9947 for caveats
@@ -53,6 +53,10 @@ OPTIONS
 
         -u <username>, --username <username>
             Remote jmx agent username
+
+        -v, --validate-all-rows
+            Verify each row and cell data in the partition, beyond checking
+            partition key. Must be enabled with extended verification
 
         --
             This option can be used to separate command-line options from the
