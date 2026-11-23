@@ -23,6 +23,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -62,6 +63,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -94,8 +96,8 @@ public abstract class SSTableHeaderFix
         }
 
         boolean hasDroppedFrozenColumn = false;
-        for (String keyspace : Schema.instance.getUserKeyspaces())
-            for (TableMetadata tableMetadata : Schema.instance.getTablesAndViews(keyspace))
+        for (KeyspaceMetadata keyspace : Schema.instance.getUserKeyspaces())
+            for (TableMetadata tableMetadata : keyspace.tablesAndViews())
                 if (!tableMetadata.isIndex() && !tableMetadata.isView() && !tableMetadata.isVirtual())
                     hasDroppedFrozenColumn |= hasDroppedFrozenColumn(tableMetadata.droppedColumns.values());
 
@@ -493,7 +495,7 @@ public abstract class SSTableHeaderFix
 
     private List<AbstractType<?>> validateClusteringColumns(Descriptor desc, TableMetadata tableMetadata, SerializationHeader.Component header)
     {
-        List<AbstractType<?>> headerClusteringTypes = header.getClusteringTypes();
+        List<AbstractType<?>> headerClusteringTypes = Arrays.asList(header.getClusteringTypes());
         List<AbstractType<?>> clusteringTypes = new ArrayList<>();
         boolean clusteringMismatch = false;
         List<ColumnMetadata> schemaClustering = tableMetadata.clusteringColumns();
