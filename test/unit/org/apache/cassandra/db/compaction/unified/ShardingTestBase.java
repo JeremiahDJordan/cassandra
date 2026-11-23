@@ -59,10 +59,9 @@ public class ShardingTestBase extends CQLTester
 
 
     @BeforeClass
-    public static void beforeClass()
+    public static void setUpClass()
     {
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         StorageService.instance.initServer();
 
         // Disabling durable write since we don't care

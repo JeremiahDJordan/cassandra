@@ -50,7 +50,7 @@ public class CompactionValidationTest extends CQLTester
                                                                          .build();
 
     @BeforeClass
-    public static void setupClass()
+    public static void setUpClass()
     {
         CQLTester.setUpClass();
 

@@ -72,7 +72,7 @@ import static org.junit.Assert.assertTrue;
 public class CQLUnifiedCompactionTest extends CQLTester
 {
     @BeforeClass
-    public static void beforeClass()
+    public static void setUpClass()
     {
         UCS_L0_SHARDS_ENABLED.setBoolean(true);
         DatabaseDescriptor.daemonInitialization();
