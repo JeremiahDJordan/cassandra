@@ -49,7 +49,7 @@ import org.apache.cassandra.test.microbench.CompactionBench;
  * path. The other half belong to one sstable only, so they merge as separate cells. Every fourth
  * row also takes an update of one map element, which splits a column across two sstables.
  *
- * To compare the two compaction paths, add {@code -p isCursor=true,false}. To compare a change
+ * To compare the two compaction paths, add {@code -p cursors=true,false}. To compare a change
  * against its baseline, run the same command on both trees.
  */
 @BenchmarkMode(Mode.AverageTime)

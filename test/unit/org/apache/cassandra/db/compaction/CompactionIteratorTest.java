@@ -47,6 +47,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
@@ -61,13 +62,19 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.accord.AccordKeyspace;
+import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DIAGNOSTIC_SNAPSHOT_INTERVAL_NANOS;
+import static org.apache.cassandra.config.Config.PaxosStatePurging.legacy;
+import static org.apache.cassandra.config.DatabaseDescriptor.paxosStatePurging;
 import static org.apache.cassandra.db.transform.DuplicateRowCheckerTest.assertCommandIssued;
 import static org.apache.cassandra.db.transform.DuplicateRowCheckerTest.makeRow;
 import static org.apache.cassandra.db.transform.DuplicateRowCheckerTest.partition;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -104,6 +111,17 @@ public class CompactionIteratorTest extends CQLTester
     {
         SchemaLoader.createKeyspace(KSNAME, KeyspaceParams.simple(1), metadata);
         ServerTestUtils.markCMS();
+    }
+
+    @Test
+    public void testHasTableSpecificPurger()
+    {
+        assertFalse(CompactionIterator.hasTableSpecificPurger(metadata));
+        assertTrue(CompactionIterator.hasTableSpecificPurger(metadata.unbuild().params(metadata.params.unbuild().transactionalMode(TransactionalMode.full).build()).build()));
+        assertTrue(CompactionIterator.hasTableSpecificPurger(metadata.unbuild().params(metadata.params.unbuild().transactionalMigrationFrom(TransactionalMigrationFromMode.full).build()).build()));
+        for (TableMetadata accordTable : AccordKeyspace.metadata().tables)
+            assertTrue(accordTable.name, CompactionIterator.hasTableSpecificPurger(accordTable));
+        assertEquals(paxosStatePurging() != legacy, CompactionIterator.hasTableSpecificPurger(SystemKeyspace.metadata().tables.getNullable(SystemKeyspace.PAXOS)));
     }
 
     // See org.apache.cassandra.db.rows.UnfilteredRowsGenerator.parse for the syntax used in these tests.
