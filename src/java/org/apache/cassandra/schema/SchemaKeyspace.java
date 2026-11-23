@@ -866,16 +866,25 @@ public final class SchemaKeyspace
         if (!params.incrementalBackups)
             builder.add("incremental_backups", false);
 
-        if (DatabaseDescriptor.getAccordTransactionsEnabled() && !forView)
+        // The CC4-compatible schema tables used in HCD_1 and CASSANDRA_4 modes have no fast_path or auto_repair column
+        TableMetadata schemaTable = forView ? viewsTableMetadata() : tablesTableMetadata();
+
+        if (DatabaseDescriptor.getAccordTransactionsEnabled() && !forView && hasColumn(schemaTable, "fast_path"))
             builder.add("fast_path", params.fastPath.asMap());
 
         // As above, only add the auto_repair column if the scheduler is enabled
         // to avoid RTE in pre-5.1 versioned node during upgrades
         if (DatabaseDescriptor.getRawConfig() != null
-            && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+            && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled()
+            && hasColumn(schemaTable, "auto_repair"))
         {
             builder.add("auto_repair", params.autoRepair.asMap());
         }
+    }
+
+    private static boolean hasColumn(TableMetadata table, String name)
+    {
+        return table.getColumn(ByteBufferUtil.bytes(name)) != null;
     }
 
     private static void addAlterTableToSchemaMutation(TableMetadata oldTable, TableMetadata newTable, Mutation.SimpleBuilder builder)
