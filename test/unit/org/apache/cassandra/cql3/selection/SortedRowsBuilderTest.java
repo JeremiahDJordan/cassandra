@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.cql3.selection;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -28,7 +27,9 @@ import javax.annotation.Nullable;
 import com.google.common.math.IntMath;
 import org.junit.Test;
 
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.assertj.core.api.Assertions;
 
 /**
@@ -36,8 +37,9 @@ import org.assertj.core.api.Assertions;
  */
 public class SortedRowsBuilderTest
 {
-    private static final Comparator<List<ByteBuffer>> comparator = (o1, o2) -> Int32Type.instance.compare(o1.get(0), o2.get(0));
-    private static final Comparator<List<ByteBuffer>> reverseComparator = comparator.reversed();
+    private static final Comparator<List<byte[]>> comparator = (o1, o2) -> Int32Type.instance.compare(o1.get(0), ByteArrayAccessor.instance,
+                                                                                                      o2.get(0), ByteArrayAccessor.instance);
+    private static final Comparator<List<byte[]>> reverseComparator = comparator.reversed();
 
     @Test
     public void testRowBuilder()
@@ -53,7 +55,7 @@ public class SortedRowsBuilderTest
 
     private static void test(int... values)
     {
-        List<List<ByteBuffer>> rows = toRows(values);
+        List<List<byte[]>> rows = toRows(values);
 
         List<Integer> limits = IntStream.range(1, values.length + 1).boxed().collect(Collectors.toList());
         limits.add(Integer.MAX_VALUE);
@@ -91,15 +93,15 @@ public class SortedRowsBuilderTest
         }
     }
 
-    private static void test(List<List<ByteBuffer>> rows,
+    private static void test(List<List<byte[]>> rows,
                              SortedRowsBuilder builder,
-                             @Nullable Comparator<List<ByteBuffer>> comparator)
+                             @Nullable Comparator<List<byte[]>> comparator)
     {
         int offset = builder.offset;
         int fetchLimit = builder.fetchLimit;
 
         // get the expected values...
-        List<List<ByteBuffer>> expecetedRows = new ArrayList<>(rows);
+        List<List<byte[]>> expecetedRows = new ArrayList<>(rows);
         if (comparator != null)
             expecetedRows.sort(comparator);
         expecetedRows = expecetedRows.subList(Math.min(offset, expecetedRows.size()),
@@ -114,19 +116,19 @@ public class SortedRowsBuilderTest
         Assertions.assertThat(actualValues).isEqualTo(expectedValues);
     }
 
-    private static List<List<ByteBuffer>> toRows(int... values)
+    private static List<List<byte[]>> toRows(int... values)
     {
-        List<List<ByteBuffer>> rows = new ArrayList<>();
+        List<List<byte[]>> rows = new ArrayList<>();
         for (int value : values)
-            rows.add(Collections.singletonList(Int32Type.instance.decompose(value)));
+            rows.add(Collections.singletonList(ByteBufferUtil.getArray(Int32Type.instance.decompose(value))));
         return rows;
     }
 
-    private static List<Integer> fromRows(List<List<ByteBuffer>> rows)
+    private static List<Integer> fromRows(List<List<byte[]>> rows)
     {
         List<Integer> values = new ArrayList<>();
-        for (List<ByteBuffer> row : rows)
-            values.add(Int32Type.instance.compose(row.get(0)));
+        for (List<byte[]> row : rows)
+            values.add(Int32Type.instance.compose(row.get(0), ByteArrayAccessor.instance));
         return values;
     }
 }

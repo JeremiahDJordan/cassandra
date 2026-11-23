@@ -47,6 +47,7 @@ import org.apache.cassandra.transport.messages.ExecuteMessage;
 import org.apache.cassandra.transport.messages.PrepareMessage;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.MD5Digest;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionEvaluationLogger;
@@ -136,7 +137,7 @@ public class TransportTest extends CQLTester
 
             BatchMessage batchMessage = new BatchMessage(BatchStatement.Type.UNLOGGED,
                                                          Collections.singletonList("INSERT INTO " + KEYSPACE + ".atable (pk,v) VALUES (1, 'foo')"),
-                                                         Collections.singletonList(Collections.<ByteBuffer>emptyList()),
+                                                         Collections.singletonList(ByteArrayUtil.EMPTY_ARRAY_OF_BYTE_ARRAYS),
                                                          QueryOptions.DEFAULT);
             Message.Response batchResponse = client.execute(batchMessage);
             Assert.assertEquals(1, executeResponse.getWarnings().size());
