@@ -18,7 +18,12 @@
 
 package org.apache.cassandra.index.sai.plan;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
@@ -51,7 +56,20 @@ import org.apache.cassandra.io.util.FileUtils;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.round;
-import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.*;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.BM25_SCORE_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.POINT_LOOKUP_SKIP_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.POINT_LOOKUP_SKIP_COST_DISTANCE_EXPONENT;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.POINT_LOOKUP_SKIP_COST_DISTANCE_FACTOR;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.RANGE_SCAN_SKIP_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.RANGE_SCAN_SKIP_COST_DISTANCE_EXPONENT;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.RANGE_SCAN_SKIP_COST_DISTANCE_FACTOR;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_EXPONENT;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_FACTOR;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.ROW_CELL_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.ROW_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.SAI_KEY_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.SAI_OPEN_COST;
+import static org.apache.cassandra.index.sai.plan.Plan.CostCoefficients.annSortOpenCost;
 
 /**
  * The common base class for query execution plan nodes.
