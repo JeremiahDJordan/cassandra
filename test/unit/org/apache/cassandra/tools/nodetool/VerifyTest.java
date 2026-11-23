@@ -23,7 +23,6 @@ import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.util.Collections;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.collect.Iterables;
 
@@ -152,8 +151,7 @@ public class VerifyTest extends CQLTester
         assertNotNull("SAI group should exist", group);
 
         SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        Set<Component> saiComponents = StorageAttachedIndexGroup.getLiveComponents(sstable,
-                                                                                   group.getIndexes().stream().map(i -> (StorageAttachedIndex)i).collect(Collectors.toSet()));
+        Set<Component> saiComponents = group.activeComponents(sstable);
 
         assertFalse("SAI components should exist", saiComponents.isEmpty());
 
