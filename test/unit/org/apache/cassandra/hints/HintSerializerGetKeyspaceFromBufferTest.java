@@ -52,9 +52,14 @@ public class HintSerializerGetKeyspaceFromBufferTest
 
     private static ByteBuffer serializeHint(Hint hint) throws IOException
     {
+        return serializeHint(hint, MessagingService.current_version);
+    }
+
+    private static ByteBuffer serializeHint(Hint hint, int version) throws IOException
+    {
         try (DataOutputBuffer dob = new DataOutputBuffer())
         {
-            Hint.serializer.serialize(hint, dob, MessagingService.current_version);
+            Hint.serializer.serialize(hint, dob, version);
             return dob.buffer();
         }
     }
@@ -91,5 +96,14 @@ public class HintSerializerGetKeyspaceFromBufferTest
         String fromHint = hint.mutation().getKeyspaceName();
 
         assertEquals(fromHint, fromBuffer);
+    }
+
+    @Test
+    public void testReturnsCorrectKeyspaceForOlderVersion() throws IOException
+    {
+        Hint hint = createHint("key3");
+        ByteBuffer buf = serializeHint(hint, MessagingService.VERSION_50);
+
+        assertEquals(KEYSPACE, Hint.serializer.getKeyspaceFromBuffer(buf, MessagingService.VERSION_50));
     }
 }
