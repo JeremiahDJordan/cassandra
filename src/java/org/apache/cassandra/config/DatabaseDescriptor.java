@@ -2626,6 +2626,12 @@ public class DatabaseDescriptor
         return initializationLocator;
     }
 
+    @VisibleForTesting
+    public static void setLocator(Locator locator)
+    {
+        initializationLocator = locator;
+    }
+
     /**
      * Used to provide the location (dc/rack) of the local node during its initial startup
      * for the purpose of registering it with ClusterMetadata.
