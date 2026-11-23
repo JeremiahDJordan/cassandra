@@ -153,7 +153,7 @@ public class PagingQueryTest extends CQLTester
             QueryHandler.Prepared prepared = QueryProcessor.prepareInternal(String.format(query, args));
             SelectStatement select = (SelectStatement) prepared.statement;
             ReadQuery readQuery = select.getQuery(QueryProcessor.makeInternalOptions(prepared.statement, EMPTY_OBJECT_ARRAY), FBUtilities.nowInSeconds());
-            QueryPager pager = select.getPager(readQuery, QueryOptions.forInternalCalls(ConsistencyLevel.LOCAL_ONE, Collections.emptyList()), ClientState.forInternalCalls());
+            QueryPager pager = select.getPager(readQuery, QueryOptions.forInternalCalls(ConsistencyLevel.LOCAL_ONE, Collections.emptyList()));
             return Pair.create(pager, select);
         };
     }
