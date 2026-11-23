@@ -44,10 +44,11 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TypeParser;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -576,23 +577,25 @@ public class TermSelectionTest extends CQLTester
         String type = createType("CREATE TYPE %s (a int, b int)");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int, t text, t2 text, u frozen<" + type + ">, u2 frozen<" + type + ">)");
         execute("INSERT INTO %s (k, i, t, u) VALUES (0, 7, 'x', {a: 1, b: 2})");
+        SetType<Integer> intSet = SetType.getInstance(Int32Type.instance, false);
+        MapType<Integer, Integer> intMap = MapType.getInstance(Int32Type.instance, Int32Type.instance, false);
 
         // a null element is kept, as in a list literal, and sorted first
-        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+        assertEquals(intSet.pack(Arrays.asList(null, ByteBufferUtil.bytes(7))),
                      selectedValue("SELECT {i, i2} FROM %s"));
-        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+        assertEquals(intSet.pack(Arrays.asList(null, ByteBufferUtil.bytes(7))),
                      selectedValue("SELECT {i, i2, i} FROM %s"));
-        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+        assertEquals(intSet.pack(Arrays.asList(null, ByteBufferUtil.bytes(7))),
                      selectedValue("SELECT (set<int>){i, i2} FROM %s"));
-        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 1),
+        assertEquals(intMap.pack(Arrays.asList(null, ByteBufferUtil.bytes(7))),
                      selectedValue("SELECT (map<int, int>){i2: i} FROM %s"));
-        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), null), 1),
+        assertEquals(intMap.pack(Arrays.asList(ByteBufferUtil.bytes(7), null)),
                      selectedValue("SELECT (map<int, int>){i: i2} FROM %s"));
 
         // a key given twice is kept once, with the last value
-        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)), 1),
+        assertEquals(intMap.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7))),
                      selectedValue("SELECT (map<int, int>){i: k, i: i} FROM %s"));
-        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(0)), 1),
+        assertEquals(intMap.pack(Arrays.asList(null, ByteBufferUtil.bytes(0))),
                      selectedValue("SELECT (map<int, int>){i2: i, i2: k} FROM %s"));
 
         assertEquals(new HashSet<>(Arrays.asList(null, "x")), executeNet("SELECT {t, t2} FROM %s").one().getSet(0, String.class));

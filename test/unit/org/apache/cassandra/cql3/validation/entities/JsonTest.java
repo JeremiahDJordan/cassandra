@@ -39,6 +39,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
@@ -1346,7 +1347,7 @@ public class JsonTest extends CQLTester
 
         // a tuple value can have fewer components than its type, the missing ones are null
         execute("INSERT INTO %s (k, t, l, s, m, u) VALUES (0, (1, 2), [(1, 2)], {(1, 2)}, {(1, 2): (3, 4)}, {a: 1, t: (1, 2)})");
-        execute("INSERT INTO %s (k, t) VALUES (1, ?)", TupleType.buildValue(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2)));
+        execute("INSERT INTO %s (k, t) VALUES (1, ?)", TupleType.pack(ByteBufferAccessor.instance, ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2)));
 
         String json = "{\"k\": 0, " +
                       "\"l\": [[1, 2, null]], " +

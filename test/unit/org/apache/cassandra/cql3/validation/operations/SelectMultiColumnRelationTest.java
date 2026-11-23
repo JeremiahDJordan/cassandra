@@ -26,10 +26,12 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.index.internal.CassandraIndex;
-import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 public class SelectMultiColumnRelationTest extends CQLTester
@@ -1284,8 +1286,9 @@ public class SelectMultiColumnRelationTest extends CQLTester
                                  "SELECT * FROM %s WHERE (i, j) IN (?, ?) ALLOW FILTERING", null, tuple(1, 1));
             assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) IN ?",
-                                 listOfTuples(null, TupleType.buildValue(Int32Type.instance.decompose(1),
-                                                                         Int32Type.instance.decompose(1))));
+                                 listOfTuples(null, TupleType.pack(ByteBufferAccessor.instance,
+                                                                   Int32Type.instance.decompose(1),
+                                                                   Int32Type.instance.decompose(1))));
             assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
                                  "DELETE FROM %s WHERE k = 0 AND (i, j) IN (?, ?)", null, tuple(1, 1));
             assertInvalidMessage("Invalid null value for column i",
@@ -1301,8 +1304,9 @@ public class SelectMultiColumnRelationTest extends CQLTester
                        row(0, 1, 2, "b"),
                        row(0, 2, 1, "c"));
             assertRows(execute("SELECT * FROM %s WHERE k = 0 AND (i, j) NOT IN ?",
-                               listOfTuples(null, TupleType.buildValue(Int32Type.instance.decompose(1),
-                                                                       Int32Type.instance.decompose(1)))),
+                               listOfTuples(null, TupleType.pack(ByteBufferAccessor.instance,
+                                                                 Int32Type.instance.decompose(1),
+                                                                 Int32Type.instance.decompose(1)))),
                        row(0, 1, 2, "b"),
                        row(0, 2, 1, "c"));
 
@@ -1316,7 +1320,7 @@ public class SelectMultiColumnRelationTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE (j) IN ((?), (?)) ALLOW FILTERING", 2, null),
                        row(0, 1, 2, "b"));
             assertRows(execute("SELECT * FROM %s WHERE (j) IN ? ALLOW FILTERING",
-                               listOfTuples(TupleType.buildValue(Int32Type.instance.decompose(2)), null)),
+                               listOfTuples(TupleType.pack(ByteBufferAccessor.instance, Int32Type.instance.decompose(2)), null)),
                        row(0, 1, 2, "b"));
         });
 
@@ -1328,7 +1332,7 @@ public class SelectMultiColumnRelationTest extends CQLTester
 
     private static ByteBuffer listOfTuples(ByteBuffer... tuples)
     {
-        return ListSerializer.pack(Arrays.asList(tuples), tuples.length);
+        return ListType.getInstance(BytesType.instance, false).pack(Arrays.asList(tuples));
     }
 
     @Test

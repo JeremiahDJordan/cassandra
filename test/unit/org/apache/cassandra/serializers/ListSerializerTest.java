@@ -38,11 +38,11 @@ public class ListSerializerTest
     {
         ListSerializer<Integer> serializer = ListType.getInstance(Int32Type.instance, false).getSerializer();
         List<ByteBuffer> values = Arrays.asList(null, Int32Type.instance.decompose(1), null, Int32Type.instance.decompose(2));
-        ByteBuffer list = CollectionSerializer.pack(values, values.size());
+        ByteBuffer list = serializer.pack(values);
 
         assertTrue(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 1));
         assertTrue(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 2));
         assertFalse(serializer.anyMatch(list, v -> Int32Type.instance.compose(v) == 3));
-        assertFalse(serializer.anyMatch(CollectionSerializer.pack(Arrays.asList(null, null), 2), v -> true));
+        assertFalse(serializer.anyMatch(serializer.pack(Arrays.asList(null, null)), v -> true));
     }
 }
