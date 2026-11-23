@@ -50,6 +50,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
@@ -231,7 +232,8 @@ public class GossipTest extends TestBaseImpl
 
             stopUnchecked(removed);
             awaitRingStatus(coordinator, removed, "Down");
-            coordinator.nodetoolResult("removenode", removedHostId).asserts().success();
+            // forced, as two nodes can't keep the replication factor of system_distributed
+            coordinator.nodetoolResult("removenode", removedHostId, "--force").asserts().success();
 
             // the removal coordinator excises the removed node, and advertising its removal doesn't bring it back
             assertRingIs(coordinator, coordinator, peer);
@@ -288,8 +290,10 @@ public class GossipTest extends TestBaseImpl
             IPeerInfo peerInfo = Nodes.peers().get(endpoint);
             assertTrue("Removed peer " + endpoint + " exists in Nodes: " + peerInfo,
                        peerInfo == null || !peerInfo.isExisting());
-            assertFalse("Removed peer " + endpoint + " is a member of the token metadata",
-                        StorageService.instance.getTokenMetadata().isMember(endpoint));
+            ClusterMetadata metadata = ClusterMetadata.current();
+            NodeId nodeId = metadata.directory.peerId(endpoint);
+            assertTrue("Removed peer " + endpoint + " owns tokens in the cluster metadata",
+                       nodeId == null || metadata.tokenMap.tokens(nodeId).isEmpty());
         }).accept(removedAddress);
         Object[][] rows = inst.executeInternal("SELECT host_id FROM system.peers_v2 WHERE peer = ? AND peer_port = ?",
                                                removedAddress.getAddress(), removedAddress.getPort());
