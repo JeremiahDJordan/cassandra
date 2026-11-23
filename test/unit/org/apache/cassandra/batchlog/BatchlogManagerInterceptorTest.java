@@ -19,7 +19,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.AfterClass;
@@ -28,6 +27,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.Util.PartitionerSwitcher;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -40,14 +40,13 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
@@ -119,6 +118,7 @@ public class BatchlogManagerInterceptorTest
         SchemaLoader.createKeyspace(KEYSPACE2,
                                     KeyspaceParams.simple(2),
                                     SchemaLoader.standardCFMD(KEYSPACE2, CF_STANDARD1, 1, BytesType.instance));
+        ServerTestUtils.markCMS();
     }
 
     @AfterClass
@@ -131,11 +131,7 @@ public class BatchlogManagerInterceptorTest
     public void setUp() throws Exception
     {
         // start from a clean ring: some tests add a second (down) endpoint
-        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
-        metadata.clearUnsafe();
-        InetAddressAndPort localhost = InetAddressAndPort.getByName("127.0.0.1");
-        metadata.updateNormalToken(Util.token("A"), localhost);
-        metadata.updateHostId(UUID.randomUUID(), localhost);
+        ServerTestUtils.resetCMS();
         Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).truncateBlocking();
         TestInterceptor.reset();
     }
@@ -161,10 +157,8 @@ public class BatchlogManagerInterceptorTest
     /** Registers a second, never-gossiped (hence seen as down) node owning part of the ring. */
     private static void registerDownRemoteNode() throws Exception
     {
-        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
         InetAddressAndPort remote = InetAddressAndPort.getByName("127.0.0.2");
-        metadata.updateNormalToken(Util.token("B"), remote);
-        metadata.updateHostId(UUID.randomUUID(), remote);
+        ClusterMetadataTestHelper.addEndpoint(remote, Util.token("B"));
     }
 
     @Test
