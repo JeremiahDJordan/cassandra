@@ -176,7 +176,7 @@ public class NoTTLTransformerTest
         long nowInSec = FBUtilities.nowInSeconds();
         Row.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1000, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1000));
         // expired 10 seconds ago, not yet purged
         builder.addCell(BufferCell.expiring(valCol, 1000, 1, nowInSec - 10, ByteBufferUtil.bytes("val")));
         Row row = builder.build();
@@ -199,7 +199,7 @@ public class NoTTLTransformerTest
         long nowInSec = FBUtilities.nowInSeconds();
         Row.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1000, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(1000));
         builder.addCell(BufferCell.live(valCol, 1000, ByteBufferUtil.bytes("val")));
         builder.addCell(BufferCell.tombstone(permanentCol, 5000, nowInSec));
         Row row = builder.build();

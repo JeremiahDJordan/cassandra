@@ -292,7 +292,7 @@ public class RowMergingSSTableIteratorTest
     {
         Row.Builder builder = BTreeRow.unsortedBuilder();
         builder.newRow(clustering(ck));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, FBUtilities.nowInSeconds()));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.live(column, timestamp, ByteBufferUtil.bytes(value)));
         return builder.build();
     }

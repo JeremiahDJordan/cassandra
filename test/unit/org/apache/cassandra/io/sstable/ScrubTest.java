@@ -1122,7 +1122,7 @@ public class ScrubTest
         // Case 2: Row with non-expiring liveness info, no other columns
         Row.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         Row rowNonExpiringLiveness = builder.build();
         assertFalse(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowNonExpiringLiveness));
 
@@ -1136,7 +1136,7 @@ public class ScrubTest
         // Case 4: Row with non-expiring liveness and simple column cell that is non-expiring
         builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.live(valCol, timestamp, ByteBufferUtil.bytes("val")));
         Row rowWithLiveSimpleCell = builder.build();
         assertFalse(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithLiveSimpleCell));
@@ -1144,7 +1144,7 @@ public class ScrubTest
         // Case 5: Row with non-expiring liveness and simple column cell that is expiring
         builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.expiring(valCol, timestamp, ttl, nowInSec, ByteBufferUtil.bytes("val")));
         Row rowWithExpiringSimpleCell = builder.build();
         assertTrue(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithExpiringSimpleCell));
@@ -1152,7 +1152,7 @@ public class ScrubTest
         // Case 6: Row with non-expiring liveness and complex column (map) with non-expiring cell
         builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.live(mapCol, timestamp, ByteBufferUtil.bytes("val"), CellPath.create(ByteBufferUtil.bytes("key"))));
         Row rowWithLiveComplexCell = builder.build();
         assertFalse(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithLiveComplexCell));
@@ -1160,7 +1160,7 @@ public class ScrubTest
         // Case 7: Row with non-expiring liveness and complex column (map) with expiring cell
         builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.expiring(mapCol, timestamp, ttl, nowInSec, ByteBufferUtil.bytes("val"), CellPath.create(ByteBufferUtil.bytes("key"))));
         Row rowWithExpiringComplexCell = builder.build();
         assertTrue(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithExpiringComplexCell));
@@ -1168,7 +1168,7 @@ public class ScrubTest
         // Case 8: Complex column with multiple cells, one live and one expiring
         builder = BTreeRow.sortedBuilder();
         builder.newRow(Clustering.EMPTY);
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, nowInSec));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
         builder.addCell(BufferCell.live(mapCol, timestamp, ByteBufferUtil.bytes("val1"), CellPath.create(ByteBufferUtil.bytes("key1"))));
         builder.addCell(BufferCell.expiring(mapCol, timestamp, ttl, nowInSec, ByteBufferUtil.bytes("val2"), CellPath.create(ByteBufferUtil.bytes("key2"))));
         Row rowWithMixedComplexCells = builder.build();
