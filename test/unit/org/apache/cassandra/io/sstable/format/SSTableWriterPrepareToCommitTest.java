@@ -28,7 +28,9 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.WrappedLifecycleTransaction;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
@@ -63,33 +65,36 @@ public class SSTableWriterPrepareToCommitTest extends SSTableWriterTestBase
         truncate(cfs);
 
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        TestLifecycleNewTracker tracker = new TestLifecycleNewTracker();
         RuntimeException failure;
 
-        try (SSTableWriter writer = newWriter(cfs, dir, tracker))
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
         {
-            UpdateBuilder row = UpdateBuilder.create(cfs.metadata(), "k").withTimestamp(1);
-            row.newRow("c").add("val", ByteBuffer.wrap(new byte[] { 1 }));
-            writer.append(row.build().unfilteredIterator());
+            TrackingTransaction tracker = new TrackingTransaction(txn);
+            try (SSTableWriter writer = newWriter(cfs, dir, tracker))
+            {
+                UpdateBuilder row = UpdateBuilder.create(cfs.metadata(), "k").withTimestamp(1);
+                row.newRow("c").add("val", ByteBuffer.wrap(new byte[] { 1 }));
+                writer.append(row.build().unfilteredIterator());
 
-            shouldFail = true;
-            try
-            {
-                failure = assertThrows(RuntimeException.class, writer::prepareToCommit);
+                shouldFail = true;
+                try
+                {
+                    failure = assertThrows(RuntimeException.class, writer::prepareToCommit);
+                }
+                finally
+                {
+                    shouldFail = false;
+                }
+                assertTrue(tracker.trackNewCalled);
+                assertFalse(tracker.trackNewWrittenCalled);
+                assertEquals(null, tracker.trackedWritten);
             }
-            finally
-            {
-                shouldFail = false;
-            }
-            assertTrue(tracker.trackNewCalled);
-            assertFalse(tracker.trackNewWrittenCalled);
-            assertEquals(null, tracker.trackedWritten);
         }
         assertNotEquals(null, failure);
         assertEquals("prepare failed", failure.getMessage());
     }
 
-    private static SSTableWriter newWriter(ColumnFamilyStore cfs, File directory, LifecycleNewTracker tracker)
+    private static SSTableWriter newWriter(ColumnFamilyStore cfs, File directory, ILifecycleTransaction txn)
     {
         Descriptor desc = cfs.newSSTableDescriptor(directory);
         return desc.getFormat().getWriterFactory().builder(desc)
@@ -105,19 +110,25 @@ public class SSTableWriterPrepareToCommitTest extends SSTableWriterTestBase
                    .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                    .setMetadataCollector(new MetadataCollector(cfs.metadata().comparator))
                    .addDefaultComponents(cfs.indexManager.listIndexGroups())
-                   .build(tracker, cfs);
+                   .build(txn, cfs);
     }
 
-    private static final class TestLifecycleNewTracker implements LifecycleNewTracker
+    private static final class TrackingTransaction extends WrappedLifecycleTransaction
     {
         private boolean trackNewCalled;
         private boolean trackNewWrittenCalled;
         private SSTable trackedWritten;
 
+        private TrackingTransaction(ILifecycleTransaction delegate)
+        {
+            super(delegate);
+        }
+
         @Override
         public void trackNew(SSTable table)
         {
             trackNewCalled = true;
+            super.trackNew(table);
         }
 
         @Override
@@ -125,17 +136,7 @@ public class SSTableWriterPrepareToCommitTest extends SSTableWriterTestBase
         {
             trackNewWrittenCalled = true;
             trackedWritten = table;
-        }
-
-        @Override
-        public void untrackNew(SSTable table)
-        {
-        }
-
-        @Override
-        public OperationType opType()
-        {
-            return OperationType.WRITE;
+            super.trackNewWritten(table);
         }
     }
 }
