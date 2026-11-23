@@ -513,7 +513,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
-        ByteBuffer[] buffers = split(ByteBufferAccessor.instance, buffer);
+        List<ByteBuffer> buffers = unpack(buffer);
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < subTypes.size(); i++)
         {
@@ -521,7 +521,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
                 sb.append(", ");
 
             // the value can have fewer components than the type, the missing ones are null
-            ByteBuffer value = (i >= buffers.length) ? null : buffers[i];
+            ByteBuffer value = (i >= buffers.size()) ? null : buffers.get(i);
             if (value == null)
                 sb.append("null");
             else
