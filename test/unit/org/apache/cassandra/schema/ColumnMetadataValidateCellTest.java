@@ -29,6 +29,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ShortType;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -52,7 +53,7 @@ public class ColumnMetadataValidateCellTest
     private static final ImmutableList<AbstractType<?>> FIELD_TYPES = ImmutableList.of(Int32Type.instance, UTF8Type.instance);
     private static final ByteBuffer INT = Int32Type.instance.decompose(7);
     private static final ByteBuffer TEXT = UTF8Type.instance.decompose("x");
-    private static final ByteBuffer WHOLE = TupleType.buildValue(INT, TEXT);
+    private static final ByteBuffer WHOLE = TupleType.pack(ByteBufferAccessor.instance, INT, TEXT);
     private static final ByteBuffer THREE_BYTES = ByteBuffer.wrap(new byte[]{ 1, 2, 3 });
     private static final ByteBuffer NOT_UTF8 = ByteBuffer.wrap(new byte[]{ (byte) 0xff, (byte) 0xfe });
 
