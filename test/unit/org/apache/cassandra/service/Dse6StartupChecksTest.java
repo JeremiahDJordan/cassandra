@@ -377,14 +377,14 @@ public class Dse6StartupChecksTest
             dataDir1.resolve("system").resolve("dropped_table-469b3740b8d411f1acb39d12a1a4d70a"));
         Path snapshotNamed = Files.createDirectories(
             dataDir2.resolve("system").resolve("snapshot_table-569b3740b8d411f1acb39d12a1a4d70a"));
-        // in this JVM trie cc is unreadable: these files would be refused, were they not skipped
-        touch(unknownSystemTable, "cc-1-bti-Data.db");
-        touch(snapshotNamed, "cc-1-bti-Data.db");
+        // trie ea is a version this release doesn't read: these files would be refused, were they not skipped
+        touch(unknownSystemTable, "ea-1-bti-Data.db");
+        touch(snapshotNamed, "ea-1-bti-Data.db");
         Path nestedCommitLog = Files.createDirectories(dataDir1.resolve("commitlog"));
         DatabaseDescriptor.setCommitLogLocation(new File(nestedCommitLog));
-        touch(nestedCommitLog, "cc-1-bti-Data.db");
-        touch(Files.createDirectories(sstableDir.resolve("snapshots").resolve("t1")), "cc-1-bti-Data.db");
-        touch(Files.createDirectories(sstableDir.resolve("backups")), "cc-1-bti-Data.db");
+        touch(nestedCommitLog, "ea-1-bti-Data.db");
+        touch(Files.createDirectories(sstableDir.resolve("snapshots").resolve("t1")), "ea-1-bti-Data.db");
+        touch(Files.createDirectories(sstableDir.resolve("backups")), "ea-1-bti-Data.db");
         touch(sstableDir, "bb-1-bti-Data.db");
 
         Logger logger = (Logger) LoggerFactory.getLogger(StartupChecks.class);
@@ -414,11 +414,11 @@ public class Dse6StartupChecksTest
                                                   "to be unnecessary.");
 
         // the same file in a table directory is refused
-        touch(sstableDir, "cc-2-bti-Data.db");
+        touch(sstableDir, "ea-2-bti-Data.db");
         assertThatThrownBy(() -> StartupChecks.checkSSTablesFormat.execute(OPTIONS))
         .isInstanceOf(StartupException.class)
-        .hasMessageContaining("cc-2-bti-Data.db")
-        .hasMessageNotContaining("cc-1-bti-Data.db");
+        .hasMessageContaining("ea-2-bti-Data.db")
+        .hasMessageNotContaining("ea-1-bti-Data.db");
     }
 
     @Test
