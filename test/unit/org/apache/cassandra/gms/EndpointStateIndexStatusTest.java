@@ -183,11 +183,12 @@ public class EndpointStateIndexStatusTest
     }
 
     @Test
-    public void testIndexStatusUnchangedForHcd20Peers() throws Exception
+    public void testIndexStatusUnchangedForHcd20And60Peers() throws Exception
     {
         String compact = IndexStatusFormat.toSerializedFormat(STATUSES);
 
-        for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DSE_68 })
+        for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DSE_68,
+                                      MessagingService.VERSION_60, MessagingService.VERSION_DS_30 })
         {
             EndpointState received = roundTrip(compact, version);
             VersionedValue status = received.getApplicationState(ApplicationState.INDEX_STATUS);
