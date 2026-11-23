@@ -408,6 +408,7 @@ public class CommitLogDescriptorTest
                     Assert.assertEquals("Mode " + mode + " should map to commit log VERSION_40",
                                         CommitLogDescriptor.VERSION_40, expectedVersion);
                     break;
+                case CASSANDRA_5:
                 case UPGRADING:
                 case NONE:
                     // These modes should use current_version messaging

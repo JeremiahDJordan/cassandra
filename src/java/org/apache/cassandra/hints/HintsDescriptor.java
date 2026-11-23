@@ -178,6 +178,8 @@ final class HintsDescriptor
                 return VERSION_40;
             case MessagingService.VERSION_50:
                 return VERSION_50;
+            case MessagingService.VERSION_60:
+                return VERSION_60;
             case MessagingService.VERSION_DS_10:
                 return VERSION_DS_10;
             case MessagingService.VERSION_DS_11:

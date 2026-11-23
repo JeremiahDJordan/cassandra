@@ -230,6 +230,7 @@ public class HintsDescriptorTest
                     assertEquals("Mode " + mode + " should use VERSION_40 for hints storage",
                                  MessagingService.VERSION_40, expectedVersion);
                     break;
+                case CASSANDRA_5:
                 case UPGRADING:
                 case NONE:
                     // These modes should use the serialization of current_version
@@ -260,6 +261,7 @@ public class HintsDescriptorTest
             MessagingService.VERSION_3014,
             MessagingService.VERSION_40,
             MessagingService.VERSION_50,
+            MessagingService.VERSION_60,
             MessagingService.VERSION_DS_10,
             MessagingService.VERSION_DS_11,
             MessagingService.VERSION_DS_12,
