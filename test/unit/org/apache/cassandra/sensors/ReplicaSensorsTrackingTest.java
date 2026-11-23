@@ -84,7 +84,9 @@ import org.apache.cassandra.service.paxos.v1.PrepareCallback;
 import org.apache.cassandra.service.paxos.v1.ProposeCallback;
 import org.apache.cassandra.service.reads.DigestResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.range.EndpointGroupingCoordinator;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
@@ -207,7 +209,7 @@ public class ReplicaSensorsTrackingTest
         // init callback
         ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.ONE, targets);
         final Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
-        final DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = new DigestResolver<>(command, plan, requestTime, QueryInfoTracker.ReadTracker.NOOP);
+        final DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver = new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, requestTime, QueryInfoTracker.ReadTracker.NOOP);
         final ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = new ReadCallback<>(resolver, command, plan, requestTime);
 
         // READ_BYTES is accumulated from replica responses by ResponseVerbHandler (additive).
@@ -251,9 +253,11 @@ public class ReplicaSensorsTrackingTest
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) Util.cmd(cfs).build();
         EndpointsForRange replicas = EndpointsForRange.of(targets.get(0), targets.get(1), targets.get(2));
         ReplicaPlan.ForRangeRead plan = new ReplicaPlan.ForRangeRead(ks, ks.getReplicationStrategy(), ConsistencyLevel.ALL,
-                                                                     command.dataRange().keyRange(), replicas, replicas, 1);
+                                                                     command.dataRange().keyRange(), replicas, replicas, replicas, 1,
+                                                                     null, (self, token) -> null, Epoch.EMPTY);
         EndpointGroupingCoordinator coordinator =
             new EndpointGroupingCoordinator(command,
+                                            ReadCoordinator.DEFAULT,
                                             DataLimits.NONE.newCounter(command.nowInSec(), true, command.selectsFullPartition(), true),
                                             Arrays.asList(plan, plan).iterator(),
                                             2,
@@ -861,7 +865,7 @@ public class ReplicaSensorsTrackingTest
 
     private ReplicaPlan.SharedForTokenRead plan(ConsistencyLevel consistencyLevel, EndpointsForToken replicas)
     {
-        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas));
+        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas, replicas, null, (self) -> null, Epoch.EMPTY));
     }
 
     private Message<?> createResponseMessageWithSensor(Message<?> request, InetAddressAndPort endpoint, Sensor... sensors)
@@ -930,7 +934,7 @@ public class ReplicaSensorsTrackingTest
 
     private static AbstractWriteResponseHandler<?> createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal, Dispatcher.RequestTime requestTime, Runnable callback)
     {
-        return ks.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(ks, cl, targets, pending, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
+        return ks.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(ks, cl, (cm) -> targets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
                                                                    callback, WriteType.SIMPLE, null, requestTime, ideal);
     }
 
