@@ -676,7 +676,7 @@ public class FileHandle extends SharedCloseableImpl
                         }
                         else if (DiskAccessMode.direct == diskAccessMode)
                         {
-                            rebuffererFactory = maybeCached(new CompressedChunkReader.Direct(channel, compressionMetadata, crcCheckChanceSupplier));
+                            rebuffererFactory = maybeCached(new CompressedChunkReader.Direct(channel, compressionMetadata, crcCheckChanceSupplier, sliceDescriptor.sliceStart));
                         }
                         else
                         {

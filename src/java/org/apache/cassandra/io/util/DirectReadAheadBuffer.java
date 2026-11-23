@@ -47,7 +47,7 @@ public final class DirectReadAheadBuffer extends ReadAheadBuffer
         blockBuffer.limit(alignedSizeToRead);
 
         if (channel.read(blockBuffer, blockPosition) < sizeToRead)
-            throw new CorruptBlockException(channel.filePath(), blockPosition, sizeToRead);
+            throw new CorruptBlockException(channel.getFile(), blockPosition, sizeToRead);
     }
 
     @Override

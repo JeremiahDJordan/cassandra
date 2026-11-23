@@ -161,6 +161,53 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
         }
     }
 
+    /**
+     * Reads with direct I/O the file blocks spanning the chunk into an aligned thread-local buffer, and copies the
+     * chunk from there.
+     */
+    private static final class DirectRandomAccessCompressedReader implements CompressedReader
+    {
+        private final ChannelProxy channel;
+        private final int blockSize;
+        private final DirectThreadLocalByteBufferHolder bufferHolder;
+
+        private DirectRandomAccessCompressedReader(ChannelProxy channel, int blockSize)
+        {
+            this.channel = channel;
+            this.blockSize = blockSize;
+            this.bufferHolder = new DirectThreadLocalByteBufferHolder(blockSize);
+        }
+
+        @Override
+        public void read(ByteBuffer compressed, int length, CompressionMetadata.Chunk chunk, long chunkOffset, boolean shouldCheckCrc) throws CorruptBlockException
+        {
+            long alignedPosition = chunkOffset & -blockSize;
+            int delta = (int) (chunkOffset - alignedPosition);
+
+            ByteBuffer buffer = bufferHolder.getBuffer(length + delta);
+            if (channel.read(buffer, alignedPosition) < length + delta)
+                throw new CorruptBlockException(channel.getFile(), chunk);
+
+            buffer.position(delta).limit(delta + length);
+            compressed.position(0).limit(length);
+            compressed.put(buffer);
+
+            if (shouldCheckCrc)
+            {
+                // compute checksum of the compressed data
+                compressed.position(0).limit(chunk.length);
+                int checksum = (int) ChecksumType.CRC32.of(compressed);
+                // the remaining bytes are the checksum
+                compressed.limit(length);
+                int storedChecksum = compressed.getInt();
+                if (storedChecksum != checksum)
+                    throw new CorruptBlockException(channel.getFile(), chunk, storedChecksum, checksum);
+            }
+
+            compressed.position(0).limit(chunk.length);
+        }
+    }
+
     private static class ScanCompressedReader implements CompressedReader
     {
         private final ChannelProxy channel;
@@ -168,8 +215,13 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
 
         private ScanCompressedReader(ChannelProxy channel, CompressionMetadata metadata, int readAheadBufferSize)
         {
+            this(channel, new ReadAheadBuffer(channel, readAheadBufferSize, metadata.compressor().preferredBufferType()));
+        }
+
+        private ScanCompressedReader(ChannelProxy channel, ReadAheadBuffer readAheadBuffer)
+        {
             this.channel = channel;
-            this.readAheadBuffer = new ReadAheadBuffer(channel, readAheadBufferSize, metadata.compressor().preferredBufferType());
+            this.readAheadBuffer = readAheadBuffer;
         }
 
         @Override
@@ -227,6 +279,75 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
             uncompressed.limit((int) (fileLength - bufferStart));
     }
 
+    /**
+     * Reads the chunk at the given position through the given reader. If {@code readUncompressedFromChannel}, a chunk
+     * that is stored uncompressed and needs no checksum verification is read from the channel straight into the
+     * destination buffer.
+     */
+    void readChunk(long position, ByteBuffer uncompressed, CompressedReader readFrom, boolean readUncompressedFromChannel)
+    {
+        try
+        {
+            // accesses must always be aligned
+            assert (position & -uncompressed.capacity()) == position;
+            assert position <= fileLength;
+
+            CompressionMetadata.Chunk chunk = metadata.chunkFor(position);
+            boolean shouldCheckCrc = shouldCheckCrc();
+            int length = shouldCheckCrc ? chunk.length + Integer.BYTES // compressed length + checksum length
+                                        : chunk.length;
+
+            long chunkOffset = chunk.offset - onDiskStartOffset;
+            boolean shouldDecompress = chunk.length < maxCompressedLength;
+            if (shouldDecompress || shouldCheckCrc || !readUncompressedFromChannel) // when we need to read the CRC too, follow the decompression path to avoid a second channel read call
+            {
+                ByteBuffer compressed = BufferPools.forNetworking().getAtLeast(length, metadata.compressor().preferredBufferType());
+
+                try
+                {
+                    readFrom.read(compressed, length, chunk, chunkOffset, shouldCheckCrc);
+                    uncompressed.clear();
+
+                    try
+                    {
+                        if (shouldDecompress)
+                            metadata.compressor().uncompress(compressed, uncompressed);
+                        else
+                        {
+                            uncompressed.put(compressed);
+                            // Because we may pad the last uncompressed chunk, it may happen that the resulting
+                            // buffer extends past the end of the file. If that's the case, adjust the limit.
+                            adjustIfBeyondFileEnd(position, uncompressed);
+                        }
+                    }
+                    catch (IOException e)
+                    {
+                        throw new CorruptBlockException(channel.getFile(), chunk, e);
+                    }
+                }
+                finally
+                {
+                    BufferPools.forNetworking().put(compressed);
+                }
+            }
+            else
+            {
+                uncompressed.position(0).limit(chunk.length);
+                if (channel.read(uncompressed, chunkOffset) != chunk.length)
+                    throw new CorruptBlockException(channel.getFile(), chunk);
+            }
+            uncompressed.flip();
+        }
+        catch (CorruptBlockException e)
+        {
+            StorageProvider.instance.invalidateFileSystemCache(channel.getFile());
+
+            // Make sure reader does not see stale data.
+            uncompressed.position(0).limit(0);
+            throw new CorruptSSTableException(e, channel.filePath());
+        }
+    }
+
     public static class Standard extends CompressedChunkReader
     {
         private final CompressedReader reader;
@@ -276,67 +397,76 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
         @Override
         public void readChunk(long position, ByteBuffer uncompressed)
         {
-            try
-            {
-                // accesses must always be aligned
-                assert (position & -uncompressed.capacity()) == position;
-                assert position <= fileLength;
+            readChunk(position, uncompressed, scanReader != null ? scanReader : reader, true);
+        }
 
-                CompressionMetadata.Chunk chunk = metadata.chunkFor(position);
-                boolean shouldCheckCrc = shouldCheckCrc();
-                int length = shouldCheckCrc ? chunk.length + Integer.BYTES // compressed length + checksum length
-                                            : chunk.length;
+        @Override
+        public void close()
+        {
+            reader.close();
+            if (scanReader != null)
+                scanReader.close();
 
-                long chunkOffset = chunk.offset - onDiskStartOffset;
-                boolean shouldDecompress = chunk.length < maxCompressedLength;
-                if (shouldDecompress || shouldCheckCrc) // when we need to read the CRC too, follow the decompression path to avoid a second channel read call
-                {
-                    ByteBuffer compressed = BufferPools.forNetworking().getAtLeast(length, metadata.compressor().preferredBufferType());
+            super.close();
+        }
 
-                    try
-                    {
-                        CompressedReader readFrom = scanReader != null ? scanReader : reader;
-                        readFrom.read(compressed, length, chunk, chunkOffset, shouldCheckCrc);
-                        uncompressed.clear();
+        public void invalidateIfCached(long position)
+        {
+        }
+    }
 
-                        try
-                        {
-                            if (shouldDecompress)
-                                metadata.compressor().uncompress(compressed, uncompressed);
-                            else
-                            {
-                                uncompressed.put(compressed);
-                                // Because we may pad the last uncompressed chunk, it may happen that the resulting
-                                // buffer extends past the end of the file. If that's the case, adjust the limit.
-                                adjustIfBeyondFileEnd(position, uncompressed);
-                            }
-                        }
-                        catch (IOException e)
-                        {
-                            throw new CorruptBlockException(channel.getFile(), chunk, e);
-                        }
-                    }
-                    finally
-                    {
-                        BufferPools.forNetworking().put(compressed);
-                    }
-                }
-                else
-                {
-                    uncompressed.position(0).limit(chunk.length);
-                    if (channel.read(uncompressed, chunkOffset) != chunk.length)
-                        throw new CorruptBlockException(channel.getFile(), chunk);
-                }
-                uncompressed.flip();
-            }
-            catch (CorruptBlockException e)
-            {
-                StorageProvider.instance.invalidateFileSystemCache(channel.getFile());
+    /**
+     * Reads compressed chunks with direct I/O (O_DIRECT), bypassing the OS page cache.
+     */
+    public static class Direct extends CompressedChunkReader
+    {
+        private final CompressedReader reader;
+        private final CompressedReader scanReader;
+        private final int blockSize;
+        private final int readAheadBufferSize;
 
-                // Make sure reader does not see stale data.
-                uncompressed.position(0).limit(0);
-                throw new CorruptSSTableException(e, channel.filePath());
-            }
+        public Direct(ChannelProxy channel, CompressionMetadata metadata, DoubleSupplier crcCheckChanceSupplier, long startOffset)
+        {
+            super(channel, metadata, crcCheckChanceSupplier, startOffset);
+            this.blockSize = FileUtils.getFileBlockSize(channel.file());
+            this.reader = new DirectRandomAccessCompressedReader(channel, blockSize);
+            this.scanReader = null;
+            int size = DatabaseDescriptor.getCompressedReadAheadBufferSize();
+            this.readAheadBufferSize = (size > 0 && size > metadata.chunkLength()) ? size : 0;
+        }
+
+        // Per-scan view: each scan reader is single-threaded and owns its read-ahead buffer. It shares the parent's
+        // random-access reader, whose close() is a no-op, so the view frees only its own scan buffer.
+        private Direct(Direct parent, CompressedReader scanReader)
+        {
+            super(parent);
+            this.blockSize = parent.blockSize;
+            this.reader = parent.reader;
+            this.scanReader = scanReader;
+            this.readAheadBufferSize = 0;
+        }
+
+        @Override
+        protected CompressedChunkReader forScan()
+        {
+            if (readAheadBufferSize == 0)
+                return this;
+
+            ScanCompressedReader scan = new ScanCompressedReader(channel, new DirectReadAheadBuffer(channel, readAheadBufferSize, blockSize));
+            return new Direct(this, scan);
+        }
+
+        @Override
+        public void releaseUnderlyingResources()
+        {
+            if (scanReader != null)
+                scanReader.deallocateResources();
+        }
+
+        @Override
+        public void readChunk(long position, ByteBuffer uncompressed)
+        {
+            readChunk(position, uncompressed, scanReader != null ? scanReader : reader, false);
         }
 
         @Override
