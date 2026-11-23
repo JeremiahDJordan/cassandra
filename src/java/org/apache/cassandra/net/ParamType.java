@@ -25,6 +25,7 @@ import org.apache.cassandra.service.writes.thresholds.WriteThresholdMapSerialize
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Int32Serializer;
 import org.apache.cassandra.utils.Int64Serializer;
+import org.apache.cassandra.utils.RangesSerializer;
 import org.apache.cassandra.utils.StringSerializer;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -56,6 +57,11 @@ public enum ParamType
     ROW_INDEX_READ_SIZE_FAIL         (12, Int64Serializer.serializer),
     ROW_INDEX_READ_SIZE_WARN         (13, Int64Serializer.serializer),
     CUSTOM_MAP                       (14, CustomParamsSerializer.serializer),
+    /**
+     * Ranges of a diagnostic snapshot, for nodes without the 6.0 serialization changes; later nodes carry them in
+     * {@link org.apache.cassandra.db.SnapshotCommand}.
+     */
+    SNAPSHOT_RANGES                  (15, RangesSerializer.serializer),
     TOO_MANY_REFERENCED_INDEXES_WARN (16, Int32Serializer.serializer),
     TOO_MANY_REFERENCED_INDEXES_FAIL (17, Int32Serializer.serializer),
     WRITE_SIZE_WARN                  (18, WriteThresholdMapSerializer.serializer),
@@ -117,12 +123,12 @@ public enum ParamType
      * nodes on versions without the 6.0 serialization changes (see {@link MessagingService#isVersion60OrLater}) don't
      * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use the ids of
      * {@link #WRITE_SIZE_WARN} and {@link #WRITE_TOMBSTONE_WARN} for {@link #TRACE_KEYSPACE} and
-     * {@link #REQUEST_VERB_NAME}.
+     * {@link #REQUEST_VERB_NAME}. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}.
      */
     int idFor(int version)
     {
         if (MessagingService.isVersion60OrLater(version))
-            return id;
+            return this == SNAPSHOT_RANGES ? -1 : id;
 
         switch (this)
         {
@@ -151,6 +157,10 @@ public enum ParamType
                 return TRACE_KEYSPACE;
             if (id == DS_50_REQUEST_VERB_NAME_ID)
                 return REQUEST_VERB_NAME;
+        }
+        else if (id == SNAPSHOT_RANGES.id)
+        {
+            return null;
         }
         return lookUpById(id);
     }
