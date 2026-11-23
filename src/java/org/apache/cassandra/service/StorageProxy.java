@@ -3407,18 +3407,7 @@ public class StorageProxy implements StorageProxyMBean
                                                   Dispatcher.RequestTime requestTime,
                                                   ClientState clientState)
     {
-        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
-        {
-            final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
-            if (denylisted > 0)
-            {
-                denylistMetrics.incrementRangeReadsRejected();
-                String tokens = command.loggableTokens();
-                throw new InvalidRequestException(String.format("Attempted to read a range containing %d denylisted keys in %s/%s." +
-                                                                " Range read: %s", denylisted, command.metadata().keyspace, command.metadata().name,
-                                                                tokens));
-            }
-        }
+        rejectDenylistedRange(command);
         QueryInfoTracker.ReadTracker readTracker = queryTracker().onRangeRead(clientState,
                                                                               command.metadata(),
                                                                               command,
@@ -3447,6 +3436,35 @@ public class StorageProxy implements StorageProxyMBean
                 readTracker.onDone();
             }
         });
+    }
+
+    /**
+     * Reads a range without query tracking or request sensors, for the reads of Accord transactions.
+     */
+    public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
+                                                  ConsistencyLevel consistencyLevel,
+                                                  ReadCoordinator readCoordinator,
+                                                  Dispatcher.RequestTime requestTime,
+                                                  QueryInfoTracker.ReadTracker readTracker)
+    {
+        rejectDenylistedRange(command);
+        return RangeCommands.partitions(command, consistencyLevel, readCoordinator, requestTime, readTracker);
+    }
+
+    private static void rejectDenylistedRange(PartitionRangeReadCommand command)
+    {
+        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
+        {
+            final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
+            if (denylisted > 0)
+            {
+                denylistMetrics.incrementRangeReadsRejected();
+                String tokens = command.loggableTokens();
+                throw new InvalidRequestException(String.format("Attempted to read a range containing %d denylisted keys in %s/%s." +
+                                                                " Range read: %s", denylisted, command.metadata().keyspace, command.metadata().name,
+                                                                tokens));
+            }
+        }
     }
 
     public Map<String, List<String>> getSchemaVersions()
