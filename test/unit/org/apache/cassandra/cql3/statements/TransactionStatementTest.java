@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3.statements;
 
 import java.util.Arrays;
 
+import com.google.common.collect.Iterables;
 import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -719,6 +720,24 @@ public class TransactionStatementTest
                        "  END IF\n" +
                        "COMMIT TRANSACTION";
         Assertions.assertThat(prepare(query)).isNotNull();
+    }
+
+    @Test
+    public void shouldPrepareWithKeyspaceMapper()
+    {
+        String query = "BEGIN TRANSACTION\n" +
+                       "  LET row1 = (SELECT * FROM tenant.tbl1 WHERE k=1 AND c=2);\n" +
+                       "  IF row1.v = 3 THEN\n" +
+                       "    UPDATE tenant.tbl2 SET v=1 WHERE k=1 AND c=2;\n" +
+                       "  END IF\n" +
+                       "COMMIT TRANSACTION";
+        TransactionStatement.Parsed parsed = (TransactionStatement.Parsed) QueryProcessor.parseStatement(query);
+        TransactionStatement statement = parsed.prepare(ClientState.forInternalCalls(), ks -> "tenant".equals(ks) ? "ks" : ks);
+
+        SelectStatement select = (SelectStatement) Iterables.get(statement.getStatements(), 0);
+        Assertions.assertThat(select.table).isEqualTo(tbl(1));
+        ModificationStatement update = Iterables.getOnlyElement(statement.getUpdates());
+        Assertions.assertThat(update.metadata()).isEqualTo(tbl(2));
     }
 
     private static CQLStatement prepare(String query)

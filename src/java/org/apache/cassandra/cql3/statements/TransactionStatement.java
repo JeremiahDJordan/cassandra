@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -163,18 +164,21 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
     private final List<List<ModificationStatement>> groupedUpdates;
     private final List<List<ConditionStatement>> groupedConditions;
 
+    private final String rawCQLStatement;
     private final VariableSpecifications bindVariables;
     private final ResultSet.ResultMetadata resultMetadata;
 
     private long minEpoch = Epoch.EMPTY.getEpoch();
 
-    public TransactionStatement(List<NamedSelect> assignments,
+    public TransactionStatement(String queryString,
+                                List<NamedSelect> assignments,
                                 NamedSelect returningSelect,
                                 List<RowDataReference> returningReferences,
                                 List<List<ModificationStatement>> groupedUpdates,
                                 List<List<ConditionStatement>> groupedConditions,
                                 VariableSpecifications bindVariables)
     {
+        this.rawCQLStatement = queryString;
         this.assignments = assignments;
         this.returningSelect = returningSelect;
         this.returningReferences = returningReferences;
@@ -232,6 +236,12 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             for (int j = 0, maxj = updates.size() ; j < maxj ; ++j)
                 forEach.accept(updates.get(j), param1, param2);
         }
+    }
+
+    @Override
+    public String getRawCQLStatement()
+    {
+        return rawCQLStatement;
     }
 
     @Override
@@ -798,7 +808,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             checkTrue(prepared.isLimitMarker() || prepared.getLimit(null) == DataLimits.NO_LIMIT, NO_PARTITION_IN_CLAUSE_WITH_LIMIT, "SELECT", prepared.source);
     }
 
-    public static class Parsed extends QualifiedStatement.Composite
+    public static class Parsed extends QualifiedStatement.Composite<TransactionStatement>
     {
         private final List<SelectStatement.RawStatement> assignments;
         private final SelectStatement.RawStatement select;
@@ -832,7 +842,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         }
 
         @Override
-        public CQLStatement prepare(ClientState state)
+        public TransactionStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             checkFalse(groupedUpdates.isEmpty() && returning == null && select == null, EMPTY_TRANSACTION_MESSAGE);
             Invariants.require(groupedUpdates.size() == groupedConditions.size() + 1 || groupedUpdates.size() == groupedConditions.size());
@@ -854,7 +864,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 checkTrue(selectNames.add(select.parameters.refName), DUPLICATE_TUPLE_NAME_MESSAGE, select.parameters.refName);
                 validate(select);
 
-                SelectStatement prepared = select.prepare(bindVariables);
+                SelectStatement prepared = select.prepare(bindVariables, keyspaceMapper);
                 validate(prepared);
 
                 NamedSelect namedSelect = new NamedSelect(name, prepared);
@@ -871,7 +881,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             if (select != null)
             {
                 validate(select);
-                SelectStatement prepared = select.prepare(bindVariables);
+                SelectStatement prepared = select.prepare(bindVariables, keyspaceMapper);
                 validate(prepared);
                 returningSelect = new NamedSelect(txnDataName(RETURNING), prepared);
                 checkAtMostOnePartitionSpecified(returningSelect.select, "returning select");
@@ -895,7 +905,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 // check for any read-before-write updates
                 for (ModificationStatement.Parsed parsed : update)
                 {
-                    ModificationStatement prepared = parsed.prepare(state, bindVariables);
+                    ModificationStatement prepared = parsed.prepare(state, bindVariables, keyspaceMapper);
                     checkTrue(prepared.metadata().isAccordEnabled(), TRANSACTIONS_DISABLED_ON_TABLE_MESSAGE, prepared.type, prepared.source);
                     checkFalse(prepared.metadata().params.pendingDrop, TRANSACTIONS_DISABLED_ON_TABLE_BEING_DROPPED_MESSAGE, prepared.type, prepared.source);
                     checkFalse(prepared.hasConditions(), NO_CONDITIONS_IN_UPDATES_MESSAGE, prepared.type, prepared.source);
@@ -922,7 +932,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 preparedConditions.add(preparedCondition);
             }
 
-            return new TransactionStatement(preparedAssignments, returningSelect, returningReferences, preparedUpdates, preparedConditions, bindVariables);
+            return new TransactionStatement(rawCQLStatement, preparedAssignments, returningSelect, returningReferences, preparedUpdates, preparedConditions, bindVariables);
         }
 
         /**
