@@ -20,6 +20,7 @@ package org.apache.cassandra.io.util;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 import com.google.common.primitives.Ints;
 
@@ -47,7 +48,7 @@ public interface DataOutputPlus extends DataOutput
 
     default void writeMemory(long address, int length) throws IOException
     {
-        write(MemoryUtil.getByteBuffer(address, length));
+        write(MemoryUtil.getByteBuffer(address, length, ByteOrder.nativeOrder()));
     }
 
     default void writeVInt(long i) throws IOException

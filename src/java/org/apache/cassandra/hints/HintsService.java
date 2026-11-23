@@ -527,15 +527,6 @@ public final class HintsService implements HintsServiceMBean
     }
     
     /**
-     * Get the total size in bytes of all the hints files on disk.
-     * @return total file size, in bytes
-     */
-    public long getTotalHintsSize()
-    {
-        return catalog.stores().mapToLong(HintsStore::getTotalFileSize).sum();
-    }
-
-    /**
      * @return the number of all hint files on disk, including corrupted files
      */
     public int getTotalFilesNum()

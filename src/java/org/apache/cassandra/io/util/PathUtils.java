@@ -416,7 +416,7 @@ public final class PathUtils
      */
     public static boolean tryDeleteRecursive(Path path)
     {
-        if (USE_NIX_RECURSIVE_DELETE.getBoolean() && path.getFileSystem() == java.nio.file.FileSystems.getDefault())
+        if (USE_NIX_RECURSIVE_DELETE && path.getFileSystem() == FileSystems.getDefault())
             return null == tryDeleteRecursiveUsingNixCommand(path, true);
 
         if (isDirectory(path))
