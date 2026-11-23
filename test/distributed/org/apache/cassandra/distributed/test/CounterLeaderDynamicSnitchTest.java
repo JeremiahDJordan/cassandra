@@ -83,7 +83,7 @@ public class CounterLeaderDynamicSnitchTest extends TestBaseImpl
             int coordinator = 1;
             // before executing counter requests: no score on the coordinator
             cluster.get(coordinator).runOnInstance(() -> {
-                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getEndpointSnitch();
+                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getNodeProximity();
                 snitch.updateScores();
                 assertTrue("Expect 0 scores, but got " + snitch.getScores(), snitch.getScores().isEmpty());
             });
@@ -116,7 +116,7 @@ public class CounterLeaderDynamicSnitchTest extends TestBaseImpl
             // after executing counter requests: 1 score for remote replica on the coordinator
             InetSocketAddress remoteReplica = cluster.get(2).broadcastAddress();
             cluster.get(coordinator).runOnInstance(() -> {
-                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getEndpointSnitch();
+                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getNodeProximity();
                 snitch.updateScores();
                 if (remoteReplicaTimeout)
                 {
@@ -150,7 +150,7 @@ public class CounterLeaderDynamicSnitchTest extends TestBaseImpl
             int coordinator = 1;
             // before executing counter requests: no score on the coordinator
             cluster.get(coordinator).runOnInstance(() -> {
-                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getEndpointSnitch();
+                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getNodeProximity();
                 snitch.updateScores();
                 assertTrue("Expect 0 scores, but got " + snitch.getScores(), snitch.getScores().isEmpty());
             });
@@ -179,7 +179,7 @@ public class CounterLeaderDynamicSnitchTest extends TestBaseImpl
             // update dynamic snitch score: subsequent request should avoid coordinator as counter leader
             InetSocketAddress remoteReplica2 = cluster.get(2).broadcastAddress();
             cluster.get(coordinator).runOnInstance(() -> {
-                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getEndpointSnitch();
+                DynamicEndpointSnitch snitch = (DynamicEndpointSnitch) DatabaseDescriptor.getNodeProximity();
                 snitch.updateScores();
                 assertEquals("Expect 1 score from expired request, but got " + snitch.getScores(), snitch.getScores().size(), 1);
                 if (!snitch.getScores().get(remoteReplica2.getAddress()).equals(1.0))
