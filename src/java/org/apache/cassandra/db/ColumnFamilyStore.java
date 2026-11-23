@@ -19,6 +19,7 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -176,6 +177,9 @@ import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.TablePaxosRepairHistory;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.snapshot.SnapshotOptions;
+import org.apache.cassandra.service.snapshot.SnapshotType;
+import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.streaming.TableStreamManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -4290,6 +4294,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             throw new IllegalStateException(String.format("Failed setting repairedAt to %d on %s (repairedAt is %d)", repairedAt, sstable, sstable.getRepairedAt()));
         if (isTransient != sstable.isTransient())
             throw new IllegalStateException(String.format("Failed setting isTransient to %b on %s (isTransient is %b)", isTransient, sstable, sstable.isTransient()));
+    }
+
+    @Override
+    public TableSnapshot snapshotWithoutMemtable(String snapshotName)
+    {
+        return snapshotWithoutMemtable(snapshotName, Instant.ofEpochMilli(currentTimeMillis()));
+    }
+
+    @Override
+    public TableSnapshot snapshotWithoutMemtable(String snapshotName, Instant creationTime)
+    {
+        // USER keeps the given name as is; system snapshot types add their own prefix to it
+        SnapshotOptions options = new SnapshotOptions.Builder(snapshotName, SnapshotType.USER, sstable -> true, getKeyspaceTableName())
+                                  .creationTime(creationTime)
+                                  .skipFlush()
+                                  .cfs(this)
+                                  .build();
+        List<TableSnapshot> snapshots = SnapshotManager.instance.takeSnapshot(options);
+        // TakeSnapshotTask logs and drops a snapshot it fails to create
+        if (snapshots.isEmpty())
+            throw new RuntimeException(String.format("Unable to create snapshot %s for %s", snapshotName, getKeyspaceTableName()));
+        return snapshots.get(0);
     }
 
     /**

@@ -419,6 +419,33 @@ public class ColumnFamilyStoreTest
     }
 
     @Test
+    public void testSnapshotWithoutMemtableFailure()
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+        new RowUpdateBuilder(cfs.metadata(), 0, "key1")
+        .clustering("Column1")
+        .add("val", "asdf")
+        .build()
+        .applyUnsafe();
+        Util.flush(cfs);
+
+        // a file in place of one of the hard links fails the snapshot
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        File snapshotDirectory = Directories.getSnapshotDirectory(sstable.descriptor, "failing");
+        snapshotDirectory.tryCreateDirectories();
+        new File(snapshotDirectory, sstable.descriptor.fileFor(Components.DATA).name()).createFileIfNotExists();
+        try
+        {
+            assertThatThrownBy(() -> cfs.snapshotWithoutMemtable("failing")).hasMessageContaining("Unable to create snapshot failing");
+            assertFalse(SnapshotManager.instance.exists(p -> p.getTag().equals("failing")));
+        }
+        finally
+        {
+            snapshotDirectory.deleteRecursive();
+        }
+    }
+
+    @Test
     public void testSnapshotSize() throws IOException
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
