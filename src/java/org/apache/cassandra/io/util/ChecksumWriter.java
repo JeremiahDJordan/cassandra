@@ -45,9 +45,10 @@ public class ChecksumWriter
 
     // Subclasses with their own CRC sink (see writeIncrementalInt) use this ctor; they must not call
     // writeChunkSize, which needs incrementalOut.
-    protected ChecksumWriter()
+    protected ChecksumWriter(ChecksumType fullChecksumType)
     {
         this.incrementalOut = null;
+        this.fullChecksum = fullChecksumType.newInstance();
     }
 
     // Seam so subclasses can redirect the per-chunk CRC int without re-implementing appendDirect's

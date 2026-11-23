@@ -49,6 +49,7 @@ import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
@@ -95,12 +96,13 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
     public DirectCompressedSequentialWriter(File file,
                                             File offsetsFile,
                                             @Nullable File digestFile,
+                                            ChecksumType checksumType,
                                             SequentialWriterOption option,
                                             CompressionParams parameters,
                                             MetadataCollector sstableMetadataCollector,
                                             @Nullable CompressionDictionaryManager compressionDictionaryManager)
     {
-        super(file, offsetsFile, digestFile, option, parameters, sstableMetadataCollector, compressionDictionaryManager, ExtendedOpenOption.DIRECT);
+        super(file, offsetsFile, digestFile, checksumType, option, parameters, sstableMetadataCollector, compressionDictionaryManager, ExtendedOpenOption.DIRECT);
 
         // super() opened the O_DIRECT FileChannel and allocated parent buffers; if anything below throws
         // the caller never gets a reference to clean them up, so abort the txn proxy ourselves.
@@ -146,7 +148,7 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
     @Override
     protected ChecksumWriter createChecksumWriter()
     {
-        return new DirectChecksumWriter(this::writeCrcToAlignedBuffer);
+        return new DirectChecksumWriter(this::writeCrcToAlignedBuffer, checksumType);
     }
 
     // Parent reads fchannel.position(), which lags by the bytes staged in writeBuffer.
@@ -208,7 +210,7 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, getPath());
+            throw new FSReadError(e, getFile());
         }
 
         long compressedEnd;
@@ -305,7 +307,7 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
@@ -329,7 +331,7 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
@@ -407,8 +409,9 @@ public class DirectCompressedSequentialWriter extends CompressedSequentialWriter
     {
         private final IntConsumer alignedSink;
 
-        DirectChecksumWriter(IntConsumer alignedSink)
+        DirectChecksumWriter(IntConsumer alignedSink, ChecksumType fullChecksumType)
         {
+            super(fullChecksumType);
             this.alignedSink = alignedSink;
         }
 

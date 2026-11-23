@@ -196,7 +196,6 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         this.strictFlushing = strictFlushing;
         this.fchannel = (FileChannel) this.channel;
         this.file = file;
-        this.filePath = file.absolutePath();
         this.option = option;
     }
 
@@ -206,7 +205,6 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         this.strictFlushing = strictFlushing;
         this.fchannel = (FileChannel) this.channel;
         this.file = file;
-        this.filePath = file.absolutePath();
         this.option = option;
     }
 

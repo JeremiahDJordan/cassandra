@@ -41,9 +41,9 @@ public class ChecksumedFileDataInput extends ChecksumedDataInputPlus implements 
     }
 
     @Override
-    public String getPath()
+    public File getFile()
     {
-        return delegate().getPath();
+        return delegate().getFile();
     }
 
     @Override
