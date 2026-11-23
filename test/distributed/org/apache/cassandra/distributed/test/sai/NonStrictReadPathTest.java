@@ -47,6 +47,8 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
+import org.apache.cassandra.service.reads.ReadCoordinator;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -266,8 +268,10 @@ public class NonStrictReadPathTest extends TestBaseImpl
             }
             for (SinglePartitionReadQuery partitionRead : ((SinglePartitionReadQuery.Group<?>) read).queries)
             {
-                AbstractReadExecutor executor = AbstractReadExecutor.getReadExecutor((SinglePartitionReadCommand) partitionRead,
+                AbstractReadExecutor executor = AbstractReadExecutor.getReadExecutor(ClusterMetadata.current(),
+                                                                                     (SinglePartitionReadCommand) partitionRead,
                                                                                      org.apache.cassandra.db.ConsistencyLevel.QUORUM,
+                                                                                     ReadCoordinator.DEFAULT,
                                                                                      Dispatcher.RequestTime.forImmediateExecution(),
                                                                                      QueryInfoTracker.ReadTracker.NOOP);
                 executors.add(executor.getClass().getSimpleName());
