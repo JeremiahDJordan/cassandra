@@ -19,6 +19,7 @@ package org.apache.cassandra.db.filter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -40,6 +41,8 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.EndpointState;
@@ -53,13 +56,16 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.service.StorageServiceAccessor;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.transformations.AlterTopology;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.slf4j.LoggerFactory;
 
@@ -120,7 +126,7 @@ public class RowFilterPeerGateTest extends CQLTester
         }
         finally
         {
-            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            removeFromRing(peer);
             MessagingService.instance().versions.reset(peer);
             MessagingService.instance().versions.reset(outsider);
         }
@@ -324,26 +330,26 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
-     * A query checks the nodes again after a node joins: its host ID, then its entry in the known peers. A change of a
-     * peer's datacenter counts, other changes of the peer don't.
+     * A query checks the nodes again after a node joins: its registration, its tokens, then its entry in the known
+     * peers. A change of a peer's datacenter counts, other changes of the peer don't.
      */
     @Test
     public void testJoinChecksAgain() throws Throwable
     {
         createTable(TABLE);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.12");
-        UUID hostId = UUID.randomUUID();
         try
         {
-            assertChecksAgain(() -> StorageService.instance.getTokenMetadata().updateHostId(hostId, peer));
-            assertNotCheckedAgain(() -> StorageService.instance.getTokenMetadata().updateHostId(hostId, peer));
+            assertChecksAgain(() -> ClusterMetadataTestHelper.register(peer, DatabaseDescriptor.getLocator().local()));
+            UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadataTestHelper.nodeId(peer));
+            assertChecksAgain(() -> ClusterMetadataTestHelper.join(peer, DatabaseDescriptor.getPartitioner().getRandomToken()));
             assertChecksAgain(() -> Nodes.peers().update(peer, info -> info.setHostId(hostId), true));
             assertNotCheckedAgain(() -> Nodes.peers().update(peer, info -> info.setReleaseVersion(new CassandraVersion("5.0.10")), true));
             assertChecksAgain(() -> Nodes.peers().update(peer, info -> info.setDataCenter("dc2"), true));
         }
         finally
         {
-            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            removeFromRing(peer);
             Nodes.peers().remove(peer, true, true);
         }
     }
@@ -362,22 +368,29 @@ public class RowFilterPeerGateTest extends CQLTester
         Gossiper.instance.initializeNodeUnsafe(peer, hostId, 1);
         try
         {
-            assertChecksAgain(() -> StorageService.instance.getTokenMetadata().removeEndpoint(peer));
+            // leaving the ring also evicts the node from gossip and from the known peers, after the commit returns
+            assertChecksAgain(() -> {
+                removeFromRing(peer);
+                Util.spinAssertEquals(null, () -> Nodes.peers().get(peer), 60);
+            });
+
+            Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
             assertChecksAgain(() -> Nodes.peers().remove(peer, true, false));
             assertChecksAgain(() -> Nodes.peers().remove(peer, true, true));
             assertNotCheckedAgain(() -> Nodes.peers().remove(peer, true, true));
-            assertChecksAgain(() -> Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.replacedEndpoint(peer)));
+
+            Gossiper.instance.initializeNodeUnsafe(peer, hostId, 1);
+            assertChecksAgain(() -> Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.evictFromMembership(peer)));
         }
         finally
         {
-            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            removeFromRing(peer);
             removePeer(peer);
         }
     }
 
     /**
-     * A query checks the nodes again after a change of the tokens or of the topology of the ring, or after the token
-     * metadata is replaced.
+     * A query checks the nodes again after a change of the tokens or of the topology of the ring.
      */
     @Test
     public void testRingChangeChecksAgain() throws Throwable
@@ -385,17 +398,22 @@ public class RowFilterPeerGateTest extends CQLTester
         createTable(TABLE);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.14");
         addToRing(peer);
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
         try
         {
-            assertChecksAgain(() -> tokenMetadata.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer));
-            assertChecksAgain(() -> tokenMetadata.updateTopology(peer));
-            assertChecksAgain(() -> StorageServiceAccessor.setTokenMetadata(tokenMetadata.cloneOnlyTokenMap()));
+            Token token = DatabaseDescriptor.getPartitioner().getRandomToken();
+            assertChecksAgain(() -> ClusterMetadataTestHelper.lazyMove(peer, Collections.singleton(token))
+                                                             .prepareMove()
+                                                             .startMove()
+                                                             .midMove()
+                                                             .finishMove());
+
+            Map<NodeId, Location> topology = Collections.singletonMap(ClusterMetadataTestHelper.nodeId(peer),
+                                                                      new Location(DatabaseDescriptor.getLocator().local().datacenter, "rack2"));
+            assertChecksAgain(() -> ClusterMetadataService.instance().commit(new AlterTopology(topology, ClusterMetadataService.instance().placementProvider())));
         }
         finally
         {
-            StorageServiceAccessor.setTokenMetadata(tokenMetadata);
-            tokenMetadata.removeEndpoint(peer);
+            removeFromRing(peer);
         }
     }
 
@@ -643,15 +661,31 @@ public class RowFilterPeerGateTest extends CQLTester
     private static void removePeer(InetAddressAndPort peer)
     {
         Nodes.peers().remove(peer, true, true);
-        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.replacedEndpoint(peer));
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.evictFromMembership(peer));
     }
 
+    /** Registers the given node in the local datacenter and joins it to the ring, returning its host ID. */
     private static UUID addToRing(InetAddressAndPort endpoint)
     {
-        UUID hostId = UUID.randomUUID();
-        StorageService.instance.getTokenMetadata().updateHostId(hostId, endpoint);
-        StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), endpoint);
-        return hostId;
+        NodeId id = ClusterMetadataTestHelper.register(endpoint, DatabaseDescriptor.getLocator().local());
+        ClusterMetadataTestHelper.join(endpoint, DatabaseDescriptor.getPartitioner().getRandomToken());
+        return ClusterMetadata.current().directory.hostId(id);
+    }
+
+    /** Takes the given node out of the ring, by a forced leave, and out of the cluster metadata, if it's there. */
+    private static void removeFromRing(InetAddressAndPort endpoint)
+    {
+        NodeId id = ClusterMetadataTestHelper.nodeId(endpoint);
+        if (id == null)
+            return;
+
+        if (ClusterMetadata.current().directory.peerState(id) == NodeState.JOINED)
+            ClusterMetadataTestHelper.lazyLeave(endpoint, true)
+                                     .prepareLeave()
+                                     .startLeave()
+                                     .midLeave()
+                                     .finishLeave();
+        ClusterMetadataTestHelper.unregister(id);
     }
 
     private void assertAccepted()
