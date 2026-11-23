@@ -156,9 +156,6 @@ public class ListSerializer<T> extends CollectionSerializer<List<T>>
                 V value = readValue(input, accessor, offset);
                 offset += sizeOfValue(value, accessor);
 
-                if (value == null)
-                    continue;
-
                 if (predicate.test(value))
                     return true;
             }
