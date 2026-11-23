@@ -250,6 +250,15 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         return getSpecificOptions().state;
     }
 
+    /**
+     * Serial consistency for conditional updates, or the default one without a client state (see
+     * {@link #getSerialConsistency(QueryState)}).
+     */
+    public ConsistencyLevel getSerialConsistency()
+    {
+        return getSerialConsistency(null);
+    }
+
     /**  Serial consistency for conditional updates. */
     public ConsistencyLevel getSerialConsistency(@Nullable QueryState state)
     {
