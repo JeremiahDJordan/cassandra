@@ -1112,7 +1112,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         {
             TxnWrite.Fragment writeFragment = writeFragments.get(i);
             PartitionKey key = writeFragment.key;
-            for (Row row : writeFragment.baseUpdate)
+            for (Row row : writeFragment.baseUpdate.rows())
                 map.merge(new RowKey(key, row.clustering()), param, merge);
         }
     }
@@ -1518,7 +1518,8 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         // TODO: get working with static-only updates that don't specify any/all primary key columns
         Preconditions.checkState(getRestrictions().hasAllPrimaryKeyColumnsRestrictedByEqualities());
         Selection selection = Selection.forColumns(metadata, Lists.newArrayList(requiresRead), false);
-        return new SelectStatement(metadata,
+        return new SelectStatement(null,
+                                   metadata,
                                    bindVariables,
                                    SelectStatement.defaultParameters,
                                    selection,
@@ -1527,6 +1528,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                                    null,
                                    null,
                                    ONE,
+                                   null,
                                    null,
                                    StatementSource.INTERNAL,
                                    SelectOptions.EMPTY);
