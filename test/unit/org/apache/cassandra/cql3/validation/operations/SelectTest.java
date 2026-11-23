@@ -2277,7 +2277,21 @@ public class SelectTest extends CQLTester
                        row(41, 42, 43, 24L),
                        row(21, 22, 23, 24L),
                        row(21, 22, 26, 27L));
+
+            assertRowsIgnoringOrder(executeFilteringOnly("SELECT * FROM %s WHERE cnt NOT IN (24, 34)"),
+                                    row(11, 12, 13, 14L),
+                                    row(21, 22, 26, 27L));
         });
+    }
+
+    @Test
+    public void testFilteringOnCounterWithEmptyNotIn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int PRIMARY KEY, c1 counter, c2 counter)");
+        execute("UPDATE %s SET c2 = c2 + 1 WHERE a = 0");
+
+        // an empty NOT IN matches a row without the counter, as for other columns
+        beforeAndAfterFlush(() -> assertRows(executeFilteringOnly("SELECT * FROM %s WHERE c1 NOT IN ()"), row(0, null, 1L)));
     }
 
     @Test

@@ -323,10 +323,21 @@ public final class SimpleRestriction implements SingleRestriction
 
         for (Index index : indexes)
         {
-            if (index.supportsExpression(column, operator))
+            if (index.supportsExpression(column, indexedOperator()))
                 return true;
         }
         return false;
+    }
+
+    /**
+     * Returns the operator an index must support to serve this restriction: a NOT IN on a single column is added to
+     * the row filter as one != per element.
+     */
+    private Operator indexedOperator()
+    {
+        return operator == Operator.NOT_IN && columnsExpression.kind() == ColumnsExpression.Kind.SINGLE_COLUMN
+               ? Operator.NEQ
+               : operator;
     }
 
     @Override
@@ -393,7 +404,7 @@ public final class SimpleRestriction implements SingleRestriction
 
         for (ColumnMetadata column : columns())
         {
-            if (index.supportsExpression(column, operator))
+            if (index.supportsExpression(column, indexedOperator()))
                 return true;
         }
         return false;
@@ -611,6 +622,15 @@ public final class SimpleRestriction implements SingleRestriction
                 }
 
                 List<ByteBuffer> buffers = operator == Operator.IN ? bindAndGetFilteredIn(options) : bindAndGet(options);
+
+                // a != expression doesn't compare a counter by its total, so a NOT IN on a counter with values stays
+                // one expression
+                if (operator == Operator.NOT_IN && (!column.type.isCounter() || buffers.isEmpty()))
+                {
+                    filter.addAllAsConjunction(b -> buffers.forEach(value -> b.add(column, Operator.NEQ, value)));
+                    break;
+                }
+
                 if (operator == Operator.ANN)
                 {
                     filter.addANNExpression(column, buffers.get(0), annOptions);
