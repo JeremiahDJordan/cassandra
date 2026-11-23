@@ -118,7 +118,8 @@ public final class MergedRestriction implements SingleRestriction
 
         this.restrictions = builder.build();
         this.isOnToken = restriction.isOnToken();
-        this.isSlice = restriction.isSlice() && other.isSlice();
+        // an equality merged with a multi-column != or NOT IN is a slice of the clustering columns
+        this.isSlice = restriction.isSlice() && other.isSlice() || isEqualityWithExclusion(restrictions);
         this.isMultiColumn = restriction.isMultiColumn() || other.isMultiColumn();
         this.containsCount = containsCount;
     }
@@ -150,6 +151,12 @@ public final class MergedRestriction implements SingleRestriction
             throw invalidRequest("%s cannot be restricted by more than one relation if it includes a %s",
                                  restriction.firstColumn().name,
                                  restriction.isLIKE() ? restriction.operator() : other.operator());
+
+        if (isEqualityWithExclusion(restriction, other))
+        {
+            checkSameFirstColumn(restriction, other);
+            return;
+        }
 
         if (restriction.isBoundedAnn() || other.isBoundedAnn())
             throw invalidRequest("%s cannot be restricted by both BOUNDED_ANN and %s",
@@ -185,16 +192,7 @@ public final class MergedRestriction implements SingleRestriction
 
         if (restriction.isSlice() && other.isSlice() && !isMapEntrySlice)
         {
-            ColumnMetadata firstColumn = restriction.firstColumn();
-            ColumnMetadata otherFirstColumn = other.firstColumn();
-            if (!firstColumn.equals(otherFirstColumn))
-            {
-                ColumnMetadata column = firstColumn.position() > otherFirstColumn.position() ? firstColumn
-                                                                                             : otherFirstColumn;
-
-                throw invalidRequest("Column \"%s\" cannot be restricted by two inequalities not starting with the same column",
-                                     column.name);
-            }
+            checkSameFirstColumn(restriction, other);
 
             if ((restriction.operator() == Operator.GT || restriction.operator() == Operator.GTE || restriction.operator() == Operator.BETWEEN) &&
                     (other.operator() == Operator.GT || other.operator() == Operator.GTE || other.operator() == Operator.BETWEEN))
@@ -239,6 +237,42 @@ public final class MergedRestriction implements SingleRestriction
                 throw invalidRequest("More than one restriction was found for the start bound on %s", toCQLString(columns));
             if ((operator == Operator.LT || operator == Operator.LTE || operator == Operator.BETWEEN) && !endKeys.add(key))
                 throw invalidRequest("More than one restriction was found for the end bound on %s", toCQLString(columns));
+        }
+    }
+
+    private static boolean isEqualityWithExclusion(SimpleRestriction restriction, SimpleRestriction other)
+    {
+        return isMultiColumnExclusion(restriction) && other.isEQ() || restriction.isEQ() && isMultiColumnExclusion(other);
+    }
+
+    private static boolean isEqualityWithExclusion(List<SimpleRestriction> restrictions)
+    {
+        boolean hasEquality = false;
+        boolean hasExclusion = false;
+        for (SimpleRestriction restriction : restrictions)
+        {
+            hasEquality |= restriction.isEQ();
+            hasExclusion |= isMultiColumnExclusion(restriction);
+        }
+        return hasEquality && hasExclusion;
+    }
+
+    private static boolean isMultiColumnExclusion(SimpleRestriction restriction)
+    {
+        return (restriction.operator() == Operator.NEQ || restriction.operator() == Operator.NOT_IN) && restriction.columns().size() > 1;
+    }
+
+    private static void checkSameFirstColumn(SimpleRestriction restriction, SimpleRestriction other)
+    {
+        ColumnMetadata firstColumn = restriction.firstColumn();
+        ColumnMetadata otherFirstColumn = other.firstColumn();
+        if (!firstColumn.equals(otherFirstColumn))
+        {
+            ColumnMetadata column = firstColumn.position() > otherFirstColumn.position() ? firstColumn
+                                                                                         : otherFirstColumn;
+
+            throw invalidRequest("Column \"%s\" cannot be restricted by two inequalities not starting with the same column",
+                                 column.name);
         }
     }
 
@@ -424,9 +458,25 @@ public final class MergedRestriction implements SingleRestriction
         return true;
     }
 
+    /**
+     * Checks if one of the merged restrictions is a multi-column slice, which no index can filter.
+     */
+    private boolean hasMultiColumnSlice()
+    {
+        for (SimpleRestriction restriction : restrictions)
+        {
+            if (restriction.isMultiColumn() && restriction.isSlice())
+                return true;
+        }
+        return false;
+    }
+
     @Override
     public Index findSupportingIndex(Iterable<Index> indexes, IndexHints indexHints)
     {
+        if (hasMultiColumnSlice())
+            return null;
+
         if (isIndexBasedOrdering())
         {
             List<Index> candidates = new ArrayList<>();
@@ -446,6 +496,9 @@ public final class MergedRestriction implements SingleRestriction
     @Override
     public boolean isSupportedBy(Index index)
     {
+        if (hasMultiColumnSlice())
+            return false;
+
         // an index-based ordering needs an index that also supports the other restrictions on its column
         if (isIndexBasedOrdering())
         {
