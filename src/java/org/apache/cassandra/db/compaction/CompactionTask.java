@@ -350,9 +350,10 @@ public class CompactionTask extends AbstractCompactionTask
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes
-                                     || realm.metadata().enforceStrictLiveness();   // strict liveness
+                                     || realm.metadata().enforceStrictLiveness()   // strict liveness
+                                     || CompactionIterator.hasTableSpecificPurger(realm.metadata());  // paxos and accord purging
 
-        logger.debug("Compacting in {} by {}: {} {} {} {} {}",
+        logger.debug("Compacting in {} by {}: {} {} {} {} {} {}",
                      realm.toString(),
                      compactByIterators ? "iterators" : "cursors",
                      ALLOW_CURSOR_COMPACTION.getBoolean() ? "" : "cursors disabled",
@@ -361,7 +362,8 @@ public class CompactionTask extends AbstractCompactionTask
                                                                              : "",
                      controller.shouldProvideTombstoneSources() ? "tombstone sources" : "",
                      realm.getIndexManager().hasIndexes() ? "has indexes" : "",
-                     realm.metadata().enforceStrictLiveness() ? "strict liveness" : "");
+                     realm.metadata().enforceStrictLiveness() ? "strict liveness" : "",
+                     CompactionIterator.hasTableSpecificPurger(realm.metadata()) ? "table-specific purger" : "");
 
         if (compactByIterators)
             return new CompactionOperationIterator(controller, actuallyCompact, fullyExpiredSSTables.size());

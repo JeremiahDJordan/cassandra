@@ -77,9 +77,6 @@ public class CompactionBench extends CQLTester
     @Param("NONE")
     protected String overlap = "NONE";
 
-    @Param("true")
-    protected boolean isCursor = true;
-
     @Param({"false", "true"})
     boolean cursors;
 
@@ -87,7 +84,6 @@ public class CompactionBench extends CQLTester
     public void setup() throws Throwable
     {
         CQLTester.setUpClass();
-        DatabaseDescriptor.setCursorCompactionEnabled(isCursor);
         DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(10*1024); // no rate limiting
         createSStables();
         takeSnapshot();

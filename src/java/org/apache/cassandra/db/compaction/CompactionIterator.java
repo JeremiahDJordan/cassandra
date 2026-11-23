@@ -320,6 +320,18 @@ public class CompactionIterator implements UnfilteredPartitionIterator
         return new Purger(controller, nowInSec);
     }
 
+    /**
+     * Whether compactions of this table purge with something other than a {@link Purger} at the compaction time, the
+     * only purge {@link CompactionCursor} does.
+     */
+    public static boolean hasTableSpecificPurger(TableMetadata metadata)
+    {
+        return isPaxos(metadata) && paxosStatePurging() != legacy
+               || isAccordSystemTable(metadata)
+               || metadata.isAccordEnabled()
+               || metadata.migratingFromAccord();
+    }
+
     public TableMetadata metadata()
     {
         return controller.realm.metadata();
