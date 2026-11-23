@@ -323,6 +323,8 @@ public class ComplexQueryTest extends SAITester
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a != 2 AND a != 3"), row(1), row(4));
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a NOT IN (2, 3)"), row(1), row(4));
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a NOT IN (2, 3) AND b NOT IN (7, 8)"), row(1));
+        assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a NOT IN ?", list(1, 4)), row(2), row(3));
+        assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND (a NOT IN (1, 2) OR b = 5)"), row(1), row(3), row(4));
     }
 
     @Test
