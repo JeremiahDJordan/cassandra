@@ -108,7 +108,7 @@ public class BaseCompactionStrategyTest
     protected static void setUpClass()
     {
         String releaseVersion = CassandraRelevantProperties.RELEASE_VERSION.getString();
-        if (releaseVersion == null || FBUtilities.UNKNOWN_RELEASE_VERSION.equals(releaseVersion))
+        if (releaseVersion == null || FBUtilities.UNKNOWN.equals(releaseVersion))
             CassandraRelevantProperties.RELEASE_VERSION.setString("4.0");
 
         long seed = System.currentTimeMillis();
