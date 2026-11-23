@@ -311,7 +311,7 @@ public class CQLVectorTest extends CQLTester
                                   InvalidRequestException.class,
                                   "INSERT INTO %s (k, v) VALUES (0, 0x)");
 
-        assertInvalidThrowMessage("Invalid empty vector value",
+        assertInvalidThrowMessage(format("Not enough bytes to read a vector<%s, 2>", type),
                                   InvalidRequestException.class,
                                   "INSERT INTO %s (k, v) VALUES (0, ?)",
                                   ByteBufferUtil.EMPTY_BYTE_BUFFER);
