@@ -30,6 +30,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.ShardManager;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_L0_SHARDS_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -108,7 +109,7 @@ public class ShardedMultiWriterTest extends CQLTester
         if (isReplicaAware)
         {
             // Assert that the space does not cross token boundaries
-            var tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace());
+            var tokens = ClusterMetadata.current().tokenMap.tokens();
             var tokenSpaceCoverage = 0d;
             var spannedTokens = 0;
             for (SSTableReader rdr : cfs.getLiveSSTables())
@@ -121,7 +122,7 @@ public class ShardedMultiWriterTest extends CQLTester
                     assertEquals(coverage, rdr.tokenSpaceCoverage(), 0.01);
 
                 tokenSpaceCoverage += coverage;
-                for (var token : tokenMetadata.sortedTokens())
+                for (var token : tokens)
                     if (rdr.getBounds().contains(token))
                         spannedTokens++;
             }
@@ -133,7 +134,7 @@ public class ShardedMultiWriterTest extends CQLTester
             assertEquals(1.0, tokenSpaceCoverage, 0.1);
             // If we have more split points than tokens, the sstables must be split along token boundaries
             var numSplitPoints = numShards - 1;
-            var expectedSpannedTokens = Math.max(0, tokenMetadata.sortedTokens().size() - numSplitPoints);
+            var expectedSpannedTokens = Math.max(0, tokens.size() - numSplitPoints);
             // There is a chance that the sstable bounds don't contain a token boundary due to the random selection
             // of the first token, so we can only assert that we don't have more spanned tokens than expected.
             assertThat(spannedTokens).isLessThanOrEqualTo(expectedSpannedTokens);
