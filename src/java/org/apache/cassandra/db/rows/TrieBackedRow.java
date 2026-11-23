@@ -28,6 +28,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
+
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Iterables;
@@ -1003,6 +1004,12 @@ public class TrieBackedRow extends AbstractRow
         return transformAndFilter(liveness -> liveness.isEmpty() ? liveness : liveness.withUpdatedTimestamp(newTimestamp),
                                   cell -> cell.updateAllTimestamp(newTimestamp),
                                   dt -> dt.isLive() ? dt : DeletionTime.build(newTimestamp - 1, dt.localDeletionTime()));
+    }
+
+    @Override
+    public Row updateTimesForAccord(long newTimestamp, long nowInSec)
+    {
+        return BTreeRow.asBTreeRow(this).updateTimesForAccord(newTimestamp, nowInSec);
     }
 
     @Override

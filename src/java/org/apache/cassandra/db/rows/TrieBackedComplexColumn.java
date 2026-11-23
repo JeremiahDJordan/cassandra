@@ -19,6 +19,7 @@ package org.apache.cassandra.db.rows;
 
 import java.util.Iterator;
 
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Iterables;
@@ -354,6 +355,12 @@ public class TrieBackedComplexColumn extends ComplexColumnData
             t -> t.map(deletion -> deletion.isLive() ? deletion : DeletionTime.build(newTimestamp - 1, deletion.localDeletionTime())));
         
         return new TrieBackedComplexColumn(column, mappedData);
+    }
+
+    @Override
+    public ComplexColumnData updateTimesForAccord(long newTimestamp, long nowInSec)
+    {
+        return BTreeComplexColumn.from(this).updateTimesForAccord(newTimestamp, nowInSec);
     }
 
     @Override
