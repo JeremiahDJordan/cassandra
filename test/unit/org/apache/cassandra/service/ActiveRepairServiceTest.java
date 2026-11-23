@@ -66,7 +66,6 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.repair.CommonRange;
 import org.apache.cassandra.repair.NoSuchRepairSessionException;
 import org.apache.cassandra.repair.RepairParallelism;
@@ -129,7 +128,6 @@ public class ActiveRepairServiceTest
     {
         ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION.setBoolean(true);
         ServerTestUtils.prepareServerNoRegister();
-        SchemaLoader.startGossiper();
         originalDiskUsageMonitor = DiskUsageMonitor.instance;
         originalRepairDiskHeadroomRejectRatio = DatabaseDescriptor.getRepairDiskHeadroomRejectRatio();
     }
@@ -137,6 +135,7 @@ public class ActiveRepairServiceTest
     @Before
     public void prepare() throws Exception
     {
+        SchemaLoader.startGossiper();
         resetCMS();
         SchemaLoader.createKeyspace(KEYSPACE5,
                                     KeyspaceParams.simple(2),
@@ -186,8 +185,8 @@ public class ActiveRepairServiceTest
         ranges, false, ActiveRepairService.UNREPAIRED_SSTABLE,
         false, PreviewKind.NONE);
         RepairSession session1 = new RepairSession(SharedContext.Global.instance, new Scheduler.NoopScheduler(),
-                                                   parentId1, commonRange, KEYSPACE5,
-                                                   options, false, CF_STANDARD1);
+                                                   parentId1, commonRange, false, KEYSPACE5,
+                                                   options, false, false, CF_STANDARD1);
         sessionsMap.put(session1.getId(), session1);
 
         // --- Session 2 ---
@@ -197,8 +196,8 @@ public class ActiveRepairServiceTest
         ranges, false, ActiveRepairService.UNREPAIRED_SSTABLE,
         false, PreviewKind.NONE);
         RepairSession session2 = new RepairSession(SharedContext.Global.instance, new Scheduler.NoopScheduler(),
-                                                   parentId2, commonRange, KEYSPACE5,
-                                                   options, false, CF_STANDARD1);
+                                                   parentId2, commonRange, false, KEYSPACE5,
+                                                   options, false, false, CF_STANDARD1);
         sessionsMap.put(session2.getId(), session2);
 
         // Abort only session 1
@@ -240,9 +239,8 @@ public class ActiveRepairServiceTest
         try
         {
             DatabaseDescriptor.setRpcTimeout(Integer.MAX_VALUE);
-            // shut down the cluster so that we get a guaranteed timeout. Reset the state for the next test
+            // shut down the cluster so that we get a guaranteed timeout; prepare() restarts it for the next test
             Gossiper.instance.stop();
-            initialized = false;
             // now try to do a prepare repair
             List<ColumnFamilyStore> columnFamilyStores = List.of(prepareColumnFamilyStore());
             Future<?> future = ActiveRepairService.instance().prepareForRepair(nextTimeUUID(), LOCAL, Set.of(LOCAL, REMOTE),
@@ -752,19 +750,15 @@ public class ActiveRepairServiceTest
 
         Set<InetAddressAndPort> endpoints = new HashSet<>();
 
-        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
-        Token token = tmd.partitioner.getMinimumToken();
-        IPartitioner partitioner = tmd.partitioner;
-        Util.joinNodeToRing(REMOTE, token, partitioner);
-
         // Mark remote node as dead
-        Util.markNodeAsDead(REMOTE);
+        markRemoteAsDead();
         endpoints.add(REMOTE);
 
         RepairOption options = new RepairOption(RepairParallelism.PARALLEL, true, true,
                                                 false, 1, ranges, false, false,
-                                                false, false, PreviewKind.ALL, false,
-                                                false, false, false, false,
+                                                false, PreviewKind.ALL, false,
+                                                false, true, false, false,
+                                                false, false, false,
                                                 null, null);
         try
         {
@@ -786,15 +780,16 @@ public class ActiveRepairServiceTest
         Set<InetAddressAndPort> endpoints = new HashSet<>();
         endpoints.add(LOCAL);
 
-        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
-        Token token = tmd.partitioner.getMinimumToken();
-        IPartitioner partitioner = tmd.partitioner;
-
-        Util.joinNodeToRing(REMOTE, token, partitioner);
-        Util.markNodeAsDead(REMOTE);
+        markRemoteAsDead();
 
         endpoints.add(REMOTE);
 
         ActiveRepairService.instance().cleanUp(parentRepairSession, endpoints);
+    }
+
+    private static void markRemoteAsDead()
+    {
+        Gossiper.instance.initializeNodeUnsafe(REMOTE, ClusterMetadata.current().directory.peerId(REMOTE).toUUID(), 1);
+        Util.markNodeAsDead(REMOTE);
     }
 }
