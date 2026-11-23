@@ -147,7 +147,12 @@ public abstract class FunctionFactory
     protected void validateNumberOfArguments(int numArgs)
     {
         if (numArgs < numMandatoryParameters || numArgs > numParameters)
-            throw new InvalidRequestException("Invalid number of arguments for function " + this);
+            throw invalidNumberOfArgumentsException();
+    }
+
+    public InvalidRequestException invalidNumberOfArgumentsException()
+    {
+        return new InvalidRequestException("Invalid number of arguments for function " + this);
     }
 
     /**
