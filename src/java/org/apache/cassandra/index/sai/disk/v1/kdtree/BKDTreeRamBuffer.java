@@ -140,7 +140,18 @@ public class BKDTreeRamBuffer implements Accountable
             {
                 final long offset = (long) packedBytesLength * (long) ords[i];
                 packedValue.length = packedBytesLength;
-                bytes.setRawBytesRef(packedValue, offset);
+                int position = (int) (offset & ByteBlockPool.BYTE_BLOCK_MASK);
+                if (position + packedBytesLength <= ByteBlockPool.BYTE_BLOCK_SIZE)
+                {
+                    packedValue.bytes = bytes.getBuffer((int) (offset >> ByteBlockPool.BYTE_BLOCK_SHIFT));
+                    packedValue.offset = position;
+                }
+                else
+                {
+                    packedValue.bytes = new byte[packedBytesLength];
+                    packedValue.offset = 0;
+                    bytes.readBytes(offset, packedValue.bytes, 0, packedBytesLength);
+                }
             }
 
             @Override
