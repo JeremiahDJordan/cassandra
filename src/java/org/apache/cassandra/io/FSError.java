@@ -54,7 +54,7 @@ public abstract class FSError extends IOError
     @Override
     public String getMessage()
     {
-        return super.getMessage() + " on file " + String.valueOf(file);
+        return (message == null ? super.getMessage() : message) + " on file " + String.valueOf(file);
     }
 
     /**
@@ -71,12 +71,6 @@ public abstract class FSError extends IOError
         }
 
         return null;
-    }
-
-    @Override
-    public String getMessage()
-    {
-        return message == null ? super.getMessage() : message;
     }
 
     @Override

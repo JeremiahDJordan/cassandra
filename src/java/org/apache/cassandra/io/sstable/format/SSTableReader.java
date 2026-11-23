@@ -1124,7 +1124,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public KeyIterator keyIteratorForScan() throws IOException
     {
-        return new KeyIterator(keyReaderForScan(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
+        return new KeyIterator(null, keyReaderForScan(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
     }
 
     /**
