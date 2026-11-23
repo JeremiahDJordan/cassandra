@@ -36,6 +36,7 @@ import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -212,6 +213,10 @@ public final class Hint
             if (gcgsSize < 0)
                 return null;
             offset += gcgsSize;
+
+            // skip the mutation flags byte that Mutation.serializer writes from VERSION_60 on
+            if (version >= MessagingService.VERSION_60)
+                offset += 1;
 
             // skip modification count (unsigned vint) — first field of the serialized Mutation
             int modCountSize = VIntCoding.computeUnsignedVIntSize(hintBuffer, offset, hintBuffer.limit());
