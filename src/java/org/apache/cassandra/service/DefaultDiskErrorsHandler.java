@@ -153,6 +153,7 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
                 String errorMsg = String.format("%s. Commit disk failure policy is %s; terminating thread.", message, DatabaseDescriptor.getCommitFailurePolicy());
                 logger.error(addAdditionalInformationIfPossible(errorMsg), t);
                 return false;
+            case fail_writes:
             case ignore:
                 logger.error(addAdditionalInformationIfPossible(message), t);
                 return true;
