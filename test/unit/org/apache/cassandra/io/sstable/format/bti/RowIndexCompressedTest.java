@@ -20,7 +20,6 @@ import java.io.IOException;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -76,7 +75,7 @@ public class RowIndexCompressedTest extends RowIndexTest
 
         FileHandle.Builder builder = new FileHandle.Builder(file)
                                                         .withCompressionMetadata(CompressionMetadata.open(offsetsFile, file.length(), true))
-                                                        .mmapped(accessMode == Config.DiskAccessMode.mmap);
+                                                        .withDiskAccessMode(diskAccessMode);
         
         fh = builder.complete();
         try (RandomAccessReader rdr = fh.createReader())
