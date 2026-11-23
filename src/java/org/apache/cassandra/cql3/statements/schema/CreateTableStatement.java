@@ -252,8 +252,8 @@ public final class CreateTableStatement extends AlterSchemaStatement
             UserKeyspaceFilter userKeyspaceFilter = UserKeyspaceFilterProvider.instance.get(state);
             int totalUserTables = Schema.instance.getUserKeyspaces()
                                                  .stream()
-                                                 .map(Keyspace::open)
-                                                 .filter(userKeyspaceFilter::filter)
+                                                 .map(keyspace -> Keyspace.openIfExists(keyspace.name))
+                                                 .filter(keyspace -> keyspace != null && userKeyspaceFilter.filter(keyspace))
                                                  .mapToInt(keyspace -> keyspace.getColumnFamilyStores().size())
                                                  .sum();
             Guardrails.tables.guard(totalUserTables + 1, tableName, false, state);
@@ -594,10 +594,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
 
     public static TableMetadata.Builder parse(String cql, String keyspace, Types types)
     {
-        return CQLFragmentParser.parseAny(CqlParser::createTableStatement, cql, "CREATE TABLE")
-                         .keyspace(keyspace)
-                         .prepare(null) // works around a messy ClientState/QueryProcessor class init deadlock
-                         .builder(types);
+        return parse(cql, keyspace, null, types, UserFunctions.none());
     }
 
     public static final class Raw extends RawKeyspaceAwareStatement<CreateTableStatement>
