@@ -109,7 +109,7 @@ public class SegmentsSystemView extends AbstractVirtualTable
 
     private void forEachIndex(Consumer<IndexContext> process)
     {
-        for (String ks : Schema.instance.getUserKeyspaces())
+        for (String ks : Schema.instance.getUserKeyspaces().names())
         {
             Keyspace keyspace = Schema.instance.getKeyspaceInstance(ks);
             if (keyspace == null)
