@@ -27,6 +27,7 @@ import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.spi.FileSystemProvider;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -663,11 +664,15 @@ public class StartupChecksTest
                                            Semver kernelVersion,
                                            boolean expectToFail) throws Exception
     {
-        String commitLogLocation = Files.createTempDirectory("testKernelBugCheck").toString();
+        File commitLogLocation = new File(Files.createTempDirectory("testKernelBugCheck"));
 
-        String savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
+        File savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
         DiskAccessMode savedCommitLogWriteDiskAccessMode = DatabaseDescriptor.getCommitLogWriteDiskAccessMode();
         DiskAccessMode savedBackgroundWriteDiskAccessMode = DatabaseDescriptor.getBackgroundWriteDiskAccessMode();
+        File[] savedDataDirectories = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File savedLocalSystemDataDirectory = DatabaseDescriptor.useSpecificLocationForLocalSystemData()
+                                             ? DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0]
+                                             : null;
         SystemInfo savedSystemInfo = FBUtilities.getSystemInfo();
         try
         {
@@ -688,11 +693,16 @@ public class StartupChecksTest
             // Override the filesystem type for every path getDirectIOWritePaths() may return (commit log and
             // all data dirs) so the check sees only our synthetic type, never the real test filesystem.
             Map<String, String> pathOverrides = new HashMap<>();
-            pathOverrides.put(commitLogLocation, fsType);
-            for (String dataDir : DatabaseDescriptor.getAllDataFileLocations())
-                pathOverrides.put(dataDir, fsType);
+            pathOverrides.put(commitLogLocation.toPath().toString(), fsType);
+            for (File dataDir : DatabaseDescriptor.getAllDataFileLocations())
+                pathOverrides.put(dataDir.toPath().toString(), fsType);
 
             withPathOverriddingFileSystem(pathOverrides, () -> {
+                // the locations are Files, whose paths stay on the file system they were created on
+                DatabaseDescriptor.setCommitLogLocation(new File(commitLogLocation.path()));
+                DatabaseDescriptor.setDataDirectories(Arrays.stream(savedDataDirectories).map(dir -> new File(dir.path())).toArray(File[]::new));
+                if (savedLocalSystemDataDirectory != null)
+                    DatabaseDescriptor.setSpecificLocationForLocalSystemData(new File(savedLocalSystemDataDirectory.path()));
                 if (expectToFail)
                     assertThatExceptionOfType(StartupException.class).isThrownBy(() -> StartupChecks.checkKernelBug1057843.execute(options));
                 else
@@ -703,6 +713,8 @@ public class StartupChecksTest
         finally
         {
             DatabaseDescriptor.setCommitLogLocation(savedCommitLogLocation);
+            DatabaseDescriptor.setDataDirectories(savedDataDirectories);
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(savedLocalSystemDataDirectory);
             DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedCommitLogWriteDiskAccessMode);
             DatabaseDescriptor.initializeCommitLogDiskAccessMode();
             DatabaseDescriptor.setBackgroundWriteDiskAccessMode(savedBackgroundWriteDiskAccessMode);
