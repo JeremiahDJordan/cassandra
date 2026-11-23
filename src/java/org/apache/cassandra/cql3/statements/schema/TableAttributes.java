@@ -26,7 +26,6 @@ import java.util.stream.Collectors;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -51,7 +50,7 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.TableParams.Option.ADDITIONAL_WRITE_POLICY;
@@ -106,15 +105,10 @@ public final class TableAttributes extends PropertyDefinitions
     {
         validate(validKeywords, obsoleteKeywords);
 
-        if (hasOption(Option.AUTO_REPAIR))
-        {
-            if (!CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
-                throw new ConfigurationException("auto_repair option is not supported unless auto-repair is enabled with -Dcassandra.autorepair.enable=true");
-            if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1)
-                throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
-                                                 + DatabaseDescriptor.getStorageCompatibilityMode()
-                                                 + "; set storage_compatibility_mode to UPGRADING or NONE");
-        }
+        if (hasOption(Option.AUTO_REPAIR) && DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
+                                             + DatabaseDescriptor.getStorageCompatibilityMode()
+                                             + "; set storage_compatibility_mode to UPGRADING or NONE");
 
         build(TableParams.builder(keyspace)).validate();
     }
