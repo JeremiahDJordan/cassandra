@@ -59,7 +59,7 @@ public class PaxosReplicaWarningsTest extends CQLTester
         index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " + NGRAM_ANALYZER);
         PaxosV2TestHelper.localElectorate();
 
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             responses.add(message);
             return false;
         });
@@ -90,7 +90,7 @@ public class PaxosReplicaWarningsTest extends CQLTester
         PartitionUpdate update = update("1");
         SinglePartitionReadCommand read = SinglePartitionReadCommand.fullPartitionRead(update.metadata(), FBUtilities.nowInSeconds(), update.partitionKey());
         PaxosCommitAndPrepare.Request request = new PaxosCommitAndPrepare.Request(new Commit.Agreed(nextBallot(NONE), update), nextBallot(NONE),
-                                                                                  PaxosV2TestHelper.localElectorate(), read, true);
+                                                                                  PaxosV2TestHelper.localElectorate(), read, true, false);
         PaxosCommitAndPrepare.requestHandler.doVerb(Message.builder(Verb.PAXOS2_COMMIT_AND_PREPARE_REQ, request).build());
 
         assertRows(execute("SELECT k FROM %s WHERE k = '1'"), row("1"));

@@ -682,7 +682,7 @@ public class ReplicaWriteWarningsTest extends TestBaseImpl
         public static void addReplicaWarnings(@Argument(0) Message<?> response, @SuperCall Callable<?> zuper) throws Exception
         {
             zuper.call();
-            String datacenter = DatabaseDescriptor.getEndpointSnitch().getDatacenter(response.from());
+            String datacenter = DatabaseDescriptor.getLocator().location(response.from()).datacenter;
             if (!datacenter.equals(DatabaseDescriptor.getLocalDataCenter()))
                 BBHelper.remoteDcHookCalls.incrementAndGet();
         }
