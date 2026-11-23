@@ -39,6 +39,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.schema.DistributedSchema;
@@ -352,10 +353,10 @@ public class OfflineClusterMetadataDump implements Runnable
             }
 
             // Fall back to DatabaseDescriptor locations
-            String[] defaultDirs = DatabaseDescriptor.getAllDataFileLocations();
-            for (String dir : defaultDirs)
+            File[] defaultDirs = DatabaseDescriptor.getAllDataFileLocations();
+            for (File dir : defaultDirs)
             {
-                String match = findTablePathInDir(tableName, keyspaceName, dir);
+                String match = findTablePathInDir(tableName, keyspaceName, dir.path());
                 if (match != null)
                     paths.add(match);
             }
