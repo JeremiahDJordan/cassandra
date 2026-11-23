@@ -111,7 +111,7 @@ public final class CompactionParams
         this.strategyOptions = new CompactionStrategyOptions(klass, options, true);
         this.isEnabled = isEnabled;
         this.tombstoneOption = tombstoneOption;
-        this.onlyPurgeRepairedTombstones = Boolean.parseBoolean(options.get(AbstractCompactionStrategy.ONLY_PURGE_REPAIRED_TOMBSTONES));
+        this.onlyPurgeRepairedTombstones = Boolean.parseBoolean(options.get(CompactionStrategyOptions.ONLY_PURGE_REPAIRED_TOMBSTONES));
     }
 
     public static CompactionParams create(Class<? extends CompactionStrategy> klass, Map<String, String> options)
