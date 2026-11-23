@@ -19,11 +19,11 @@ import java.net.UnknownHostException;
 import java.util.UUID;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
-import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.CassandraVersion;
 
 /**
@@ -42,17 +42,19 @@ public class FakePeer implements AutoCloseable
     }
 
     /**
-     * @param knownToNodes whether {@link Nodes} knows the peer; a peer of a custom token metadata provider may not be
+     * @param knownToNodes whether {@link Nodes} knows the peer
      */
     public FakePeer(String address, boolean knownToNodes) throws UnknownHostException
     {
         this.address = InetAddressAndPort.getByName(address);
-        UUID hostId = UUID.randomUUID();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
-        tokenMetadata.updateHostId(hostId, this.address);
-        tokenMetadata.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), this.address);
+        ClusterMetadataTestHelper.addEndpoint(this.address,
+                                              DatabaseDescriptor.getPartitioner().getRandomToken(),
+                                              DatabaseDescriptor.getLocator().local());
+        UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadataTestHelper.nodeId(this.address));
         if (knownToNodes)
             Nodes.peers().update(this.address, info -> info.setHostId(hostId), true);
+        // joining gives the peer a gossip state that is alive
+        alive(false);
     }
 
     public FakePeer messagingVersion(int version)
@@ -101,7 +103,8 @@ public class FakePeer implements AutoCloseable
     @Override
     public void close()
     {
-        StorageService.instance.getTokenMetadata().removeEndpoint(address);
+        ClusterMetadataTestHelper.removeEndpoint(address, true);
+        ClusterMetadataTestHelper.unregister(address);
         MessagingService.instance().versions.reset(address);
         Gossiper.instance.endpointStateMap.remove(address);
         Nodes.peers().remove(address, true, true);
