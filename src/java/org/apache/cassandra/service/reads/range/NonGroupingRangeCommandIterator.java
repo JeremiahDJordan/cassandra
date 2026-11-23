@@ -21,22 +21,16 @@ package org.apache.cassandra.service.reads.range;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Function;
 
-import org.apache.cassandra.concurrent.Stage;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
-import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
-import org.apache.cassandra.locator.EndpointsForRange;
-import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
-import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
-import org.apache.cassandra.service.reads.DataResolver;
-import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -45,13 +39,14 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
 {
     NonGroupingRangeCommandIterator(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                     PartitionRangeReadCommand command,
+                                    ReadCoordinator readCoordinator,
                                     int concurrencyFactor,
                                     int maxConcurrencyFactor,
                                     int totalRangeCount,
                                     final Dispatcher.RequestTime requestTime,
                                     QueryInfoTracker.ReadTracker readTracker)
     {
-        super(replicaPlans, command, concurrencyFactor, maxConcurrencyFactor, totalRangeCount, requestTime, readTracker);
+        super(replicaPlans, command, readCoordinator, concurrencyFactor, maxConcurrencyFactor, totalRangeCount, requestTime, readTracker);
     }
 
     protected PartitionIterator sendNextRequests()
@@ -68,6 +63,7 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
         List<PartitionIterator> concurrentQueries = new ArrayList<>(concurrencyFactor);
         List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(concurrencyFactor);
 
+        ClusterMetadata cm = ClusterMetadata.current();
         try
         {
             for (int i = 0; i < concurrencyFactor() && plans.hasNext(); )
@@ -75,10 +71,20 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
                 ReplicaPlan.ForRangeRead replicaPlan = plans.next();
                 readTracker.onReplicaPlan(replicaPlan);
 
-                @SuppressWarnings("resource") // response will be closed by concatAndBlockOnRepair, or in the catch block below
-                SingleRangeResponse response = query(replicaPlan, i == 0);
+                boolean isFirst = i == 0;
+                PartitionIterator response;
+                // Only add the retry wrapper to reroute for the top level coordinator execution
+                // not Accord's interop execution
+                if (readCoordinator.isEventuallyConsistent())
+                {
+                    Function<ClusterMetadata, PartitionIterator> querySupplier = clusterMetadata -> query(clusterMetadata, replicaPlan, readCoordinator, readRepairs, isFirst);
+                    response = retryingPartitionIterator(querySupplier, replicaPlan.consistencyLevel());
+                }
+                else
+                {
+                    response = query(cm, replicaPlan, readCoordinator, readRepairs, isFirst);
+                }
                 concurrentQueries.add(response);
-                readRepairs.add(response.getReadRepair());
                 // due to RangeMerger, coordinator may fetch more ranges than required by concurrency factor.
                 rangesQueried += replicaPlan.vnodeCount();
                 i += replicaPlan.vnodeCount();
@@ -98,49 +104,5 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
         // postReconciliationProcessing), hence the unlimited counter that uses DataLimits.NONE.
         counter = command.createUnlimitedCounter(true);
         return counter.applyTo(StorageProxy.concatAndBlockOnRepair(concurrentQueries, readRepairs));
-    }
-
-    /**
-     * Queries the provided sub-range.
-     *
-     * @param replicaPlan the subRange to query.
-     * @param isFirst in the case where multiple queries are sent in parallel, whether that's the first query on
-     * that batch or not. The reason it matters is that whe paging queries, the command (more specifically the
-     * {@code DataLimits}) may have "state" information and that state may only be valid for the first query (in
-     * that it's the query that "continues" whatever we're previously queried).
-     */
-    private SingleRangeResponse query(ReplicaPlan.ForRangeRead replicaPlan, boolean isFirst)
-    {
-        PartitionRangeReadCommand rangeCommand = command.forSubRange(replicaPlan.range(), isFirst);
-
-        // If enabled, request repaired data tracking info from full replicas but
-        // only if there are multiple full replicas to compare results from
-        boolean trackRepairData = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
-                                    && replicaPlan.contacts().filter(Replica::isFull).size() > 1;
-
-        ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(replicaPlan);
-        ReadRepair<EndpointsForRange, ReplicaPlan.ForRangeRead> readRepair =
-        ReadRepair.create(command, sharedReplicaPlan, requestTime);
-        DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver =
-        new DataResolver<>(rangeCommand, sharedReplicaPlan, readRepair, requestTime, trackRepairData, readTracker);
-        ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler =
-        new ReadCallback<>(resolver, rangeCommand, sharedReplicaPlan, requestTime);
-
-        if (replicaPlan.contacts().size() == 1 && replicaPlan.contacts().get(0).isSelf())
-        {
-            Stage.READ.execute(new StorageProxy.LocalReadRunnable(rangeCommand, handler, requestTime));
-        }
-        else
-        {
-            for (Replica replica : replicaPlan.contacts())
-            {
-                Tracing.trace("Enqueuing request to {}", replica);
-                ReadCommand command = replica.isFull() ? rangeCommand : rangeCommand.copyAsTransientQuery(replica);
-                Message<ReadCommand> message = command.createMessage(trackRepairData && replica.isFull(), requestTime);
-                MessagingService.instance().sendWithCallback(message, replica.endpoint(), handler);
-            }
-        }
-
-        return new SingleRangeResponse(resolver, handler, readRepair);
     }
 }

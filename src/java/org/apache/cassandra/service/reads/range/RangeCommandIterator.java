@@ -54,6 +54,7 @@ import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.IAccordService;
@@ -106,14 +107,16 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     @SuppressWarnings("resource")
     public static RangeCommandIterator create(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                               PartitionRangeReadCommand command,
+                                              ReadCoordinator readCoordinator,
                                               int concurrencyFactor,
                                               int maxConcurrencyFactor,
                                               int totalRangeCount,
                                               Dispatcher.RequestTime requestTime,
                                               QueryInfoTracker.ReadTracker readTracker)
     {
-        return ENDPOINT_GROUPING_ENABLED && supportsEndpointGrouping(command) ? new EndpointGroupingRangeCommandIterator(replicaPlans,
+        return ENDPOINT_GROUPING_ENABLED && supportsEndpointGrouping(command, readCoordinator) ? new EndpointGroupingRangeCommandIterator(replicaPlans,
                                                                                             command,
+                                                                                            readCoordinator,
                                                                                             concurrencyFactor,
                                                                                             maxConcurrencyFactor,
                                                                                             totalRangeCount,
@@ -121,6 +124,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
                                                                                             readTracker)
                                                  : new NonGroupingRangeCommandIterator(replicaPlans,
                                                                                        command,
+                                                                                       readCoordinator,
                                                                                        concurrencyFactor,
                                                                                        maxConcurrencyFactor,
                                                                                        totalRangeCount,
@@ -206,10 +210,20 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         concurrencyFactor = computeConcurrencyFactor(totalRangeCount, rangesQueried, maxConcurrencyFactor, command.limits().count(), liveReturned);
     }
 
-    private static boolean supportsEndpointGrouping(ReadCommand command)
+    private static boolean supportsEndpointGrouping(ReadCommand command, ReadCoordinator readCoordinator)
     {
         // With endpoint grouping, ranges executed on each endpoint are different, digest is unlikely to match.
         if (command.isDigestQuery())
+            return false;
+
+        // Endpoint grouping neither splits the ranges read through Accord from the others nor retries the ranges
+        // whose consensus system changed, so it's only used when no range of the table can be read through Accord.
+        if (!readCoordinator.isEventuallyConsistent())
+            return false;
+        TableMetadata table = ConsensusRequestRouter.getTableMetadata(ClusterMetadata.current(), command.metadata().id);
+        if (table != null
+            && (table.params.transactionalMode.nonSerialReadsThroughAccord
+                || table.params.transactionalMigrationFrom.nonSerialReadsThroughAccord()))
             return false;
 
         // A single partition is in a single range, so grouping ranges by endpoint has nothing to gain. Moreover,

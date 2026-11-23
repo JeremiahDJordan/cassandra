@@ -45,7 +45,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.sensors.Context;
@@ -56,6 +55,7 @@ import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.ShortReadPartitionsProtection;
 import org.apache.cassandra.service.reads.ShortReadProtection;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
@@ -85,6 +85,7 @@ import javax.annotation.Nullable;
 public class EndpointGroupingCoordinator
 {
     private final PartitionRangeReadCommand command;
+    private final ReadCoordinator readCoordinator;
     private final DataLimits.Counter counter;
     private final Map<InetAddressAndPort, EndpointQueryContext> endpointContexts;
     private final List<ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead>> perRangeHandlers;
@@ -101,6 +102,7 @@ public class EndpointGroupingCoordinator
 
     /**
      * @param command current range read command
+     * @param readCoordinator sends the read commands
      * @param counter the unlimited counter for the command
      * @param replicaPlans to be queried
      * @param concurrencyFactor number of vnode ranges to query at once
@@ -108,6 +110,7 @@ public class EndpointGroupingCoordinator
      * @param readTracker
      */
     public EndpointGroupingCoordinator(PartitionRangeReadCommand command,
+                                       ReadCoordinator readCoordinator,
                                        DataLimits.Counter counter,
                                        Iterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                        int concurrencyFactor,
@@ -115,6 +118,7 @@ public class EndpointGroupingCoordinator
                                        QueryInfoTracker.ReadTracker readTracker)
     {
         this.command = command;
+        this.readCoordinator = readCoordinator;
         this.counter = counter;
         this.requestTime = requestTime;
         this.readTracker = readTracker;
@@ -178,6 +182,7 @@ public class EndpointGroupingCoordinator
     private SingleRangeResponse createResponse(ReplicaPlan.ForRangeRead replicaPlan, boolean isFirst)
     {
         PartitionRangeReadCommand subrangeCommand = command.forSubRange(replicaPlan.range(), isFirst);
+        subrangeCommand = (PartitionRangeReadCommand) readCoordinator.maybeAllowOutOfRangeReads(subrangeCommand, replicaPlan.consistencyLevel());
 
         ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(replicaPlan);
 
@@ -196,6 +201,7 @@ public class EndpointGroupingCoordinator
         {
             endpointContexts.computeIfAbsent(replica.endpoint(),
                                              k -> new EndpointQueryContext(replica.endpoint(),
+                                                                           readCoordinator,
                                                                            command.createLimitedCounter(false),
                                                                            requestTime,
                                                                            requestSensors,
@@ -210,6 +216,7 @@ public class EndpointGroupingCoordinator
     public static class EndpointQueryContext
     {
         private final InetAddressAndPort endpoint;
+        private final ReadCoordinator readCoordinator;
         private final List<ReadCallback<?, ?>> handlers;
         // used by SRP to track fetched data from each endpoint to determine if an endpoint is exhausted,
         // aka. no more data can be fetched.
@@ -221,6 +228,7 @@ public class EndpointGroupingCoordinator
         private MultiRangeReadCommand multiRangeCommand;
 
         EndpointQueryContext(InetAddressAndPort endpoint,
+                             ReadCoordinator readCoordinator,
                              DataLimits.Counter singleResultCounter,
                              Dispatcher.RequestTime requestTime,
                              RequestSensors requestSensors,
@@ -229,6 +237,7 @@ public class EndpointGroupingCoordinator
             this.requestSensors = requestSensors;
             this.execTimeAccumulator = execTimeAccumulator;
             this.endpoint = endpoint;
+            this.readCoordinator = readCoordinator;
             this.handlers = new ArrayList<>();
             this.singleResultCounter = singleResultCounter;
             this.requestTime = requestTime;
@@ -253,7 +262,7 @@ public class EndpointGroupingCoordinator
 
             SingleEndpointCallback proxy = new SingleEndpointCallback();
             Message<ReadCommand> message = multiRangeCommand.createMessage(false, requestTime);
-            MessagingService.instance().sendWithCallback(message, endpoint, proxy);
+            readCoordinator.sendReadCommand(message, endpoint, proxy);
         }
 
         @VisibleForTesting
@@ -341,7 +350,7 @@ public class EndpointGroupingCoordinator
     {
         public EndpointDataResolver(ReadCommand command, ReplicaPlan.Shared replicaPlan, ReadRepair readRepair, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
         {
-            super(command, replicaPlan, readRepair, requestTime, readTracker);
+            super(readCoordinator, command, replicaPlan, readRepair, requestTime, readTracker);
         }
 
         @Override
@@ -382,7 +391,7 @@ public class EndpointGroupingCoordinator
                                                        DataLimits.Counter mergedResultCounter,
                                                        Dispatcher.RequestTime requestTime)
             {
-                super(command, source, firstResponse, preFetchCallback, singleResultCounter, mergedResultCounter, requestTime);
+                super(readCoordinator, command, source, firstResponse, preFetchCallback, singleResultCounter, mergedResultCounter, requestTime);
             }
 
             @Override

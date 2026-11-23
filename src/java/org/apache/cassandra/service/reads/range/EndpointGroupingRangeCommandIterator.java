@@ -30,6 +30,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -57,13 +58,14 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
 {
     EndpointGroupingRangeCommandIterator(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                          PartitionRangeReadCommand command,
+                                         ReadCoordinator readCoordinator,
                                          int concurrencyFactor,
                                          int maxConcurrencyFactor,
                                          int totalRangeCount,
                                          Dispatcher.RequestTime requestTime,
                                          QueryInfoTracker.ReadTracker readTracker)
     {
-        super(replicaPlans, command, concurrencyFactor, maxConcurrencyFactor, totalRangeCount, requestTime, readTracker);
+        super(replicaPlans, command, readCoordinator, concurrencyFactor, maxConcurrencyFactor, totalRangeCount, requestTime, readTracker);
     }
 
     @Override
@@ -90,6 +92,7 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
         counter = command.createUnlimitedCounter(true);
 
         EndpointGroupingCoordinator coordinator = new EndpointGroupingCoordinator(command,
+                                                                                  readCoordinator,
                                                                                   counter,
                                                                                   plans.iterator(),
                                                                                   concurrencyFactor(),
