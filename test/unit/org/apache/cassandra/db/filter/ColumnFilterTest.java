@@ -26,12 +26,10 @@ import java.util.function.Consumer;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.SchemaLoader;
-import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -40,13 +38,16 @@ import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.Throwables;
@@ -54,10 +55,10 @@ import org.apache.cassandra.utils.Throwables;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 
-@Ignore("TCM - rewrite test, nothing in this test is now depending on version")
 public class ColumnFilterTest
 {
     private static final ColumnFilter.Serializer serializer = new ColumnFilter.Serializer();
+    private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
 
     private final TableMetadata metadata = TableMetadata.builder("ks", "table")
                                                         .partitioner(Murmur3Partitioner.instance)
@@ -97,7 +98,6 @@ public class ColumnFilterTest
         DatabaseDescriptor.setSeedProvider(Arrays::asList);
         DatabaseDescriptor.setDefaultFailureDetector();
         DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
-        Gossiper.instance.start(0);
     }
 
     @Before
@@ -108,8 +108,12 @@ public class ColumnFilterTest
 
     private static void setMinVersion(String version)
     {
-        Util.setUpgradeFromVersion(version);
-        assertThat(Gossiper.instance.getMinVersion()).isEqualTo(new CassandraVersion(version));
+        if (ClusterMetadata.current().directory.peerId(PEER) != null)
+            ClusterMetadataTestHelper.unregister(PEER);
+
+        CassandraVersion cassandraVersion = new CassandraVersion(version);
+        ClusterMetadataTestHelper.register(PEER, "dc1", "rack1", new NodeVersion(cassandraVersion, NodeVersion.CURRENT_METADATA_VERSION));
+        assertThat(ClusterMetadata.current().directory.clusterMinVersion.cassandraVersion).isEqualTo(cassandraVersion);
     }
 
     // Select all
