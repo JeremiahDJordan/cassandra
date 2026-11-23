@@ -20,6 +20,7 @@ package org.apache.cassandra.metrics;
 import com.codahale.metrics.Gauge;
 
 import com.codahale.metrics.Meter;
+import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.memory.BufferPool;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
@@ -106,7 +107,7 @@ class CodahaleBufferPoolMetrics implements BufferPoolMetrics
     public void register3xAlias()
     {
         MetricNameFactory legacyFactory = new DefaultNameFactory("BufferPool");
-        Metrics.registerMBean(misses, legacyFactory.createMetricName("Misses").getMBeanName());
-        Metrics.registerMBean(size, legacyFactory.createMetricName("Size").getMBeanName());
+        Metrics.registerMBean(misses, legacyFactory.createMetricName("Misses").getMBeanName(), MBeanWrapper.instance, false);
+        Metrics.registerMBean(size, legacyFactory.createMetricName("Size").getMBeanName(), MBeanWrapper.instance, false);
     }
 }
