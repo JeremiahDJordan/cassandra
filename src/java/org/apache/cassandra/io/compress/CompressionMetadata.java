@@ -583,6 +583,15 @@ public class CompressionMetadata extends WrappedSharedCloseable
     }
 
     /**
+     * @return the number of chunk offsets; 0 for an encryption-only instance
+     */
+    @VisibleForTesting
+    public int chunkCount()
+    {
+        return chunkOffsets != null ? chunkOffsets.size() : 0;
+    }
+
+    /**
      * @return {@code true} if this is an {@link #encryptedOnly(CompressionParams) encryption-only} instance, which
      * carries only the compression parameters: no chunk offsets and no lengths
      */
