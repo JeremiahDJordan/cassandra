@@ -22,6 +22,7 @@ import java.util.Iterator;
 import java.util.Objects;
 import java.util.function.Function;
 
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.DeletionPurger;
@@ -293,6 +294,13 @@ public class BTreeComplexColumn extends ComplexColumnData
     {
         DeletionTime newDeletion = complexDeletion.isLive() ? complexDeletion : DeletionTime.build(newTimestamp - 1, complexDeletion.localDeletionTime());
         return transformAndFilter(newDeletion, (cell) -> (Cell<?>) cell.updateAllTimestamp(newTimestamp));
+    }
+
+    @Override
+    public BTreeComplexColumn updateTimesForAccord(long newTimestamp, long nowInSec)
+    {
+        DeletionTime newDeletion = complexDeletion.isLive() ? complexDeletion : DeletionTime.build(newTimestamp - 1, nowInSec);
+        return transformAndFilter(newDeletion, (cell) -> (Cell<?>) cell.updateTimesForAccord(newTimestamp, nowInSec));
     }
 
     @Override
