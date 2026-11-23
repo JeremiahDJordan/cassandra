@@ -43,6 +43,7 @@ import com.google.common.collect.ImmutableList;
 import accord.utils.Invariants;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.Clusterable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringPrefix;
@@ -890,9 +891,21 @@ public abstract class AbstractLazyVirtualTable implements VirtualTable
             }
 
             @Override
-            public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints indexHints)
+            public Collection<Index> listNotExcludedIndexes(IndexHints hints)
             {
-                return Optional.empty();
+                return ImmutableList.copyOf(hints.nonExcluded(list));
+            }
+
+            @Override
+            public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
+            {
+                return getBestIndexFor(column, operator, IndexHints.NONE);
+            }
+
+            @Override
+            public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
+            {
+                return hints.getBestIndexFor(list, i -> i.supportsExpression(column, operator), operator.isAnyContains());
             }
 
             @Override

@@ -20,6 +20,7 @@ package org.apache.cassandra.db.virtual;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -28,10 +29,12 @@ import java.util.function.Function;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
 
+import com.google.common.collect.ImmutableMap;
 import net.openhft.chronicle.core.util.IntBiPredicate;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import accord.utils.Invariants;
 import accord.utils.LargeBitSet;
@@ -41,11 +44,20 @@ import accord.utils.UnhandledEnum;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
+import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.LocalPartitioner;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.accord.NoOpIndex;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
 import static org.apache.cassandra.db.virtual.AbstractLazyVirtualTable.OnTimeout.FAIL;
@@ -102,6 +114,34 @@ public class LazyVirtualTableTest extends CQLTester
                    row(0, 0), row(1, 1), row(8, 8), row(9, 9));
         assertRows(execute("SELECT * FROM " + table + " WHERE v1 >= 3 AND (v1 = 1 OR v1 = 4) ALLOW FILTERING"),
                    row(4, 4));
+    }
+
+    /**
+     * The index registry of a lazy virtual table selects the same index for an expression as for its column and
+     * operator, and none that the index hints exclude.
+     */
+    @Test
+    public void testIndexRegistry()
+    {
+        TableMetadata metadata = metadata(1, 1, "indexed");
+        ColumnMetadata column = metadata.getColumn(ColumnIdentifier.getInterned("v1", false));
+        IndexMetadata indexMetadata = IndexMetadata.fromSchemaMetadata("v1_idx", IndexMetadata.Kind.CUSTOM,
+                                                                       ImmutableMap.of("class_name", NoOpIndex.class.getCanonicalName(),
+                                                                                       "target", "v1"));
+        Index index = Mockito.mock(Index.class);
+        Mockito.when(index.getIndexMetadata()).thenReturn(indexMetadata);
+        Mockito.when(index.supportsExpression(column, Operator.EQ)).thenReturn(true);
+        IndexRegistry registry = AbstractLazyVirtualTable.indexes(index);
+
+        RowFilter.Expression eq = new RowFilter.SimpleExpression(column, Operator.EQ, Int32Type.instance.decompose(1), null, null);
+        RowFilter.Expression gt = new RowFilter.SimpleExpression(column, Operator.GT, Int32Type.instance.decompose(1), null, null);
+        IndexHints excluding = IndexHints.create(null, Collections.singleton(indexMetadata));
+
+        Assertions.assertThat(registry.getBestIndexFor(eq)).contains(index);
+        Assertions.assertThat(registry.getBestIndexFor(eq, IndexHints.NONE)).contains(index);
+        Assertions.assertThat(registry.getBestIndexFor(eq, excluding)).isEmpty();
+        Assertions.assertThat(registry.getBestIndexFor(gt, IndexHints.NONE)).isEmpty();
+        Assertions.assertThat(registry.listNotExcludedIndexes(excluding)).isEmpty();
     }
 
     private void testOne(RandomSource rnd)
