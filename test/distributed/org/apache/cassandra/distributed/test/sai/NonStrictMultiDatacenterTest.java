@@ -177,7 +177,7 @@ public class NonStrictMultiDatacenterTest extends TestBaseImpl
                     CLUSTER.coordinator(1).execute("INSERT INTO " + keyspace + '.' + table + " (k, c, a, b, p) VALUES (?, ?, ?, ?, ?)", ConsistencyLevel.ALL,
                                                    k, c, c >= 8 ? 1 : 0, c % 2 == 0 ? 2 : 0, payload);
             }
-        CLUSTER.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.getRawConfig().aggregation_subpage_size = new DataStorageSpec.IntKibibytesBound(1)));
+        CLUSTER.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.getRawConfig().aggregation_subpage_size = new DataStorageSpec.IntBytesBound(1, DataStorageSpec.DataStorageUnit.KIBIBYTES)));
 
         String[] queries = {
             "SELECT k, c, s FROM %s WHERE s = 1 AND a = 1 ALLOW FILTERING",
