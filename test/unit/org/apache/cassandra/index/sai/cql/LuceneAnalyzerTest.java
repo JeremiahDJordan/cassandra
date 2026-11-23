@@ -25,7 +25,7 @@ import org.junit.Test;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.restrictions.MergedRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -691,17 +691,17 @@ public class LuceneAnalyzerTest extends SAITester
 
         Assertions.assertThatThrownBy(() -> execute(conjunctionQueryMatchEq))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining(String.format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_MERGED_ERROR, "val"));
+                  .hasMessageContaining(String.format(MergedRestriction.ANALYZER_MATCHES_CANNOT_BE_MERGED_ERROR, "val"));
         Assertions.assertThatThrownBy(() -> execute(conjunctionQueryMatchEq + "ALLOW FILTERING"))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining(String.format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_MERGED_ERROR, "val"));
+                  .hasMessageContaining(String.format(MergedRestriction.ANALYZER_MATCHES_CANNOT_BE_MERGED_ERROR, "val"));
 
         Assertions.assertThatThrownBy(() -> execute(conjunctionQueryEqMatch))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining(String.format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "val"));
+                  .hasMessageContaining("val cannot be restricted by more than one relation if it includes an Equal");
         Assertions.assertThatThrownBy(() -> execute(conjunctionQueryEqMatch + "ALLOW FILTERING"))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining(String.format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "val"));
+                  .hasMessageContaining("val cannot be restricted by more than one relation if it includes an Equal");
 
         Assertions.assertThatThrownBy(() -> execute(disjunctionQueryMatchEq))
                   .isInstanceOf(InvalidRequestException.class)

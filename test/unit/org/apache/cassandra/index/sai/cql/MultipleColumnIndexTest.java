@@ -20,7 +20,7 @@ package org.apache.cassandra.index.sai.cql;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 
@@ -143,7 +143,7 @@ public class MultipleColumnIndexTest extends SAITester
 
         // Test with both analyzed and not analyzed indexes, it should prefer the not analyzed index
         String analyzedIndex = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
-        String warning = String.format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
+        String warning = String.format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann Strauss'", row1).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss'", row2).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss'").uses(notAnalyzedIndex).warns(warning);
@@ -201,7 +201,7 @@ public class MultipleColumnIndexTest extends SAITester
 
         // Test with both analyzed and not analyzed indexes, it should prefer the not analyzed index
         String analyzedIndex = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
-        String warning = String.format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
+        String warning = String.format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann Strauss'", row1).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss'", row2).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss'").uses(notAnalyzedIndex).warns(warning);
@@ -259,7 +259,7 @@ public class MultipleColumnIndexTest extends SAITester
 
         // Test with both analyzed and not analyzed indexes, it should prefer the not analyzed index
         String analyzedIndex = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
-        String warning = String.format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
+        String warning = String.format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann Strauss'", row1).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss'", row2).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss'").uses(notAnalyzedIndex).warns(warning);
@@ -317,7 +317,7 @@ public class MultipleColumnIndexTest extends SAITester
 
         // Test with both analyzed and not analyzed indexes, it should prefer the not analyzed index
         String analyzedIndex = createIndex("CREATE CUSTOM INDEX analyzed ON %s(keys(v)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
-        String warning = String.format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
+        String warning = String.format(SimpleRestriction.MULTIPLE_INDEXES_WARNING, 'v', notAnalyzedIndex);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS KEY 'Johann Strauss'", row1).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS KEY 'Richard Strauss'", row2).uses(notAnalyzedIndex).warns(warning);
         assertThatPlanFor("SELECT * FROM %s WHERE v CONTAINS KEY 'Strauss'").uses(notAnalyzedIndex).warns(warning);

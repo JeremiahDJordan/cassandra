@@ -23,7 +23,7 @@ import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.plan.Plan;
@@ -1415,7 +1415,7 @@ public class BM25Test extends SAITester
     {
         Assertions.assertThatThrownBy(() -> execute(query))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessage(format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_RESTRICTED_BY_CLUSTERING_ERROR, column));
+                  .hasMessage(format(Relation.ANALYZER_MATCHES_ON_CLUSTERING_ERROR, column));
     }
 
     private void assertRejectsBM25OnNonRegularColumn(String query, String columnType, String column)

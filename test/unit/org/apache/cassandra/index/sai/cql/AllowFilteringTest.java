@@ -31,7 +31,8 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.Relation;
+import org.apache.cassandra.cql3.restrictions.LikeRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidPatternException;
@@ -474,7 +475,7 @@ public class AllowFilteringTest extends SAITester
 
         // Analyzer restriction
         assertInvalidMessage(": restriction is only supported on properly indexed columns. a : 'Test' is not valid.", "SELECT * FROM %s WHERE a : 'Test'");
-        assertInvalidMessage(String.format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_RESTRICTED_BY_CLUSTERING_ERROR, 'b'), "SELECT * FROM %s WHERE b : 'Test'");
+        assertInvalidMessage(String.format(Relation.ANALYZER_MATCHES_ON_CLUSTERING_ERROR, 'b'), "SELECT * FROM %s WHERE b : 'Test'");
         assertInvalidMessage(String.format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE, 'c'), "SELECT * FROM %s WHERE c : 'Test'");
         assertInvalidMessage(String.format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE, 'd'), "SELECT * FROM %s WHERE d : 'Test'");
     }
@@ -1286,14 +1287,14 @@ public class AllowFilteringTest extends SAITester
         {
             assertThatThrownBy(() -> executeInternal("SELECT k FROM %s WHERE " + column + " LIKE 'a%%' ALLOW FILTERING"))
                     .isInstanceOf(InvalidRequestException.class)
-                    .hasMessage(String.format(SingleColumnRestriction.LikeRestriction.LIKE_UNSUPPORTED_BY_NODES_MESSAGE,
+                    .hasMessage(String.format(LikeRestriction.LIKE_UNSUPPORTED_BY_NODES_MESSAGE,
                                               column, Collections.singleton(peer.address)));
         }
         // the nodes are checked once per query, whatever its number of LIKE restrictions
         assertThatThrownBy(() -> executeInternal("SELECT k FROM %s WHERE i LIKE 'a%%' AND v LIKE 'a%%' ALLOW FILTERING"))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageStartingWith("LIKE restriction on column ")
-                .hasMessageEndingWith(String.format(SingleColumnRestriction.LikeRestriction.LIKE_UNSUPPORTED_BY_NODES_MESSAGE,
+                .hasMessageEndingWith(String.format(LikeRestriction.LIKE_UNSUPPORTED_BY_NODES_MESSAGE,
                                                     "x", Collections.singleton(peer.address)).substring("LIKE restriction on column x".length()));
     }
 

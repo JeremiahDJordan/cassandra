@@ -35,7 +35,7 @@ import org.junit.runners.model.Statement;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.restrictions.LikeRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -731,7 +731,7 @@ public class AutomatonQueryTest extends SAITester
         if (pattern.chars().allMatch(c -> c == '%'))
             return; // rejected as empty, see testInnerWildcards
 
-        Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern));
+        Pair<Operator, ByteBuffer> specific = LikeRestriction.makeSpecific(UTF8Type.instance.decompose(pattern));
         String operatorValue = UTF8Type.instance.compose(specific.right);
         checkQuery(rows, "SELECT pk FROM %s WHERE v LIKE ?", pattern,
                    value -> likeMatches(value, pattern),
