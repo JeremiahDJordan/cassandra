@@ -1972,14 +1972,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (metadata == null)
             return ShardBoundaries.NONE;
 
+        SortedLocalRanges localRanges = getLocalRanges();
         if (shardBoundaries == null ||
             shardBoundaries.shardCount() != shardCount ||
-            (!shardBoundaries.epoch.equals(Epoch.EMPTY) && !shardBoundaries.epoch.equals(metadata.epoch)))
+            !shardBoundaries.epoch.equals(localRanges.getEpoch()))
         {
-            SortedLocalRanges localRanges = getLocalRanges();
             List<Token> positions = localRanges.split(shardCount);
             shardBoundaries = new ShardBoundaries(positions.subList(0, positions.size() - 1),
-                                                  localRanges.getRingVersion());
+                                                  localRanges.getEpoch());
             cachedShardBoundaries = shardBoundaries;
             logger.debug("Memtable shard boundaries for {}.{}: {}", keyspace.getName(), getTableName(), positions);
         }

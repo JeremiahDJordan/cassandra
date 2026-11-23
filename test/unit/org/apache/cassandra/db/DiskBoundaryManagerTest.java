@@ -120,12 +120,13 @@ public class DiskBoundaryManagerTest extends CQLTester
     @Test
     public void updateTokensTest() throws UnknownHostException
     {
-        //do not use mock to since it will not be invalidated after alter keyspace
-        DiskBoundaryManager dbm = getCurrentColumnFamilyStore().diskBoundaryManager;
-        DiskBoundaries dbv1 = dbm.getDiskBoundaries(mock);
+        // placement changes invalidate the local ranges of the registered table, not the mock's
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        DiskBoundaryManager dbm = cfs.diskBoundaryManager;
+        DiskBoundaries dbv1 = dbm.getDiskBoundaries(cfs);
         InetAddressAndPort ep = InetAddressAndPort.getByName("127.0.0.10");
         UnsafeJoin.unsafeJoin(Register.register(new NodeAddresses(ep)), BootStrapper.getRandomTokens(ClusterMetadata.current(), 10));
-        DiskBoundaries dbv2 = dbm.getDiskBoundaries(mock);
+        DiskBoundaries dbv2 = dbm.getDiskBoundaries(cfs);
         assertFalse(dbv1.equals(dbv2));
     }
 
