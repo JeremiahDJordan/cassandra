@@ -2395,13 +2395,7 @@ public class StorageProxy implements StorageProxyMBean
             {
                 try
                 {
-                    MessageParams.reset();
-
-                    boolean trackWriteWarnings = description instanceof Mutation && handler instanceof AbstractWriteResponseHandler && DatabaseDescriptor.getWriteThresholdsEnabled();
-                    if (trackWriteWarnings)
-                        WriteThresholds.checkWriteThresholds((Mutation) description);
                     runnable.run();
-
                     handler.onResponse(null);
                 }
                 catch (Exception ex)
@@ -2409,10 +2403,6 @@ public class StorageProxy implements StorageProxyMBean
                     if (!(ex instanceof WriteTimeoutException) && !(ex instanceof RetryOnDifferentSystemException))
                         logger.error("Failed to apply mutation locally : ", ex);
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailure.forException(ex));
-                }
-                finally
-                {
-                    MessageParams.reset();
                 }
             }
 
@@ -2463,6 +2453,12 @@ public class StorageProxy implements StorageProxyMBean
             {
                 try
                 {
+                    MessageParams.reset();
+
+                    boolean trackWriteWarnings = mutation instanceof Mutation && handler instanceof AbstractWriteResponseHandler && DatabaseDescriptor.getWriteThresholdsEnabled();
+                    if (trackWriteWarnings)
+                        WriteThresholds.checkWriteThresholds((Mutation) mutation);
+
                     long writeStartNanos = nanoTime();
                     applyCapturingWarnings(mutation, handler);
                     long writeElapsedNanos = nanoTime() - writeStartNanos;
@@ -2480,9 +2476,13 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 catch (Exception ex)
                 {
-                    if (!(ex instanceof WriteTimeoutException))
+                    if (!(ex instanceof WriteTimeoutException) && !(ex instanceof RetryOnDifferentSystemException))
                         logger.error("Failed to apply mutation locally: ", ex);
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailure.forException(ex));
+                }
+                finally
+                {
+                    MessageParams.reset();
                 }
             }
 
