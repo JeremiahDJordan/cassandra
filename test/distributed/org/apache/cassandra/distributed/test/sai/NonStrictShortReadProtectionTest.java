@@ -18,7 +18,6 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -33,6 +32,7 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -241,8 +241,9 @@ public class NonStrictShortReadProtectionTest extends TestBaseImpl
                                                            ProtocolVersion.CURRENT,
                                                            null);
                 ResultMessage.Rows result = (ResultMessage.Rows) statement.execute(new QueryState(clientState), options, Dispatcher.RequestTime.forImmediateExecution());
-                for (List<ByteBuffer> row : result.result.rows)
-                    rows.add(Arrays.toString(new Object[]{ Int32Type.instance.compose(row.get(0)), Int32Type.instance.compose(row.get(1)) }));
+                for (List<byte[]> row : result.result.rows)
+                    rows.add(Arrays.toString(new Object[]{ Int32Type.instance.compose(row.get(0), ByteArrayAccessor.instance),
+                                                           Int32Type.instance.compose(row.get(1), ByteArrayAccessor.instance) }));
                 pagingState = result.result.metadata.getPagingState();
             }
             while (pageSize > 0 && pagingState != null);
