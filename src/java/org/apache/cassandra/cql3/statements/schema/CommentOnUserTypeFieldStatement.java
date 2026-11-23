@@ -55,9 +55,9 @@ public final class CommentOnUserTypeFieldStatement extends SchemaDescriptionStat
     private final String typeName;
     private final FieldIdentifier fieldName;
 
-    public CommentOnUserTypeFieldStatement(String keyspaceName, String typeName, FieldIdentifier fieldName, String comment)
+    public CommentOnUserTypeFieldStatement(String queryString, String keyspaceName, String typeName, FieldIdentifier fieldName, String comment)
     {
-        super(keyspaceName, comment, DescriptionType.COMMENT);
+        super(queryString, keyspaceName, comment, DescriptionType.COMMENT);
         this.typeName = typeName;
         this.fieldName = fieldName;
     }
@@ -124,7 +124,7 @@ public final class CommentOnUserTypeFieldStatement extends SchemaDescriptionStat
         public CommentOnUserTypeFieldStatement prepare(ClientState state)
         {
             String keyspaceName = typeName.hasKeyspace() ? typeName.getKeyspace() : state.getKeyspace();
-            return new CommentOnUserTypeFieldStatement(keyspaceName,
+            return new CommentOnUserTypeFieldStatement(rawCQLStatement, keyspaceName,
                                                        typeName.getStringTypeName(),
                                                        fieldName,
                                                        comment);

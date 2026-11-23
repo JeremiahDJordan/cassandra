@@ -37,9 +37,9 @@ public abstract class SchemaDescriptionStatement extends AlterSchemaStatement
     protected final String description;
     private final DescriptionType descriptionType;
 
-    protected SchemaDescriptionStatement(String keyspaceName, String comment, DescriptionType descriptionType)
+    protected SchemaDescriptionStatement(String queryString, String keyspaceName, String comment, DescriptionType descriptionType)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.description = comment;
         this.descriptionType = descriptionType;
     }

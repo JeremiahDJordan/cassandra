@@ -57,9 +57,9 @@ public final class CommentOnColumnStatement extends SchemaDescriptionStatement
     private final String tableName;
     private final ColumnIdentifier columnName;
 
-    public CommentOnColumnStatement(String keyspaceName, String tableName, ColumnIdentifier columnName, String comment)
+    public CommentOnColumnStatement(String queryString, String keyspaceName, String tableName, ColumnIdentifier columnName, String comment)
     {
-        super(keyspaceName, comment, DescriptionType.COMMENT);
+        super(queryString, keyspaceName, comment, DescriptionType.COMMENT);
         this.tableName = tableName;
         this.columnName = columnName;
     }
@@ -128,7 +128,7 @@ public final class CommentOnColumnStatement extends SchemaDescriptionStatement
         public CommentOnColumnStatement prepare(ClientState state)
         {
             String keyspaceName = tableName.hasKeyspace() ? tableName.getKeyspace() : state.getKeyspace();
-            return new CommentOnColumnStatement(keyspaceName,
+            return new CommentOnColumnStatement(rawCQLStatement, keyspaceName,
                                                 tableName.getName(),
                                                 columnName,
                                                 comment);
