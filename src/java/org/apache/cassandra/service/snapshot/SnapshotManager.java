@@ -42,6 +42,7 @@ import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.TableDroppedNotification;
@@ -71,7 +72,7 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
 
     private volatile ScheduledFuture<?> cleanupTaskFuture;
 
-    private final String[] dataDirs;
+    private final File[] dataDirs;
 
     private volatile boolean started = false;
 
@@ -91,7 +92,7 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
     }
 
     @VisibleForTesting
-    SnapshotManager(long initialDelaySeconds, long cleanupPeriodSeconds, String[] dataDirs)
+    SnapshotManager(long initialDelaySeconds, long cleanupPeriodSeconds, File[] dataDirs)
     {
         this.initialDelaySeconds = initialDelaySeconds;
         this.cleanupPeriodSeconds = cleanupPeriodSeconds;
@@ -175,9 +176,9 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
 
     private static class ReloadSnapshotsTask extends AbstractSnapshotTask<Set<TableSnapshot>>
     {
-        private final String[] dataDirs;
+        private final File[] dataDirs;
 
-        public ReloadSnapshotsTask(String[] dataDirs)
+        public ReloadSnapshotsTask(File[] dataDirs)
         {
             super(null);
             this.dataDirs = dataDirs;

@@ -219,6 +219,6 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
 
     private static long freeDiskSpace()
     {
-        return PathUtils.tryGetSpace(new File(DatabaseDescriptor.getCommitLogLocation()).toPath(), FileStore::getTotalSpace);
+        return PathUtils.tryGetSpace(DatabaseDescriptor.getCommitLogLocation().toPath(), FileStore::getTotalSpace);
     }
 }
