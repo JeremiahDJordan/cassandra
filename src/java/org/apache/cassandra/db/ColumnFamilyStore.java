@@ -331,7 +331,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public final Keyspace keyspace;
     public final String name;
-    public final TableMetadataRef metadata;
+    /**
+     * Returns the table a {@link #reload(TableMetadata)} reloads with from the start of the reload, as a schema change
+     * reloads the table before it is published.
+     */
+    public final TableMetadataRef.PendingUpdates metadata;
     private final String mbeanName;
     /** @deprecated See CASSANDRA-9448 */
     @Deprecated(since = "3.0")
@@ -370,7 +374,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     }
     private volatile STATUS status = STATUS.VALID;
 
+    /**
+     * The factory of the current memtable, which creates the memtables. A schema change sets it in its {@link #reload},
+     * right before the memtable switch.
+     */
     private volatile Memtable.Factory memtableFactory;
+    /** The current memtable if it was created with another factory than its table's, see {@link #createMemtable}. */
+    private volatile Memtable memtableOfAnotherFactory;
 
     /**
      * Memtables and SSTables on disk for this column family.
@@ -494,6 +504,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public void reload(TableMetadata tableMetadata)
     {
+        // an index table's update is set by the reload of its base table
+        if (!isIndex())
+            setPendingUpdate(tableMetadata);
+
         // metadata object has been mutated directly. make all the members jibe with new settings.
 
         // only update these runtime-modifiable settings if they have not been modified.
@@ -521,6 +535,38 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             metric.release(); // release first because of those static tables containing metric names
             metric = new TableMetrics(this, memtableFactory.createMemtableMetrics(metadata));
         }
+    }
+
+    /**
+     * Sets the updated table of this store and its legacy index stores. Memtables are only created under the tracker's
+     * lock (see {@link Flush}), so {@link #createMemtable} sees the table that the memtable is created with.
+     */
+    private void setPendingUpdate(TableMetadata updated)
+    {
+        synchronized (data)
+        {
+            metadata.setPendingUpdate(updated);
+            for (ColumnFamilyStore indexCfs : indexManager.getAllIndexColumnFamilyStores())
+            {
+                // an index replaced by one with the same name keeps its table until the index manager removes it
+                indexCfs.metadata().indexName()
+                        .flatMap(updated.indexes::get)
+                        .filter(index -> !index.isCustom() && isRegistered(index))
+                        .ifPresent(index -> {
+                            TableMetadata indexMetadata = CassandraIndex.indexCfsMetadata(updated, index);
+                            synchronized (indexCfs.data)
+                            {
+                                indexCfs.metadata.setPendingUpdate(indexMetadata, metadata, updated.epoch);
+                            }
+                        });
+            }
+        }
+    }
+
+    private boolean isRegistered(IndexMetadata index)
+    {
+        Index registered = indexManager.getIndexByName(index.name);
+        return registered != null && registered.getIndexMetadata().equals(index);
     }
 
     /**
@@ -645,11 +691,30 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                              boolean registerBookeeping,
                              boolean addIndexes)
     {
+        this(keyspace, columnFamilyName, sstableIdGenerator, initMetadata, directories, loadSSTables, registerBookeeping, addIndexes, null);
+    }
+
+    /**
+     * @param baseMetadata for the store of a legacy index table, the table of the base store
+     */
+    private ColumnFamilyStore(Keyspace keyspace,
+                              String columnFamilyName,
+                              Supplier<? extends SSTableId> sstableIdGenerator,
+                              TableMetadata initMetadata,
+                              Directories directories,
+                              boolean loadSSTables,
+                              boolean registerBookeeping,
+                              boolean addIndexes,
+                              @Nullable TableMetadataRef.PendingUpdates baseMetadata)
+    {
         assert directories != null;
         assert initMetadata != null : "null metadata for " + keyspace + ':' + columnFamilyName;
 
         this.keyspace = keyspace;
-        this.metadata = initMetadata.ref;
+        this.metadata = TableMetadataRef.withPendingUpdates(initMetadata.ref);
+        // the schema may still hold another index of the same name, which this one replaces
+        if (baseMetadata != null)
+            metadata.setPendingUpdate(initMetadata, baseMetadata);
         this.directories = directories;
         name = columnFamilyName;
         minCompactionThreshold = new DefaultValue<>(initMetadata.params.compaction.minCompactionThreshold());
@@ -1032,6 +1097,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return createColumnFamilyStore(keyspace, columnFamily, metadata, directories, loadSSTables, registerBookkeeping, true);
     }
 
+    /**
+     * Creates the store of a legacy index table of {@code baseCfs}. Created by a reload of the base table, it has the
+     * given index table as a pending update from the start.
+     */
+    public static synchronized ColumnFamilyStore createIndexColumnFamilyStore(ColumnFamilyStore baseCfs, TableMetadata metadata)
+    {
+        Directories directories = new Directories(metadata);
+        return new ColumnFamilyStore(baseCfs.keyspace, metadata.name,
+                                     directories.getUIDGenerator(SSTableIdFactory.instance.defaultBuilder()),
+                                     metadata, directories, baseCfs.getTracker().loadsstables, true, true, baseCfs.metadata);
+    }
+
     /** This is only directly used by offline tools */
     public static synchronized ColumnFamilyStore createColumnFamilyStore(Keyspace keyspace,
                                                                          String columnFamily,
@@ -1266,14 +1343,23 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void switchMemtableOrNotify(FlushReason reason, TableMetadata metadata, Consumer<Memtable> elseNotify)
     {
-        if (!data.getView().liveMemtables.isEmpty())
+        Memtable currentMemtable;
+        // under the tracker's lock, so that a memtable another thread switches in meanwhile is checked too
+        synchronized (data)
         {
-            Memtable currentMemtable = data.getView().getCurrentMemtable();
-            if (currentMemtable.shouldSwitch(reason, metadata))
-                switchMemtableIfCurrent(currentMemtable, reason);
-            else
-                elseNotify.accept(currentMemtable);
+            if (data.getView().liveMemtables.isEmpty())
+                return;
+
+            currentMemtable = data.getView().getCurrentMemtable();
+            // the memtable can't tell that it was created with the factory from before the schema change
+            if (currentMemtable.shouldSwitch(reason, metadata)
+                || reason == FlushReason.SCHEMA_CHANGE && currentMemtable == memtableOfAnotherFactory)
+            {
+                switchMemtable(reason);
+                return;
+            }
         }
+        elseNotify.accept(currentMemtable);
     }
 
     /**
@@ -1799,9 +1885,17 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return reclaimExecutors[Math.floorMod(metadata.id.hashCode(), reclaimExecutors.length)];
     }
 
+    /**
+     * Creates a memtable with {@link #memtableFactory}. While a schema change is reloaded, before it is published, the
+     * memtable gets the updated table but the factory from before the change, as the commit log must not see the new
+     * factory before the reload's memtable switch.
+     */
     public Memtable createMemtable(AtomicReference<CommitLogPosition> commitLogUpperBound)
     {
-        return memtableFactory.create(commitLogUpperBound, metadata, this);
+        Memtable.Factory factory = memtableFactory;
+        Memtable memtable = factory.create(commitLogUpperBound, metadata, this);
+        memtableOfAnotherFactory = factory.equals(metadata().params.memtable.factory()) ? null : memtable;
+        return memtable;
     }
 
     // atomically set the upper bound for the commit log
@@ -3063,7 +3157,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         for (final ColumnFamilyStore cfs : concatWithIndexes())
         {
             cfs.runWithCompactionsDisabled((Callable<Void>) () -> {
-                cfs.data.reset(memtableFactory.create(new AtomicReference<>(CommitLogPosition.NONE), cfs.metadata, cfs));
+                cfs.data.reset(cfs.createMemtable(new AtomicReference<>(CommitLogPosition.NONE)));
                 cfs.reloadCompactionStrategy(metadata().params.compaction, CompactionStrategyContainer.ReloadReason.FULL);
                 return null;
             }, OperationType.P0, true, false, TableOperation.StopTrigger.UNIT_TESTS);

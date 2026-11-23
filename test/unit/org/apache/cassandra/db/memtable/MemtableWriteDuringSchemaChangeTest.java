@@ -17,6 +17,8 @@ package org.apache.cassandra.db.memtable;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,6 +30,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.LivenessInfo;
@@ -37,9 +40,13 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Indexes;
+import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
@@ -52,8 +59,9 @@ import static org.junit.Assert.assertSame;
 /**
  * A write in flight during a schema change can be built with another version of the table's metadata than the
  * memtable it is applied to: it is decoded (or built by its statement) before the change and applied after the
- * memtable switch, or decoded after the table's metadata reference was updated and applied before the switch that
- * {@code ColumnFamilyStore.reload} does next. Each cell has to end up in its own column whatever the memtable.
+ * memtable switch, or built with a newer version than the memtable's. Each cell has to end up in its own column
+ * whatever the memtable. {@code ColumnFamilyStore.reload} switches the memtable before the schema change is published,
+ * so a statement can't name a new column while the memtable from before the change is current.
  */
 @RunWith(Parameterized.class)
 public class MemtableWriteDuringSchemaChangeTest extends CQLTester
@@ -78,6 +86,11 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
     /** Applies b = 2 and d = 4 to (pk 0, ck 1), with the columns of the given version of the table's metadata. */
     private static void write(TableMetadata metadata, boolean b, boolean d)
     {
+        new Mutation(update(metadata, b, d)).apply();
+    }
+
+    private static PartitionUpdate update(TableMetadata metadata, boolean b, boolean d)
+    {
         long timestamp = FBUtilities.timestampMicros() + 1000;
         Row.Builder builder = BTreeRow.unsortedBuilder();
         builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
@@ -86,7 +99,7 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
             builder.addCell(BufferCell.live(column(metadata, "b"), timestamp, Int32Type.instance.decompose(2)));
         if (d)
             builder.addCell(BufferCell.live(column(metadata, "d"), timestamp, Int32Type.instance.decompose(4)));
-        new Mutation(PartitionUpdate.singleRowUpdate(metadata, Util.makeKey(metadata, 0), builder.build())).apply();
+        return PartitionUpdate.singleRowUpdate(metadata, Util.makeKey(metadata, 0), builder.build());
     }
 
     private static ColumnMetadata column(TableMetadata metadata, String name)
@@ -158,12 +171,29 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         createTable();
         execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 0, 20, 40)");
 
-        beforeTheMemtableSwitchOf("ALTER TABLE %s ADD a " + type,
-                                  () -> execute("INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, " + literal + ", 2, 4)"));
+        beforeTheMemtableSwitchOf("ALTER TABLE %s ADD a " + type, writeBeforeAndAfterTheColumnIsPublished(literal));
 
         assertRows(execute("SELECT pk, ck, a, b, d FROM %s"), row(0, 0, isStatic ? value : null, 20, 40), row(0, 1, value, 2, 4));
         flush();
         assertRows(execute("SELECT pk, ck, a, b, d FROM %s"), row(0, 0, isStatic ? value : null, 20, 40), row(0, 1, value, 2, 4));
+    }
+
+    /** Writes b and d of (pk 0, ck 1) while column a is being added, and a once the schema change is published. */
+    private Write writeBeforeAndAfterTheColumnIsPublished(String literal)
+    {
+        return new Write()
+        {
+            public void run() throws Throwable
+            {
+                assertInvalidMessage("Undefined column name a", "INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, " + literal + ", 2, 4)");
+                execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)");
+            }
+
+            public void after() throws Throwable
+            {
+                execute("INSERT INTO %s (pk, ck, a) VALUES (0, 1, " + literal + ')');
+            }
+        };
     }
 
     /** A clustering, a set element or a map key with the new field, which a trie memtable keys by its byte-comparable form. */
@@ -254,26 +284,25 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
     /**
      * A write to a column that this node gets added and dropped in one schema change, because it was behind on the
      * schema, from a coordinator that had the ADD. The memtable from before that schema change does not know the
-     * column, not even as a dropped one.
+     * column, not even as a dropped one. The node can decode the write only once it has the schema change.
      */
     @Test
-    public void testWriteToAColumnAddedAndDroppedInOneSchemaChangeBeforeTheMemtableSwitch() throws Throwable
+    public void testWriteToAColumnAddedAndDroppedInOneSchemaChange() throws Throwable
     {
         TableMetadata before = createTable();
         execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 0, 20, 40)");
         TableMetadata added = before.unbuild().addRegularColumn("a", Int32Type.instance).build();
         TableMetadata dropped = before.unbuild().recordColumnDrop(column(added, "a"), FBUtilities.timestampMicros()).build();
 
-        beforeTheMemtableSwitchOf(() -> SchemaTestUtil.announceTableUpdate(dropped), () -> {
-            long timestamp = FBUtilities.timestampMicros() + 1000;
-            Row.Builder builder = BTreeRow.unsortedBuilder();
-            builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
-            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
-            builder.addCell(BufferCell.live(column(added, "a"), timestamp, Int32Type.instance.decompose(1)));
-            builder.addCell(BufferCell.live(column(added, "b"), timestamp, Int32Type.instance.decompose(2)));
-            builder.addCell(BufferCell.live(column(added, "d"), timestamp, Int32Type.instance.decompose(4)));
-            new Mutation(PartitionUpdate.singleRowUpdate(added, Util.makeKey(added, 0), builder.build())).apply();
-        });
+        SchemaTestUtil.announceTableUpdate(dropped);
+        long timestamp = FBUtilities.timestampMicros() + 1000;
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.make(Int32Type.instance.decompose(1)));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp));
+        builder.addCell(BufferCell.live(column(added, "a"), timestamp, Int32Type.instance.decompose(1)));
+        builder.addCell(BufferCell.live(column(added, "b"), timestamp, Int32Type.instance.decompose(2)));
+        builder.addCell(BufferCell.live(column(added, "d"), timestamp, Int32Type.instance.decompose(4)));
+        new Mutation(PartitionUpdate.singleRowUpdate(added, Util.makeKey(added, 0), builder.build())).apply();
 
         assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 0, 20, 40), row(0, 1, 2, 4));
         flush();
@@ -286,11 +315,15 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         String other = createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + '\'');
         createTable();
 
-        beforeTheMemtableSwitchOf("ALTER TABLE %s ADD a int",
-                                  () -> execute("BEGIN UNLOGGED BATCH " +
-                                                "INSERT INTO " + KEYSPACE + '.' + other + " (pk, ck, v) VALUES (0, 1, 7); " +
-                                                "INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, 1, 2, 4); " +
-                                                "APPLY BATCH"));
+        String batch = "BEGIN UNLOGGED BATCH " +
+                       "INSERT INTO " + KEYSPACE + '.' + other + " (pk, ck, v) VALUES (0, 1, 7); " +
+                       "INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, 1, 2, 4); " +
+                       "APPLY BATCH";
+        beforeTheMemtableSwitchOf("ALTER TABLE %s ADD a int", () -> {
+            assertInvalidMessage("Undefined column name a", batch);
+            assertEmpty(execute("SELECT * FROM " + KEYSPACE + '.' + other));
+        });
+        execute(batch);
 
         assertRows(execute("SELECT pk, ck, a, b, d FROM %s"), row(0, 1, 1, 2, 4));
         assertRows(execute("SELECT pk, ck, v FROM " + KEYSPACE + '.' + other), row(0, 1, 7));
@@ -306,9 +339,12 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         execute("UPDATE %s SET c1 = c1 + 1 WHERE pk = 0 AND ck = 0");
 
         beforeTheMemtableSwitchOf("ALTER TABLE %s ADD c2 counter", () -> {
-            execute("UPDATE %s SET c1 = c1 + 1, c2 = c2 + 5 WHERE pk = 0 AND ck = 0");
-            execute("UPDATE %s SET c1 = c1 + 1, c2 = c2 + 5 WHERE pk = 0 AND ck = 0");
+            assertInvalidMessage("Undefined column name c2", "UPDATE %s SET c1 = c1 + 1, c2 = c2 + 5 WHERE pk = 0 AND ck = 0");
+            execute("UPDATE %s SET c1 = c1 + 1 WHERE pk = 0 AND ck = 0");
+            execute("UPDATE %s SET c1 = c1 + 1 WHERE pk = 0 AND ck = 0");
         });
+        execute("UPDATE %s SET c2 = c2 + 5 WHERE pk = 0 AND ck = 0");
+        execute("UPDATE %s SET c2 = c2 + 5 WHERE pk = 0 AND ck = 0");
 
         assertRows(execute("SELECT pk, ck, c1, c2 FROM %s"), row(0, 0, 3L, 10L));
         flush();
@@ -316,39 +352,142 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
     }
 
     @Test
-    public void testWritesBeforeTheMemtableSwitchCauseOneSwitch() throws Throwable
+    public void testWritesBeforeTheMemtableSwitchDoNotSwitch() throws Throwable
     {
         createTable();
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         Memtable before = cfs.getTracker().getView().getCurrentMemtable();
-        Memtable[] afterTheFirstWrite = new Memtable[1];
 
         beforeTheMemtableSwitchOf("ALTER TABLE %s ADD a int", () -> {
-            execute("INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 0, 1, 2, 4)");
-            afterTheFirstWrite[0] = cfs.getTracker().getView().getCurrentMemtable();
-            for (int ck = 1; ck < 100; ck++)
-                execute("INSERT INTO %s (pk, ck, a, b, d) VALUES (0, ?, 1, 2, 4)", ck);
-            assertSame(afterTheFirstWrite[0], cfs.getTracker().getView().getCurrentMemtable());
+            for (int ck = 0; ck < 100; ck++)
+                execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, ?, 2, 4)", ck);
+            assertSame(before, cfs.getTracker().getView().getCurrentMemtable());
         });
 
-        // only the memtable that keys its cells by the columns it was created with has to be switched by the write
-        if (memtable.equals("trie"))
-            assertNotSame(before, afterTheFirstWrite[0]);
-        // reload switches the memtable unless a write has done it already
         assertNotSame(before, cfs.getTracker().getView().getCurrentMemtable());
-        if (memtable.equals("trie"))
-            assertSame(afterTheFirstWrite[0], cfs.getTracker().getView().getCurrentMemtable());
-        assertEquals(100, execute("SELECT * FROM %s WHERE a = 1 ALLOW FILTERING").size());
+        for (int ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, a) VALUES (0, ?, 1)", ck);
+        assertEquals(100, execute("SELECT * FROM %s WHERE a = 1 AND b = 2 ALLOW FILTERING").size());
+    }
+
+    /** A memtable switched in by a flush on another thread after the reload, before the schema change is published. */
+    @Test
+    public void testFlushAfterTheReloadOfATypeChange() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type + ">, v int, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + '\'');
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, {a: 1}, 1)");
+
+        afterTheReloadOf("ALTER TYPE " + KEYSPACE + '.' + type + " ADD b int", () -> {
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, {a: 2}, 2)");
+            flush();
+        });
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, {a: 3, b: 3}, 3)");
+
+        Object[][] expected = { row(0, 1, null, 1), row(0, 2, null, 2), row(0, 3, 3, 3) };
+        assertRows(execute("SELECT pk, ck.a, ck.b, v FROM %s"), expected);
+        flush();
+        assertRows(execute("SELECT pk, ck.a, ck.b, v FROM %s"), expected);
+    }
+
+    /** A memtable switched in by a flush on another thread while the table is reloaded with another memtable configuration. */
+    @Test
+    public void testFlushDuringTheReloadOfAMemtableChange() throws Throwable
+    {
+        createTable();
+        String other = memtable.equals("skiplist") ? "trie" : "skiplist";
+        execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 0, 20, 40)");
+
+        holdingTheReload(() -> execute("ALTER TABLE %s WITH memtable = '" + other + '\''),
+                         InvokePointBuilder.newInvokePoint().onClass(SecondaryIndexManager.class).onMethod("reload"),
+                         () -> {
+                             execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)");
+                             flush();
+                         });
+
+        Memtable current = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable();
+        assertSame(other.equals("trie") ? TrieMemtable.class : SkipListMemtable.class, current.getClass());
+        assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 0, 20, 40), row(0, 1, 2, 4));
+    }
+
+    /** A write to a legacy index while the index is replaced by one with the same name on another column. */
+    @Test
+    public void testWriteToALegacyIndexReplacedByOneWithTheSameName() throws Throwable
+    {
+        createTable();
+        String index = createIndex("CREATE INDEX ON %s (d) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 0, 20, 40)");
+
+        TableMetadata replaced = withIndexOn(index, "ck");
+        holdingTheReload(() -> SchemaTestUtil.announceTableUpdate(replaced),
+                         InvokePointBuilder.newInvokePoint().onClass(SecondaryIndexManager.class).onMethod("reload"),
+                         () -> execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)"));
+
+        assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 0, 20, 40), row(0, 1, 2, 4));
+        flush();
+        assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 0, 20, 40), row(0, 1, 2, 4));
+    }
+
+    /** The replacing index's table has one more clustering column than the replaced one's. */
+    @Test
+    public void testLegacyIndexReplacedByOneWithTheSameNameOnAnEmptyTable() throws Throwable
+    {
+        createTable();
+        String index = createIndex("CREATE INDEX ON %s (ck) USING 'legacy_local_table'");
+
+        SchemaTestUtil.announceTableUpdate(withIndexOn(index, "d"));
+        waitForIndexQueryable(index);
+        execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)");
+
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 4"), row(0, 1, 2, 4));
+        flush();
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 4"), row(0, 1, 2, 4));
+    }
+
+    /** A write to the replacing index after the reload, before the schema change is published. */
+    @Test
+    public void testWriteToALegacyIndexReplacingOneWithTheSameName() throws Throwable
+    {
+        createTable();
+        String index = createIndex("CREATE INDEX ON %s (ck) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 0, 20, 40)");
+
+        TableMetadata replaced = withIndexOn(index, "d");
+        afterTheReloadOf(() -> SchemaTestUtil.announceTableUpdate(replaced),
+                         () -> execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)"));
+        waitForIndexQueryable(index);
+
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 4"), row(0, 1, 2, 4));
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 40"), row(0, 0, 20, 40));
+        flush();
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 4"), row(0, 1, 2, 4));
+        assertRows(execute("SELECT pk, ck, b, d FROM %s WHERE d = 40"), row(0, 0, 20, 40));
+    }
+
+    /** The current table with the given legacy index replaced by one with the same name on the given column. */
+    private TableMetadata withIndexOn(String index, String column)
+    {
+        IndexMetadata replaced = currentTableMetadata().indexes.get(index).get();
+        Map<String, String> options = new HashMap<>(replaced.options);
+        options.put(IndexTarget.TARGET_OPTION_NAME, column);
+        return currentTableMetadata().unbuild()
+                                     .indexes(Indexes.of(IndexMetadata.fromSchemaMetadata(index, replaced.kind, options)))
+                                     .build();
     }
 
     private interface Write
     {
         void run() throws Throwable;
+
+        /** Runs once the schema change is published. */
+        default void after() throws Throwable
+        {
+        }
     }
 
     /**
-     * Runs the given schema change of the current table and, once it has updated the table's metadata reference and is
-     * about to reload the table, which is held back, the given write.
+     * Runs the given schema change of the current table and, once it is about to reload the table, which is held back,
+     * the given write. The write's {@link Write#after} runs once the schema change is published.
      */
     private void beforeTheMemtableSwitchOf(String alter, Write write) throws Throwable
     {
@@ -357,15 +496,44 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
 
     private void beforeTheMemtableSwitchOf(Write schemaChange, Write write) throws Throwable
     {
-        Injections.Barrier beforeReload = Injections.newBarrier("before_reload_" + barriers.incrementAndGet(), 2, false)
-                                                    .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("reload"))
+        holdingTheReload(schemaChange, InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("reload"), write);
+    }
+
+    /**
+     * Runs the given schema change of the current table and, once it has reloaded the table, which is held back before
+     * the change is published, the given write.
+     */
+    private void afterTheReloadOf(String schemaChange, Write write) throws Throwable
+    {
+        afterTheReloadOf(() -> execute(schemaChange), write);
+    }
+
+    private void afterTheReloadOf(Write schemaChange, Write write) throws Throwable
+    {
+        holdingTheReload(schemaChange, InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("reload").atExit(), write);
+    }
+
+    private void holdingTheReload(Write schemaChange, InvokePointBuilder holdPoint, Write write) throws Throwable
+    {
+        holding(schemaChange, holdPoint, "TRUE", write);
+    }
+
+    /**
+     * Runs the given operation on another thread and, once it is held at the given point where the given condition
+     * holds, the given write. The write's {@link Write#after} runs once the operation is done.
+     */
+    private void holding(Write operation, InvokePointBuilder holdPoint, String condition, Write write) throws Throwable
+    {
+        Injections.Barrier held = Injections.newBarrier("hold_" + barriers.incrementAndGet(), 2, false)
+                                                    .add(holdPoint)
+                                                    .withLastActionBuilder(action -> action.conditions().when(condition))
                                                     .build();
-        Injections.inject(beforeReload);
+        Injections.inject(held);
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread thread = new Thread(() -> {
             try
             {
-                schemaChange.run();
+                operation.run();
             }
             catch (Throwable t)
             {
@@ -375,18 +543,19 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         try
         {
             thread.start();
-            // wait for the ALTER to have updated the metadata reference and to be about to reload the table
-            await().atMost(30, TimeUnit.SECONDS).until(() -> beforeReload.getCount() == 1);
+            // wait for the operation to reach the held point
+            await().atMost(30, TimeUnit.SECONDS).until(() -> held.getCount() == 1);
 
             write.run();
         }
         finally
         {
-            beforeReload.countDown();
+            held.countDown();
             thread.join();
-            beforeReload.disable();
+            held.disable();
         }
         if (failure.get() != null)
             throw failure.get();
+        write.after();
     }
 }
