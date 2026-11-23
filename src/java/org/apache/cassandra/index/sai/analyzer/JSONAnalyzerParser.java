@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai.analyzer;
 
 import java.io.IOException;
-import java.util.Locale;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
@@ -36,12 +35,13 @@ import org.apache.cassandra.index.sai.analyzer.filter.BuiltInAnalyzers;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.utils.JsonUtils.JSON_OBJECT_MAPPER;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 public class JSONAnalyzerParser
 {
     public static Pair<Analyzer, LuceneCustomAnalyzerConfig> parse(String json) throws IOException
     {
-        Analyzer analyzer = matchBuiltInAnalzyer(json.toUpperCase(Locale.US));
+        Analyzer analyzer = matchBuiltInAnalzyer(toUpperCaseLocalized(json));
         if (analyzer != null)
         {
             return Pair.create(analyzer, null);

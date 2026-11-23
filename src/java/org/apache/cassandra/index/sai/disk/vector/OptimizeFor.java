@@ -18,7 +18,7 @@
 
 package org.apache.cassandra.index.sai.disk.vector;
 
-import java.util.Locale;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 public enum OptimizeFor
 {
@@ -27,6 +27,6 @@ public enum OptimizeFor
 
     public static OptimizeFor fromString(String value)
     {
-        return valueOf(value.toUpperCase(Locale.US));
+        return valueOf(toUpperCaseLocalized(value));
     }
 }

@@ -21,6 +21,8 @@ package org.apache.cassandra.index.sai.analyzer.filter;
 import java.text.Normalizer;
 import java.util.Locale;
 
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+
 /**
  * Basic/General Token Filters
  */
@@ -39,7 +41,7 @@ public class BasicResultFilters
 
         public String process(String input)
         {
-            return input.toLowerCase(locale);
+            return toLowerCaseLocalized(input, locale);
         }
     }
 

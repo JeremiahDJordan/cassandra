@@ -18,7 +18,6 @@
 package org.apache.cassandra.index.sai.disk.v1;
 
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -32,6 +31,8 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_SEARCH_MAX_TOP_K;
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * Per-index config for storage-attached index writers.
@@ -298,7 +299,7 @@ public class IndexWriterConfig
             }
             if (options.containsKey(SOURCE_MODEL))
             {
-                String option = options.get(SOURCE_MODEL).toUpperCase(Locale.US).replace("-", "_");
+                String option = toUpperCaseLocalized(options.get(SOURCE_MODEL)).replace("-", "_");
                 try
                 {
                     sourceModel = VectorSourceModel.valueOf(option);
@@ -314,7 +315,7 @@ public class IndexWriterConfig
             }
             if (options.containsKey(SIMILARITY_FUNCTION))
             {
-                String option = options.get(SIMILARITY_FUNCTION).toUpperCase(Locale.US);
+                String option = toUpperCaseLocalized(options.get(SIMILARITY_FUNCTION));
                 try
                 {
                     similarityFunction = VectorSimilarityFunction.valueOf(option);
@@ -364,7 +365,7 @@ public class IndexWriterConfig
 
             if (options.containsKey(ENABLE_HIERARCHY))
             {
-                String value = options.get(ENABLE_HIERARCHY).toLowerCase(Locale.US);
+                String value = toLowerCaseLocalized(options.get(ENABLE_HIERARCHY));
                 if (!value.equals("true") && !value.equals("false"))
                     throw new InvalidRequestException(String.format("Enable hierarchy must be 'true' or 'false' for index %s, was '%s'",
                                                                   indexName, value));
