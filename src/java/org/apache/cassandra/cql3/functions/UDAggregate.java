@@ -468,7 +468,7 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             ByteBuffer initCond = null;
             if (hasInitialCondition)
                 initCond = ByteBufferUtil.readWithShortLength(in);
-            return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond);
+            return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond, false);
         }
 
         public long serializedSize(UDAggregate t, Version version)
