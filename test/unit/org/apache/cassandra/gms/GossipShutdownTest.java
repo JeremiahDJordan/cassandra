@@ -88,8 +88,10 @@ public class GossipShutdownTest
             switch (version)
             {
                 case VERSION_50:
+                case VERSION_60:
                 case VERSION_DS_20:
                 case VERSION_DS_21:
+                case VERSION_DS_30:
                     expected = true;
                     break;
                 default:

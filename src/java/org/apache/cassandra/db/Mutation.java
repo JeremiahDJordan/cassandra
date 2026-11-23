@@ -72,6 +72,8 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
+import static org.apache.cassandra.net.MessagingService.isVersion60OrLater;
 
 public class Mutation implements IMutation, Supplier<Mutation>
 {
@@ -459,6 +461,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
     private int serializedSizeDS11;
     private int serializedSizeDS12;
     private int serializedSizeDS20;
+    private int serializedSizeDS30;
     private int serializedSizeDSE68;
 
     public int serializedSize(int version)
@@ -494,6 +497,10 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;
+            case VERSION_DS_30:
+                if (serializedSizeDS30 == 0)
+                    serializedSizeDS30 = (int) serializer.serializedSize(this, VERSION_DS_30);
+                return serializedSizeDS30;
             case VERSION_DSE_68:
                 if (serializedSizeDSE68 == 0)
                     serializedSizeDSE68 = (int) serializer.serializedSize(this, VERSION_DSE_68);
@@ -659,7 +666,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         {
             Map<TableId, PartitionUpdate> modifications = mutation.modifications;
 
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
             {
                 int flags = 0;
                 flags |= potentialTxnConflictsFlag(mutation.potentialTxnConflicts);
@@ -686,7 +693,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 teeIn = new TeeDataInputPlus(in, dob, CACHEABLE_MUTATION_SIZE_LIMIT);
 
                 PotentialTxnConflicts potentialTxnConflicts = PotentialTxnConflicts.DISALLOW;
-                if (version >= VERSION_60)
+                if (isVersion60OrLater(version))
                 {
                     int flags = teeIn.readByte();
                     potentialTxnConflicts = potentialTxnConflicts(flags);
@@ -789,7 +796,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
             long size = this.size;
             if (size == 0L)
             {
-                if (version >= VERSION_60)
+                if (isVersion60OrLater(version))
                     size += TypeSizes.sizeof((byte)ALLOW_POTENTIAL_TRANSACTION_CONFLICTS); // flags
                 size += TypeSizes.sizeofUnsignedVInt(mutation.modifications.size());
                 for (PartitionUpdate partitionUpdate : mutation.modifications.values())

@@ -463,8 +463,8 @@ public class IndexHints
         }
 
         // Ensure that all nodes in the cluster are in a version that supports index hints, including this one
-        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(table.keyspace, MessagingService.VERSION_DS_12);
-        if (MessagingService.current_version < MessagingService.VERSION_DS_12)
+        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionNotMatching(table.keyspace, MessagingService::supportsIndexHints);
+        if (!MessagingService.supportsIndexHints(MessagingService.current_version))
             badNodes.add(FBUtilities.getBroadcastAddressAndPort());
         if (!badNodes.isEmpty())
             throw new InvalidRequestException("Index hints are not supported in clusters below DS 12.");
@@ -597,8 +597,8 @@ public class IndexHints
 
         public void serialize(IndexHints hints, DataOutputPlus out, int version) throws IOException
         {
-            // index hints are only supported in DS 12 and above, so don't serialize anything if the messaging version is lower
-            if (version < MessagingService.VERSION_DS_12)
+            // don't serialize anything if the messaging version doesn't support index hints
+            if (!MessagingService.supportsIndexHints(version))
             {
                 if (hints != NONE)
                     throw new IllegalStateException("Unable to serialize index hints with messaging version: " + version);
@@ -614,8 +614,8 @@ public class IndexHints
 
         public IndexHints deserialize(DataInputPlus in, int version, TableMetadata table) throws IOException
         {
-            // index hints are only supported in DS 12 and above, so don't read anything if the messaging version is lower
-            if (version < MessagingService.VERSION_DS_12)
+            // don't read anything if the messaging version doesn't support index hints
+            if (!MessagingService.supportsIndexHints(version))
                 return IndexHints.NONE;
 
             // read the flags first to determine which types of hints are present
@@ -648,8 +648,8 @@ public class IndexHints
 
         public long serializedSize(IndexHints hints, int version)
         {
-            // index hints are only supported in DS 12 and above, so no size if the messaging version is lower
-            if (version < MessagingService.VERSION_DS_12)
+            // no size if the messaging version doesn't support index hints
+            if (!MessagingService.supportsIndexHints(version))
                 return 0;
 
             // size of flags

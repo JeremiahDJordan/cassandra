@@ -133,8 +133,8 @@ public class OperatorTest
     /**
      * {@link Operator#isSerializableFor} must be true exactly for the operators that nodes on each messaging version
      * know with the same binary representation: those of Apache Cassandra 5.0 (0 to 15) below
-     * {@link MessagingService#VERSION_60}, those of Apache Cassandra 6.0 (0 to 19) on it, and all but BETWEEN on a
-     * DataStax 5.0-based version.
+     * {@link MessagingService#VERSION_60}, those of Apache Cassandra 6.0 (0 to 19) on it, all but BETWEEN on a
+     * DataStax 5.0-based version, and all on {@link MessagingService#VERSION_DS_30}.
      */
     @Test
     public void testSerializableFor()
@@ -155,6 +155,7 @@ public class OperatorTest
                       .isEqualTo(apache60Operators.contains(operator));
             Assertions.assertThat(operator.isSerializableFor(MessagingService.VERSION_DS_21)).as(operator.name())
                       .isEqualTo(operator != Operator.BETWEEN);
+            Assertions.assertThat(operator.isSerializableFor(MessagingService.VERSION_DS_30)).as(operator.name()).isTrue();
             if (apache50Operators.contains(operator))
                 Assertions.assertThat(operator.getValue()).as(operator.name()).isBetween(0, 15);
             if (apache60Operators.contains(operator))

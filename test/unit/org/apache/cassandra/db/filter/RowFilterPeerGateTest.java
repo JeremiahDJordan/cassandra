@@ -162,6 +162,45 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * This node and a node on its messaging version can be sent both DataStax-only filters and BETWEEN.
+     */
+    @Test
+    public void testCurrentVersion() throws Throwable
+    {
+        assertEquals(MessagingService.VERSION_DS_30, MessagingService.current_version);
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_30);
+            assertAccepted();
+            assertEquals(1, execute(BETWEEN).size());
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * Queries that only DataStax nodes evaluate run on this node alone.
+     */
+    @Test
+    public void testDataStaxOnlyQueries() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, s text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, a, s) VALUES (1, 2, 'abc')");
+        execute("INSERT INTO %s (k, a, s) VALUES (2, 1, 'xyz')");
+        execute("INSERT INTO %s (k, a, s) VALUES (3, 3, 'def')");
+
+        assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE a = 2 OR s = 'xyz' ALLOW FILTERING"), row(1), row(2));
+        assertRows(execute("SELECT k FROM %s ORDER BY a LIMIT 2"), row(2), row(1));
+        assertRows(execute("SELECT k FROM %s WHERE s LIKE 'a_c' ALLOW FILTERING"), row(1));
+    }
+
+    /**
      * A node below DS 10 that refuses a filter while the coordinator checks the nodes a query can contact counts,
      * although the check, which started before, doesn't see it.
      */

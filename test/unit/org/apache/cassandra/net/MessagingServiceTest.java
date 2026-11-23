@@ -764,4 +764,38 @@ public class MessagingServiceTest
         assertNotNull(droppedByTable);
         assertEquals(0, droppedByTable.size());
     }
+
+    @Test
+    public void testCurrentVersion()
+    {
+        assertEquals(MessagingService.VERSION_DS_30, MessagingService.current_version);
+        assertEquals(MessagingService.VERSION_DS_30, MessagingService.serializationVersion(MessagingService.VERSION_DS_30));
+    }
+
+    @Test
+    public void testVersionPredicates()
+    {
+        // version, 6.0 serialization, bytes limit, index hints, DataStax 5.0 or later, multi-range reads
+        Object[][] expected = { { MessagingService.VERSION_40, false, false, false, false, false },
+                                { MessagingService.VERSION_50, false, false, false, false, false },
+                                { MessagingService.VERSION_60, true, true, true, false, false },
+                                { MessagingService.VERSION_DS_10, false, true, false, false, true },
+                                { MessagingService.VERSION_DS_11, false, true, false, false, true },
+                                { MessagingService.VERSION_DS_12, false, true, true, false, true },
+                                { MessagingService.VERSION_DS_20, false, true, true, true, true },
+                                { MessagingService.VERSION_DS_21, false, true, true, true, true },
+                                { MessagingService.VERSION_DS_30, true, true, true, true, true },
+                                { MessagingService.VERSION_DSE_68, false, false, false, false, false } };
+
+        assertEquals(MessagingService.Version.values().length - 2, expected.length); // without VERSION_30 and VERSION_3014
+        for (Object[] row : expected)
+        {
+            int version = (Integer) row[0];
+            assertEquals("isVersion60OrLater " + version, row[1], MessagingService.isVersion60OrLater(version));
+            assertEquals("supportsBytesLimit " + version, row[2], MessagingService.supportsBytesLimit(version));
+            assertEquals("supportsIndexHints " + version, row[3], MessagingService.supportsIndexHints(version));
+            assertEquals("isDataStax50OrLater " + version, row[4], MessagingService.isDataStax50OrLater(version));
+            assertEquals("supportsMultiRangeRead " + version, row[5], MessagingService.supportsMultiRangeRead(version));
+        }
+    }
 }

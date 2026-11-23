@@ -80,6 +80,9 @@ public enum Version implements MessageVersionProvider
 
     public static Version findBestMatchForMessagingVersion(int messagingVersion)
     {
+        if (!MessagingService.isVersion60OrLater(messagingVersion))
+            throw new IllegalArgumentException("Message version " + messagingVersion + " doesn't support Accord");
+
         Version[] versions = values();
         for (int i = versions.length - 1; i >= 0; i--)
         {

@@ -106,4 +106,13 @@ public class HintSerializerGetKeyspaceFromBufferTest
 
         assertEquals(KEYSPACE, Hint.serializer.getKeyspaceFromBuffer(buf, MessagingService.VERSION_50));
     }
+
+    @Test
+    public void testReturnsCorrectKeyspaceForDataStax50Version() throws IOException
+    {
+        Hint hint = createHint("key4");
+        ByteBuffer buf = serializeHint(hint, MessagingService.VERSION_DS_20);
+
+        assertEquals(KEYSPACE, Hint.serializer.getKeyspaceFromBuffer(buf, MessagingService.VERSION_DS_20));
+    }
 }

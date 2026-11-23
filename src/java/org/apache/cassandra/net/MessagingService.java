@@ -238,11 +238,12 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
         VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds LIKE semantics and blob indexes
+        VERSION_DS_30(MessagingService.VERSION_DS_30, true), // DS 6.0: VERSION_60 plus the DataStax features
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
         public static final Version MIN_ACCORD_VERSION = Version.VERSION_60;
-        public static final Version CURRENT = VERSION_DS_21; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
+        public static final Version CURRENT = VERSION_DS_30; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
         public final boolean supportsExtendedDeletionTime;
@@ -295,8 +296,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
     public static final int VERSION_DS_21 = 111; // adds LIKE semantics and blob indexes
+    public static final int VERSION_DS_30 = 120; // DS 6.0: VERSION_60 plus the DataStax features
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_DS_21;
+    public static final int maximum_version = VERSION_DS_30;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
@@ -316,23 +318,21 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         else
         {
             accept_messaging = new AcceptVersions(minimum_version, current_version);
-            // Streaming negotiates any common version in [VERSION_40, current_version]; this is only safe because every
-            // streaming serializer (stream headers, control/file messages, compressed payloads) is wire-compatible across
-            // that range.
+            // Streaming negotiates any common version in [VERSION_40, current_version]; the streaming serializers (stream
+            // headers, control/file messages, compressed payloads) are wire-compatible across that range, except for
+            // StreamSummary, which sends its ranges only on versions with the 6.0 changes (see isVersion60OrLater).
             accept_streaming = new AcceptVersions(Math.min(VERSION_40, current_version), current_version);
         }
     }
-    static final int minVersion = Version.values()[0].value;
-    static final int maxOrdinalVersion = Version.values().length - 1;
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
 
-    private static int currentDataStaxVersion()
+    private static Version currentVersion()
     {
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())
         {
             if (v.value == version)
-                return version;
+                return v;
         }
         throw new IllegalArgumentException("Unsupported current messaging version: " + version);
     }
@@ -358,6 +358,45 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the given messaging version carries the serialization changes introduced by {@link #VERSION_60}
+     * (cluster metadata epochs and ids, and the other additions of Apache Cassandra 6.0).
+     * <p>
+     * As for {@link #isVersion50OrLater}, a plain {@code version >= VERSION_60} check is wrong: the DataStax 5.0-based
+     * versions ({@link #VERSION_DS_20}, {@link #VERSION_DS_21}) and the older DataStax versions are numbered above
+     * {@link #VERSION_60} but don't know these changes. {@link #VERSION_DS_30} and later DataStax versions do.
+     *
+     * @param version the serialization version
+     * @return {@code true} if {@code version} is {@link #VERSION_60}, {@link #VERSION_DS_30} or a later 6.0-based version
+     */
+    public static boolean isVersion60OrLater(int version)
+    {
+        return version == VERSION_60 || (version >= VERSION_DS_30 && version != VERSION_DSE_68);
+    }
+
+    /**
+     * Whether {@link org.apache.cassandra.db.filter.DataLimits} carry a bytes limit on the given messaging version:
+     * {@link #VERSION_60} and the DataStax versions, which added it in the same format.
+     */
+    public static boolean supportsBytesLimit(int version)
+    {
+        return version == VERSION_60 || isDataStax(version);
+    }
+
+    /**
+     * Whether nodes on the given messaging version read index hints ({@link org.apache.cassandra.db.filter.IndexHints}):
+     * {@link #VERSION_60} and the DataStax versions from {@link #VERSION_DS_12}, which use the same format.
+     */
+    public static boolean supportsIndexHints(int version)
+    {
+        return version == VERSION_60 || (version >= VERSION_DS_12 && isDataStax(version));
+    }
+
+    private static boolean isDataStax(int version)
+    {
+        return version >= VERSION_DS_10 && version != VERSION_DSE_68;
+    }
+
+    /**
      * Whether the given messaging version is spoken by DataStax 5.0-based nodes, i.e. it's {@link #VERSION_DS_20} or a
      * later DataStax version. Apache Cassandra nodes ({@link #VERSION_50} and below), DS Converged Cassandra 4.0 nodes
      * ({@link #VERSION_DS_10} to {@link #VERSION_DS_12}) and DSE 6.8 nodes ({@link #VERSION_DSE_68}) don't speak it.
@@ -380,7 +419,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean supportsMultiRangeRead(int version)
     {
-        return version >= VERSION_DS_10 && version != VERSION_DSE_68;
+        return isDataStax(version);
     }
 
     /**
@@ -424,22 +463,16 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     /**
      * This is an optimisation to speed up the translation of the serialization
      * version to the {@link Version} enum ordinal.
-     * We expect values for new versions to be incremented sequentally
      *
      * @param version the serialization version
      * @return a {@link Version} ordinal value
      */
     public static int getVersionOrdinal(int version)
     {
-        int result = version - minVersion;
-        if (result < 0 || result > maxOrdinalVersion)
+        Integer ordinal = versionOrdinalMap.get(version);
+        if (ordinal == null)
             throw new IllegalStateException("Unknown serialization version: " + version);
-        return result;
-    }
-
-    private static Version currentVersion()
-    {
-        return DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? Version.VERSION_40 : Version.VERSION_60;
+        return ordinal;
     }
 
     public final static boolean GRACEFUL_CLOSE = !NON_GRACEFUL_CLOSE.getBoolean();
@@ -992,6 +1025,25 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         for (InetAddressAndPort node : StorageService.instance.getEndpointsForKeyspace(keyspace))
         {
             if (hasConnectionWithVersionBelow(node, version))
+                nodes.add(node);
+        }
+        return nodes;
+    }
+
+    /**
+     * Returns the endpoints for the given keyspace that have a connection whose messaging version the given predicate
+     * doesn't accept (see {@link #endpointsWithConnectionsOnVersionBelow(String, int)}).
+     *
+     * @param keyspace a keyspace
+     * @param accepted the accepted messaging versions
+     * @return a set of endpoints in the given keyspace with a connection on a version that isn't accepted
+     */
+    public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionNotMatching(String keyspace, IntPredicate accepted)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        for (InetAddressAndPort node : StorageService.instance.getEndpointsForKeyspace(keyspace))
+        {
+            if (hasConnectionWithVersionNotMatching(node, accepted))
                 nodes.add(node);
         }
         return nodes;

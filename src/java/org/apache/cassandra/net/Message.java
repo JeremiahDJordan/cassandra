@@ -67,6 +67,8 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
+import static org.apache.cassandra.net.MessagingService.isVersion60OrLater;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.vint.VIntCoding.computeUnsignedVIntSize;
@@ -1009,7 +1011,7 @@ public class Message<T> implements ResponseContext
                 return -1; // not enough bytes to read id
             index += idSize;
 
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
             {
                 int epochSize = computeUnsignedVIntSize(buf, index, readerLimit);
                 if (epochSize < 0)
@@ -1071,7 +1073,7 @@ public class Message<T> implements ResponseContext
             index += computeUnsignedVIntSize(id);
 
             Epoch epoch = Epoch.EMPTY;
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
             {
                 long epochl = getUnsignedVInt(buf, index);
                 index += computeUnsignedVIntSize(epochl);
@@ -1105,7 +1107,7 @@ public class Message<T> implements ResponseContext
         private void serializeHeader(Header header, DataOutputPlus out, int version) throws IOException
         {
             out.writeUnsignedVInt(header.id);
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
                 Epoch.messageSerializer.serialize(header.epoch, out, version);
             // int cast cuts off the high-order half of the timestamp, which we can assume remains
             // the same between now and when the recipient reconstructs it.
@@ -1120,7 +1122,7 @@ public class Message<T> implements ResponseContext
         {
             long id = in.readUnsignedVInt();
             Epoch epoch = Epoch.EMPTY;
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
                 epoch = Epoch.messageSerializer.deserialize(in, version);
             long currentTimeNanos = approxTime.now();
             MonotonicClockTranslation timeSnapshot = approxTime.translate();
@@ -1136,7 +1138,7 @@ public class Message<T> implements ResponseContext
         private void skipHeader(DataInputPlus in, int version) throws IOException
         {
             skipUnsignedVInt(in); // id
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
                 skipUnsignedVInt(in); // epoch
             in.skipBytesFully(4); // createdAt
             skipUnsignedVInt(in); // expiresIn
@@ -1149,7 +1151,7 @@ public class Message<T> implements ResponseContext
         {
             long size = 0;
             size += sizeofUnsignedVInt(header.id);
-            if (version >= VERSION_60)
+            if (isVersion60OrLater(version))
                 size += sizeofUnsignedVInt(header.epoch.getEpoch());
             size += CREATION_TIME_SIZE;
             size += sizeofUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
@@ -1354,6 +1356,7 @@ public class Message<T> implements ResponseContext
     private int serializedSizeDS11;
     private int serializedSizeDS12;
     private int serializedSizeDS20;
+    private int serializedSizeDS30;
     private int serializedSizeDSE68;
 
     /**
@@ -1392,6 +1395,10 @@ public class Message<T> implements ResponseContext
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;
+            case VERSION_DS_30:
+                if (serializedSizeDS30 == 0)
+                    serializedSizeDS30 = serializer.serializedSize(this, VERSION_DS_30);
+                return serializedSizeDS30;
             case VERSION_DSE_68:
                 if (serializedSizeDSE68 == 0)
                     serializedSizeDSE68 = serializer.serializedSize(this, VERSION_DSE_68);
@@ -1408,6 +1415,7 @@ public class Message<T> implements ResponseContext
     private int payloadSizeDS11  = -1;
     private int payloadSizeDS12  = -1;
     private int payloadSizeDS20  = -1;
+    private int payloadSizeDS30  = -1;
     private int payloadSizeDSE68 = -1;
 
     public int payloadSize(int version)
@@ -1444,6 +1452,10 @@ public class Message<T> implements ResponseContext
                 if (payloadSizeDS20 < 0)
                     payloadSizeDS20 = serializer.payloadSize(this, VERSION_DS_20);
                 return payloadSizeDS20;
+            case VERSION_DS_30:
+                if (payloadSizeDS30 < 0)
+                    payloadSizeDS30 = serializer.payloadSize(this, VERSION_DS_30);
+                return payloadSizeDS30;
             case VERSION_DSE_68:
                 if (payloadSizeDSE68 < 0)
                     payloadSizeDSE68 = serializer.payloadSize(this, VERSION_DSE_68);
