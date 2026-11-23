@@ -190,7 +190,7 @@ public abstract class CQLSSTableWriterSAITest
                                 TableId.generate(),
                                 UTF8Type.instance,
                                 new ClusteringComparator(),
-                                ColumnMetadata.regularColumn("sai", "internal", config.name, validator),
+                                ColumnMetadata.regularColumn("sai", "internal", config.name, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 config,
                                 MockSchema.newCFS(keyspace));

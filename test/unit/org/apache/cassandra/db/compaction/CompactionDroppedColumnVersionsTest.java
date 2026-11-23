@@ -405,7 +405,7 @@ public class CompactionDroppedColumnVersionsTest extends CQLTester
         TableMetadata current = currentTableMetadata();
         AbstractType<?> frozenTuple = new TupleType(Arrays.asList(Int32Type.instance, Int32Type.instance,
                                                                   UTF8Type.instance), false);
-        ColumnMetadata record = ColumnMetadata.regularColumn(current.keyspace, current.name, "c", frozenTuple);
+        ColumnMetadata record = ColumnMetadata.regularColumn(current.keyspace, current.name, "c", frozenTuple, current.getColumn(COLUMN_C).uniqueId);
         SchemaTestUtil.announceTableUpdate(current.unbuild()
                                                   .removeRegularOrStaticColumn(COLUMN_C)
                                                   .recordColumnDrop(record, writeTimestamp - 1)
