@@ -36,7 +36,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import javax.inject.Inject;
 
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.RateLimiter;
@@ -54,10 +53,6 @@ import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.CardinalityMergeException;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.clearspring.analytics.stream.cardinality.ICardinality;
-import io.airlift.airline.Command;
-import io.airlift.airline.HelpOption;
-import io.airlift.airline.Option;
-import io.airlift.airline.SingleCommand;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -85,6 +80,9 @@ import org.apache.cassandra.utils.MovingAverage;
 import org.apache.cassandra.utils.Overlaps;
 import org.apache.cassandra.utils.TimeUUID;
 import org.mockito.Mockito;
+import picocli.CommandLine;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.LOG_DIR;
 import static org.apache.cassandra.SchemaLoader.standardCFMD;
@@ -120,7 +118,7 @@ import static org.mockito.Mockito.when;
  * <li> Sorted runs existing at the end of the simulation </li>
  * <li> Compaction strategy statistics for the entire simulation </li>
  */
-@Command(name = "compactionSim", description = "Compaction Simulation Tests")
+@Command(name = "compactionSim", description = "Compaction Simulation Tests", mixinStandardHelpOptions = true)
 @Ignore
 public class CompactionSimulationTest extends BaseCompactionStrategyTest
 {
@@ -167,64 +165,61 @@ public class CompactionSimulationTest extends BaseCompactionStrategyTest
      */
     private static final double cacheFactor = 0.05;
 
-    @Inject
-    public HelpOption helpOption;
-
-    @Option(name = { "-wl", "--workload" }, description = "Workload type specified as RXX_WXX, e.g. R50_W50")
+    @Option(names = { "-wl", "--workload" }, description = "Workload type specified as RXX_WXX, e.g. R50_W50")
     String workload = "R50_W50";
 
-    @Option(name = { "-t", "--type" }, description = "The test type: either \"static\" or \"adaptive\"")
+    @Option(names = { "-t", "--type" }, description = "The test type: either \"static\" or \"adaptive\"")
     String type = "adaptive";
 
-    @Option(name= {"-min"}, description = "The minimum value of W")
+    @Option(names = {"-min"}, description = "The minimum value of W")
     int minW = -10;
 
-    @Option(name= {"-max"}, description = "The maximum value of W")
+    @Option(names = {"-max"}, description = "The maximum value of W")
     int maxW = 32;
 
-    @Option(name= {"--data-size"}, description = "The data set size in GB")
+    @Option(names = {"--data-size"}, description = "The data set size in GB")
     int datasetSizeGB = 32;
 
-    @Option(name= {"--num-shards"}, description = "The number of compaction shards")
+    @Option(names = {"--num-shards"}, description = "The number of compaction shards")
     int numShards = 4;
 
-    @Option(name= {"--min-cost"}, description = "The minimum cost for adaptive analysis")
+    @Option(names = {"--min-cost"}, description = "The minimum cost for adaptive analysis")
     int minCost = 5;
 
-    @Option(name= {"--max-adaptive-compactions"}, description = "The max nunmber of concurrent adaptive compactions")
+    @Option(names = {"--max-adaptive-compactions"}, description = "The max nunmber of concurrent adaptive compactions")
     int maxAdaptiveCompactions = 5;
 
-    @Option(name= {"--gain"}, description = "The gain for adaptive analysis")
+    @Option(names = {"--gain"}, description = "The gain for adaptive analysis")
     double gain = 0.15;
 
-    @Option(name= {"-step"}, description = "The step size for W for static analysis")
+    @Option(names = {"-step"}, description = "The step size for W for static analysis")
     int stepW = 2;
 
-    @Option(name= {"-w"}, description = "The initial value of W for adaptive analysis")
+    @Option(names = {"-w"}, description = "The initial value of W for adaptive analysis")
     int W = 0;
 
-    @Option(name= {"-update-time"}, description = "The update interval in seconds for adaptive analysis")
+    @Option(names = {"-update-time"}, description = "The update interval in seconds for adaptive analysis")
     int updateTimeSec = 15;
 
-    @Option(name= {"-duration"}, description = "The duration in minutes for adaptive analysis or for each step in static analysis")
+    @Option(names = {"-duration"}, description = "The duration in minutes for adaptive analysis or for each step in static analysis")
     int durationMinutes = 1;
 
-    @Option(name= {"-expired-sstable-check-frequency"}, description = "How often to check for expired SSTables")
+    @Option(names = {"-expired-sstable-check-frequency"}, description = "How often to check for expired SSTables")
     long expiredSSTableCheckFrequency = 600;
 
-    @Option(name= {"-unsafe-aggressive-sstable-expiration"}, description = "Whether to drop expired SSTables without checking if the partitions appear in other SSTables")
+    @Option(names = {"-unsafe-aggressive-sstable-expiration"}, description = "Whether to drop expired SSTables without checking if the partitions appear in other SSTables")
     boolean ignoreOverlaps = false;
 
-    @Option(name= {"-base-shard-count"}, description = "Base shard count, 4 by default")
+    @Option(names = {"-base-shard-count"}, description = "Base shard count, 4 by default")
     int baseShardCount = 4;
 
-    @Option(name= {"-target_sstable_size_mb"}, description = "Target sstable size in mb, 1024 by default")
+    @Option(names = {"-target_sstable_size_mb"}, description = "Target sstable size in mb, 1024 by default")
     long targetSSTableSizeMB = 1024;
 
-    @Option(name= {"-overlap-inclusion-method"}, description = "Overlap inclusion method, NONE, SINGLE or TRANSITIVE")
+    @Option(names = {"-overlap-inclusion-method"}, description = "Overlap inclusion method, NONE, SINGLE or TRANSITIVE")
     Overlaps.InclusionMethod overlapInclusionMethod = Overlaps.InclusionMethod.TRANSITIVE;
 
-    @Option(name= {"-max-sstables-per-shard-factor"}, description = "Factor used to determine the maximum number of sstables per level shard")
+    @Option(names = {"-max-sstables-per-shard-factor"}, description = "Factor used to determine the maximum number of sstables per level shard")
     double maxSstablesPerShardFactor = 10;
 
     @BeforeClass
@@ -244,9 +239,8 @@ public class CompactionSimulationTest extends BaseCompactionStrategyTest
     {
         setUpClass();
 
-        CompactionSimulationTest test = SingleCommand.singleCommand(CompactionSimulationTest.class).parse(args);
-
-        if (test.helpOption.showHelpIfRequested())
+        CompactionSimulationTest test = new CompactionSimulationTest();
+        if (CommandLine.printHelpIfRequested(new CommandLine(test).parseArgs(args)))
             return;
 
         test.setUp();
