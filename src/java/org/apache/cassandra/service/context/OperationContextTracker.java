@@ -35,7 +35,7 @@ public class OperationContextTracker extends ExecutorLocals.Impl
     public void set(OperationContext operationContext)
     {
         ExecutorLocals current = ExecutorLocals.current();
-        ExecutorLocals.Impl.set(current.traceState, current.clientWarnState, current.sensors, operationContext);
+        ExecutorLocals.Impl.set(current.traceState, current.clientWarnState, current.sensors, operationContext, current.eligibleForArtificialLatency);
     }
 
     public static void start(OperationContext context)
