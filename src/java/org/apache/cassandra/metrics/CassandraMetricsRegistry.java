@@ -49,6 +49,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
+import org.apache.cassandra.db.CounterMutation;
+import org.apache.cassandra.db.compaction.unified.Controller;
 import org.apache.cassandra.db.virtual.CollectionVirtualTableAdapter;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.db.virtual.model.CounterMetricRow;
@@ -66,7 +68,10 @@ import org.apache.cassandra.db.virtual.walker.MetricGroupRowWalker;
 import org.apache.cassandra.db.virtual.walker.MetricRowWalker;
 import org.apache.cassandra.db.virtual.walker.TimerMetricRowWalker;
 import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
+import org.apache.cassandra.io.compress.AdaptiveCompressor;
 import org.apache.cassandra.io.sstable.format.big.RowIndexEntry;
+import org.apache.cassandra.io.util.PrefetchingRebufferer;
+import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.memory.MemtablePool;
 
@@ -143,6 +148,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                    .add(KeyspaceMetrics.TYPE_NAME)
                                    .add(MemtablePool.TYPE_NAME)
                                    .add(MessagingMetrics.TYPE_NAME)
+                                   .add(MessagingMetrics.DROPPED_MUTATIONS_TYPE_NAME)
                                    .add(MutualTlsMetrics.TYPE_NAME)
                                    .add(PaxosMetrics.TYPE_NAME)
                                    .add(ReadRepairMetrics.TYPE_NAME)
@@ -160,6 +166,14 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                    .add(TrieMemtableMetricsView.TYPE_NAME)
                                    .add(UnweightedCacheMetrics.TYPE_NAME)
                                    .add(AutoRepairMetrics.TYPE_NAME)
+                                   .add(AdaptiveCompressor.METRICS_TYPE_NAME)
+                                   .add(CodehaleNativeMemoryMetrics.TYPE_NAME)
+                                   .add(Controller.METRICS_TYPE_NAME)
+                                   .add(FilterFactory.FilterFactoryCodahaleMetrics.TYPE_NAME)
+                                   .add(PrefetchingRebufferer.PrefetchingMetrics.TYPE_NAME)
+                                   .add(ReadCoordinationMetrics.TYPE_NAME)
+                                   .add(CounterMutation.METRICS_TYPE_NAME)
+                                   .add(ReplicaResponseSizeMetrics.TYPE)
                                    .build();
     }
 

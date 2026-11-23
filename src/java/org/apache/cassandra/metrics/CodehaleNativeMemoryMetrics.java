@@ -30,6 +30,8 @@ public class CodehaleNativeMemoryMetrics implements NativeMemoryMetrics
 {
     private static final Logger logger = LoggerFactory.getLogger(CodehaleNativeMemoryMetrics.class);
 
+    public static final String TYPE_NAME = "NativeMemory";
+
     private final MetricNameFactory factory;
 
     /** Total size of memory allocated directly by calling Native.malloc via {@link MemoryUtil}, bypassing the JVM.
@@ -64,7 +66,7 @@ public class CodehaleNativeMemoryMetrics implements NativeMemoryMetrics
 
     public CodehaleNativeMemoryMetrics()
     {
-        factory = new DefaultNameFactory("NativeMemory");
+        factory = new DefaultNameFactory(TYPE_NAME);
 
         if (directBufferPool == null)
             logger.error("Direct memory buffer pool MBean not present, native memory metrics will be missing for nio buffers");

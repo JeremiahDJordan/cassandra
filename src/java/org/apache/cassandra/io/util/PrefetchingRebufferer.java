@@ -498,6 +498,8 @@ public class PrefetchingRebufferer implements Rebufferer
     @VisibleForTesting
     public static class PrefetchingMetrics
     {
+        public static final String TYPE_NAME = "ReadPrefetching";
+
         /// Total number of buffers that were prefetched.
         final Meter prefetched;
 
@@ -515,7 +517,7 @@ public class PrefetchingRebufferer implements Rebufferer
 
         PrefetchingMetrics()
         {
-            MetricNameFactory factory = new DefaultNameFactory("ReadPrefetching", "");
+            MetricNameFactory factory = new DefaultNameFactory(TYPE_NAME, "");
             prefetched = Metrics.meter(factory.createMetricName("Prefetched"));
             unused = Metrics.meter(factory.createMetricName("Unused"));
             notReady = Metrics.meter(factory.createMetricName("NotReady"));

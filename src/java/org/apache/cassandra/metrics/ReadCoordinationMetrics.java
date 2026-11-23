@@ -35,7 +35,8 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
  */
 public final class ReadCoordinationMetrics
 {
-    private static final MetricNameFactory factory = new DefaultNameFactory("ReadCoordination");
+    public static final String TYPE_NAME = "ReadCoordination";
+    private static final MetricNameFactory factory = new DefaultNameFactory(TYPE_NAME);
 
     public static final Counter nonreplicaRequests = Metrics.counter(factory.createMetricName("LocalNodeNonreplicaRequests"));
     public static final Counter preferredOtherReplicas = Metrics.counter(factory.createMetricName("PreferredOtherReplicas"));

@@ -49,6 +49,7 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 public class MessagingMetrics implements InboundMessageHandlers.GlobalMetricCallbacks
 {
     public static final String TYPE_NAME = "Messaging";
+    public static final String DROPPED_MUTATIONS_TYPE_NAME = "DroppedMutations";
     private static final MetricNameFactory factory = new DefaultNameFactory(TYPE_NAME);
     private static final Logger logger = LoggerFactory.getLogger(MessagingMetrics.class);
     private static final int LOG_DROPPED_INTERVAL_IN_MS = 5000;
@@ -175,7 +176,7 @@ public class MessagingMetrics implements InboundMessageHandlers.GlobalMetricCall
                 DroppedMessageMetrics tableMetrics = droppedMutationsByTable.get(tableKey);
                 if (tableMetrics == null)
                     tableMetrics = droppedMutationsByTable.computeIfAbsent(tableKey,
-                        k -> new DroppedMessageMetrics("DroppedMutations", k));
+                        k -> new DroppedMessageMetrics(DROPPED_MUTATIONS_TYPE_NAME, k));
                 tableMetrics.dropped.mark();
                 if (message.isCrossNode())
                     tableMetrics.crossNodeDroppedLatency.update(timeElapsed, timeUnit);
