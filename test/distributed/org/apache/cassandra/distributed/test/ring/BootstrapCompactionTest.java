@@ -85,7 +85,7 @@ public class BootstrapCompactionTest extends TestBaseImpl
 
         public static SequenceState executeNext(@SuperCall Callable<SequenceState> zuper) throws Exception
         {
-            boolean isEnabled = Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").getCompactionStrategyManager().isEnabled();
+            boolean isEnabled = Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").getCompactionStrategyContainer().isEnabled();
             assertTrue("Autocompaction should be enabled during the bootstrap", isEnabled);
             return zuper.call();
         }
