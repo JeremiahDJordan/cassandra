@@ -125,7 +125,7 @@ public class RowTrackingIteratorTest
 
         public Partition(int key, int staticRowDiscriminator, int[] rows)
         {
-            this.key = new Murmur3Partitioner().decorateKey(ByteBufferUtil.bytes(key));
+            this.key = Murmur3Partitioner.instance.decorateKey(ByteBufferUtil.bytes(key));
             Row staticRow = mock(Row.class);
             if (staticRowDiscriminator != EMPTY_ROW)
             {
