@@ -18,7 +18,6 @@ package org.apache.cassandra.db;
 
 import java.net.UnknownHostException;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -27,13 +26,21 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.locator.IEndpointSnitch;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.SimpleSnitch;
+import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.RegistrationStatus;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -47,6 +54,7 @@ public class WriteOriginTest
 {
     private static final String LOCAL_DC = "dc1";
     private static final String REMOTE_DC = "dc2";
+    private static final Location LOCAL_LOCATION = new Location(LOCAL_DC, "rack1");
 
     private static InetAddressAndPort localCoordinator;
     private static InetAddressAndPort localPeer;
@@ -59,6 +67,7 @@ public class WriteOriginTest
     public static void setUp() throws UnknownHostException
     {
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
 
         localCoordinator = InetAddressAndPort.getByName("127.0.0.1");
         localPeer = InetAddressAndPort.getByName("127.0.0.2");
@@ -186,112 +195,73 @@ public class WriteOriginTest
 
     /**
      * The environment-reading entry points, on their happy paths: fromMessage places both endpoints
-     * through the installed snitch, and fromPeer is its single-endpoint equivalent for the paxos verbs.
+     * through the locator, and fromPeer is its single-endpoint equivalent for the paxos verbs.
      */
     @Test
-    public void fromMessageAndFromPeerPlaceEndpointsThroughTheInstalledSnitch()
+    public void fromMessageAndFromPeerPlaceEndpointsThroughTheLocator()
     {
-        withSnitchAndLocalDc(placingSnitch(), LOCAL_DC, () -> {
-            WriteOrigin fromMessage = WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload));
-            assertEquals(remoteCoordinator, fromMessage.coordinator());
-            assertTrue(fromMessage.isCrossDatacenter());
-            assertTrue(fromMessage.isDirectFromRemoteDatacenter());
+        Locator locator = placingLocator(LOCAL_LOCATION);
+        WriteOrigin fromMessage = WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload), locator);
+        assertEquals(remoteCoordinator, fromMessage.coordinator());
+        assertTrue(fromMessage.isCrossDatacenter());
+        assertTrue(fromMessage.isDirectFromRemoteDatacenter());
 
-            WriteOrigin fromPeer = WriteOrigin.fromPeer(remoteCoordinator);
-            assertEquals(remoteCoordinator, fromPeer.coordinator());
-            assertTrue(fromPeer.isCrossDatacenter());
-            assertTrue(fromPeer.isDirectFromRemoteDatacenter());
+        WriteOrigin fromPeer = WriteOrigin.fromPeer(remoteCoordinator, locator);
+        assertEquals(remoteCoordinator, fromPeer.coordinator());
+        assertTrue(fromPeer.isCrossDatacenter());
+        assertTrue(fromPeer.isDirectFromRemoteDatacenter());
 
-            // A delivery this node addressed to itself is a local apply, not an inbound one
-            // (PaxosCommit#executeOnSelf reuses its request handler with the node's own address).
-            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-            assertSame(WriteOrigin.LOCAL, WriteOrigin.fromMessage(Message.synthetic(self, Verb.MUTATION_REQ, NoPayload.noPayload)));
-            assertSame(WriteOrigin.LOCAL, WriteOrigin.fromPeer(self));
-        });
+        // A delivery this node addressed to itself is a local apply, not an inbound one
+        // (PaxosCommit#executeOnSelf reuses its request handler with the node's own address).
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        assertSame(WriteOrigin.LOCAL, WriteOrigin.fromMessage(Message.synthetic(self, Verb.MUTATION_REQ, NoPayload.noPayload), locator));
+        assertSame(WriteOrigin.LOCAL, WriteOrigin.fromPeer(self, locator));
     }
 
-    /** No snitch installed at all: nothing can be placed, so the answer is "undetermined", not "local". */
+    /** No locator at all: nothing can be placed, so the answer is "undetermined", not "local". */
     @Test
-    public void missingSnitchDegradesToUnknown()
+    public void missingLocatorDegradesToUnknown()
     {
-        withSnitchAndLocalDc(null, LOCAL_DC, () -> {
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload)));
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(remoteCoordinator));
-        });
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload), null));
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(remoteCoordinator, null));
     }
 
-    /**
-     * This node's own datacenter cannot be resolved: neither the config nor the snitch knows it, so the
-     * comparison that decides cross-datacenter has nothing to compare against.
-     */
+    /** This node's own location is unknown, so there is nothing to compare the coordinator's datacenter with. */
     @Test
-    public void unresolvableLocalDatacenterDegradesToUnknown()
+    public void unknownLocalLocationDegradesToUnknown()
     {
-        IEndpointSnitch noLocalDc = new SimpleSnitch()
-        {
-            @Override
-            public String getLocalDatacenter()
-            {
-                return null;
-            }
-        };
-        withSnitchAndLocalDc(noLocalDc, null, () -> {
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload)));
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(remoteCoordinator));
-        });
+        Locator locator = placingLocator(Location.UNKNOWN);
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload), locator));
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(remoteCoordinator, locator));
     }
 
-    /**
-     * A snitch that throws while placing an endpoint (PropertyFileSnitch does, for one it has no entry
-     * for) must not fail the write -- and must not claim the write is local either.
-     */
+    /** An endpoint missing from the directory is unplaced, not a member of a remote datacenter. */
     @Test
-    public void throwingSnitchDegradesToUnknown()
+    public void endpointMissingFromTheDirectoryIsUnplaced()
     {
-        IEndpointSnitch throwing = new SimpleSnitch()
-        {
-            @Override
-            public String getDatacenter(InetAddressAndPort endpoint)
-            {
-                throw new IllegalStateException("no topology entry for " + endpoint);
-            }
-        };
-        withSnitchAndLocalDc(throwing, LOCAL_DC, () -> {
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(remoteCoordinator, Verb.MUTATION_REQ, NoPayload.noPayload)));
-            assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(remoteCoordinator));
-        });
+        Locator locator = placingLocator(LOCAL_LOCATION);
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromMessage(Message.synthetic(unplaced, Verb.MUTATION_REQ, NoPayload.noPayload), locator));
+        assertSame(WriteOrigin.UNKNOWN, WriteOrigin.fromPeer(unplaced, locator));
+
+        Message<NoPayload> relayed = Message.builder(Verb.MUTATION_REQ, NoPayload.noPayload)
+                                            .from(unplaced)
+                                            .withParam(ParamType.RESPOND_TO, remoteCoordinator)
+                                            .build();
+        WriteOrigin origin = WriteOrigin.fromMessage(relayed, locator);
+        assertEquals(remoteCoordinator, origin.coordinator());
+        assertTrue(origin.isCrossDatacenter());
+        assertFalse(origin.isDirectFromRemoteDatacenter());
     }
 
-    /** Swaps the environment fromMessage/fromPeer read, restoring it whatever the body does. */
-    private static void withSnitchAndLocalDc(IEndpointSnitch snitch, String localDc, Runnable body)
+    /** A locator backed by the same explicit topology map the pure-factory tests use. */
+    private static Locator placingLocator(Location localLocation)
     {
-        IEndpointSnitch previousSnitch = DatabaseDescriptor.getEndpointSnitch();
-        String previousLocalDc = DatabaseDescriptor.getLocalDataCenter();
-        DatabaseDescriptor.setEndpointSnitch(snitch);
-        DatabaseDescriptor.setLocalDataCenter(localDc);
-        try
-        {
-            body.run();
-        }
-        finally
-        {
-            DatabaseDescriptor.setEndpointSnitch(previousSnitch);
-            DatabaseDescriptor.setLocalDataCenter(previousLocalDc);
-        }
-    }
-
-    /** A snitch backed by the same explicit topology map the pure-factory tests use. */
-    private static IEndpointSnitch placingSnitch()
-    {
-        return new SimpleSnitch()
-        {
-            @Override
-            public String getDatacenter(InetAddressAndPort endpoint)
-            {
-                String dc = TOPOLOGY.get(endpoint);
-                return dc != null ? dc : LOCAL_DC; // the local node itself is in LOCAL_DC
-            }
-        };
+        Directory directory = new Directory();
+        for (Map.Entry<InetAddressAndPort, String> entry : TOPOLOGY.entrySet())
+            directory = directory.with(new NodeAddresses(entry.getKey()), new Location(entry.getValue(), "rack1"));
+        RegistrationStatus status = new RegistrationStatus();
+        status.onInitialized(); // this node's location comes from the provider, the peers' from the directory
+        return new Locator(status, FBUtilities.getBroadcastAddressAndPort(), () -> localLocation, directory);
     }
 
     @Test
@@ -299,10 +269,15 @@ public class WriteOriginTest
     {
         WriteOrigin origin = origin(remoteCoordinator, remoteCoordinator);
 
+        TableMetadata kept = TableMetadata.builder("ks", "kept").addPartitionKeyColumn("k", Int32Type.instance).build();
+        TableMetadata truncated = TableMetadata.builder("ks", "truncated").addPartitionKeyColumn("k", Int32Type.instance).build();
+        DecoratedKey key = DatabaseDescriptor.getPartitioner().decorateKey(ByteBufferUtil.bytes(1));
         Mutation mutation = new Mutation("ks",
-                                         DatabaseDescriptor.getPartitioner().decorateKey(ByteBufferUtil.bytes(1)),
-                                         ImmutableMap.of(),
-                                         0L);
+                                         key,
+                                         ImmutableMap.of(kept.id, PartitionUpdate.emptyUpdate(kept, key),
+                                                         truncated.id, PartitionUpdate.emptyUpdate(truncated, key)),
+                                         0L,
+                                         PotentialTxnConflicts.DISALLOW);
 
         assertSame(WriteOrigin.LOCAL, mutation.origin());
 
@@ -310,8 +285,7 @@ public class WriteOriginTest
         assertSame(origin, mutation.origin());
 
         // Hint replay filters out truncated tables before applying; the origin must survive that copy.
-        TableId truncated = TableId.fromString("00000000-0000-0000-0000-000000000001");
-        assertSame(origin, mutation.without(Collections.singleton(truncated)).origin());
+        assertSame(origin, mutation.without(truncated.id).origin());
 
         // As must the merge a trigger's augmented mutations go through.
         assertSame(origin, Mutation.merge(Arrays.asList(mutation, mutation)).origin());
