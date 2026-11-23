@@ -58,6 +58,16 @@ public enum StorageCompatibilityMode
     CASSANDRA_5(5),
 
     /**
+     * Same major version as {@link #CASSANDRA_5}, but stays compatible with the DataStax 5.0 line (HCD 2), as
+     * {@link #HCD_1} does with the DataStax 4.0 line:
+     * <ul>
+     *   <li>Commit log, hints and batchlog: written at the DataStax 5.0 messaging version.</li>
+     *   <li>SSTable format: Allows BTI format in {@link #validateSstableFormat}.</li>
+     * </ul>
+     */
+    HCD_2(5),
+
+    /**
      * Use the storage formats of the current version, but disabling features that are not compatible with any
      * not-upgraded nodes in the cluster. Use this during rolling upgrades to a new major Cassandra version. Once all
      * nodes have been upgraded, you can set the compatibility to {@link #NONE}.
@@ -115,6 +125,8 @@ public enum StorageCompatibilityMode
             case CASSANDRA_4:
             case HCD_1:
                 return MessagingService.VERSION_40;
+            case HCD_2:
+                return MessagingService.serializationVersion(MessagingService.VERSION_DS_21);
             case UPGRADING:
             case NONE:
             default:

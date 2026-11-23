@@ -45,6 +45,7 @@ public class StorageCompatibilityModeTest
                 case UPGRADING:
                 case NONE:
                 case CASSANDRA_5:
+                case HCD_2:
                     mode.validateSstableFormat(big);
                     mode.validateSstableFormat(trie);
                     break;
@@ -67,6 +68,9 @@ public class StorageCompatibilityModeTest
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
 
+        // HCD_2 should use the DataStax 5.0 serialization version
+        assertEquals(MessagingService.VERSION_DS_20, StorageCompatibilityMode.HCD_2.storageMessagingVersion());
+
         // UPGRADING and NONE should use the serialization version of the current messaging version
         int current = MessagingService.serializationVersion(MessagingService.current_version);
         assertEquals(current, StorageCompatibilityMode.UPGRADING.storageMessagingVersion());
@@ -86,6 +90,10 @@ public class StorageCompatibilityModeTest
                 case HCD_1:
                     assertEquals("Mode " + mode + " should use VERSION_40 for storage",
                                  MessagingService.VERSION_40, version);
+                    break;
+                case HCD_2:
+                    assertEquals("Mode " + mode + " should use VERSION_DS_20 for storage",
+                                 MessagingService.VERSION_DS_20, version);
                     break;
                 case UPGRADING:
                 case NONE:

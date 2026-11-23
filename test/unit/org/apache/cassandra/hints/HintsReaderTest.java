@@ -39,6 +39,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.ShortWriteChannel;
@@ -55,6 +56,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.Util.dk;
@@ -249,6 +251,46 @@ public class HintsReaderTest
         finally
         {
             directory.tryDelete();
+        }
+    }
+
+    @Test
+    public void testReadInEachStorageCompatibilityMode() throws IOException
+    {
+        String ks = "testReadInEachStorageCompatibilityMode";
+        SchemaLoader.createKeyspace(ks,
+                                    KeyspaceParams.simple(1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD2));
+        int numTable = 2;
+        StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        HintsDescriptor originalDescriptor = descriptor;
+        try
+        {
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                descriptor = new HintsDescriptor(new UUID(0, 100), System.currentTimeMillis());
+                assertEquals("Hints version in mode " + mode,
+                             HintsDescriptor.hintsVersionFromMessagingVersion(mode.storageMessagingVersion()),
+                             descriptor.version);
+
+                directory = new File(Files.createTempDirectory(null));
+                try
+                {
+                    generateHints(3, ks);
+                    readHints(3 * numTable, numTable);
+                }
+                finally
+                {
+                    directory.deleteRecursive();
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
+            descriptor = originalDescriptor;
         }
     }
 
