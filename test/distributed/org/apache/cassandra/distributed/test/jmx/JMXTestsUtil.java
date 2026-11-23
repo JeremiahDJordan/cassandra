@@ -39,15 +39,18 @@ import com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.JMXUtil;
+import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class JMXTestsUtil
 {
     private static final Logger logger = LoggerFactory.getLogger(JMXTestsUtil.class);
-    private static final Set<String> IGNORE_ATTRIBUTES = ImmutableSet.of(
+    private static final Set<String> BASE_IGNORE_ATTRIBUTES = ImmutableSet.of(
     "org.apache.cassandra.net:type=MessagingService:BackPressurePerHost", // throws unsupported saying the feature was removed... dropped in CASSANDRA-15375
     "org.apache.cassandra.db:type=DynamicEndpointSnitch:Scores", // when running in multiple-port-one-IP mode, this fails
     "org.apache.cassandra.db:type=StorageService:OutstandingSchemaVersions", // deprecated (TCM)
@@ -81,6 +84,21 @@ public class JMXTestsUtil
     "org.apache.cassandra.db:type=LocationInfo"
     );
 
+    private static Set<String> getIgnoreAttributes()
+    {
+        // CIDR features require Cassandra 5.0+, skip CIDR-related attributes in compatibility mode
+        StorageCompatibilityMode mode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+        if (mode != null && mode.isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        {
+            return ImmutableSet.<String>builder()
+                    .addAll(BASE_IGNORE_ATTRIBUTES)
+                    .add("org.apache.cassandra.db:type=CIDRFilteringMetricsTable:CountsMetricsFromVtable")
+                    .add("org.apache.cassandra.db:type=CIDRFilteringMetricsTable:LatenciesMetricsFromVtable")
+                    .build();
+        }
+        return BASE_IGNORE_ATTRIBUTES;
+    }
+
     /**
      * Tests JMX getters and operations and allows passing JMX Env used for the client JMX connection.
      *
@@ -89,6 +107,7 @@ public class JMXTestsUtil
      */
     public static void testAllValidGetters(Cluster cluster, Map<String, ?> jmxEnv) throws Exception
     {
+        Set<String> ignoreAttributes = getIgnoreAttributes();
         Set<String> missingExpectedMbeans = new HashSet<>(EXPECTED_MBEANS_TO_BE_REGISTERED);
         for (IInvokableInstance instance : cluster)
         {
@@ -111,7 +130,7 @@ public class JMXTestsUtil
                     for (MBeanAttributeInfo a : info.getAttributes())
                     {
                         String fqn = String.format("%s:%s", name, a.getName());
-                        if (!a.isReadable() || IGNORE_ATTRIBUTES.contains(fqn))
+                        if (!a.isReadable() || ignoreAttributes.contains(fqn))
                             continue;
                         try
                         {
