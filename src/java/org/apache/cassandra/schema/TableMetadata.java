@@ -2279,7 +2279,7 @@ public class TableMetadata implements SchemaElement
                 ColumnMetadata.serializer.serialize(cm, out, version);
 
             out.writeInt(t.droppedColumns.size());
-            for (Entry<ByteBuffer, DroppedColumn> e: t.droppedColumns.entrySet())
+            for (Map.Entry<ByteBuffer, DroppedColumn> e: t.droppedColumns.entrySet())
             {
                 ByteBufferUtil.writeWithShortLength(e.getKey(), out);
                 DroppedColumn.serializer.serialize(e.getValue(), out, version);
@@ -2345,7 +2345,7 @@ public class TableMetadata implements SchemaElement
                 size += ColumnMetadata.serializer.serializedSize(cm, version);
 
             size += sizeof(t.droppedColumns.size());
-            for (Entry<ByteBuffer, DroppedColumn> e : t.droppedColumns.entrySet())
+            for (Map.Entry<ByteBuffer, DroppedColumn> e : t.droppedColumns.entrySet())
             {
                 size += ByteBufferUtil.serializedSizeWithShortLength(e.getKey());
                 size += DroppedColumn.serializer.serializedSize(e.getValue(), version);
