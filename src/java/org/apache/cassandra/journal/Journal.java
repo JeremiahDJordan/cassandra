@@ -39,6 +39,8 @@ import java.util.zip.CRC32;
 
 import com.codahale.metrics.Timer.Context;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterators;
+import com.google.common.collect.PeekingIterator;
 
 import org.jctools.queues.MpscUnboundedArrayQueue;
 import org.slf4j.Logger;
@@ -62,6 +64,7 @@ import org.apache.cassandra.utils.Crc;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.Reducer;
 import org.apache.cassandra.utils.Simulate;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
@@ -1089,7 +1092,7 @@ public class Journal<K, V>
     public class SegmentKeyIterator implements CloseableIterator<KeyRefs<K>>
     {
         private final ReferencedSegments<K, V> segments;
-        private final MergeIterator<Head, KeyRefs<K>> iterator;
+        private final PeekingIterator<KeyRefs<K>> iterator;
 
         public SegmentKeyIterator(K min, K max, Predicate<Segment<?, ?>> include)
         {
@@ -1118,9 +1121,9 @@ public class Journal<K, V>
                 }
             }
 
-            this.iterator = MergeIterator.get(iterators,
+            this.iterator = Iterators.peekingIterator(MergeIterator.get(iterators,
                                               (r1, r2) -> keySupport.compare(r1.key, r2.key),
-                                              new MergeIterator.Reducer<>()
+                                              new Reducer<Head, KeyRefs<K>>()
                                               {
                                                   final KeyRefs<K> ret = new KeyRefs<>(segments.count());
 
@@ -1131,19 +1134,19 @@ public class Journal<K, V>
                                                   }
 
                                                   @Override
-                                                  protected KeyRefs<K> getReduced()
+                                                  public KeyRefs<K> getReduced()
                                                   {
                                                       ret.ensureSorted();
                                                       return ret;
                                                   }
 
                                                   @Override
-                                                  protected void onKeyChange()
+                                                  public void onKeyChange()
                                                   {
                                                       ret.reset();
                                                       super.onKeyChange();
                                                   }
-                                              });
+                                              }));
         }
 
         private Iterator<Head> keyIterator(long segment, Iterator<K> iter)

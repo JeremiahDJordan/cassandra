@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -113,6 +112,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock.Global;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.Reducer;
 import org.apache.cassandra.utils.btree.BTreeSet;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.vint.VIntCoding;
@@ -467,7 +467,7 @@ public class AccordKeyspace
             ColumnFamilyStore.ViewFragment view = cfs.select(View.selectLive(range));
 
             List<CloseableIterator<?>> closeableIterators = new ArrayList<>();
-            List<Iterator<DecoratedKey>> iterators = new ArrayList<>();
+            List<CloseableIterator<DecoratedKey>> iterators = new ArrayList<>();
 
             try
             {
@@ -501,7 +501,7 @@ public class AccordKeyspace
                 throw e;
             }
 
-            return MergeIterator.get(iterators, DecoratedKey::compareTo, new MergeIterator.Reducer.Trivial<>());
+            return MergeIterator.getCloseable(iterators, DecoratedKey::compareTo, Reducer.getIdentity());
         }
     }
 

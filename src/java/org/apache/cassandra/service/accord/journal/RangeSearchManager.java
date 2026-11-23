@@ -19,6 +19,7 @@ package org.apache.cassandra.service.accord.journal;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -67,6 +68,7 @@ import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.Reducer;
 
 import static org.apache.cassandra.service.accord.AccordKeyspace.JournalColumns.getJournalKey;
 
@@ -214,7 +216,7 @@ public class RangeSearchManager implements RangeSearcher.Supplier
         {
             CloseableIterator<TxnId> inMemory = segmentSearcher.search(commandStoreId, range, minTxnId, maxTxnId, decidedRX).results();
             CloseableIterator<TxnId> table = tableSearch(commandStoreId, range.start(), range.end(), minTxnId, maxTxnId, decidedRX);
-            return new DefaultResult(minTxnId, maxTxnId, decidedRX, MergeIterator.get(Arrays.asList(inMemory, table)));
+            return new DefaultResult(minTxnId, maxTxnId, decidedRX, MergeIterator.getCloseable(Arrays.asList(inMemory, table), Comparator.naturalOrder(), Reducer.getIdentity()));
         }
 
         @Override
@@ -222,29 +224,29 @@ public class RangeSearchManager implements RangeSearcher.Supplier
         {
             CloseableIterator<TxnId> inMemory = segmentSearcher.search(commandStoreId, key, minTxnId, maxTxnId, decidedRX).results();
             CloseableIterator<TxnId> table = tableSearch(commandStoreId, key, minTxnId, maxTxnId);
-            return new DefaultResult(minTxnId, maxTxnId, decidedRX, MergeIterator.get(Arrays.asList(inMemory, table)));
+            return new DefaultResult(minTxnId, maxTxnId, decidedRX, MergeIterator.getCloseable(Arrays.asList(inMemory, table), Comparator.naturalOrder(), Reducer.getIdentity()));
         }
 
         private CloseableIterator<TxnId> tableSearch(int store, TokenKey start, TokenKey end, TxnId minTxnId, Timestamp maxTxnId, @Nullable MaxDecidedRX.DecidedRX decidedRX)
         {
-            RowFilter rowFilter = RowFilter.create(false);
+            RowFilter.Builder rowFilter = RowFilter.builder(false);
             rowFilter.add(RangeSearchManager.SyntheticColumn.participants.metadata, Operator.GT, OrderedRouteSerializer.serialize(start));
             rowFilter.add(RangeSearchManager.SyntheticColumn.participants.metadata, Operator.LTE, OrderedRouteSerializer.serialize(end));
             rowFilter.add(RangeSearchManager.SyntheticColumn.store_id.metadata, Operator.EQ, Int32Type.instance.decompose(store));
             rowFilter.add(RangeSearchManager.SyntheticColumn.txn_id.metadata, Operator.GTE, CommandSerializers.txnId.serialize(minTxnId));
             rowFilter.add(RangeSearchManager.SyntheticColumn.txn_id.metadata, Operator.LTE, CommandSerializers.timestamp.serialize(maxTxnId));
-            return process(store, rowFilter);
+            return process(store, rowFilter.build());
         }
 
         private CloseableIterator<TxnId> tableSearch(int store, TokenKey key, TxnId minTxnId, Timestamp maxTxnId)
         {
-            RowFilter rowFilter = RowFilter.create(false);
+            RowFilter.Builder rowFilter = RowFilter.builder(false);
             rowFilter.add(RangeSearchManager.SyntheticColumn.participants.metadata, Operator.GTE, OrderedRouteSerializer.serialize(key));
             rowFilter.add(RangeSearchManager.SyntheticColumn.participants.metadata, Operator.LTE, OrderedRouteSerializer.serialize(key));
             rowFilter.add(RangeSearchManager.SyntheticColumn.store_id.metadata, Operator.EQ, Int32Type.instance.decompose(store));
             rowFilter.add(RangeSearchManager.SyntheticColumn.txn_id.metadata, Operator.GTE, CommandSerializers.txnId.serialize(minTxnId));
             rowFilter.add(RangeSearchManager.SyntheticColumn.txn_id.metadata, Operator.LTE, CommandSerializers.timestamp.serialize(maxTxnId));
-            return process(store, rowFilter);
+            return process(store, rowFilter.build());
         }
 
         private CloseableIterator<TxnId> process(int storeId, RowFilter rowFilter)
