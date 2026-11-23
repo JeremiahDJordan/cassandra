@@ -265,7 +265,8 @@ public class FilterFactory
      */
     public static final class FilterFactoryCodahaleMetrics implements FilterFactoryMetrics
     {
-        private static final MetricNameFactory metricNameFactory = new DefaultNameFactory("BloomFilter");
+        public static final String TYPE_NAME = "BloomFilter";
+        private static final MetricNameFactory metricNameFactory = new DefaultNameFactory(TYPE_NAME);
         private static final com.codahale.metrics.Counter oomCounter = Metrics.counter(metricNameFactory.createMetricName("OutOfMemory"));
 
         @Override

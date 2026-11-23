@@ -106,6 +106,8 @@ public class AdaptiveCompressor implements ICompressor
         9,  // 15 (very slow, usually over 10x slower than LZ4)
     };
 
+    public static final String METRICS_TYPE_NAME = "AdaptiveCompression";
+
     public static final int MIN_COMPRESSION_LEVEL = 0;
     public static final int MAX_COMPRESSION_LEVEL = 15;
 
@@ -497,7 +499,7 @@ public class AdaptiveCompressor implements ICompressor
 
         Metrics(Uses use)
         {
-            MetricNameFactory factory = new DefaultNameFactory("AdaptiveCompression");
+            MetricNameFactory factory = new DefaultNameFactory(METRICS_TYPE_NAME);
 
             // cannot use Metrics.histogram for compression levels, because histograms do not handle negative numbers;
             // also this histogram is small enough that storing all buckets is not a problem, but it gives

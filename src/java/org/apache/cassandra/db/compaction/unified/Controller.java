@@ -80,6 +80,7 @@ public abstract class Controller
 {
     protected static final Logger logger = LoggerFactory.getLogger(Controller.class);
     private static final ConcurrentMap<TableMetadata, Controller.Metrics> allMetrics = new ConcurrentHashMap<>();
+    public static final String METRICS_TYPE_NAME = "CompactionCosts";
 
     /**
      * The data size in GB, it will be assumed that the node will have on disk roughly this size of data when it
@@ -1891,7 +1892,7 @@ public abstract class Controller
 
         Metrics(TableMetadata metadata)
         {
-            this.factory = new DefaultNameFactory("CompactionCosts",
+            this.factory = new DefaultNameFactory(METRICS_TYPE_NAME,
                                                   String.format("%s.%s", metadata.keyspace, metadata.name));
             this.controllerRef = new AtomicReference<>();
             this.totWAGauge = org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.register(factory.createMetricName("WA"), this::getMeasuredWA);

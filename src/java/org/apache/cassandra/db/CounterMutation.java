@@ -95,17 +95,19 @@ public class CounterMutation implements IMutation
 
     public static final CounterMutationSerializer serializer = new CounterMutationSerializer();
 
+    public static final String METRICS_TYPE_NAME = "Counter";
+
     /**
      * This metric tracks the number of timeouts that occurred because the locks could not be
      * acquired within DatabaseDescriptor.getCounterWriteRpcTimeout().
      */
-    public static final Counter lockTimeout = Metrics.counter(DefaultNameFactory.createMetricName("Counter", "lock_timeout", null));
+    public static final Counter lockTimeout = Metrics.counter(DefaultNameFactory.createMetricName(METRICS_TYPE_NAME, "lock_timeout", null));
 
     /**
      * This metric tracks how long it took to acquire all the locks
      * that must be acquired before applying the counter mutation.
      */
-    public static final LatencyMetrics lockAcquireTime = new LatencyMetrics("Counter", "lock_acquire_time");
+    public static final LatencyMetrics lockAcquireTime = new LatencyMetrics(METRICS_TYPE_NAME, "lock_acquire_time");
 
     /**
      * This metric tracks the number of locks that must be acquired before applying the counter

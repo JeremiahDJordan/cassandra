@@ -29,7 +29,7 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
  */
 public class ReplicaResponseSizeMetrics
 {
-    private static final String TYPE = "ReplicaResponseSize";
+    public static final String TYPE = "ReplicaResponseSize";
     
     /**
      * Controls whether replica response size metrics collection is enabled.
