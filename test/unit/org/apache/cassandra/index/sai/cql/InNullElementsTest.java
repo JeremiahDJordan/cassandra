@@ -28,9 +28,9 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.AbstractReadCommandBuilder;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.serializers.ListSerializer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -74,7 +74,7 @@ public class InNullElementsTest extends SAITester
     private void assertReplicaFilter(List<ByteBuffer> elements, Integer... expected)
     {
         Set<Integer> expectedKeys = new TreeSet<>(Arrays.asList(expected));
-        ByteBuffer packed = ListSerializer.pack(elements, elements.size());
+        ByteBuffer packed = ListType.getInstance(Int32Type.instance, false).pack(elements);
         for (String column : new String[]{ "v", "u" })
         {
             for (boolean withOtherIndex : new boolean[]{ false, true })
