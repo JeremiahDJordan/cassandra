@@ -53,6 +53,7 @@ import org.apache.cassandra.io.EmbeddedAsymmetricVersionedSerializer;
 import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
+import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.util.ChecksumedRandomAccessReader;
 import org.apache.cassandra.io.util.ChecksumedSequentialWriter;
 import org.apache.cassandra.io.util.FileHandle;
@@ -244,6 +245,11 @@ public class RouteIndexFormat
                 abort(e);
                 throw Throwables.unchecked(e);
             }
+
+            // The files of a new sstable are registered here, before it's tracked; RouteSecondaryIndexBuilder registers
+            // them on an existing one
+            if (ssTable instanceof SSTableWriter)
+                ssTable.registerComponents(id.getLiveSSTableComponents(), null);
         }
 
         @Override
