@@ -50,6 +50,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
@@ -508,7 +509,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             if (indexes.isEmpty())
                 return false;
 
-            try (RandomAccessReader dataFile = sstable.openDataReaderForScan();
+            try (RandomAccessReader dataFile = sstable.openDataReaderForScan(DatabaseDescriptor.getCompactionReadDiskAccessMode());
                  LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
             {
                 boolean numberEmptyStaticRows;
