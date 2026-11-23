@@ -382,7 +382,8 @@ public class RowsTest
     {
         boolean hasComplex = false;
         for (Row row : rows)
-            hasComplex |= row.hasComplex();
+            for (ColumnMetadata column : row.columns())
+                hasComplex |= column.isComplex();
         Row.Merger merger = new Row.Merger(rows.length, hasComplex);
         for (int i = 0; i < rows.length; i++)
             merger.add(i, rows[i]);
