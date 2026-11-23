@@ -511,6 +511,12 @@ public final class Relation
         return rawExpressions.identifiers().get(0);
     }
 
+    @VisibleForTesting
+    public Terms.Raw rawTerms()
+    {
+        return rawTerms;
+    }
+
     /**
      * Renames an identifier in this Relation, if applicable.
      * @param from the old identifier
