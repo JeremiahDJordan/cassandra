@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -126,7 +127,7 @@ public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
         // disabling AutoRepair for system_distributed and system_auth tables to avoid
         // interfering with the repaired bytes/plans calculation
         disableAutoRepair(SystemDistributedKeyspace.NAME, SystemDistributedKeyspace.TABLE_NAMES);
-        disableAutoRepair(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.TABLE_NAMES);
+        disableAutoRepair(SchemaConstants.AUTH_KEYSPACE_NAME, cluster.get(1).callOnInstance(() -> new HashSet<>(AuthKeyspace.tableNames())));
 
         insertData();
 
