@@ -232,7 +232,7 @@ public class ClusterMetadataTestHelper
     {
         KeyspaceAttributes attributes = new KeyspaceAttributes();
         attributes.addProperty(KeyspaceParams.Option.REPLICATION.toString(), params.replication.asMap());
-        CreateKeyspaceStatement createKeyspaceStatement = new CreateKeyspaceStatement(name, attributes, false);
+        CreateKeyspaceStatement createKeyspaceStatement = new CreateKeyspaceStatement(null, name, attributes, false);
         try
         {
             commit(new AlterSchema(createKeyspaceStatement));
