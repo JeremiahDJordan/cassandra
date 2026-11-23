@@ -168,6 +168,11 @@ public class PrepareLeave implements Transformation
                 // from what i understand this is not necessarily decommissioning of the cms node; every node has this ks now
                 continue;
             }
+            else if (!ksm.replicationStrategy.isPartitioned())
+            {
+                // every node replicates the whole ring, so there is no fixed RF to keep
+                continue;
+            }
             else
             {
                 numNodes = joinedNodeCount(proposed.directory, proposed.directory.allAddresses());
