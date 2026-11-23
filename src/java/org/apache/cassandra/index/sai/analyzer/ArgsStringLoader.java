@@ -23,8 +23,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.ResourceLoader;
+
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * A resource loader that considers each passed string as the resource. This class allows us to configure stop words

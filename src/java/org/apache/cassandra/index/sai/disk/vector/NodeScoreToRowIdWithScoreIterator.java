@@ -22,11 +22,12 @@ import java.io.IOException;
 import java.util.PrimitiveIterator;
 import java.util.stream.IntStream;
 
-import io.github.jbellis.jvector.graph.SearchResult;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
+
+import io.github.jbellis.jvector.graph.SearchResult;
 
 /**
  * An iterator over {@link RowIdWithScore} sorted by score descending. The iterator converts ordinals (node ids) to

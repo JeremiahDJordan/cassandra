@@ -20,10 +20,11 @@ package org.apache.cassandra.index.sai.disk.v1.kdtree;
 import java.io.IOException;
 import java.nio.ByteOrder;
 
-import org.apache.cassandra.index.sai.disk.oldlucene.DirectWriterAdapter;
-import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.LongValues;
+
+import org.apache.cassandra.index.sai.disk.oldlucene.DirectWriterAdapter;
+import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
 
 public class LeafOrderMap
 {

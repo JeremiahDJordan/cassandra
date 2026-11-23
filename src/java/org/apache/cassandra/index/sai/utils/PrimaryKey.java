@@ -20,7 +20,6 @@ package org.apache.cassandra.index.sai.utils;
 import java.util.Comparator;
 import java.util.function.Supplier;
 
-import io.github.jbellis.jvector.util.Accountable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
@@ -31,6 +30,8 @@ import org.apache.cassandra.index.sai.disk.v2.TokenOnlyPrimaryKey;
 import org.apache.cassandra.index.sai.disk.v2.V2RowAwarePrimaryKeyFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+
+import io.github.jbellis.jvector.util.Accountable;
 
 import static org.apache.cassandra.db.ClusteringPrefix.Kind.STATIC_CLUSTERING;
 

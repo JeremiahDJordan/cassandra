@@ -20,11 +20,12 @@ package org.apache.cassandra.index.sai.disk.vector;
 
 import java.io.Closeable;
 
+import org.apache.cassandra.io.util.FileUtils;
+
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import org.apache.cassandra.io.util.FileUtils;
 
 /**
  * An ExactScoreFunction that closes the underlying {@link ImmutableGraphIndex.ScoringView} when closed.

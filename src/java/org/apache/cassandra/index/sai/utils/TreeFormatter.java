@@ -18,8 +18,9 @@
 
 package org.apache.cassandra.index.sai.utils;
 
-import javax.annotation.Nullable;
 import java.util.function.Function;
+
+import javax.annotation.Nullable;
 
 /**
  * Pretty prints heterogenous tree structures like this:

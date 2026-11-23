@@ -25,11 +25,12 @@ import java.util.function.IntUnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.io.util.SequentialWriter;
+
 import io.github.jbellis.jvector.util.DenseIntMap;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import org.apache.cassandra.io.util.SequentialWriter;
 
 public class ConcurrentVectorValues implements RamAwareVectorValues
 {

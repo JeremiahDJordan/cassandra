@@ -23,11 +23,12 @@ import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.Set;
 
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.IndexInput;
+
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 
 /***
  * A wrapper around {@link ByteBuffersIndexOutput} that adds several methods that interact

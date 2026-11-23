@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.Function;
+
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.index.sai.QueryContext;

@@ -22,11 +22,12 @@ import java.io.IOException;
 import java.util.PrimitiveIterator;
 import java.util.function.Supplier;
 
+import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
+import org.apache.cassandra.index.sai.utils.SingletonIntIterator;
+
 import io.github.jbellis.jvector.util.BitSet;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.SparseBits;
-import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
-import org.apache.cassandra.index.sai.utils.SingletonIntIterator;
 
 public interface OnDiskOrdinalsMap extends AutoCloseable
 {

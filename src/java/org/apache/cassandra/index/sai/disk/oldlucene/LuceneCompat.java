@@ -20,15 +20,16 @@ package org.apache.cassandra.index.sai.disk.oldlucene;
 
 import java.nio.ByteOrder;
 
-import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutput;
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.utils.SeekingRandomAccessInput;
 import org.apache.lucene.backward_codecs.packed.LegacyDirectReader;
 import org.apache.lucene.backward_codecs.packed.LegacyDirectWriter;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
+
+import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutput;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.utils.SeekingRandomAccessInput;
 
 /**
  * Compatibility layer for Lucene 7.5 and earlier.

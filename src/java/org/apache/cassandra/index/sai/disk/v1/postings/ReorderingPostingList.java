@@ -21,9 +21,10 @@ package org.apache.cassandra.index.sai.disk.v1.postings;
 import java.io.IOException;
 import java.util.function.ToIntFunction;
 
+import org.apache.lucene.util.LongHeap;
+
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.utils.CloseableIterator;
-import org.apache.lucene.util.LongHeap;
 
 /**
  * A posting list for ANN search results.  Transforms results from similarity order to rowId order.

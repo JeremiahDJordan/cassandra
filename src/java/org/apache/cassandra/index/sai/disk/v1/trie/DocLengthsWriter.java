@@ -21,8 +21,9 @@ import java.io.Closeable;
 import java.io.IOException;
 
 import org.agrona.collections.Int2IntHashMap;
-import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;

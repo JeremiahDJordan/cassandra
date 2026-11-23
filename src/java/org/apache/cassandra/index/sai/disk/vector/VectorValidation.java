@@ -18,11 +18,12 @@
 
 package org.apache.cassandra.index.sai.disk.vector;
 
+import org.apache.cassandra.exceptions.InvalidRequestException;
+
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 
 public class VectorValidation
 {

@@ -19,8 +19,9 @@ package org.apache.cassandra.index.sai.disk.v1.bitpack;
 
 import java.io.IOException;
 
-import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.lucene.util.packed.DirectWriter;
+
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 
 /**
  * A writer for large monotonically increasing sequences of positive longs.

@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk;
 
 import java.io.Closeable;
 import java.io.IOException;
+
 import javax.annotation.concurrent.NotThreadSafe;
 
 /**

@@ -20,8 +20,6 @@ package org.apache.cassandra.index.sai.disk.format;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-
-import org.apache.lucene.index.CorruptIndexException;
 import java.util.Collection;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -29,6 +27,7 @@ import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
+import org.apache.lucene.index.CorruptIndexException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

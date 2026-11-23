@@ -21,14 +21,15 @@ package org.apache.cassandra.index.sai.utils;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.io.sstable.SSTableId;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 
 /**
  * A {@link PrimaryKey} that includes a {@link ByteComparable} value from a source index.

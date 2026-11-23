@@ -18,10 +18,11 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.Arrays;
 
-import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
+
+import org.apache.cassandra.cql3.LikePatterns;
 
 /**
  * Helpers for intersecting the Lucene {@link CompiledAutomaton}s of the CQL {@code LIKE} patterns (compiled by

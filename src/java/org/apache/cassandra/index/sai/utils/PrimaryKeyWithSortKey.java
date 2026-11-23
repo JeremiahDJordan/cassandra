@@ -20,7 +20,6 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
 
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -31,6 +30,8 @@ import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 
 /**
  * A PrimaryKey with one piece of metadata. Subclasses define the metadata, and to prevent unnecessary boxing, the

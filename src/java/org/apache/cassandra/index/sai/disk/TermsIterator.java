@@ -21,6 +21,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
+
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;

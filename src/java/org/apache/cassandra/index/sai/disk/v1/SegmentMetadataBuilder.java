@@ -26,11 +26,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
-
 import javax.annotation.Nonnull;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.base.Preconditions;
+
+import org.apache.lucene.util.BytesRef;
 
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -43,7 +44,6 @@ import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.apache.lucene.util.BytesRef;
 
 /**
  * {@link SegmentMetadata} contains a lot of information, so it got its own Builder.

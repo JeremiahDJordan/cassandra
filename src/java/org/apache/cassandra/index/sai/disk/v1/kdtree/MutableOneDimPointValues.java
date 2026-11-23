@@ -19,8 +19,9 @@ package org.apache.cassandra.index.sai.disk.v1.kdtree;
 
 import java.io.IOException;
 
-import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
 import org.apache.lucene.util.BytesRef;
+
+import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
 
 public abstract class MutableOneDimPointValues extends MutablePointValues
 {

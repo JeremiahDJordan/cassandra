@@ -24,12 +24,13 @@ import java.util.NoSuchElementException;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.Int2IntHashMap;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.ByteBlockPool;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefHash;
 import org.apache.lucene.util.Counter;
+
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Indexes strings into an on-heap inverted index to be flushed in an SSTable attached index later.

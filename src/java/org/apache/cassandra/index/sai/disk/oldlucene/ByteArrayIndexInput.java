@@ -23,8 +23,9 @@ import java.io.UncheckedIOException;
 import java.nio.ByteOrder;
 import java.util.Locale;
 
-import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.lucene.store.RandomAccessInput;
+
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
 
 /**
  * A {@link IndexInput} backed by a byte array.
