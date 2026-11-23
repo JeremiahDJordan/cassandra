@@ -91,7 +91,7 @@ public class NemesisSegmentCompactor<V> extends AbstractSegmentCompactor<V>
     {
         for (SSTableTxnWriter writer : writers)
         {
-            cfs.addSSTables(writer.finish(true));
+            cfs.addSSTables(writer.finish(true, cfs.getStorageHandler()));
             writer.close();
         }
         Arrays.fill(writers, null);

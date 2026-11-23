@@ -60,7 +60,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.compaction.ActiveCompactionsTracker;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionIterator;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -315,7 +314,7 @@ public class AccordJournalBurnTest extends BurnTestBase
                                                                                      controller,
                                                                                      0,
                                                                                      nextTimeUUID(),
-                                                                                     ActiveCompactionsTracker.NOOP, null,
+                                                                                     null, null,
                                                                                      () -> getCompactionInfo(node, table.getTableId()),
                                                                                      () -> Version.V1))
                                  {
