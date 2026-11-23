@@ -43,7 +43,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -164,7 +163,6 @@ import org.apache.cassandra.streaming.StreamState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.CounterId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
@@ -1294,26 +1292,6 @@ public class Util
 
         for (SSTableReader reader : cfs.getLiveSSTables())
             assertEquals(0, ((SSTableReaderWithFilter) reader).getFilterOffHeapSize());
-    }
-
-    /**
-     * Setups Gossiper to mimic the upgrade behaviour when {@link Gossiper#isUpgradingFromVersionLowerThan(CassandraVersion)}
-     * or {@link Gossiper#hasMajorVersion3OrUnknownNodes()} is called.
-     */
-    public static void setUpgradeFromVersion(String version)
-    {
-        if (!Gossiper.instance.isEnabled())
-            Gossiper.instance.maybeInitializeLocalState(0);
-
-        int v = Optional.ofNullable(Gossiper.instance.getEndpointStateForEndpoint(FBUtilities.getBroadcastAddressAndPort()))
-                        .map(ep -> ep.getApplicationState(ApplicationState.RELEASE_VERSION))
-                        .map(rv -> rv.version)
-                        .orElse(0);
-
-        Gossiper.instance.addLocalApplicationState(ApplicationState.RELEASE_VERSION,
-                                                   VersionedValue.unsafeMakeVersionedValue(version, v + 1));
-
-        Gossiper.instance.clusterVersionProvider.reset();
     }
 
     /**
