@@ -30,10 +30,10 @@ import org.apache.cassandra.utils.btree.BTree;
 public class ComplexColumnDataTest
 {
     private ColumnMetadata complexColumn = ColumnMetadata.regularColumn("ks", "tab", "col0",
-                                                                        MapType.getInstance(Int32Type.instance, Int32Type.instance, true));
+                                                                        MapType.getInstance(Int32Type.instance, Int32Type.instance, true), ColumnMetadata.NO_UNIQUE_ID);
 
     private ColumnMetadata simpleColumn = ColumnMetadata.regularColumn("ks", "tab", "col1",
-                                                                       Int32Type.instance);
+                                                                       Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID);
 
     @Test
     public void testEmptyComplexColumn()
