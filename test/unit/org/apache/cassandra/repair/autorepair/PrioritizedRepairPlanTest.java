@@ -63,7 +63,7 @@ public class PrioritizedRepairPlanTest extends CQLTester
     @BeforeClass
     public static void setup()
     {
-        // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_1, the test default
+        // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_2, the test default
         originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         StorageService.instance.doAutoRepairSetup();
