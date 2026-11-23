@@ -3050,7 +3050,14 @@ public class RowFilter
         public static CustomExpression build(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
             // delegate the expression creation to the target custom index
-            return Keyspace.openAndGetStore(metadata).indexManager.getIndex(targetIndex).customExpressionFor(metadata, value);
+            return index(metadata, targetIndex).customExpressionFor(metadata, value);
+        }
+
+        private static Index index(TableMetadata table, IndexMetadata targetIndex)
+        {
+            // the indexes of a virtual table are only known to the table's own registry
+            return table.isVirtual() ? IndexRegistry.obtain(table).getIndex(targetIndex)
+                                     : Keyspace.openAndGetStore(table).indexManager.getIndex(targetIndex);
         }
 
         private static ColumnMetadata makeDefinition(TableMetadata table, IndexMetadata index)
@@ -3075,10 +3082,7 @@ public class RowFilter
         {
             return String.format("expr(%s, %s)",
                                  ColumnIdentifier.maybeQuote(targetIndex.name),
-                                 Keyspace.openAndGetStore(table)
-                                         .indexManager
-                                         .getIndex(targetIndex)
-                                         .customExpressionValueType());
+                                 index(table, targetIndex).customExpressionValueType());
         }
 
         @Override
