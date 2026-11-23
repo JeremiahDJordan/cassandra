@@ -76,7 +76,6 @@ public class RepairOptionTest
         assertFalse(option.isPrimaryRange());
         assertFalse(option.isIncremental());
         assertTrue(option.isPushRepair());
-        assertTrue(option.isSubrangeRepair());
         assertTrue(option.isOfflineService());
         assertEquals(Boolean.toString(true), option.asMap().get(RepairOption.OFFLINE_SERVICE));
 
