@@ -1100,7 +1100,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             internodeMessagingStarted = false;
             error = parallelRun(error, executor, () -> ClusterMetadataService.instance().log().close());
             error = parallelRun(error, executor, () -> ClusterMetadataService.instance().shutdownLogTasksNow());
-            error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
             error = parallelRun(error, executor,
                                 // can only shutdown message once, so if the test shutsdown an instance, then ignore the failure
                                 // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
