@@ -999,7 +999,7 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-map</artifactId>
-        <version>3.24ea4</version>
+        <version>3.25ea6</version>
         <exclusions>
           <exclusion>
               <!-- pulls in affinity-3.23ea1 which pulls in third-party-bom-3.22.4-SNAPSHOT -->
