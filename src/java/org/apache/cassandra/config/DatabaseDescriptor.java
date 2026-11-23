@@ -1983,11 +1983,10 @@ public class DatabaseDescriptor
         {
             try
             {
-                File commitLogLocation = getCommitLogLocation();
-
-                if (commitLogLocation == null)
+                if (conf.commitlog_directory == null)
                     throw new ConfigurationException("commitlog_directory must be specified", false);
 
+                File commitLogLocation = new File(conf.commitlog_directory);
                 PathUtils.createDirectoriesIfNotExists(commitLogLocation.toPath());
                 directIOSupported = FileUtils.isDirectIOSupported(commitLogLocation);
             }
