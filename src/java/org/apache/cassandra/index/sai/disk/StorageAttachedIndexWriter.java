@@ -32,7 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
@@ -83,11 +83,11 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
-                                      LifecycleNewTracker lifecycleNewTracker,
+                                      ILifecycleTransaction txn,
                                       long keyCount,
                                       TableMetrics tableMetrics) throws IOException
     {
-        this(indexDescriptor, tableMetadata, indices, indices, lifecycleNewTracker, keyCount, false, true, tableMetrics);
+        this(indexDescriptor, tableMetadata, indices, indices, txn, keyCount, false, true, tableMetrics);
     }
 
     /**
@@ -96,12 +96,12 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
-                                      LifecycleNewTracker lifecycleNewTracker,
+                                      ILifecycleTransaction txn,
                                       long keyCount,
                                       boolean perIndexComponentsOnly,
                                       TableMetrics tableMetrics) throws IOException
     {
-        this(indexDescriptor, tableMetadata, indices, indices, lifecycleNewTracker, keyCount, perIndexComponentsOnly, tableMetrics);
+        this(indexDescriptor, tableMetadata, indices, indices, txn, keyCount, perIndexComponentsOnly, tableMetrics);
     }
 
     /**
@@ -114,19 +114,19 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
                                       Collection<StorageAttachedIndex> nonQueryableOnAbort,
-                                      LifecycleNewTracker lifecycleNewTracker,
+                                      ILifecycleTransaction txn,
                                       long keyCount,
                                       boolean perIndexComponentsOnly,
                                       TableMetrics tableMetrics) throws IOException
     {
-        this(indexDescriptor, tableMetadata, indices, nonQueryableOnAbort, lifecycleNewTracker, keyCount, perIndexComponentsOnly, false, tableMetrics);
+        this(indexDescriptor, tableMetadata, indices, nonQueryableOnAbort, txn, keyCount, perIndexComponentsOnly, false, tableMetrics);
     }
 
     private StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                        TableMetadata tableMetadata,
                                        Collection<StorageAttachedIndex> indices,
                                        Collection<StorageAttachedIndex> nonQueryableOnAbort,
-                                       LifecycleNewTracker lifecycleNewTracker,
+                                       ILifecycleTransaction txn,
                                        long keyCount,
                                        boolean perIndexComponentsOnly,
                                        boolean componentsListedUpFront,
@@ -141,11 +141,11 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         // format version, because that is what `IndexContext.keyFactory` always uses (see ctor)
         this.primaryKeyFactory = onDiskFormat.newPrimaryKeyFactory(tableMetadata.comparator);
         this.indices = indices;
-        this.opType = lifecycleNewTracker.opType();
+        this.opType = txn.opType();
         this.rowMapping = RowMapping.create(opType);
         this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
                                                                                         indexDescriptor,
-                                                                                        lifecycleNewTracker,
+                                                                                        txn,
                                                                                         rowMapping,
                                                                                         keyCount))
                                       .filter(Objects::nonNull) // a null here means the column had no data to flush

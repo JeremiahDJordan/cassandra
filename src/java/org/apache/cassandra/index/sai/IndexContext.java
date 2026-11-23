@@ -54,7 +54,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.GuardrailsConfig;
 import org.apache.cassandra.db.guardrails.MaxThreshold;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
@@ -839,10 +839,10 @@ public class IndexContext
         liveMemtables.remove(discarded);
     }
 
-    public MemtableIndex getPendingMemtableIndex(LifecycleNewTracker tracker)
+    public MemtableIndex getPendingMemtableIndex(ILifecycleTransaction txn)
     {
         return liveMemtables.keySet().stream()
-                            .filter(m -> tracker.equals(m.getFlushTransaction()))
+                            .filter(m -> txn.equals(m.getFlushTransaction()))
                             .findFirst()
                             .map(liveMemtables::get)
                             .orElse(null);

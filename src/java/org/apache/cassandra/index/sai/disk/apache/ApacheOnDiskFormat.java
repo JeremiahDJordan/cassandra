@@ -31,7 +31,7 @@ import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -238,7 +238,7 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
     }
 
     @Override
-    public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index, IndexDescriptor indexDescriptor, LifecycleNewTracker tracker, RowMapping rowMapping, long keyCount)
+    public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index, IndexDescriptor indexDescriptor, ILifecycleTransaction txn, RowMapping rowMapping, long keyCount)
     {
         throw new UnsupportedOperationException("The Apache Cassandra SAI format is read-only");
     }
