@@ -21,6 +21,7 @@ package org.apache.cassandra.service.accord.txn;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.RandomAccess;
 import java.util.function.Supplier;
 
@@ -156,8 +157,8 @@ public class TxnDataRangeValue extends ArrayList<FilteredPartition> implements T
             Row staticRow = partition.staticRow();
             if (staticRow != null)
                 size += staticRow.unsharedHeapSize();
-            for (Row row : partition)
-                size += row.unsharedHeapSize();
+            for (Iterator<Row> rows = partition.rowIterator(); rows.hasNext(); )
+                size += rows.next().unsharedHeapSize();
         }
 
         // TODO: Include the other parts of FilteredPartition after we rebase to pull in BTreePartitionData?

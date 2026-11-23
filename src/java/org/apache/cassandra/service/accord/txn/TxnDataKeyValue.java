@@ -19,6 +19,7 @@
 package org.apache.cassandra.service.accord.txn;
 
 import java.io.IOException;
+import java.util.Iterator;
 
 import accord.primitives.Ranges;
 import accord.utils.Invariants;
@@ -73,8 +74,8 @@ public class TxnDataKeyValue extends FilteredPartition implements TxnDataValue
         Row staticRow = staticRow();
         if (staticRow != null)
             size += staticRow.unsharedHeapSize();
-        for (Row row : this)
-            size += row.unsharedHeapSize();
+        for (Iterator<Row> rows = rowIterator(); rows.hasNext(); )
+            size += rows.next().unsharedHeapSize();
         // TODO: Include the other parts of FilteredPartition after we rebase to pull in BTreePartitionData?
         return size;
     }
