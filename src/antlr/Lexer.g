@@ -246,10 +246,8 @@ K_SELECT_MASKED: S E L E C T '_' M A S K E D;
 K_VECTOR:       V E C T O R;
 K_EDGE:        E D G E;
 K_VERTEX:      V E R T E X;
-K_LABEL:       L A B E L;
 
 K_DROPPED:     D R O P P E D;
-K_COLUMN:      C O L U M N;
 K_RECORD:      R E C O R D;
 K_ANN:         A N N;
 K_BM25:        B M '2' '5';
