@@ -30,6 +30,7 @@ import org.junit.Test;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -95,6 +96,7 @@ public class WhereClauseMutationTest extends CQLTester
                                                                         rawStatement.limit,
                                                                         rawStatement.perPartitionLimit,
                                                                         null,
+                                                                        rawStatement.source,
                                                                         SelectOptions.EMPTY);
 
                         selectStatement = rawStatement.prepare(queryState.getClientState());
@@ -112,18 +114,10 @@ public class WhereClauseMutationTest extends CQLTester
 
     private Relation mutateRelation(Relation original)
     {
-        // Only perform the mutation on single column relations
-        if (original instanceof SingleColumnRelation)
-        {
-            SingleColumnRelation singleColumnRelation = (SingleColumnRelation)original;
-            // Make sure we are only changing the primary key column
-            if (singleColumnRelation.getEntity().toCQLString().equals("pk"))
-                // Return a new SingleColumnRelation with the primary key column
-                // value changed to "mutated"
-                return new SingleColumnRelation(singleColumnRelation.getEntity(),
-                                                singleColumnRelation.operator(),
-                                                Constants.Literal.string("mutated"));
-        }
+        // Only perform the mutation on the partition key relation, which is always a single column relation
+        if (!original.onToken() && original.column().toCQLString().equals("pk"))
+            // Return a new relation with the partition key value changed to "mutated"
+            return Relation.singleColumn(original.column(), original.operator(), Constants.Literal.string("mutated"));
         return original;
     }
 }
