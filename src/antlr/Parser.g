@@ -356,7 +356,7 @@ letStatement returns [SelectStatement.RawStatement expr]
           SelectStatement.Parameters params = new SelectStatement.Parameters(Collections.emptyList(), Collections.emptyList(), false, false, false, $txnVar.text);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
 
-          $expr = new SelectStatement.RawStatement(cf, params, assignments, where, limit, null, stmtSrc(), SelectOptions.EMPTY);
+          $expr = new SelectStatement.RawStatement(cf, params, assignments, where, limit, null, null, stmtSrc(), SelectOptions.EMPTY);
       }
     ;
     
