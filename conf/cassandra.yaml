@@ -1217,11 +1217,11 @@ snapshot_links_per_second: 0
 # loaded using the service loader mechanism. In this section, one can select
 # the format for created sstables and pass additional parameters for the formats
 # available on the classpath.
-# The default format is "big", the legacy SSTable format in use since Cassandra 3.0.
-# Cassandra versions 5.0 and later also support the trie-indexed "bti" format,
-# which offers better performance.
+# The default format is the trie-indexed "bti" format, which offers better performance.
+# "big" is the legacy SSTable format in use since Cassandra 3.0; select it when
+# storage_compatibility_mode is CASSANDRA_4, which doesn't accept "bti".
 #sstable:
-#  selected_format: big
+#  selected_format: bti
 
 # Granularity of the collation index of rows within a partition.
 # Applies to both BIG and BTI SSTable formats. In both formats,
