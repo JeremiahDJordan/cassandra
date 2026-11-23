@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
 
@@ -64,6 +65,43 @@ public class LazyVirtualTableTest extends CQLTester
         RandomTestRunner.test().withSeed(3606318398900145565L).check(this::testOne);
         for (int i = 0 ; i < 10 ; ++i)
             RandomTestRunner.test().check(this::testOne);
+    }
+
+    @Test
+    public void testDisjunctionOnNarrowedColumn()
+    {
+        class NarrowedTable extends AbstractLazyVirtualTable
+        {
+            NarrowedTable()
+            {
+                super(LazyVirtualTableTest.metadata(1, 1, "narrowed"), FAIL, ASC, ASC);
+            }
+
+            @Override
+            protected void collect(PartitionsCollector collector)
+            {
+                FilterRange<Integer> range = collector.filters("v1", Function.identity(), i -> i + 1, i -> i - 1);
+                int min = range.min == null ? 0 : Math.max(0, range.min);
+                int max = range.max == null ? 9 : Math.min(9, range.max);
+                for (int i = min ; i <= max ; ++i)
+                {
+                    int v = i;
+                    collector.partition(i).collect(rows -> rows.add().lazyCollect(cols -> cols.add("v1", v)));
+                }
+            }
+        }
+
+        VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(KEYSPACE, List.of(new NarrowedTable())));
+
+        String table = KEYSPACE + ".narrowed";
+        assertRows(execute("SELECT * FROM " + table + " WHERE v1 >= 2 AND v1 < 4 ALLOW FILTERING"),
+                   row(2, 2), row(3, 3));
+        assertRows(execute("SELECT * FROM " + table + " WHERE v1 = 1 OR v1 = 2 ALLOW FILTERING"),
+                   row(1, 1), row(2, 2));
+        assertRows(execute("SELECT * FROM " + table + " WHERE v1 > 7 OR v1 < 2 ALLOW FILTERING"),
+                   row(0, 0), row(1, 1), row(8, 8), row(9, 9));
+        assertRows(execute("SELECT * FROM " + table + " WHERE v1 >= 3 AND (v1 = 1 OR v1 = 4) ALLOW FILTERING"),
+                   row(4, 4));
     }
 
     private void testOne(RandomSource rnd)

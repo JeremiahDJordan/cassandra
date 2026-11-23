@@ -2157,7 +2157,8 @@ public class AccordDebugKeyspace extends VirtualKeyspace
             {
                 TxnKindsAndDomains tmpKinds = TxnKindsAndDomains.ALL;
                 Participants<?> tmpIntersects = null;
-                for (RowFilter.Expression expr : collector.rowFilter().getExpressions())
+                RowFilter.FilterElement root = collector.rowFilter().root();
+                for (RowFilter.Expression expr : root.isDisjunction() ? Collections.<RowFilter.Expression>emptyList() : root.expressions())
                 {
                     if (expr.isCustom())
                     {

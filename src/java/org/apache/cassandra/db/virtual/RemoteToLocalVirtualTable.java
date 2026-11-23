@@ -354,7 +354,7 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
         }
 
         CompositeType type = (CompositeType) local.partitionKeyType;
-        int pkCount = type.types.size();
+        int pkCount = type.subTypes.size();
         return (pk) -> {
             System.arraycopy(type.split(pk.getKey()), 0, cks, 0, pkCount);
             return cks.clone();
@@ -366,14 +366,17 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
         if (rowFilter.isEmpty())
             return rowFilter;
 
-        RowFilter result = RowFilter.create(false);
-        for (RowFilter.Expression in : rowFilter.getExpressions())
+        if (rowFilter.containsDisjunctions())
+            throw new InvalidRequestException("OR is not supported for the underlying table");
+
+        RowFilter.Builder result = RowFilter.builder(false);
+        for (RowFilter.Expression in : rowFilter.root().expressions())
         {
             RowFilter.Expression out = in.rebind(local);
             if (out != null)
                 result.add(out);
         }
-        return result;
+        return result.build();
     }
 
     private List<Request> rebind(TableMetadata local, Slice slice, boolean reversed, RowFilter rowFilter, ColumnFilter columnFilter)
@@ -397,13 +400,9 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
             while (commonPrefixLength < minCount && equalPart(start, end, commonPrefixLength))
                 ++commonPrefixLength;
 
-            RowFilter commonRowFilter = rowFilter;
-            if (commonPrefixLength > 0)
-            {
-                commonRowFilter = copy(commonRowFilter);
-                for (int i = 0 ; i < commonPrefixLength ; ++i)
-                    commonRowFilter.add(pks.get(i), Operator.EQ, starts[i]);
-            }
+            RowFilter.Builder commonRowFilter = copy(rowFilter);
+            for (int i = 0 ; i < commonPrefixLength ; ++i)
+                commonRowFilter.add(pks.get(i), Operator.EQ, starts[i]);
 
             Operator lastStartOp = start.isInclusive() ? Operator.GTE : Operator.GT;
             Operator lastEndOp = end.isInclusive() ? Operator.LTE : Operator.LT;
@@ -412,7 +411,7 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
                 // can simply add our remaining filters and continue on our way
                 addExpressions(commonRowFilter, pks, commonPrefixLength, starts, Operator.GTE, lastStartOp);
                 addExpressions(commonRowFilter, pks, commonPrefixLength, ends, Operator.LTE, lastEndOp);
-                return List.of(new Request(DataRange.allData(local.partitioner), commonRowFilter, columnFilter));
+                return List.of(new Request(DataRange.allData(local.partitioner), commonRowFilter.build(), columnFilter));
             }
 
             throw new InvalidRequestException("This table currently does not support the complex partial partition key filters implied for the underlying table");
@@ -473,15 +472,15 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
         return 0 == start.accessor().compare(start.get(i), end.get(i), end.accessor());
     }
 
-    private static RowFilter copy(RowFilter copy)
+    private static RowFilter.Builder copy(RowFilter copy)
     {
-        RowFilter newRowFilter = RowFilter.create(false);
-        for (RowFilter.Expression expression : copy)
+        RowFilter.Builder newRowFilter = RowFilter.builder(false);
+        for (RowFilter.Expression expression : copy.root().expressions())
             newRowFilter.add(expression);
         return newRowFilter;
     }
 
-    private static void addExpressions(RowFilter rowFilter, List<ColumnMetadata> cms, int start, ByteBuffer[] values, Operator op, Operator lastOp)
+    private static void addExpressions(RowFilter.Builder rowFilter, List<ColumnMetadata> cms, int start, ByteBuffer[] values, Operator op, Operator lastOp)
     {
         for (int i = start ; i < values.length ; ++i)
             rowFilter.add(cms.get(i), i + 1 == values.length ? lastOp : op, values[i]);
@@ -555,8 +554,10 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
 
         try (BTree.FastBuilder<ColumnData> columns = BTree.fastBuilder())
         {
-            for (Row row : update)
+            Iterator<Row> rows = update.rowIterator();
+            while (rows.hasNext())
             {
+                Row row = rows.next();
                 Clustering<?> clustering = row.clustering();
                 DecoratedKey key = remoteClusteringToLocalPartitionKey(local, clustering, pkCount, pkBuffer);
                 builder = maybeRolloverAndWait(key, builder, results, endpoint);
@@ -581,7 +582,7 @@ public class RemoteToLocalVirtualTable extends AbstractLazyVirtualTable
         {
             if (builder != null)
                 waiting.add(send(Verb.VIRTUAL_MUTATION_REQ, new VirtualMutation(builder.build()), endpoint));
-            builder = new PartitionUpdate.Builder(local, key, local.regularAndStaticColumns(), 8);
+            builder = PartitionUpdate.builder(local, key, local.regularAndStaticColumns(), 8);
             while (waiting.size() >= MAX_CONCURRENCY)
                 waiting.pollFirst().syncThrowUncheckedOnInterrupt();
         }

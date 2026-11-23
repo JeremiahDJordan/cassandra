@@ -303,7 +303,10 @@ public abstract class AbstractLazyVirtualTable implements VirtualTable
         {
             ColumnMetadata column = columnLookup.get(columnName);
             O min = null, max = null;
-            for (RowFilter.Expression expression : rowFilter().getExpressions())
+            RowFilter.FilterElement root = rowFilter().root();
+            // expressions under an OR can't narrow what is generated
+            List<RowFilter.Expression> conjuncts = root.isDisjunction() ? Collections.emptyList() : root.expressions();
+            for (RowFilter.Expression expression : conjuncts)
             {
                 if (!expression.column().equals(column))
                     continue;
