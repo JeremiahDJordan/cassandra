@@ -22,11 +22,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.dht.BootStrapper;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.service.paxos.Ballot.Flag.NONE;
@@ -38,22 +35,12 @@ import static org.apache.cassandra.service.paxos.BallotGenerator.Global.nextBall
  * {@link PaxosPrepare.Request} and {@link PaxosPropose.Request} are accessible.
  * <p>
  * Each helper goes through the real production {@code doVerb} path so that all sensor-wiring
- * logic in the handler is exercised. The local node is registered in {@link org.apache.cassandra.locator.TokenMetadata}
- * with a Murmur3 token so that {@link Paxos#isInRangeAndShouldProcess} passes without requiring a full
- * server bootstrap via {@code StorageService.instance.initServer()}.
+ * logic in the handler is exercised. Callers prepare the server with {@code SchemaLoader.prepareServer()}, which
+ * registers the local node with a token, so that {@link Paxos#isInRangeAndShouldProcess} passes without requiring a
+ * full server bootstrap via {@code StorageService.instance.initServer()}.
  */
 public class PaxosV2TestHelper
 {
-    static
-    {
-        // Register the local broadcast address with a token so that isInRangeAndShouldProcess returns true
-        // for any key in a single-node ring (RF=1). getRandomTokens uses the TokenMetadata's own partitioner,
-        // which ensures token type compatibility regardless of which partitioner is active at class load time.
-        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
-        metadata.updateNormalTokens(BootStrapper.getRandomTokens(metadata, 1),
-                                    FBUtilities.getBroadcastAddressAndPort());
-    }
-
     private PaxosV2TestHelper() {}
 
     /**
@@ -69,7 +56,8 @@ public class PaxosV2TestHelper
         PaxosPrepare.Request request = new PaxosPrepare.Request(nextBallot(NONE),
                                                                 localElectorate(),
                                                                 read,
-                                                                true);
+                                                                true,
+                                                                false);
         PaxosPrepare.requestHandler.doVerb(Message.builder(Verb.PAXOS2_PREPARE_REQ, request).build());
     }
 
@@ -127,7 +115,7 @@ public class PaxosV2TestHelper
         SinglePartitionReadCommand read = SinglePartitionReadCommand.fullPartitionRead(
                 cfs.metadata(), FBUtilities.nowInSeconds(), update.partitionKey());
         PaxosCommitAndPrepare.Request request = new PaxosCommitAndPrepare.Request(
-                agreed, nextBallot(NONE), localElectorate(), read, true);
+                agreed, nextBallot(NONE), localElectorate(), read, true, false);
         PaxosCommitAndPrepare.requestHandler.doVerb(
                 Message.builder(Verb.PAXOS2_COMMIT_AND_PREPARE_REQ, request).build());
     }
