@@ -300,7 +300,15 @@ public class Keyspace
 
     private Keyspace(String keyspaceName, SchemaProvider schema, boolean loadSSTables) throws UnknownKeyspaceException
     {
-        this(schema,  schema.getKeyspaceMetadata(keyspaceName), loadSSTables, true);
+        this(schema, existingKeyspaceMetadata(keyspaceName, schema), loadSSTables, true);
+    }
+
+    private static KeyspaceMetadata existingKeyspaceMetadata(String keyspaceName, SchemaProvider schema) throws UnknownKeyspaceException
+    {
+        KeyspaceMetadata metadata = schema.getKeyspaceMetadata(keyspaceName);
+        if (metadata == null)
+            throw new UnknownKeyspaceException(keyspaceName);
+        return metadata;
     }
 
     public Keyspace(SchemaProvider schema, KeyspaceMetadata metadata, boolean loadSSTables, boolean addIndexes)
