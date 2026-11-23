@@ -34,8 +34,6 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.dht.ByteOrderedPartitioner;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -43,7 +41,6 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.awaitility.Awaitility;
 import org.jboss.byteman.contrib.bmunit.BMRule;
@@ -82,9 +79,6 @@ public class MutatorTest
                                     SchemaLoader.standardCFMD(KEYSPACE_TRANSIENT, TABLE0),
                                     SchemaLoader.standardCFMD(KEYSPACE_TRANSIENT, TABLE1),
                                     SchemaLoader.standardCFMD(KEYSPACE_TRANSIENT, TABLE2));
-
-        Token token = ByteOrderedPartitioner.instance.getToken(ByteBufferUtil.bytes(1));
-        StorageService.instance.getTokenMetadata().updateNormalToken(token, FBUtilities.getBroadcastAddressAndPort());
     }
 
     @Before

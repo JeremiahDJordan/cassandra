@@ -30,6 +30,8 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import accord.primitives.Txn;
+
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
@@ -45,8 +47,6 @@ import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.RowIterator;
-import org.apache.cassandra.dht.ByteOrderedPartitioner;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -64,14 +64,15 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.paxos.AbstractPaxosRepair;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.BallotGenerator;
 import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.service.paxos.PaxosRepair;
 import org.apache.cassandra.service.paxos.PaxosState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
@@ -350,9 +351,6 @@ public class MutatorCasTest
                                     KeyspaceParams.simple(2),
                                     SchemaLoader.standardCFMD(KEYSPACE_RF2, TABLE));
 
-        Token token = ByteOrderedPartitioner.instance.getToken(ByteBufferUtil.bytes(1));
-        StorageService.instance.getTokenMetadata().updateNormalToken(token, FBUtilities.getBroadcastAddressAndPort());
-
         // The whole point of the test: the SPI singleton must be our recording implementation.
         assertThat(MutatorProvider.instance).isInstanceOf(RecordingMutator.class);
     }
@@ -372,13 +370,37 @@ public class MutatorCasTest
         RecordingMutator.reset();
     }
 
+    /** A Paxos-only CAS request: these tests don't run CAS through Accord. */
+    private static abstract class PaxosCASRequest implements CASRequest
+    {
+        private final Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+
+        @Override
+        public Dispatcher.RequestTime requestTime()
+        {
+            return requestTime;
+        }
+
+        @Override
+        public Txn toAccordTxn(ClusterMetadata cm, ConsistencyLevel consistencyLevel, ConsistencyLevel commitConsistencyLevel, ClientState clientState, long nowInSecs)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageProxy.ConsensusAttemptResult toCasResult(TxnResult txnResult)
+        {
+            throw new UnsupportedOperationException();
+        }
+    }
+
     /**
      * A CAS on {@code (KEYSPACE, TABLE, key)} whose condition is "the partition is empty" and whose
      * update inserts one row {@code (name='r1', val=value)}.
      */
     private static CASRequest ifEmptyInsert(TableMetadata metadata, DecoratedKey key, String value)
     {
-        return new CASRequest()
+        return new PaxosCASRequest()
         {
             @Override
             public SinglePartitionReadCommand readCommand(long nowInSec)
@@ -531,7 +553,7 @@ public class MutatorCasTest
         TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
         DecoratedKey key = dk("cas_throwing_v2");
 
-        CASRequest poisoned = new CASRequest()
+        CASRequest poisoned = new PaxosCASRequest()
         {
             @Override
             public SinglePartitionReadCommand readCommand(long nowInSec)
