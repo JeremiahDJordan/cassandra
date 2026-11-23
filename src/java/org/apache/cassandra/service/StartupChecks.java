@@ -97,6 +97,7 @@ import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PORT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_TMD_PROVIDER_PROPERTY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_KERNEL_BUG_1057843_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VM_NAME;
@@ -150,6 +151,7 @@ public class StartupChecks
                                                                       checkKernelParamsForAsyncProfiler,
                                                                       checkYamlConfig,
                                                                       checkTableSettings,
+                                                                      checkTokenMetadataProvider,
                                                                       new DataResurrectionCheck());
 
     public List<StartupCheck> getChecks()
@@ -984,6 +986,24 @@ public class StartupChecks
             {
                 throw new StartupException(StartupException.ERR_WRONG_CONFIG, "Fatal exception during initialization", e);
             }
+        }
+    };
+
+    public static final StartupCheck checkTokenMetadataProvider = new StartupCheck()
+    {
+        @Override
+        public String name()
+        {
+            return "token_metadata_provider";
+        }
+
+        @Override
+        public void execute(StartupChecksConfiguration configuration) throws StartupException
+        {
+            if (CUSTOM_TMD_PROVIDER_PROPERTY.isPresent())
+                throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                           String.format("The %s system property is no longer supported: token ownership " +
+                                                         "comes from the cluster metadata.", CUSTOM_TMD_PROVIDER_PROPERTY.getKey()));
         }
     };
 
