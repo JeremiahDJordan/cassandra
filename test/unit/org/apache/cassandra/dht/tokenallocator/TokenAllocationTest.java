@@ -43,6 +43,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleLocationProvider;
+import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.StorageService;
@@ -224,6 +225,32 @@ public class TokenAllocationTest extends CassandraTestBase
                 failed = true;
         }
         Assert.assertFalse(String.format("One of the nodes in the rack has over %.2f%% overutilization.", permittedOver * 100), failed);
+    }
+
+    @Test
+    public void testAllocateTokensForAddedNodesGroupedByRack() throws UnknownHostException
+    {
+        int vn = 8;
+        String ks = "TokenAllocationTestNTSKeyspaceAddedNodes";
+        String dc = "1";
+        KeyspaceMetadata keyspace = KeyspaceMetadata.create(ks, KeyspaceParams.nts(dc, 2));
+
+        ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.1.0.255"), dc, Integer.toString(0));
+        ClusterMetadataTestHelper.addOrUpdateKeyspace(keyspace);
+        for (int i = 0; i < 3; ++i)
+            generateFakeEndpoints(2, vn, dc, Integer.toString(i));
+
+        // nodes added to the allocation's own metadata, twice through the 3 racks, are allocated as if the
+        // allocation had been created with them
+        AbstractReplicationStrategy rs = ClusterMetadata.current().schema.getKeyspaces().get(ks).get().replicationStrategy;
+        TokenAllocation allocation = TokenAllocation.create(ClusterMetadata.current(), rs, vn);
+        for (int i = 0; i < 6; ++i)
+        {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByName("127." + dc + ".9." + (i + 1));
+            allocation.addNodeToMetadata(endpoint, new Location(dc, Integer.toString(i % 3)));
+            Collection<Token> expected = TokenAllocation.create(allocation.metadata, rs, vn).allocate(endpoint);
+            assertEquals(new HashSet<>(expected), new HashSet<>(allocation.allocate(endpoint)));
+        }
     }
 
     /**
