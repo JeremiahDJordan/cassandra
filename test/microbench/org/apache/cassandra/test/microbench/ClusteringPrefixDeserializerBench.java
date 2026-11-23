@@ -136,7 +136,7 @@ public class ClusteringPrefixDeserializerBench
             SerializationHeader.serializer.serialize(format.getLatestVersion(), header.toComponent(), out);
             SerializationHeader.Component component = SerializationHeader.serializer.deserialize(format.getLatestVersion(),
                                                                                                    new DataInputBuffer(out.buffer(), true));
-            return component.toHeader(metadata);
+            return component.toHeader(metadata.toString(), metadata, format.getLatestVersion(), false);
         }
     }
 
