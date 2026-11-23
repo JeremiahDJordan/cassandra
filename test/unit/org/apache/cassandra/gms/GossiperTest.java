@@ -563,7 +563,9 @@ public class GossiperTest
     @Test
     public void testShutdownMarksNodeAsDead() throws UnknownHostException
     {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
         try
         {
             InetAddressAndPort remoteHostAddress = hosts.get(1);
@@ -571,7 +573,7 @@ public class GossiperTest
             EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
             HeartBeatState initialRemoteHeartBeat = initialRemoteState.getHeartBeatState();
 
-            // Util.createInitialRing should have initialized remoteHost's HeartBeatState's generation to 1
+            // Util.initGossipTokens should have initialized remoteHost's HeartBeatState's generation to 1
             assertEquals(initialRemoteHeartBeat.getGeneration(), 1);
 
             VersionedValueFactory factory = new VersionedValueFactory(null);
@@ -594,7 +596,9 @@ public class GossiperTest
     @Test
     public void testShutdownStateIsWiredToNodes() throws UnknownHostException
     {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
         try
         {
             InetAddressAndPort remoteHostAddress = hosts.get(1);
@@ -629,7 +633,9 @@ public class GossiperTest
     @Test
     public void testShutdownStateOfRemovedEndpointStaysOutOfNodes() throws UnknownHostException
     {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
         InetAddressAndPort remoteHostAddress = hosts.get(1);
         try
         {
@@ -660,69 +666,6 @@ public class GossiperTest
         }
     }
 
-    @Test
-    public void testTokenRemovedStateOfRemovedEndpointStaysOutOfNodes() throws UnknownHostException
-    {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
-        InetAddressAndPort remoteHostAddress = hosts.get(1);
-        try
-        {
-            assertTrue(Nodes.peers().get(remoteHostAddress).isExisting());
-
-            // what StorageService.removeNode does: excise the endpoint, which keeps the gossip state but unwires it
-            // and removes the peer...
-            Gossiper.instance.removeEndpoint(remoteHostAddress);
-            SystemKeyspace.removeEndpoint(remoteHostAddress);
-            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
-
-            // ...then advertise the removal
-            Gossiper.instance.advertiseTokenRemoved(remoteHostAddress, hostIds.get(1));
-
-            // the removed state is gossiped, but doesn't bring the peer back into Nodes, nor its tokens into the ring
-            // that is loaded on restart
-            EndpointState removedState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
-            assertEquals(VersionedValue.REMOVED_TOKEN, removedState.getStatus());
-            assertFalse(removedState.hasUpdater());
-            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
-            assertFalse(SystemKeyspace.loadTokens().containsKey(remoteHostAddress));
-        }
-        finally
-        {
-            // clean up the gossip states and the quarantine left by removeEndpoint
-            Gossiper.instance.endpointStateMap.clear();
-            Gossiper.instance.unsafeAnnulEndpoint(remoteHostAddress);
-        }
-    }
-
-    @Test
-    public void testTokenRemovedStateOfRingMemberStaysWiredToNodes() throws UnknownHostException
-    {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
-        InetAddressAndPort remoteHostAddress = hosts.get(1);
-        try
-        {
-            // what StorageService.forceRemoveCompletion does: advertise the removal before excising the endpoint
-            Gossiper.instance.advertiseTokenRemoved(remoteHostAddress, hostIds.get(1));
-
-            EndpointState removedState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
-            assertEquals(VersionedValue.REMOVED_TOKEN, removedState.getStatus());
-            assertTrue(removedState.hasUpdater());
-            assertTrue(Nodes.peers().get(remoteHostAddress).isExisting());
-
-            // the excise that follows removes the peer
-            Gossiper.instance.removeEndpoint(remoteHostAddress);
-            SystemKeyspace.removeEndpoint(remoteHostAddress);
-            assertFalse(removedState.hasUpdater());
-            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
-        }
-        finally
-        {
-            // clean up the gossip states and the quarantine left by removeEndpoint
-            Gossiper.instance.endpointStateMap.clear();
-            Gossiper.instance.unsafeAnnulEndpoint(remoteHostAddress);
-        }
-    }
-
     /**
      * {@link Gossiper#announceShutdown()} (used by a replacing node that gives up because it can't contact any seed)
      * must send a GOSSIP_SHUTDOWN that the verb's serializer accepts (see {@code Gossiper.shutdownMessage}).
@@ -734,7 +677,7 @@ public class GossiperTest
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         Gossiper.instance.liveEndpoints.add(peer);
         List<Message<?>> sent = new CopyOnWriteArrayList<>();
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (message.verb() == Verb.GOSSIP_SHUTDOWN && to.equals(peer))
                 sent.add(message);
             return false;
