@@ -426,7 +426,7 @@ public class RepairTokenRangeSplitterTest extends CQLTester
         List<Range<Token>> tokenRanges = AutoRepairUtils.getTokenRanges(true, SchemaConstants.AUTH_KEYSPACE_NAME);
         long tableSizeInBytes = 100L;
         long tableSizeInBytesPerTokenRange = tableSizeInBytes / tokenRanges.size();
-        for (String tableName : AuthKeyspace.TABLE_NAMES)
+        for (String tableName : AuthKeyspace.tableNames())
         {
             String ksTableName = getKeyspaceTableName(SchemaConstants.AUTH_KEYSPACE_NAME, tableName);
             ksTablesEstimatedBytes.putIfAbsent(ksTableName, new HashMap<>());
@@ -437,8 +437,8 @@ public class RepairTokenRangeSplitterTest extends CQLTester
                 rangeSizeEstimateMap.put(tokenRange, new AutoRepairUtils.SizeEstimate(AutoRepairConfig.RepairType.FULL, SchemaConstants.AUTH_KEYSPACE_NAME, tableName, tokenRange, 0, tableSizeInBytesPerTokenRange, tableSizeInBytesPerTokenRange));
             }
         }
-        final KeyspaceRepairPlan repairPlan = new KeyspaceRepairPlan(SchemaConstants.AUTH_KEYSPACE_NAME, new ArrayList<>(AuthKeyspace.TABLE_NAMES), ksTablesEstimatedBytes);
-        assertEquals(tableSizeInBytes * AuthKeyspace.TABLE_NAMES.size(), repairPlan.getEstimatedBytes());
+        final KeyspaceRepairPlan repairPlan = new KeyspaceRepairPlan(SchemaConstants.AUTH_KEYSPACE_NAME, new ArrayList<>(AuthKeyspace.tableNames()), ksTablesEstimatedBytes);
+        assertEquals(tableSizeInBytes * AuthKeyspace.tableNames().size(), repairPlan.getEstimatedBytes());
 
         final PrioritizedRepairPlan prioritizedRepairPlan = new PrioritizedRepairPlan(0, List.of(repairPlan));
 
@@ -458,7 +458,7 @@ public class RepairTokenRangeSplitterTest extends CQLTester
 
         for (RepairAssignment assignment : assignments)
         {
-            assertEquals(AuthKeyspace.TABLE_NAMES.size(), assignment.getTableNames().size());
+            assertEquals(AuthKeyspace.tableNames().size(), assignment.getTableNames().size());
         }
     }
 
@@ -471,7 +471,7 @@ public class RepairTokenRangeSplitterTest extends CQLTester
         List<Range<Token>> tokenRanges = AutoRepairUtils.getTokenRanges(true, SchemaConstants.AUTH_KEYSPACE_NAME);
         long tableSizeInBytes = 100L;
         long tableSizeInBytesPerTokenRange = tableSizeInBytes / tokenRanges.size();
-        for (String tableName : AuthKeyspace.TABLE_NAMES)
+        for (String tableName : AuthKeyspace.tableNames())
         {
             String ksTableName = getKeyspaceTableName(SchemaConstants.AUTH_KEYSPACE_NAME, tableName);
             ksTablesEstimatedBytes.putIfAbsent(ksTableName, new HashMap<>());
@@ -483,8 +483,8 @@ public class RepairTokenRangeSplitterTest extends CQLTester
             }
         }
 
-        final KeyspaceRepairPlan repairPlan = new KeyspaceRepairPlan(SchemaConstants.AUTH_KEYSPACE_NAME, new ArrayList<>(AuthKeyspace.TABLE_NAMES), ksTablesEstimatedBytes);
-        assertEquals(tableSizeInBytes * AuthKeyspace.TABLE_NAMES.size(), repairPlan.getEstimatedBytes());
+        final KeyspaceRepairPlan repairPlan = new KeyspaceRepairPlan(SchemaConstants.AUTH_KEYSPACE_NAME, new ArrayList<>(AuthKeyspace.tableNames()), ksTablesEstimatedBytes);
+        assertEquals(tableSizeInBytes * AuthKeyspace.tableNames().size(), repairPlan.getEstimatedBytes());
 
         final PrioritizedRepairPlan prioritizedRepairPlan = new PrioritizedRepairPlan(0, List.of(repairPlan));
 
@@ -499,7 +499,7 @@ public class RepairTokenRangeSplitterTest extends CQLTester
         assertNotNull(assignments);
 
         // Should be two ranges * X system_auth table names assignments
-        assertEquals(2 * AuthKeyspace.TABLE_NAMES.size(), assignments.size());
+        assertEquals(2 * AuthKeyspace.tableNames().size(), assignments.size());
 
         // each assignment should only include one table.
         for (RepairAssignment assignment : assignments)
