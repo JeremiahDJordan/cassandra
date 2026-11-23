@@ -257,7 +257,7 @@ Upgrading
       in CASSANDRA_4 and "oa" in the others, and bti "da" (in CASSANDRA_4, where bti can't be the selected format, for
       the bti tables it receives by partitions). In HCD_1, the DataStax mode, they write big "nb" and bti "cc", the
       versions its releases read. Earlier releases wrote bti "cc" in every mode, which can't hold local deletion times
-      after 2038-01-19T03:14:06Z. -Dcassandra.trie_index_format_version still sets the bti version
+      after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version still sets the bti version
       in every mode, see the entry about the sstable versions read for its values; a node in HCD_1 that it makes write
       a version later than "cc" logs a warning at startup.
       A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
@@ -294,7 +294,30 @@ Upgrading
       node with nodetool upgradesstables -a, and check that no live bti sstable of major version "d" is left (no file
       named d*-bti-Data.db in the data directories, outside of snapshots and backups). Only then install the earlier
       release. Do this before 2038-01-19T03:14:06Z: a rewrite as "cc" or "nb" records the partition deletions made
-      after that date as that time, which these checks, that only look at sstable versions, don't show.
+      after that date as that time (see the next entry), which these checks, that only look at sstable versions, don't
+      show.
+    - The sstable versions without unsigned deletion times (BTI cc and earlier, BIG nb and earlier) can't represent a
+      local deletion time after 2038-01-19T03:14:06Z in their metadata, their partition deletions and the copies of
+      open range tombstones kept in their row indexes; the expiration times of cells and rows are encoded separately.
+      BTI cc is the default BTI version in HCD_1, and was in every storage_compatibility_mode that allows BTI before
+      this release, including NONE, where data can expire up to 2106, and UPGRADING, where it could once every node
+      supported it (BIG writes oa in those modes). This has two consequences. First, an sstable holding only data with
+      a TTL, whose latest expiration is after 2038, recorded 2038-01-19T03:14:06Z as its maximum local deletion time,
+      so from that date plus gc_grace_seconds compaction could drop it whole as fully expired, losing the data that is
+      still live. Such a maximum, or one equal to that time, is now recorded as unknown, and the 2038 value written by
+      earlier releases is read as unknown too, so no rewrite is needed while running this release. On this release,
+      such sstables are not dropped whole once their data expires: compaction purges the expired data when it rewrites
+      them and the data is purgeable, but TimeWindowCompactionStrategy, which runs no single-sstable tombstone
+      compactions by default, keeps them until something rewrites them, such as nodetool garbagecollect. After a
+      downgrade, earlier releases read the 2038 value as a real time again, in the sstables that weren't rewritten and
+      in the ones they write, and can drop them whole too early. Second, from 2038-01-19 on, a partition deletion
+      written in these versions is recorded as 2038-01-19T03:14:06Z, so once that date plus gc_grace_seconds has
+      passed it can be purged as soon as it is written, and a replica that missed the deletion can bring the deleted
+      data back; reads that start inside a range tombstone through the row index can likewise drop it too early. Every
+      node must write sstables in a version with unsigned deletion times before 2038, then rewrite its older sstables
+      with nodetool upgradesstables -a: BTI da (sstable.selected_format: bti, with storage_compatibility_mode NONE or
+      UPGRADING, or in HCD_1 with -Dcassandra.trie_index_format_version=da, both once every node runs this release) or
+      BIG oa (sstable.selected_format: big with storage_compatibility_mode NONE or UPGRADING).
     - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1 and
       CASSANDRA_4; only a node in NONE accepts them up to 2106, or, once every node supports them, a node in CASSANDRA_5
       or in UPGRADING after CASSANDRA_5, as before. Earlier releases lifted the limit in UPGRADING once every node ran
@@ -353,9 +376,9 @@ Upgrading
       CASSANDRA_4: in CASSANDRA_4, UPGRADING and NONE, the modes of Apache Cassandra 5.0, a node reads what Apache
       Cassandra 5.0 reads, so CASSANDRA_4 refuses big "oa" at startup and on import, and reads bti "da". A node
       writing bti "cc" no longer needs -Dcassandra.trie_index_format_version=da to start with, import or load "da"
-      sstables, and the offline tools read them too. Compaction rewrites them in the version written. An sstable of a
-      version newer than the one written is streamed by partitions instead of as an entire sstable, so that the
-      receiver writes its data in its own version.
+      sstables, and the offline tools read them too. Compaction rewrites them in the version written ("cc" can't hold
+      deletion times after 2038, see the entry about them). An sstable of a version newer than the one written is
+      streamed by partitions instead of as an entire sstable, so that the receiver writes its data in its own version.
       In HCD_1, the DataStax mode, a node reads the sstables of a major version later than the releases of that mode
       read (big after "n", bti after "c"), such as those it imports or receives as entire sstables by streaming from
       nodes in UPGRADING or NONE, but those releases can't, so the node logs a warning that a downgrade isn't possible
