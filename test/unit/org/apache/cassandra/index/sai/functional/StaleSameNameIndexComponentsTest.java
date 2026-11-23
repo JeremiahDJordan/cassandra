@@ -102,7 +102,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.mockito.Mockito;
@@ -1378,9 +1378,9 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         assertThat(written).isNotEmpty();
 
         Keyspace keyspace = Keyspace.open(KEYSPACE);
-        TableMetadataRef metadata = Schema.instance.getTableMetadataRef(KEYSPACE, currentTable());
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, currentTable());
         ColumnFamilyStore loaded = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadata,
-                                                                             new Directories(metadata.get()),
+                                                                             new Directories(metadata),
                                                                              true, false, true);
         try
         {

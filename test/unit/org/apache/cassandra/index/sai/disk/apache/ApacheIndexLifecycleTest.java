@@ -48,7 +48,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.schema.TableMetadata;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -780,8 +780,8 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
     private ColumnFamilyStore loadTableAgain() throws Exception
     {
         Keyspace keyspace = Keyspace.open(KEYSPACE);
-        TableMetadataRef metadata = Schema.instance.getTableMetadataRef(KEYSPACE, currentTable());
-        ColumnFamilyStore loaded = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadata, new Directories(metadata.get()), true, false, true);
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, currentTable());
+        ColumnFamilyStore loaded = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadata, new Directories(metadata), true, false, true);
         try
         {
             loaded.awaitInitialIndexBuilds(60, TimeUnit.SECONDS);

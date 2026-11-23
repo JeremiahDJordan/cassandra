@@ -96,7 +96,6 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
@@ -1103,8 +1102,8 @@ public class NativeIndexDDLTest extends SAITester
 
         // create another CFS to simulate startup with SAI
         Keyspace keyspace = Keyspace.open(KEYSPACE);
-        TableMetadataRef metadataRef = Schema.instance.getTableMetadataRef(KEYSPACE, currentTable());
-        ColumnFamilyStore recreatedCfs = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadataRef, new Directories(metadataRef.get()), true, false, true);
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, currentTable());
+        ColumnFamilyStore recreatedCfs = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadata, new Directories(metadata), true, false, true);
         try
         {
             recreatedCfs.awaitInitialIndexBuilds(5, TimeUnit.SECONDS);
@@ -1132,8 +1131,8 @@ public class NativeIndexDDLTest extends SAITester
 
         // create another CFS to simulate startup with SAI to trigger initial build task
         Keyspace keyspace = Keyspace.open(KEYSPACE);
-        TableMetadataRef metadataRef = Schema.instance.getTableMetadataRef(KEYSPACE, currentTable());
-        ColumnFamilyStore cfs = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadataRef, new Directories(metadataRef.get()), true, false, true);
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, currentTable());
+        ColumnFamilyStore cfs = ColumnFamilyStore.createColumnFamilyStore(keyspace, currentTable(), metadata, new Directories(metadata), true, false, true);
         try
         {
             assertThatThrownBy(() -> cfs.awaitInitialIndexBuilds(5, TimeUnit.SECONDS))
