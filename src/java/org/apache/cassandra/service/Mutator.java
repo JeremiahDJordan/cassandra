@@ -41,7 +41,6 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Commit;
-import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -165,7 +164,8 @@ public interface Mutator
      * Used for handling a whole CAS (LWT) operation: a single conditional statement or a
      * conditional batch. This is the operation-level Paxos entry point, called exactly once per
      * client operation regardless of the configured {@code paxos_variant} (the default
-     * implementation dispatches to the v2 engine or the legacy v1 flow), of internal
+     * implementation dispatches to the v2 engine, the legacy v1 flow or Accord, as the key's
+     * consensus migration state says), of internal
      * prepare/propose retries under contention, and of the outcome.
      * <p>
      * Completion is the return or throw of this call, on the calling thread:
@@ -205,10 +205,8 @@ public interface Mutator
     throws UnavailableException, IsBootstrappingException, RequestFailureException, RequestTimeoutException,
            InvalidRequestException, CasWriteUnknownResultException
     {
-        return Paxos.useV2()
-               ? Paxos.cas(key, request, consistencyForPaxos, consistencyForCommit, clientState)
-               : StorageProxy.legacyCas(metadata.keyspace, metadata.name, key, request, consistencyForPaxos,
-                                        consistencyForCommit, clientState, nowInSeconds, requestTime);
+        return StorageProxy.casWithConsensusRouting(metadata.keyspace, metadata.name, key, request, consistencyForPaxos,
+                                                    consistencyForCommit, clientState, nowInSeconds, requestTime);
     }
 
     /**
