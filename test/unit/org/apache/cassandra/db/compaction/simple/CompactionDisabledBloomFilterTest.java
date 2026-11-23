@@ -34,18 +34,10 @@ import static org.junit.Assert.assertEquals;
 /**
  * Compaction of a table with bloom filters disabled. {@code bloom_filter_fp_chance = 1.0} is the
  * documented way to switch them off: {@code FilterFactory} then returns its {@code AlwaysPresent}
- * singleton, which is an {@code IFilter} but NOT a {@code BloomFilter}. The BIG cursor index writer
- * must not assume the concrete class — the iterator path goes through the {@code IFilter} interface,
- * where {@code add()} is a no-op — and a writer that casts unconditionally throws
- * {@code ClassCastException}, so the table cannot be cursor-compacted at all.
- * <p>
- * This scenario belongs here rather than in the differential suite because the defect it guards is
- * caught by the compaction *completing*, not by comparing the two paths' output bytes: a
- * {@code ClassCastException} fails any test that runs the cursor path over such a table. No
- * differential scenario disables the filter, so nothing byte-compares this shape — and it does not
- * need to: a compaction that throws is not a divergence, and the filter both paths write is the
- * same empty one. Here the merged rows are asserted through CQL and extended verification runs over
- * the output.
+ * singleton, which is an {@code IFilter} but NOT a {@code BloomFilter}. A compaction writer must not
+ * assume the concrete class: one that casts unconditionally throws {@code ClassCastException}, so the
+ * table cannot be compacted at all. The merged rows are asserted through CQL and extended
+ * verification runs over the output.
  */
 public class CompactionDisabledBloomFilterTest extends SimpleCompactionTest
 {
@@ -76,7 +68,6 @@ public class CompactionDisabledBloomFilterTest extends SimpleCompactionTest
                      "skipping", 2, cfs.getLiveSSTables().size());
         for (SSTableReader input : cfs.getLiveSSTables())
             assertFilterDisabled(input);
-        assertCursorPathWillRun(cfs);
 
         majorCompact(cfs);
 
@@ -100,11 +91,11 @@ public class CompactionDisabledBloomFilterTest extends SimpleCompactionTest
      * <p>
      * This is a precondition guard, and that is its whole job: it establishes that
      * {@code bloom_filter_fp_chance = 1.0} really did take effect, so the compaction really does reach
-     * the {@code AlwaysPresent} branch the cursor index writer has to tolerate. Without it a later
+     * the {@code AlwaysPresent} branch the compaction writers have to tolerate. Without it a later
      * schema-default change could leave a real filter in place and the test would pass while
      * exercising nothing. It is not a claim about the writer's own behaviour — the {@code IFilter}
-     * instance comes from {@code SortedTableWriter} and is shared by both compaction paths, so no
-     * cursor-path change could substitute a real filter here.
+     * instance comes from {@code SortedTableWriter} and is shared by both compaction paths, so neither
+     * path could substitute a real filter here.
      */
     private static void assertFilterDisabled(SSTableReader sstable)
     {

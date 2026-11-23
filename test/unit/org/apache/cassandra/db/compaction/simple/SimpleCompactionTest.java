@@ -19,16 +19,12 @@
 package org.apache.cassandra.db.compaction.simple;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import org.junit.After;
 import org.junit.AfterClass;
-import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.runner.RunWith;
@@ -38,15 +34,14 @@ import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.compaction.AbstractCompactionStrategy;
-import org.apache.cassandra.db.compaction.CompactionController;
-import org.apache.cassandra.db.compaction.CompactionPipelineCounts;
-import org.apache.cassandra.db.compaction.CursorCompactor;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
-import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.db.compaction.CompactionTask;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.utils.TestHelper;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 
@@ -58,9 +53,9 @@ public abstract class SimpleCompactionTest extends CQLTester
     public DiskAccessMode compactionReadDiskAccessMode;
 
     @Parameterized.Parameter(1)
-    public boolean cursorCompactionEnabled;
+    public boolean useCursors;
 
-    @Parameterized.Parameters(name = "diskAccessMode={0},cursor={1}")
+    @Parameterized.Parameters(name = "diskAccessMode={0},cursors={1}")
     public static Collection<Object[]> params()
     {
         return Arrays.asList(new Object[]{ DiskAccessMode.standard, true },
@@ -70,22 +65,21 @@ public abstract class SimpleCompactionTest extends CQLTester
     }
 
     private DiskAccessMode originalDiskAccessMode;
-    private boolean originalCursorCompactionEnabled;
+    private WithProperties properties;
 
     @Before
     public void setCompactionParams()
     {
         originalDiskAccessMode = DatabaseDescriptor.getCompactionReadDiskAccessMode();
-        originalCursorCompactionEnabled = DatabaseDescriptor.cursorCompactionEnabled();
         DatabaseDescriptor.setCompactionReadDiskAccessMode(compactionReadDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(cursorCompactionEnabled);
+        properties = new WithProperties().set(ALLOW_CURSOR_COMPACTION, useCursors);
     }
 
     @After
     public void restoreCompactionParams()
     {
         DatabaseDescriptor.setCompactionReadDiskAccessMode(originalDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(originalCursorCompactionEnabled);
+        properties.close();
     }
 
     @AfterClass
@@ -95,51 +89,38 @@ public abstract class SimpleCompactionTest extends CQLTester
     }
 
     /**
-     * Fails before the compaction if cursor compaction is unsupported for this table, so the failure
-     * names the reason. {@link #majorCompact} catches the same case afterwards, as a pipeline-count
-     * mismatch with no explanation. Call this on the input sstables before compacting.
+     * Compacts the table to one sstable, by cursors or by iterators as the parameter says.
      */
-    protected void assertCursorPathWillRun(ColumnFamilyStore cfs)
+    protected void majorCompact(ColumnFamilyStore cfs) throws Throwable
     {
-        if (!cursorCompactionEnabled)
-            return;
-
-        // Cursor compaction only supports BIG output, so under a non-BIG selected format — which is
-        // what `ant test-latest` runs — the assertion below would fail for a reason that is not a
-        // defect. Skip, and keep the assertion for every other unsupported-ness reason.
-        Assume.assumeTrue("cursor compaction requires the BIG sstable format; selected=" +
-                          DatabaseDescriptor.getSelectedSSTableFormat().name(),
-                          BigFormat.isSelected());
-
-        Set<SSTableReader> inputs = new HashSet<>(cfs.getLiveSSTables());
-        try (CompactionController controller = new CompactionController(cfs, inputs, cfs.gcBefore(FBUtilities.nowInSeconds()));
-             AbstractCompactionStrategy.ScannerList scanners =
-                 cfs.getCompactionStrategyManager().getScanners(new ArrayList<>(inputs), null))
+        Injections.Counter cursors = newSourceCounter("cursor_compactions", "CompactionOperationCursor");
+        Injections.Counter iterators = newSourceCounter("iterator_compactions", "CompactionOperationIterator");
+        Injections.inject(cursors, iterators);
+        try
         {
-            assertTrue("cursor compaction is not supported for this scenario, so it would only " +
-                       "exercise the iterator path",
-                       CursorCompactor.isSupported(scanners, controller));
+            cfs.forceMajorCompaction();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        if (useCursors)
+        {
+            assertTrue(cursors.get() > 0);
+        }
+        else
+        {
+            assertEquals(0, cursors.get());
+            assertTrue(iterators.get() > 0);
         }
     }
 
-    /**
-     * Major-compacts and asserts the compaction really went through the pipeline this
-     * parameterization asked for. {@code cfs.forceMajorCompaction()} on its own cannot tell the two
-     * apart, and neither can a supportability precheck: pipeline selection also consults
-     * {@code cursorCompactionEnabled}, which {@code CursorCompactor.isSupported} never reads. A
-     * scenario that requested the cursor path and was served by the iterator one would assert
-     * nothing about the cursor reader or writer and still pass.
-     * <p>
-     * The expectation is derived from the parameterization and the selected format rather than from
-     * {@code isSupported}, so that it cannot become a tautology restating the predicate the pipeline
-     * itself consults. Under a non-BIG selected format — {@code ant test-latest} selects BTI — the
-     * cursor path is refused outright, so the iterator pipeline is the correct expectation there
-     * rather than a skip: asserting it is true, cheap, and still non-vacuous.
-     */
-    protected void majorCompact(ColumnFamilyStore cfs)
+    private static Injections.Counter newSourceCounter(String name, String operation)
     {
-        CompactionPipelineCounts before = CompactionPipelineCounts.mark();
-        cfs.forceMajorCompaction();
-        CompactionPipelineCounts.assertPipelineRan(cursorCompactionEnabled && BigFormat.isSelected(), before);
+        return Injections.newCounter(name)
+                         .add(InvokePointBuilder.newInvokePoint()
+                                                .onClass(CompactionTask.class, operation)
+                                                .onMethod("initializeSource"))
+                         .build();
     }
 }
