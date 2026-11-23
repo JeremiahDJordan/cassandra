@@ -87,7 +87,7 @@ public class CompressedSequentialWriter extends SequentialWriter
 
     private final ByteBuffer crcCheckBuffer = ByteBuffer.allocate(4);
     protected final Optional<File> digestFile;
-    private final ChecksumType checksumType;
+    protected final ChecksumType checksumType;
 
     private final int maxCompressedLength;
     private final boolean isDictionaryEnabled;
@@ -327,7 +327,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
