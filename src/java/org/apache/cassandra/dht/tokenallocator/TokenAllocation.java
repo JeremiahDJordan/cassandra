@@ -262,7 +262,7 @@ public class TokenAllocation
 
     private StrategyAdapter createStrategy(ClusterMetadata metadata, final SimpleStrategy rs)
     {
-        return createStrategy(() -> metadata.locator, null, null, rs.getReplicationFactor().allReplicas, false);
+        return createStrategy(() -> TokenAllocation.this.metadata.locator, null, null, rs.getReplicationFactor().allReplicas, false);
     }
 
     private StrategyAdapter createStrategy(ClusterMetadata metadata, NetworkTopologyStrategy strategy, String dc, String rack)
@@ -271,7 +271,8 @@ public class TokenAllocation
 
         // if topology hasn't been setup yet for this dc+rack then treat it as a separate unit
         Multimap<String, InetAddressAndPort> datacenterRacks = metadata.directory.datacenterRacks(dc);
-        Supplier<Locator> locator = () -> metadata.locator;
+        // the nodes added to the metadata after the strategy is created must be found too
+        Supplier<Locator> locator = () -> TokenAllocation.this.metadata.locator;
         int racks = datacenterRacks != null && datacenterRacks.containsKey(rack)
                 ? datacenterRacks.asMap().size()
                 : 1;
