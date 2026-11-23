@@ -24,7 +24,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.StubIndex;
@@ -37,8 +36,6 @@ import static org.apache.cassandra.cql3.Operator.LIKE_CONTAINS;
 import static org.apache.cassandra.cql3.Operator.LIKE_MATCHES;
 import static org.apache.cassandra.cql3.Operator.LIKE_PREFIX;
 import static org.apache.cassandra.cql3.Operator.LIKE_SUFFIX;
-
-import static java.lang.String.format;
 
 public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<PartitionRangeReadCommand>
 {
@@ -229,25 +226,25 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         createTable("CREATE TABLE %s (k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2))");
         createIndex("CREATE INDEX ON %s(c1)");
         createIndex("CREATE INDEX ON %s(c2)");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c1 = 1 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c2 = 0 AND c1 = 1 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c1 IN (1, 2) ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c2 = 0 AND c1 IN (1, 2) ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.INRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes a IN",
                              "SELECT * FROM %s WHERE k = 0 AND c1 IN (0, 1) AND c1 = 2 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.INRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes a IN",
                              "SELECT * FROM %s WHERE k = 0 AND c1 IN (0, 1) AND c2 = 0 AND c1 = 2 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.INRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes a IN",
                              "SELECT * FROM %s WHERE k = 0 AND c1 IN (0, 1) AND c2 IN (0, 1) AND c1 = 2 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.INRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes a IN",
                              "SELECT * FROM %s WHERE k = 0 AND c1 IN (0, 1) AND c2 IN (0, 1) AND c1 IN (2, 3) ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c1 > 1 ALLOW FILTERING");
-        assertInvalidMessage(format(SingleColumnRestriction.EQRestriction.CANNOT_BE_MERGED_ERROR, "c1"),
+        assertInvalidMessage("c1 cannot be restricted by more than one relation if it includes an Equal",
                              "SELECT * FROM %s WHERE k = 0 AND c1 = 0 AND c2 = 0 AND c1 > 1 ALLOW FILTERING");
     }
 
