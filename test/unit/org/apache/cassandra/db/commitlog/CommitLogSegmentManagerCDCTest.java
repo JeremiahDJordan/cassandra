@@ -139,7 +139,7 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
             return invocation.callRealMethod();
         }))
         {
-            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.segmentManager;
+            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.getSegmentManager();
             manager.deleteOldLinkedCDCCommitLogSegment(1);
 
             Assert.assertTrue("Consumer deletion was not exercised", deletedByConsumer.get());
@@ -165,7 +165,7 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
             return invocation.callRealMethod();
         }))
         {
-            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.segmentManager;
+            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.getSegmentManager();
 
             assertThatThrownBy(() -> manager.deleteOldLinkedCDCCommitLogSegment(1))
             .isInstanceOf(FSWriteError.class)
