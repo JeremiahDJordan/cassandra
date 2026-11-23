@@ -60,7 +60,7 @@ public class ArrayLiteral extends Term.Raw
     {
         AbstractType<?> type = receiver.type.unwrap();
         if (!(type instanceof ListType) && !(type instanceof VectorType))
-            return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
+            return TestResult.NOT_ASSIGNABLE;
 
         return forReceiver(receiver).testAssignment(keyspace, receiver);
     }
