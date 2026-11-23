@@ -26,17 +26,14 @@ package org.apache.cassandra.service;
  *
  * <h2>Where this runs</h2>
  *
- * {@link StorageService#decommission(boolean)} invokes hooks after {@code unbootstrap()} has
- * returned and before it tears any subsystem down. At that point:
+ * {@link StorageService#decommission(boolean)} invokes hooks once the leave sequence has finished
+ * and before it tears any subsystem down. At that point:
  *
  * <ul>
  *   <li>the batch log has completed its final replay, and hints have been transferred or dropped;</li>
  *   <li>all ranges have been streamed to their new owners;</li>
- *   <li>this node has left the ring -- {@code leaveRing()} removed it from {@code TokenMetadata},
- *       announced LEFT and waited for the peers to notice, so coordinators no longer route
- *       mutations here. Note this needs LEFT, not LEAVING: {@code addLeavingEndpoint} only records
- *       the endpoint in a set that write routing never consults, so a LEAVING node stays a natural
- *       write replica;</li>
+ *   <li>this node has left the ring -- the cluster metadata has it as LEFT, so coordinators that
+ *       have caught up with that epoch no longer route mutations here;</li>
  *   <li>decommission has not yet stopped messaging, the native transport or the stages, so a hook
  *       <b>may run CQL queries</b> and coordinate against the rest of the cluster.</li>
  * </ul>
@@ -48,7 +45,7 @@ package org.apache.cassandra.service;
  *       one, and this node applies it, because {@code reject_out_of_token_range_requests} defaults
  *       to false. "No mutations" means none are routed here, not that none can land. Set that
  *       option to true if a hook needs the stronger guarantee.</li>
- *   <li>Hints help a hook's writes only on a best-effort basis. {@code unbootstrap()} has already
+ *   <li>Hints help a hook's writes only on a best-effort basis. The unbootstrap streams have already
  *       dealt with the hints this node held: by default ({@code transfer_hints_on_decommission}) it
  *       streamed them to a peer, otherwise it disabled hinted handoff and deleted them. A hint a
  *       hook's write creates now is handed to a peer by one more transfer, run once the client
@@ -67,19 +64,18 @@ package org.apache.cassandra.service;
  * Hooks run on the thread serving the decommission request, so they must not assume any particular
  * executor.
  *
- * Within one process a hook runs at most once: hooks are only reached once {@code unbootstrap()}
- * has succeeded, and from there the decommission always runs to completion, so a repeated
- * {@code nodetool decommission} returns early rather than making a second pass. A decommission that
- * fails <i>before</i> unbootstrap() completes never reaches the hooks at all, so a later retry runs
- * them for the first time. That is not an across-restarts guarantee: {@code leaveRing()} persists
- * NEEDS_BOOTSTRAP before the hooks run, so if the process is killed while a hook is still working,
- * the node bootstraps back into the ring on restart and a later decommission runs every hook again.
- * A hook that cannot tolerate that must make itself idempotent.
+ * Within one process a hook runs at most once: hooks are only reached once the leave sequence has
+ * finished, and from there the decommission always runs to completion, so a repeated
+ * {@code nodetool decommission} is rejected rather than making a second pass. A decommission that
+ * fails <i>before</i> the leave sequence finishes never reaches the hooks at all, so a later retry
+ * runs them for the first time. That is not an across-restarts guarantee: if the process is killed
+ * while a hook is still working, a later run may start every hook again. A hook that cannot
+ * tolerate that must make itself idempotent.
  *
  * If a hook fails, the remaining hooks still run and the decommission still completes -- by this
  * point the data has streamed away and the node has left the ring, so there is nothing to roll back
- * to, and refusing to finish would only strand the node (a retry is rejected because the node is no
- * longer a ring member, and a restart would re-bootstrap it). The failure is logged, and
+ * to, and refusing to finish would only strand the node (a retry is rejected because the node has
+ * already left the ring). The failure is logged, and
  * {@code decommission} then throws naming the offending hooks, so a hook failure is never silent.
  * Note what that means for tooling: a failure reported by {@code nodetool decommission} does not
  * imply the decommission was not performed -- check the node's operation mode to tell the two apart.
