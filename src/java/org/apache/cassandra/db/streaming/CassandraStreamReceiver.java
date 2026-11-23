@@ -240,7 +240,7 @@ public class CassandraStreamReceiver implements StreamReceiver
             // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
             AccordService.getBlocking(accordService.maxConflict(accordRanges)
                                                    .flatMap(min -> accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, timeoutNanos, NANOSECONDS).chain())
-                                      , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair), startedAtNanos, deadlineNanos);
+                                      , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair.tableOrKeyspaceMetric()), startedAtNanos, deadlineNanos);
         }
 
         boolean requiresWritePath = requiresWritePath(cfs);
