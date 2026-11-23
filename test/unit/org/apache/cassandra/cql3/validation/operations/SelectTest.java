@@ -2422,13 +2422,10 @@ public class SelectTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE a = 21 AND b NOT CONTAINS 2 ALLOW FILTERING"),
                        row(21, list(3, 3), 34));
 
-            assertInvalidMessage("Clustering column restrictions require the use of secondary indices" +
-                                 " or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN",
+            assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
                                  "SELECT * FROM %s WHERE a = 21 AND b CONTAINS 2");
 
-            assertInvalidMessage("Clustering column restrictions require the use of secondary indices or " +
-                                 "filtering for map-element restrictions and for the following operators: CONTAINS, " +
-                                 "CONTAINS KEY, LIKE, ANN, NOT CONTAINS, NOT CONTAINS KEY",
+            assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
                                  "SELECT * FROM %s WHERE b NOT CONTAINS 2");
 
             assertRows(execute("SELECT * FROM %s WHERE b CONTAINS 2 ALLOW FILTERING"),
@@ -2438,8 +2435,7 @@ public class SelectTest extends CQLTester
                        row(11, list(1, 3), 14),
                        row(21, list(3, 3), 34));
 
-            assertInvalidMessage("Clustering column restrictions require the use of secondary indices" +
-                                 " or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN",
+            assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
                                  "SELECT * FROM %s WHERE b CONTAINS 2");
 
             assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
@@ -2468,13 +2464,10 @@ public class SelectTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE a = 21 AND c NOT CONTAINS 2 ALLOW FILTERING"),
                        row(21, 22, list(3, 3), 34));
 
-            assertInvalidMessage("Clustering column restrictions require the use of secondary indices" +
-                                 " or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN",
+            assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
                                  "SELECT * FROM %s WHERE a = 21 AND c CONTAINS 2");
 
-            assertInvalidMessage("Clustering column restrictions require the use of secondary indices or filtering" +
-                                 " for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, " +
-                                 "ANN, NOT CONTAINS, NOT CONTAINS KEY",
+            assertInvalidMessage("Clustering columns can only be restricted with CONTAINS with a secondary index or filtering",
                                  "SELECT * FROM %s WHERE a = 21 AND c NOT CONTAINS 2");
 
             assertRows(execute("SELECT * FROM %s WHERE b > 20 AND c CONTAINS 2 ALLOW FILTERING"),
