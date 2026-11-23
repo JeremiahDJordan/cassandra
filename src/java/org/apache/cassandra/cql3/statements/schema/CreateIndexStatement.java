@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.UnaryOperator;
-import java.util.stream.StreamSupport;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
@@ -270,10 +269,11 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         // Guardrail to limit number of secondary indexes (total)
         if (guardRails.hasTotalThreshold())
         {
-            long indexesOnAllTables = StreamSupport.stream(Keyspace.all().spliterator(), false).flatMap(ks -> ks.getColumnFamilyStores().stream())
-                                                   .flatMap(ks -> ks.indexManager.listIndexes().stream())
-                                                   .map(i -> i.getIndexMetadata().getIndexClassName())
-                                                   .filter(className::equals).count();
+            long indexesOnAllTables = schema.stream()
+                                            .flatMap(ks -> ks.tables.stream())
+                                            .flatMap(t -> t.indexes.stream())
+                                            .map(IndexMetadata::getIndexClassName)
+                                            .filter(className::equals).count();
             guardRails.totalThreshold.guard(indexesOnAllTables + 1, indexDescription, false, state);
         }
 
