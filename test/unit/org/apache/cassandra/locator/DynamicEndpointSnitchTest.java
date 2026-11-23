@@ -97,9 +97,9 @@ public class DynamicEndpointSnitchTest
     public void testDynamicSnitchSetSeverity()
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
         double origSeverity = dsnitch.getSeverity();
         double updSeverity = origSeverity + 1.0d;
         dsnitch.setSeverity(updSeverity);
@@ -167,9 +167,9 @@ public class DynamicEndpointSnitchTest
     public void testDynamicSnitchSetQuantizationToMillis()
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
         boolean originalQuantization = dsnitch.getQuantizationToMillis();
         dsnitch.setQuantizationToMillis(!originalQuantization);
         Assert.assertEquals(!originalQuantization, dsnitch.getQuantizationToMillis());
@@ -179,9 +179,9 @@ public class DynamicEndpointSnitchTest
     public void testDynamicSnitchSetQuantile()
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
         double quantile = ThreadLocalRandom.current().nextDouble();
         dsnitch.setQuantile(quantile);
         Assert.assertEquals(quantile, dsnitch.getQuantile(), 0.01);
@@ -191,9 +191,9 @@ public class DynamicEndpointSnitchTest
     public void testDynamicSnitchQuantilePicking() throws UnknownHostException
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
         dsnitch.setQuantile(0.9);
 
         // add a slow replica, that always reports 100ms
@@ -220,9 +220,9 @@ public class DynamicEndpointSnitchTest
     public void testQuantizationToMillisEnabled() throws UnknownHostException
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
 
         dsnitch.setQuantizationToMillis(true);
         // add a slow replica, that always reports 1999us
@@ -249,9 +249,9 @@ public class DynamicEndpointSnitchTest
     public void testQuantizationToMillisDisabled() throws UnknownHostException
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
-        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
 
         dsnitch.setQuantizationToMillis(false);
         dsnitch.setQuantile(0.9);
@@ -280,12 +280,12 @@ public class DynamicEndpointSnitchTest
     public void testScoresAreUpdatedPeriodically() throws UnknownHostException, InterruptedException
     {
         // do this because SS needs to be initialized before DES can work properly.
-        SimpleSnitch ss = new SimpleSnitch();
+        NodeProximity proximity = new NoOpProximity();
 
         int updateInterval = DatabaseDescriptor.getDynamicUpdateInterval();
         try
         {
-            DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+            DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
 
             // add a slow replica, that always reports 100ms
             for (int i = 0; i < 100; i++)
