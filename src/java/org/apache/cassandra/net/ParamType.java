@@ -61,14 +61,16 @@ public enum ParamType
     WRITE_SIZE_WARN                  (18, WriteThresholdMapSerializer.serializer),
     WRITE_TOMBSTONE_WARN             (19, WriteThresholdMapSerializer.serializer),
     ACCORD_TRACING                   (20, AccordRemoteTracing.tracingSerializer),
+
+    // DataStax-only params use ids from 100; DataStax 5.0 nodes use 18 and 19 for the next two
     /**
      * Messages with tracing sessions are decorated with the traced keyspace.
      */
-    TRACE_KEYSPACE                   (18, StringSerializer.serializer),
+    TRACE_KEYSPACE                   (100, StringSerializer.serializer),
     /**
      * Failure response messages contain verb name of the incoming message.
      */
-    REQUEST_VERB_NAME                (19, StringSerializer.serializer),
+    REQUEST_VERB_NAME                (101, StringSerializer.serializer),
     ;
 
     final int id;
