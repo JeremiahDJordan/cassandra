@@ -113,7 +113,7 @@ public class ArtificialLatency extends ExecutorLocals.Impl
     public static void setEligibleForArtificialLatency(boolean eligibleForArtificialLatency)
     {
         ExecutorLocals current = ExecutorLocals.current();
-        set(current.traceState, current.clientWarnState, eligibleForArtificialLatency);
+        set(current.traceState, current.clientWarnState, current.sensors, current.operationContext, eligibleForArtificialLatency);
     }
 
     static class Sink implements OutboundSink.AsyncFilter, Interruptible.Task
