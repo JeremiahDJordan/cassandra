@@ -179,7 +179,7 @@ public class ShardBoundaries
     private PartitionPosition getMaxBound(int shard)
     {
         return (shard == boundaries.length)
-               ? DatabaseDescriptor.getPartitioner().getMaximumToken().maxKeyBound()
+               ? DatabaseDescriptor.getPartitioner().getMaximumTokenForSplitting().maxKeyBound()
                : boundaries[shard].maxKeyBound();
     }
 
