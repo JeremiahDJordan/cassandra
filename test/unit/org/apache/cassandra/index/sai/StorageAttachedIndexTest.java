@@ -34,10 +34,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.cql3.Lists;
 import org.apache.cassandra.cql3.QueryProcessor;
-import org.apache.cassandra.cql3.Term;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.selection.SortedRowsBuilder;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -47,8 +44,10 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.apache.cassandra.index.sai.SAITester.vector;
 
@@ -62,7 +61,6 @@ public class StorageAttachedIndexTest
     private ColumnFamilyStore cfs;
     private List<ByteBuffer> byteBufferList;
     private List<CQLTester.Vector<Float>> vectorFloatList;
-    private SingleColumnRestriction.AnnRestriction testRestriction;
     private StorageAttachedIndex sai;
 
     @Before
@@ -113,10 +111,6 @@ public class StorageAttachedIndexTest
             byteBufferList.add(buffer);
         }
 
-        Term terms = new Lists.Value(byteBufferList);
-
-        testRestriction = new SingleColumnRestriction.AnnRestriction(columnDef, terms);
-
         sai = (StorageAttachedIndex) cfs.getIndexManager().getIndexByName(String.format("%s_value_idx", TABLE));
     }
 
@@ -132,18 +126,21 @@ public class StorageAttachedIndexTest
     @Test
     public void testOrderResults()
     {
-        List<List<ByteBuffer>> rows = new ArrayList<>();
-        rows.add(byteBufferList);
+        List<List<byte[]>> rows = new ArrayList<>();
+        List<byte[]> row = new ArrayList<>();
+        for (ByteBuffer value : byteBufferList)
+            row.add(ByteBufferUtil.getArray(value));
+        rows.add(row);
 
         SelectStatement selectStatementInstance = (SelectStatement) QueryProcessor.prepareInternal("SELECT key, value FROM " + KEYSPACE + '.' + TABLE).statement;
 
         SortedRowsBuilder builder = selectStatementInstance.sortedRowsBuilder(Integer.MAX_VALUE, 0);
         rows.forEach(builder::add);
-        List<List<ByteBuffer>> sortedRows = builder.build();
+        List<List<byte[]>> sortedRows = builder.build();
 
-        Comparator<List<ByteBuffer>> descendingComparator = (o1, o2) -> {
-            ByteBuffer value1 = o1.get(0);
-            ByteBuffer value2 = o2.get(0);
+        Comparator<List<byte[]>> descendingComparator = (o1, o2) -> {
+            ByteBuffer value1 = ByteBuffer.wrap(o1.get(0));
+            ByteBuffer value2 = ByteBuffer.wrap(o2.get(0));
             return value2.compareTo(value1);
         };
 
@@ -151,9 +148,11 @@ public class StorageAttachedIndexTest
 
         for (int i = 0; i < sortedRows.size(); i++)
         {
-            List<ByteBuffer> expectedRow = rows.get(i);
-            List<ByteBuffer> actualRow = sortedRows.get(i);
-            assertEquals(expectedRow, actualRow);
+            List<byte[]> expectedRow = rows.get(i);
+            List<byte[]> actualRow = sortedRows.get(i);
+            assertEquals(expectedRow.size(), actualRow.size());
+            for (int j = 0; j < expectedRow.size(); j++)
+                assertArrayEquals(expectedRow.get(j), actualRow.get(j));
         }
     }
 }
