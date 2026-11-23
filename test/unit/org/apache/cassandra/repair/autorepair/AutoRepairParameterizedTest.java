@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import com.google.common.collect.Sets;
 
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -64,6 +65,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.AutoRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.progress.ProgressEvent;
 import org.apache.cassandra.utils.progress.ProgressEventType;
 import org.apache.cassandra.utils.progress.ProgressListener;
@@ -117,9 +119,14 @@ public class AutoRepairParameterizedTest extends CQLTester
         return Arrays.asList(AutoRepairConfig.RepairType.values());
     }
 
+    private static StorageCompatibilityMode originalMode;
+
     @BeforeClass
     public static void setupClass() throws Exception
     {
+        // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_2, the test default
+        originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         SYSTEM_DISTRIBUTED_DEFAULT_RF.setInt(1);
         AutoRepair.SLEEP_IF_REPAIR_FINISHES_QUICKLY = new DurationSpec.IntSecondsBound("0s");
         setAutoRepairEnabled(true);
@@ -148,6 +155,12 @@ public class AutoRepairParameterizedTest extends CQLTester
         }
         // Since the splitter will unwrap a full token range, we expect twice as many repairs.
         expectedRepairAssignments = expectedKeyspacesGoingThroughRepair * 2;
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
     }
 
     @Before

@@ -285,8 +285,18 @@ public class DescribeStatementTest extends CQLTester
     @Test
     public void testDescribeWithAutoRepair() throws Throwable
     {
-        DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(true);
-        helperTestDescribe();
+        // the auto_repair option needs schema tables with the auto_repair column
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(true);
+            helperTestDescribe();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     public void helperTestDescribe() throws Throwable
