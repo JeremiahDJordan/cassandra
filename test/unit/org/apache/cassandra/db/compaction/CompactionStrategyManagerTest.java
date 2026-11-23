@@ -63,6 +63,7 @@ import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableDeletingNotification;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
@@ -296,7 +297,7 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
 
 
         SortedLocalRanges localRanges = Mockito.mock(SortedLocalRanges.class);
-        when(localRanges.getRingVersion()).thenReturn(10L);
+        when(localRanges.getEpoch()).thenReturn(Epoch.create(10));
 
         DiskBoundaries boundaries = new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(),
                                                        Lists.newArrayList(forKey(100), forKey(200), forKey(300)),
@@ -470,7 +471,7 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
         {
             List<Token> positions = Arrays.stream(boundaries).map(b -> Util.token(String.format(String.format("%04d", b)))).collect(Collectors.toList());
             SortedLocalRanges localRanges = Mockito.mock(SortedLocalRanges.class);
-            when(localRanges.getRingVersion()).thenReturn(0L);
+            when(localRanges.getEpoch()).thenReturn(Epoch.EMPTY);
             return new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), positions, localRanges, 0);
         }
     }
