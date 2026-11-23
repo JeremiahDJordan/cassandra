@@ -54,6 +54,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -137,6 +138,7 @@ public class RequestFailureTest
         for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_21, VERSION_DSE_68 })
             assertFalse(Integer.toString(version), RequestFailure.includesFailure(version));
         assertTrue(RequestFailure.includesFailure(VERSION_60));
+        assertTrue(RequestFailure.includesFailure(VERSION_DS_30));
     }
 
     @Test
@@ -166,15 +168,19 @@ public class RequestFailureTest
     public void testSerializeFailureForVersion60() throws IOException
     {
         RequestFailure failure = new RequestFailure(RequestFailureReason.UNKNOWN_TABLE, new RuntimeException("test"));
-        byte[] bytes = serialize(failure, VERSION_60);
-        assertEquals(RequestFailure.serializer.serializedSize(failure, VERSION_60), bytes.length);
-
-        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        for (int version : new int[]{ VERSION_60, VERSION_DS_30 })
         {
-            RequestFailure deserialized = RequestFailure.serializer.deserialize(in, VERSION_60);
-            assertEquals(RequestFailureReason.UNKNOWN_TABLE, deserialized.reason);
-            assertNotNull(deserialized.failure);
-            assertEquals(0, in.available());
+            byte[] bytes = serialize(failure, version);
+            assertEquals(RequestFailure.serializer.serializedSize(failure, version), bytes.length);
+
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RequestFailure deserialized = RequestFailure.serializer.deserialize(in, version);
+                assertEquals(version == VERSION_60 ? RequestFailureReason.INCOMPATIBLE_SCHEMA : RequestFailureReason.UNKNOWN_TABLE,
+                             deserialized.reason);
+                assertNotNull(deserialized.failure);
+                assertEquals(0, in.available());
+            }
         }
     }
 

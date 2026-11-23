@@ -43,6 +43,7 @@ import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -110,11 +111,16 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
 
     private <T extends RepairMessage> T serializeRoundTrip(T msg, IVersionedSerializer<T> serializer) throws IOException
     {
-        long size = serializer.serializedSize(msg, PROTOCOL_VERSION);
+        return serializeRoundTrip(msg, serializer, PROTOCOL_VERSION);
+    }
+
+    private <T extends RepairMessage> T serializeRoundTrip(T msg, IVersionedSerializer<T> serializer, int version) throws IOException
+    {
+        long size = serializer.serializedSize(msg, version);
 
         ByteBuffer buf = ByteBuffer.allocate((int)size);
         DataOutputPlus out = new DataOutputBufferFixed(buf);
-        serializer.serialize(msg, out, PROTOCOL_VERSION);
+        serializer.serialize(msg, out, version);
         Assert.assertEquals(size, buf.position());
 
         buf.flip();
@@ -125,11 +131,11 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
         if (serializer instanceof IPartitionerDependentSerializer)
         {
             IPartitionerDependentSerializer<T> pds = (IPartitionerDependentSerializer<T>) serializer;
-            deserialized = pds.deserialize(in, DatabaseDescriptor.getPartitioner(), PROTOCOL_VERSION);
+            deserialized = pds.deserialize(in, DatabaseDescriptor.getPartitioner(), version);
         }
         else
         {
-            deserialized = serializer.deserialize(in, PROTOCOL_VERSION);
+            deserialized = serializer.deserialize(in, version);
         }
 
         Assert.assertEquals(msg, deserialized);
@@ -193,11 +199,30 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
     @Test
     public void prepareMessage() throws IOException
     {
-        PrepareMessage msg = new PrepareMessage(nextTimeUUID(), new ArrayList<TableId>() {{add(TableId.generate());}},
-                                                Murmur3Partitioner.instance,
-                                                buildTokenRanges(), true, 100000L, false,
-                                                PreviewKind.NONE);
-        serializeRoundTrip(msg, PrepareMessage.serializer);
+        serializeRoundTrip(buildPrepareMessage(), PrepareMessage.serializer);
+    }
+
+    @Test
+    public void prepareMessageApache60() throws IOException
+    {
+        serializeRoundTrip(buildPrepareMessage(), PrepareMessage.serializer, MessagingService.VERSION_60);
+    }
+
+    @Test
+    public void prepareMessageMixedMajorVersions()
+    {
+        PrepareMessage msg = buildPrepareMessage();
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+            Assert.assertThrows(IllegalArgumentException.class,
+                                () -> PrepareMessage.serializer.serialize(msg, new DataOutputBuffer(), version));
+    }
+
+    private PrepareMessage buildPrepareMessage()
+    {
+        return new PrepareMessage(nextTimeUUID(), new ArrayList<TableId>() {{add(TableId.generate());}},
+                                  Murmur3Partitioner.instance,
+                                  buildTokenRanges(), true, 100000L, false,
+                                  PreviewKind.NONE);
     }
 
     @Test

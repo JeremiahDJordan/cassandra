@@ -125,9 +125,9 @@ public class DataLimitsTest
         for (MessagingService.Version version : MessagingService.Version.supportedVersions())
         {
             // The 4.0 and 5.0 format contains only the kind, row limits and distinct flag.
-            byte[] expected = version.value < MessagingService.VERSION_60
-                              ? new byte[] { 0, 19, 17, 0 }
-                              : new byte[] { 0, 19, 17, 13, 0 };
+            byte[] expected = MessagingService.supportsBytesLimit(version.value)
+                              ? new byte[] { 0, 19, 17, 13, 0 }
+                              : new byte[] { 0, 19, 17, 0 };
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
                 DataLimits.serializer.serialize(cqlLimitsForPagingInBytes, out, version.value, comparatorSimple);
@@ -169,7 +169,7 @@ public class DataLimitsTest
                 DataLimits deserializedLimits = DataLimits.serializer.deserialize(in, version.value, metadataSimple);
                 assertThat(deserializedLimits.count()).describedAs(msg).isEqualTo(limits.count());
 
-                if (version.value >= MessagingService.VERSION_60)
+                if (MessagingService.supportsBytesLimit(version.value))
                     assertThat(deserializedLimits.bytes()).describedAs(msg).isEqualTo(limits.bytes());
                 else
                     assertThat(deserializedLimits.bytes()).describedAs(msg).isEqualTo(NO_LIMIT);

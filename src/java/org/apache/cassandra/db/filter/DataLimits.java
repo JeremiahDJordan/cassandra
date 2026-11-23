@@ -1729,7 +1729,7 @@ public abstract class DataLimits
                     CQLLimits cqlLimits = (CQLLimits)limits;
                     out.writeUnsignedVInt32(cqlLimits.rowLimit);
                     out.writeUnsignedVInt32(cqlLimits.perPartitionLimit);
-                    if (version >= MessagingService.VERSION_60)
+                    if (MessagingService.supportsBytesLimit(version))
                         out.writeUnsignedVInt32(cqlLimits.bytesLimit);
                     out.writeBoolean(cqlLimits.isDistinct);
                     if (limits.kind() == Kind.CQL_PAGING_LIMIT)
@@ -1745,7 +1745,7 @@ public abstract class DataLimits
                     out.writeUnsignedVInt32(groupByLimits.groupLimit);
                     out.writeUnsignedVInt32(groupByLimits.groupPerPartitionLimit);
                     out.writeUnsignedVInt32(groupByLimits.rowLimit);
-                    if (version >= MessagingService.VERSION_60)
+                    if (MessagingService.supportsBytesLimit(version))
                         out.writeUnsignedVInt32(groupByLimits.bytesLimit);
 
                     AggregationSpecification groupBySpec = groupByLimits.groupBySpec;
@@ -1779,7 +1779,7 @@ public abstract class DataLimits
                 {
                     int rowLimit = in.readUnsignedVInt32();
                     int perPartitionLimit = in.readUnsignedVInt32();
-                    int bytesLimit = version >= MessagingService.VERSION_60 ? in.readUnsignedVInt32() : NO_LIMIT;
+                    int bytesLimit = MessagingService.supportsBytesLimit(version) ? in.readUnsignedVInt32() : NO_LIMIT;
                     boolean isDistinct = in.readBoolean();
                     if (kind == Kind.CQL_LIMIT)
                         return cqlLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct);
@@ -1793,7 +1793,7 @@ public abstract class DataLimits
                     int groupLimit = in.readUnsignedVInt32();
                     int groupPerPartitionLimit = in.readUnsignedVInt32();
                     int rowLimit = in.readUnsignedVInt32();
-                    int bytesLimit = version >= MessagingService.VERSION_60 ? in.readUnsignedVInt32() : NO_LIMIT;
+                    int bytesLimit = MessagingService.supportsBytesLimit(version) ? in.readUnsignedVInt32() : NO_LIMIT;
 
                     AggregationSpecification groupBySpec = AggregationSpecification.serializer.deserialize(in, version, metadata);
 
@@ -1832,7 +1832,7 @@ public abstract class DataLimits
                     CQLLimits cqlLimits = (CQLLimits) limits;
                     size += TypeSizes.sizeofUnsignedVInt(cqlLimits.rowLimit);
                     size += TypeSizes.sizeofUnsignedVInt(cqlLimits.perPartitionLimit);
-                    if (version >= MessagingService.VERSION_60)
+                    if (MessagingService.supportsBytesLimit(version))
                         size += TypeSizes.sizeofUnsignedVInt(cqlLimits.bytesLimit);
                     size += TypeSizes.sizeof(cqlLimits.isDistinct);
                     if (limits.kind() == Kind.CQL_PAGING_LIMIT)
@@ -1848,7 +1848,7 @@ public abstract class DataLimits
                     size += TypeSizes.sizeofUnsignedVInt(groupByLimits.groupLimit);
                     size += TypeSizes.sizeofUnsignedVInt(groupByLimits.groupPerPartitionLimit);
                     size += TypeSizes.sizeofUnsignedVInt(groupByLimits.rowLimit);
-                    if (version >= MessagingService.VERSION_60)
+                    if (MessagingService.supportsBytesLimit(version))
                         size += TypeSizes.sizeofUnsignedVInt(groupByLimits.bytesLimit);
 
                     AggregationSpecification groupBySpec = groupByLimits.groupBySpec;

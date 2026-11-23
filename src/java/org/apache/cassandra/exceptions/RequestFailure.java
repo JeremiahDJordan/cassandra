@@ -106,15 +106,12 @@ public class RequestFailure
     };
 
     /**
-     * Whether a failure response at the given messaging version has the serialized exception after the reason.
-     * DataStax versions up to {@link MessagingService#VERSION_DS_21} and DSE 6.8 are numbered above
-     * {@link MessagingService#VERSION_60} but send the reason only.
+     * Whether a failure response at the given messaging version has the serialized exception after the reason (see
+     * {@link MessagingService#isVersion60OrLater}).
      */
     static boolean includesFailure(int version)
     {
-        return version >= MessagingService.VERSION_60
-               && !(version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21)
-               && version != MessagingService.VERSION_DSE_68;
+        return MessagingService.isVersion60OrLater(version);
     }
 
     @Nonnull

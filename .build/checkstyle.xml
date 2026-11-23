@@ -165,6 +165,14 @@
       <property name="message" value="Avoid toLowerCase() or toUpperCase() and use LocalizeString class instead" />
     </module>
 
+    <module name="RegexpSinglelineJava">
+      <!-- block ordered comparisons with VERSION_60 -->
+      <property name="id" value="blockVersion60Comparison"/>
+      <property name="format" value="(?&lt;![-&lt;&gt;])[&lt;&gt;]=?\s*(MessagingService\.)?VERSION_60\b|\bVERSION_60\s*[&lt;&gt;]"/>
+      <property name="ignoreComments" value="true"/>
+      <property name="message" value="DataStax messaging versions are numbered above VERSION_60 without its changes; use a MessagingService predicate such as isVersion60OrLater" />
+    </module>
+
     <module name="SuppressionCommentFilter">
       <property name="offCommentFormat" value="checkstyle: suppress below '([\w\|]+)'"/>
       <property name="idFormat" value="$1"/>

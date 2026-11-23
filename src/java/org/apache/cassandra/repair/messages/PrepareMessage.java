@@ -102,19 +102,30 @@ public class PrepareMessage extends RepairMessage
                                                    "4.x nodes. " +
                                                    "To allow repair during rolling upgrades, set -Dcassandra.allow_mixed_repair=true";
 
+    /**
+     * Whether a peer on the given messaging version runs the same major version for repair. Apache Cassandra 6.0
+     * ({@link MessagingService#VERSION_60}) and the DataStax 6.0 versions repair together.
+     */
+    private static boolean isSameMajorVersion(int version)
+    {
+        if (MessagingService.isVersion60OrLater(MessagingService.current_version))
+            return MessagingService.isVersion60OrLater(version);
+        return MessagingService.isCurrentSerializationVersion(version);
+    }
+
     public static final IVersionedSerializer<PrepareMessage> serializer = new IVersionedSerializer<PrepareMessage>()
     {
         public void serialize(PrepareMessage message, DataOutputPlus out, int version) throws IOException
         {
             if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version),
+                Preconditions.checkArgument(isSameMajorVersion(version),
                                             String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
 
             out.writeInt(message.tableIds.size());
             for (TableId tableId : message.tableIds)
                 tableId.serialize(out);
             message.parentRepairSession.serialize(out);
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
                 out.writeUTF(message.partitioner.getClass().getCanonicalName());
             out.writeInt(message.ranges.size());
             for (Range<Token> r : message.ranges)
@@ -128,7 +139,7 @@ public class PrepareMessage extends RepairMessage
         public PrepareMessage deserialize(DataInputPlus in, int version) throws IOException
         {
             if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version),
+                Preconditions.checkArgument(isSameMajorVersion(version),
                                             String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
 
             int tableIdCount = in.readInt();
@@ -136,7 +147,7 @@ public class PrepareMessage extends RepairMessage
             for (int i = 0; i < tableIdCount; i++)
                 tableIds.add(TableId.deserialize(in));
             TimeUUID parentRepairSession = TimeUUID.deserialize(in);
-            IPartitioner partitioner = version >= MessagingService.VERSION_60
+            IPartitioner partitioner = MessagingService.isVersion60OrLater(version)
                                        ? FBUtilities.newPartitioner(in.readUTF())
                                        : IPartitioner.global();
             int rangeCount = in.readInt();
@@ -157,7 +168,7 @@ public class PrepareMessage extends RepairMessage
             for (TableId tableId : message.tableIds)
                 size += tableId.serializedSize();
             size += TimeUUID.sizeInBytes();
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
                 size += TypeSizes.sizeof(message.partitioner.getClass().getCanonicalName());
             size += TypeSizes.sizeof(message.ranges.size());
             for (Range<Token> r : message.ranges)

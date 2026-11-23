@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -453,15 +454,20 @@ public class IndexHintsTest extends CQLTester
         // serialize and deserialize the command to check if the hints are preserved...
         try
         {
-            // ...with a version that supports index hints
-            DataOutputBuffer out = new DataOutputBuffer();
-            ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_12);
-            Assertions.assertThat(ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_12))
-                      .isEqualTo(out.buffer().remaining());
-            DataInputBuffer in = new DataInputBuffer(out.buffer(), true);
-            command = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_12);
-            actualHints = command.rowFilter().indexHints;
-            Assertions.assertThat(actualHints).isEqualTo(expectedHints);
+            // ...with versions that support index hints
+            DataOutputBuffer out;
+            DataInputBuffer in;
+            for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_30 })
+            {
+                out = new DataOutputBuffer();
+                ReadCommand.serializer.serialize(command, out, version);
+                Assertions.assertThat(ReadCommand.serializer.serializedSize(command, version))
+                          .isEqualTo(out.buffer().remaining());
+                in = new DataInputBuffer(out.buffer(), true);
+                command = ReadCommand.serializer.deserialize(in, version);
+                actualHints = command.rowFilter().indexHints;
+                Assertions.assertThat(actualHints).isEqualTo(expectedHints);
+            }
 
             // ...with a version that doesn't support index hints
             out = new DataOutputBuffer();
@@ -1437,6 +1443,41 @@ public class IndexHintsTest extends CQLTester
             IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12);
             Assertions.assertThat((long) out.getLength())
                       .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_DS_12));
+        }
+    }
+
+    /**
+     * Tests that Apache Cassandra 6.0 and the DataStax versions serialize index hints in the same format.
+     */
+    @Test
+    public void testSerializationFormatAcrossVersions() throws IOException
+    {
+        Set<IndexMetadata> included = Collections.singleton(IndexMetadata.fromSchemaMetadata("idx1", IndexMetadata.Kind.CUSTOM, Collections.emptyMap()));
+        Set<IndexMetadata> excluded = Collections.singleton(IndexMetadata.fromSchemaMetadata("idx2", IndexMetadata.Kind.CUSTOM, Collections.emptyMap()));
+        IndexHints hints = IndexHints.create(included, excluded);
+
+        ByteBuffer expected = null;
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30 })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                IndexHints.serializer.serialize(hints, out, version);
+                Assertions.assertThat((long) out.getLength()).isEqualTo(IndexHints.serializer.serializedSize(hints, version));
+                if (expected == null)
+                    expected = out.asNewBuffer();
+                else
+                    Assertions.assertThat(out.asNewBuffer()).as("version %s", version).isEqualTo(expected);
+            }
+        }
+
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_11 })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, version))
+                          .isInstanceOf(IllegalStateException.class);
+                Assertions.assertThat(IndexHints.serializer.serializedSize(IndexHints.NONE, version)).isZero();
+            }
         }
     }
 

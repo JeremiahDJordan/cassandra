@@ -40,7 +40,13 @@ public class MessagingServiceOrdinaryVersionTest
     @Test(expected = IllegalStateException.class)
     public void checkUnknownSmallVersionJustBeforeTheMinOne()
     {
-        MessagingService.getVersionOrdinal(MessagingService.minVersion - 1);
+        MessagingService.getVersionOrdinal(MessagingService.Version.values()[0].value - 1);
+    }
+
+    @Test(expected = IllegalStateException.class)
+    public void checkUnknownVersionBetweenKnownOnes()
+    {
+        MessagingService.getVersionOrdinal(MessagingService.VERSION_60 + 1);
     }
 
     @Test(expected = IllegalStateException.class)

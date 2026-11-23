@@ -52,7 +52,10 @@ import static com.google.common.base.Throwables.getStackTraceAsString;
 import static org.apache.cassandra.exceptions.RemoteExceptionTest.normalizeThrowable;
 import static org.apache.cassandra.net.Message.serializer;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.ParamType.RESPOND_TO;
 import static org.apache.cassandra.net.ParamType.TRACE_SESSION;
@@ -117,6 +120,47 @@ public class MessageTest
                    .build();
 
         testInferMessageSize(msg, VERSION_40);
+    }
+
+    @Test
+    public void testEpochInHeader() throws Exception
+    {
+        Message<Integer> msg =
+            Message.builder(Verb._TEST_2, 37)
+                   .withEpoch(Epoch.create(42))
+                   .withId(1)
+                   .from(FBUtilities.getLocalAddressAndPort())
+                   .withCreatedAt(approxTime.now())
+                   .withExpiresAt(approxTime.now())
+                   .build();
+
+        for (int version : new int[]{ VERSION_50, VERSION_60, VERSION_DS_21, VERSION_DS_30 })
+        {
+            testInferMessageSize(msg, version);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                serializer.serialize(msg, out, version);
+                try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+                {
+                    Message<?> deserialized = serializer.deserialize(in, msg.from(), version);
+                    Epoch expected = MessagingService.isVersion60OrLater(version) ? msg.epoch() : Epoch.EMPTY;
+                    assertEquals("version " + version, expected, deserialized.epoch());
+                }
+            }
+        }
+
+        // DataStax versions write the header of the Apache version with the same serialization changes
+        assertEquals(serialize(msg, VERSION_50), serialize(msg, VERSION_DS_21));
+        assertEquals(serialize(msg, VERSION_60), serialize(msg, VERSION_DS_30));
+    }
+
+    private static ByteBuffer serialize(Message<?> msg, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            serializer.serialize(msg, out, version);
+            return out.asNewBuffer();
+        }
     }
 
     private void testInferMessageSize(Message msg, int version) throws Exception
@@ -410,7 +454,7 @@ public class MessageTest
             RequestFailure reason1 = (RequestFailure)msg1.payload;
             RequestFailure reason2 = (RequestFailure)msg2.payload;
             assertEquals(reason1.reason, reason2.reason);
-            if (version >= VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
             {
                 if (reason1.failure == null)
                     assertNull(reason2.failure);

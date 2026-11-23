@@ -214,8 +214,8 @@ public final class Hint
                 return null;
             offset += gcgsSize;
 
-            // skip the mutation flags byte that Mutation.serializer writes from VERSION_60 on
-            if (version >= MessagingService.VERSION_60)
+            // skip the mutation flags byte that Mutation.serializer writes from 6.0 on
+            if (MessagingService.isVersion60OrLater(version))
                 offset += 1;
 
             // skip modification count (unsigned vint) — first field of the serialized Mutation

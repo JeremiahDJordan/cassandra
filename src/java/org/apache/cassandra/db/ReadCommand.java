@@ -2065,7 +2065,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             if (command.isDigestQuery())
                 out.writeUnsignedVInt32(command.digestVersion());
             command.metadata().id.serialize(out);
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
                 Epoch.serializer.serialize(command.serializedAtEpoch, out);
             out.writeInt(MessagingService.Version.supportsExtendedDeletionTime(version) ? CassandraUInt.fromLong(command.nowInSec()) : (int) command.nowInSec());
             serializeFiltersAndLimits(command, out, version);
@@ -2158,7 +2158,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             TableId tableId = TableId.deserialize(in);
 
             Epoch schemaVersion = Epoch.EMPTY;
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
                 schemaVersion = Epoch.serializer.deserialize(in);
             TableMetadata tableMetadata;
             try
@@ -2268,7 +2268,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             return 2 // kind + flags
                    + (command.isDigestQuery() ? TypeSizes.sizeofUnsignedVInt(command.digestVersion()) : 0)
                    + command.metadata().id.serializedSize()
-                   + (version >= MessagingService.VERSION_60 ? Epoch.serializer.serializedSize(command.serializedAtEpoch) : 0)
+                   + (MessagingService.isVersion60OrLater(version) ? Epoch.serializer.serializedSize(command.serializedAtEpoch) : 0)
                    + TypeSizes.INT_SIZE // command.nowInSec() is serialized as uint
                    + ColumnFilter.serializer.serializedSize(command.columnFilter(version), version)
                    + RowFilter.serializer.serializedSize(command.rowFilter(), version)

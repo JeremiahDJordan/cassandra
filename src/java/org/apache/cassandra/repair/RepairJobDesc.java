@@ -151,7 +151,7 @@ public class RepairJobDesc
             String keyspace = in.readUTF();
             String columnFamily = in.readUTF();
 
-            IPartitioner partitioner = version >= MessagingService.VERSION_60
+            IPartitioner partitioner = MessagingService.isVersion60OrLater(version)
                                        ? partitioner(keyspace, columnFamily)
                                        : IPartitioner.global();
 

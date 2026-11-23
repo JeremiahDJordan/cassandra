@@ -517,7 +517,7 @@ public interface PartitionUpdate extends Partition
                 assert !iter.isReverseOrder();
 
                 update.metadata().id.serialize(out);
-                if (version >= MessagingService.VERSION_60)
+                if (MessagingService.isVersion60OrLater(version))
                     Epoch.serializer.serialize(update.metadata().epoch != null ? update.metadata().epoch : Epoch.EMPTY, out);
                 UnfilteredRowIteratorSerializer.serializer.serialize(iter, null, out, version, update.rowCount());
             }
@@ -538,7 +538,7 @@ public interface PartitionUpdate extends Partition
         {
             TableId tableId = TableId.deserialize(in);
             Epoch remoteVersion = null;
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
                 remoteVersion = Epoch.serializer.deserialize(in);
             TableMetadata tableMetadata;
             try
@@ -602,7 +602,7 @@ public interface PartitionUpdate extends Partition
             if (position >= in.limit())
                 throw new EOFException();
 
-            if (version >= MessagingService.VERSION_60)
+            if (MessagingService.isVersion60OrLater(version))
             {
                 long epoch = VIntCoding.getUnsignedVInt(in, position);
                 position += VIntCoding.computeUnsignedVIntSize(epoch);
@@ -622,7 +622,7 @@ public interface PartitionUpdate extends Partition
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 return update.metadata().id.serializedSize()
-                       + (version >= MessagingService.VERSION_60 ? Epoch.serializer.serializedSize(update.metadata().epoch) : 0)
+                       + (MessagingService.isVersion60OrLater(version) ? Epoch.serializer.serializedSize(update.metadata().epoch) : 0)
                        + (version == MessagingService.VERSION_DSE_68 ? TypeSizes.LONG_SIZE : 0)
                        + UnfilteredRowIteratorSerializer.serializer.serializedSize(iter, null, version, update.rowCount());
             }
