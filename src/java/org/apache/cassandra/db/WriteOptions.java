@@ -67,6 +67,11 @@ public enum WriteOptions
     FOR_COMMITLOG_REPLAY(false, true, false, null, false),
 
     /**
+     * Accord applies its writes without the commit log (its journal makes them durable), and they can't be dropped.
+     */
+    FOR_ACCORD_APPLY(false, true, false, null, false),
+
+    /**
      * Paxos commit must write to commit log, independent of keyspace settings.
      *
      * It can also used paired view replication, since we can ensure it's the first time the
