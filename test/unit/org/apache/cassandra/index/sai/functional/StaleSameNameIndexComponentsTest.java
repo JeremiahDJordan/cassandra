@@ -3068,14 +3068,14 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         assertThat(indexComponents(sstable)).isEqualTo(stale);
         restoreFiles(sstable, saved, stale);
 
-        StorageService.instance.setStartingModeUnsafe();
+        StorageService.instance.unsafeSetUninitialized();
         try
         {
             simulateNodeRestart();
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
         }
         waitForTableIndexesQueryable();
         assertBuiltFromData();
@@ -3122,7 +3122,7 @@ public class StaleSameNameIndexComponentsTest extends SAITester
                           keepMarker("keep_marker_file", fileDelete(), "$0", "onAddedToExistingTable"));
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         if (starting)
-            StorageService.instance.setStartingModeUnsafe();
+            StorageService.instance.unsafeSetUninitialized();
         try
         {
             createIndexAsync("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'");
@@ -3130,7 +3130,7 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         }
         finally
         {
-            StorageService.instance.setNormalModeUnsafe();
+            StorageService.instance.unsafeSetInitialized();
             Injections.deleteAll();
         }
         assertThat(indexComponents(sstable)).containsAll(markers);

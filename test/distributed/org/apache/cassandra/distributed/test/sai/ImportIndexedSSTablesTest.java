@@ -300,7 +300,7 @@ public class ImportIndexedSSTablesTest extends TestBaseImpl
         String indexName = table + "_v_index";
         try
         {
-            first.runOnInstance(() -> StorageService.instance.setStartingModeUnsafe());
+            first.runOnInstance(() -> StorageService.instance.unsafeSetUninitialized());
             // The index creation initializes the index under the monitor of the index manager, so it must not wait for
             // the import, which needs that monitor once it adds the SSTables
             CompletableFuture<Void> create = CompletableFuture.runAsync(() -> cluster.schemaChange(String.format("CREATE INDEX %s ON %s.%s(v) USING 'sai'", indexName, KEYSPACE, table)));
@@ -317,7 +317,7 @@ public class ImportIndexedSSTablesTest extends TestBaseImpl
             }
             finally
             {
-                first.runOnInstance(() -> StorageService.instance.setNormalModeUnsafe());
+                first.runOnInstance(() -> StorageService.instance.unsafeSetInitialized());
             }
 
             // The new index must not be made queryable without the imported SSTables

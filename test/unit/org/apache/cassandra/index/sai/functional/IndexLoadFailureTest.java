@@ -72,7 +72,7 @@ public class IndexLoadFailureTest extends SAITester
     public static void setNormalMode()
     {
         // No startup fast path: these tests are about the initial build
-        StorageService.instance.setNormalModeUnsafe();
+        StorageService.instance.unsafeSetInitialized();
     }
 
     @After
