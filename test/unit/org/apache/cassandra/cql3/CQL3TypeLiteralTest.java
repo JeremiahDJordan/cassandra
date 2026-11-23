@@ -41,6 +41,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.ByteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CollectionType;
@@ -62,7 +63,6 @@ import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.serializers.AsciiSerializer;
 import org.apache.cassandra.serializers.BytesSerializer;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.DurationSerializer;
 import org.apache.cassandra.serializers.InetAddressSerializer;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
@@ -545,7 +545,7 @@ public class CQL3TypeLiteralTest
                 }
             }
             expected.append(bracketClose);
-            buffer = CollectionSerializer.pack(buffers, added.size());
+            buffer = collectionType.getSerializer().pack(buffers);
         }
 
         return new Value(expected.toString(), collectionType.asCQL3Type(), buffer);
@@ -606,7 +606,7 @@ public class CQL3TypeLiteralTest
                 buffers[i] = value.value.duplicate();
             }
             expected.append(')');
-            buffer = TupleType.buildValue(buffers);
+            buffer = TupleType.pack(ByteBufferAccessor.instance, buffers);
         }
 
         return new Value(expected.toString(), tupleType.asCQL3Type(), buffer);
@@ -654,7 +654,7 @@ public class CQL3TypeLiteralTest
                 buffers[i] = value.value.duplicate();
             }
             expected.append('}');
-            buffer = TupleType.buildValue(buffers);
+            buffer = TupleType.pack(ByteBufferAccessor.instance, buffers);
         }
 
         return new Value(expected.toString(), userType.asCQL3Type(), buffer);
