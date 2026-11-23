@@ -17,7 +17,6 @@
 package org.apache.cassandra.test.microbench;
 
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -26,7 +25,9 @@ import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.selection.SortedRowsBuilder;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.openjdk.jmh.annotations.*;
 
 /**
@@ -44,7 +45,7 @@ public class SortedRowsBuilderBench extends CQLTester
     private static final int NUM_COLUMNS = 10;
     private static final int SORTED_COLUMN_CARDINALITY = 1000;
 
-    private static final Comparator<List<ByteBuffer>> COMPARATOR = (o1, o2) -> Int32Type.instance.compare(o1.get(0), o2.get(0));
+    private static final Comparator<List<byte[]>> COMPARATOR = (o1, o2) -> Int32Type.instance.compare(o1.get(0), ByteArrayAccessor.instance, o2.get(0), ByteArrayAccessor.instance);
     private static final Random RANDOM = new Random();
 
     @Param({ "1", "2", "3", "4", "5", "6", "8", "16", "32" })
@@ -58,7 +59,7 @@ public class SortedRowsBuilderBench extends CQLTester
 
     private int offset;
 
-    private List<List<ByteBuffer>> rows;
+    private List<List<byte[]>> rows;
 
     @Setup(Level.Trial)
     public void setup() throws Throwable
@@ -97,18 +98,18 @@ public class SortedRowsBuilderBench extends CQLTester
         return test(SortedRowsBuilder.WithHybridSort.create(limit, offset, COMPARATOR));
     }
 
-    private List<List<ByteBuffer>> test(SortedRowsBuilder builder)
+    private List<List<byte[]>> test(SortedRowsBuilder builder)
     {
         rows.forEach(builder::add);
         return builder.build();
     }
 
-    private static List<ByteBuffer> randomRow()
+    private static List<byte[]> randomRow()
     {
-        List<ByteBuffer> row = new ArrayList<>(NUM_COLUMNS);
+        List<byte[]> row = new ArrayList<>(NUM_COLUMNS);
         for (int c = 0; c < NUM_COLUMNS; c++)
         {
-            row.add(Int32Type.instance.decompose(RANDOM.nextInt(SORTED_COLUMN_CARDINALITY)));
+            row.add(ByteBufferUtil.getArray(Int32Type.instance.decompose(RANDOM.nextInt(SORTED_COLUMN_CARDINALITY))));
         }
         return row;
     }

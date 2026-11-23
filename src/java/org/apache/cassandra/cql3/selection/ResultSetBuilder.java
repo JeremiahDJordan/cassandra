@@ -197,14 +197,14 @@ public final class ResultSetBuilder
 
     private void addRow()
     {
-        List<ByteBuffer> row = getOutputRow();
+        List<byte[]> row = getOutputRow();
         selectors.reset();
 
         hasResults = true;
         for (int i = 0, isize = row.size(); i < isize; i++)
         {
-            ByteBuffer value = row.get(i);
-            readRowsSize += value != null ? value.remaining() : 0;
+            byte[] value = row.get(i);
+            readRowsSize += value != null ? value.length : 0;
         }
 
         rows.add(row);
