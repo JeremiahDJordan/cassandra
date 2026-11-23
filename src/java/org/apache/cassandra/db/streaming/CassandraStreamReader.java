@@ -192,7 +192,7 @@ public class CassandraStreamReader implements IStreamReader
 
         StreamReceiver streamReceiver = session.getAggregator(tableId);
         Preconditions.checkState(streamReceiver instanceof CassandraStreamReceiver);
-        ILifecycleTransaction txn = createTxn();
+        ILifecycleTransaction txn = createTxn(cfs);
         RangeAwareSSTableWriter writer = new RangeAwareSSTableWriter(cfs,
                                                                      estimatedKeys,
                                                                      repairedAt,
@@ -208,9 +208,9 @@ public class CassandraStreamReader implements IStreamReader
         return new SSTableTxnSingleStreamWriter(txn, writer);
     }
 
-    private ILifecycleTransaction createTxn()
+    private ILifecycleTransaction createTxn(ColumnFamilyStore cfs)
     {
-        return LifecycleTransaction.offline(OperationType.STREAM);
+        return LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
     }
 
     protected long totalSize()

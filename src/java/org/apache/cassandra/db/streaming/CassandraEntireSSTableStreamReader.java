@@ -255,7 +255,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
         StreamReceiver streamReceiver = session.getAggregator(tableId);
         assert streamReceiver instanceof CassandraStreamReceiver;
 
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         Descriptor desc = cfs.newSSTableDescriptor(dataDir, header.version);
 

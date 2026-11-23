@@ -64,9 +64,14 @@ public class StreamingTest extends TestBaseImpl
 
     private void testStreaming(int nodes, int replicationFactor, int rowCount, String compactionStrategy) throws Throwable
     {
+        testStreaming(nodes, replicationFactor, rowCount, compactionStrategy, true);
+    }
+
+    private void testStreaming(int nodes, int replicationFactor, int rowCount, String compactionStrategy, boolean streamEntireSSTables) throws Throwable
+    {
         try (Cluster cluster = builder().withNodes(nodes)
                                         .withDataDirCount(1) // this test expects there to only be a single sstable to stream (with ddirs = 3, we get 3 sstables)
-                                        .withConfig(config -> config.with(NETWORK)).start())
+                                        .withConfig(config -> config.with(NETWORK).set("stream_entire_sstables", streamEntireSSTables)).start())
         {
             cluster.schemaChange("CREATE KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + replicationFactor + "};");
             cluster.schemaChange(String.format("CREATE TABLE %s.cf (k text, c1 text, c2 text, PRIMARY KEY (k)) WITH compaction = {'class': '%s', 'enabled': 'true'}", KEYSPACE, compactionStrategy));
@@ -105,6 +110,12 @@ public class StreamingTest extends TestBaseImpl
     public void test() throws Throwable
     {
         testStreaming(2, 2, 1000, "LeveledCompactionStrategy");
+    }
+
+    @Test
+    public void testWithoutEntireSSTableStreaming() throws Throwable
+    {
+        testStreaming(2, 2, 1000, "LeveledCompactionStrategy", false);
     }
 
     @Test

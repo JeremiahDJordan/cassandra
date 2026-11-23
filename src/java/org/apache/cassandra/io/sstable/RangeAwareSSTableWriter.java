@@ -143,7 +143,8 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     public void openResult(StorageHandler storageHandler)
     {
         finishedWriters.forEach(w -> w.openResult(storageHandler));
-        currentWriter.openResult(storageHandler);
+        if (currentWriter != null)
+            currentWriter.openResult(storageHandler);
     }
 
     public String getFilename()

@@ -106,7 +106,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         this.session = session;
         // this is an "offline" transaction, as we currently manually expose the sstables once done;
         // this should be revisited at a later date, so that LifecycleTransaction manages all sstable state changes
-        this.txn = new StreamingLifecycleTransaction();
+        this.txn = new StreamingLifecycleTransaction(cfs.metadata);
         this.ranges = ranges;
         this.sstables = new ArrayList<>(totalFiles);
         this.requiresWritePath = requiresWritePath(cfs);
@@ -134,7 +134,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         SSTableTxnSingleStreamWriter sstable = (SSTableTxnSingleStreamWriter)file.getSSTable();
         try
         {
-            finished = sstable.transferOwnershipTo(txn);
+            finished = sstable.transferOwnershipTo(txn, cfs.getStorageHandler());
         }
         catch (Throwable t)
         {

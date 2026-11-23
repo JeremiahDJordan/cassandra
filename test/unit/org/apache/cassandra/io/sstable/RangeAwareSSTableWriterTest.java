@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.UpdateBuilder;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -36,6 +37,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.utils.Throwables;
 
 import static org.junit.Assert.assertEquals;
 
@@ -90,5 +92,32 @@ public class RangeAwareSSTableWriterTest
         assertEquals(cfs.metadata.id, writer.getTableId());
         assertEquals(0L, writer.getBytesWritten());
         assertEquals(0L, writer.getOnDiskBytesWritten());
+    }
+
+    @Test
+    public void testOpenResultAfterPrepareToCommit() throws IOException
+    {
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
+
+        RangeAwareSSTableWriter writer = new RangeAwareSSTableWriter(cfs,
+                                                                     1,
+                                                                     0,
+                                                                     null,
+                                                                     false,
+                                                                     DatabaseDescriptor.getSelectedSSTableFormat(),
+                                                                     IntervalSet.empty(),
+                                                                     0,
+                                                                     0,
+                                                                     txn,
+                                                                     SerializationHeader.makeWithoutStats(cfs.metadata()));
+        writer.append(UpdateBuilder.create(cfs.metadata(), "key").newRow("name").add("val", "value").build().unfilteredIterator());
+
+        // the order SSTableTxnSingleStreamWriter finishes a received stream in
+        writer.prepareToCommit();
+        writer.openResult(null);
+        txn.prepareToCommit();
+        Throwables.maybeFail(writer.commit(txn.commit(null)));
+
+        assertEquals(1, writer.finished().size());
     }
 }

@@ -20,6 +20,8 @@ package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
 
+import javax.annotation.Nullable;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,11 +52,11 @@ public class SSTableTxnSingleStreamWriter implements SSTableMultiWriter
         writer.append(partition);
     }
 
-    public synchronized Collection<SSTableReader> transferOwnershipTo(StreamingLifecycleTransaction globalTxn)
+    public synchronized Collection<SSTableReader> transferOwnershipTo(StreamingLifecycleTransaction globalTxn, @Nullable StorageHandler storageHandler)
     {
         failIfComplete();
-        writer.setOpenResult(true);
         writer.prepareToCommit();
+        writer.openResult(storageHandler);
         txn.prepareToCommit();
         globalTxn.takeOwnership(txn);
         Throwables.maybeFail(writer.commit(txn.commit(null)));
@@ -113,13 +115,19 @@ public class SSTableTxnSingleStreamWriter implements SSTableMultiWriter
     }
 
     @Override
+    public int getSegmentCount()
+    {
+        return writer.getSegmentCount();
+    }
+
+    @Override
     public TableId getTableId()
     {
         return writer.getTableId();
     }
 
     @Override
-    public Collection<SSTableReader> finish(boolean openResult)
+    public Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler storageHandler)
     {
         throw new UnsupportedOperationException("SSTableTxnSingleStreamWriter should be finished via transferOwnershipTo");
     }
@@ -131,7 +139,7 @@ public class SSTableTxnSingleStreamWriter implements SSTableMultiWriter
     }
 
     @Override
-    public SSTableMultiWriter setOpenResult(boolean openResult)
+    public void openResult(@Nullable StorageHandler storageHandler)
     {
         throw new UnsupportedOperationException("SSTableTxnSingleStreamWriter should be finished via transferOwnershipTo");
     }
