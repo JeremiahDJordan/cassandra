@@ -22,8 +22,8 @@ package org.apache.cassandra.index.internal.keys;
 
 import java.nio.ByteBuffer;
 
-import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBuilder;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;

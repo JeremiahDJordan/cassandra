@@ -21,8 +21,8 @@ import java.nio.ByteBuffer;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBuilder;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
