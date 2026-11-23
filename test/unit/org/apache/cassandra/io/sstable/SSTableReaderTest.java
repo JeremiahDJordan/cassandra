@@ -399,7 +399,7 @@ public class SSTableReaderTest
     {
         ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_COMPRESSED);
         partitioner = store.getPartitioner();
-        int count = 1000;
+        int count = 100000;
         // Use a longish string to let a key align with a chunk boundary
         ByteBuffer dataBuf = ByteBufferUtil.bytes(String.format("%43d", 123));
 
