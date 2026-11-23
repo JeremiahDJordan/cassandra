@@ -69,8 +69,7 @@ public class SSTableChunkSampler
                 this.metadata = sstable.getCompressionMetadata();
                 this.dataLength = metadata.dataLength;
                 this.chunkSize = metadata.chunkLength();
-                // Use the logical chunk count from metadata (each offset is 8 bytes)
-                this.chunkCount = metadata.chunkOffsetsSize >> 3;
+                this.chunkCount = (dataLength + chunkSize - 1) / chunkSize;
             }
             else
             {
@@ -137,6 +136,13 @@ public class SSTableChunkSampler
 
         for (SSTableReader sstable : sstables)
         {
+            // the sampled positions start at 0, but those of a zero-copy slice start at the slice's start
+            if (sstable.getDataFileSliceDescriptor().exists())
+            {
+                logger.debug("Not sampling {}, which is a slice of a data file", sstable);
+                continue;
+            }
+
             SSTableChunkInfo info = new SSTableChunkInfo(sstable, config);
             sstableInfos.add(info);
             totalChunks += info.chunkCount;

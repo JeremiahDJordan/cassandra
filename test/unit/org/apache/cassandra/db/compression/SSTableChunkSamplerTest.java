@@ -30,6 +30,7 @@ import org.apache.cassandra.db.compression.SSTableChunkSampler.SSTableChunkInfo;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.SliceDescriptor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -97,6 +98,27 @@ public class SSTableChunkSamplerTest extends CQLTester
         assertThat(info.dataLength).isGreaterThan(0);
         assertThat(info.chunkSize).isEqualTo(64 * 1024);
         assertThat(info.metadata).isNull();
+    }
+
+    @Test
+    public void testBuildSSTableInfosSkipsSlices()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, data text) WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': '64'}");
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (id, data) VALUES (?, ?)", i, "test data " + i);
+        flush();
+
+        SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        SSTableReader slice = mock(SSTableReader.class);
+        when(slice.getDataFileSliceDescriptor()).thenReturn(new SliceDescriptor(64 * 1024, 200 * 1024, 64 * 1024));
+
+        CompressionDictionaryTrainingConfig config = CompressionDictionaryTrainingConfig.builder()
+                                                                                        .chunkSize(64 * 1024)
+                                                                                        .build();
+        List<SSTableChunkInfo> infos = SSTableChunkSampler.buildSSTableInfos(List.of(sstable, slice), config);
+
+        assertThat(infos).hasSize(1);
+        assertThat(infos.get(0).sstable).isSameAs(sstable);
     }
 
     @Test
