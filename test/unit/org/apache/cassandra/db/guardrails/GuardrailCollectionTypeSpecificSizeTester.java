@@ -63,7 +63,7 @@ public abstract class GuardrailCollectionTypeSpecificSizeTester extends Threshol
     }
 
     @Override
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         String table = super.createTable(query);
         disableCompaction();
