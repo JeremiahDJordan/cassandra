@@ -23,6 +23,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.MD5Digest;
 
 public class CDCStatementTest extends CQLTester
 {
@@ -55,5 +56,15 @@ public class CDCStatementTest extends CQLTester
         Assert.assertTrue(currentTableMetadata().params.cdc);
         execute("ALTER TABLE %s WITH cdc = false;");
         Assert.assertFalse(currentTableMetadata().params.cdc);
+    }
+
+    @Test
+    public void testEnableOnAlterInvalidatesPreparedStatements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (key text, val int, primary key(key));");
+        MD5Digest id = prepare("INSERT INTO %s (key, val) VALUES (?, ?)").statementId;
+        Assert.assertNotNull(QueryProcessor.instance.getPrepared(id));
+        execute("ALTER TABLE %s WITH cdc = true;");
+        Assert.assertNull(QueryProcessor.instance.getPrepared(id));
     }
 }

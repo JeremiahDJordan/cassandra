@@ -156,25 +156,6 @@ public class TableMetadataTest
     }
 
     @Test
-    public void testCdcParamsChangeAffectsPreparedStatements()
-    {
-        String keyspaceName = "ks1";
-        String tableName = "tbl1";
-        TableParams noCdcParams = TableParams.builder(keyspaceName).cdc(false).build();
-        TableParams cdcParams = TableParams.builder(keyspaceName).cdc(true).build();
-
-        TableMetadata metadata = TableMetadata.builder(keyspaceName, tableName)
-                                              .addPartitionKeyColumn("key", UTF8Type.instance)
-                                              .params(noCdcParams)
-                                              .build();
-        TableMetadata updated = TableMetadata.builder(keyspaceName, tableName)
-                                             .addPartitionKeyColumn("key", UTF8Type.instance)
-                                             .params(cdcParams)
-                                             .build();
-        assertTrue(metadata.changeAffectsPreparedStatements(updated));
-    }
-
-    @Test
     public void testDroppedColumnsAreRejected()
     {
         ColumnMetadata droppedColumn = ColumnMetadata.droppedColumn("ks", "tab",
