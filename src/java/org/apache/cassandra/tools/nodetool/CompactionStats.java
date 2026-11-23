@@ -37,11 +37,15 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.tools.NodeProbe;
 import org.apache.cassandra.tools.nodetool.formatter.TableBuilder;
+import org.apache.cassandra.tools.nodetool.layout.CassandraUsage;
 
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.tools.nodetool.CommandUtils.parseOptionalKeyspace;
+import static org.apache.cassandra.tools.nodetool.CommandUtils.parseOptionalTables;
 
 @Command(name = "compactionstats", description = "Print statistics on compactions")
 public class CompactionStats extends AbstractCommand
@@ -56,20 +60,21 @@ public class CompactionStats extends AbstractCommand
             description = "Display fields matching vtable output")
     private boolean vtableOutput = false;
 
-    @Option(title = "aggregate",
-    name = {"-A", "--aggregate"},
-    description = "Show the compaction aggregates for the compactions in progress, e.g. the levels for LCS or the buckets for STCS and TWCS.")
+    @Option(paramLabel = "aggregate",
+            names = { "-A", "--aggregate" },
+            description = "Show the compaction aggregates for the compactions in progress, e.g. the levels for LCS or the buckets for STCS and TWCS.")
     private boolean aggregate = false;
 
-    @Option(title = "overlap",
-    name = {"-O", "--overlap"},
-    description = "Show a map of the maximum sstable overlap per compaction region.\n" +
-                  "Note: This map includes all sstables in the system, including ones that are currently being compacted, " +
-                  "and also takes into account early opened sstables. Overlaps per level may be greater than the values " +
-                  "the --aggregate option reports.")
+    @Option(paramLabel = "overlap",
+            names = { "-O", "--overlap" },
+            description = "Show a map of the maximum sstable overlap per compaction region.\n" +
+                          "Note: This map includes all sstables in the system, including ones that are currently being compacted, " +
+                          "and also takes into account early opened sstables. Overlaps per level may be greater than the values " +
+                          "the --aggregate option reports.")
     private boolean overlap = false;
 
-    @Arguments(usage = "[<keyspace> <tables>...]", description = "With --aggregate or --overlap, optionally list only the data for the specified keyspace and tables.")
+    @CassandraUsage(usage = "[<keyspace> <tables>...]", description = "With --aggregate or --overlap, optionally list only the data for the specified keyspace and tables.")
+    @Parameters(paramLabel = "args", description = "With --aggregate or --overlap, optionally list only the data for the specified keyspace and tables.", arity = "0..*")
     private List<String> args = new ArrayList<>();
 
     @Override
