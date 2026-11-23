@@ -44,6 +44,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Reducer;
 import org.apache.cassandra.utils.UnfilteredMergeIterator;
 
 /**
@@ -566,9 +567,9 @@ public abstract class UnfilteredRowIterators
                 }
             }
 
-            this.mergeIterator = UnfilteredMergeIterator.get(iterators,
-                                                   reversed ? metadata.comparator.reversed() : metadata.comparator,
-                                                   new MergeReducer(iterators.size(), reversed, listener));
+            this.mergeIterator = UnfilteredMergeIterator.getCloseable(iterators,
+                                                                      reversed ? metadata.comparator.reversed() : metadata.comparator,
+                                                                      new MergeReducer(iterators.size(), reversed, listener));
             this.listener = listener;
             this.onEmptyMerge = onEmptyMerge;
         }
@@ -697,7 +698,7 @@ public abstract class UnfilteredRowIterators
                 listener.close();
         }
 
-        private class MergeReducer extends UnfilteredMergeIterator.Reducer<Unfiltered, Unfiltered>
+        private class MergeReducer extends Reducer<Unfiltered, Unfiltered>
         {
             private final MergeListener listener;
 
