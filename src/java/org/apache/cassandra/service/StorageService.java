@@ -1756,7 +1756,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         InetAddressAndPort endpoint = metadata.directory.endpoint(nodeId);
         if (endpoint == null)
             throw new IllegalArgumentException("Can't abort bootstrap for " + nodeId + " - it does not exist in cluster metadata");
-        if (Gossiper.instance.isKnownEndpoint(endpoint) && FailureDetector.instance.isAlive(endpoint))
+        if (Gossiper.instance.getEndpointStateForEndpoint(endpoint) != null && FailureDetector.instance.isAlive(endpoint))
             throw new RuntimeException("Can't abort bootstrap for " + nodeId + " - it is alive");
         NodeState nodeState = metadata.directory.peerState(nodeId);
         switch (nodeState)
@@ -3303,7 +3303,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             }
         }
         if (option.getRanges().isEmpty() || Keyspace.open(keyspace).getReplicationStrategy().getReplicationFactor().allReplicas < 2
-            || getTokenMetadata().getAllEndpoints().size() < 2)
+            || endpointsNotLeft(ClusterMetadata.current().directory).size() < 2)
         {
             return Pair.create(0, ImmediateFuture.success(null));
         }
@@ -3696,9 +3696,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * Runs the registered {@link DecommissionHook}s in registration order, on the decommission
      * thread, blocking for as long as they take.
      *
-     * Never throws. That is the whole point: this runs past leaveRing(), the one window where
-     * NEEDS_BOOTSTRAP is already persisted but DECOMMISSIONED is not, so anything escaping here
-     * strands the node (see the caller). Every hook runs even if an earlier one fails, so one
+     * Never throws. That is the whole point: this runs after the node has left the ring and before
+     * DECOMMISSIONED is persisted, so anything escaping here strands the node (see the caller). Every hook runs even if an earlier one fails, so one
      * broken hook cannot silently skip the rest.
      *
      * @return the names of the hooks that did not complete, in order; empty if all succeeded.
@@ -3716,7 +3715,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         {
             DecommissionHook hook = hooks.get(i);
             String name = hookName(hook);
-            setMode(Mode.LEAVING, "running decommission hook " + name, true);
+            logger.info("{}: running decommission hook {}", Mode.LEAVING, name);
             long startedAt = nanoTime();
             try
             {
@@ -3774,13 +3773,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     /**
-     * unbootstrap() transferred the hints, but this node kept coordinating writes, and so writing hints for the
-     * replicas that were down or timed out, until shutdownClientServers() just before this runs, decommission
+     * The unbootstrap streams transferred the hints, but this node kept coordinating writes, and so writing hints for
+     * the replicas that were down or timed out, until shutdownClientServers() just before this runs, decommission
      * hooks included. Hand those over too while messaging is still up, or they would be left on a node that is
      * going away.
      *
-     * Best effort, and never throws: like the hooks, this runs past leaveRing(), where anything escaping strands
-     * the node. A failure is only reported, and the interrupt flag is consumed for the same reason as in
+     * Best effort, and never throws: like the hooks, this runs after the node has left the ring, where anything
+     * escaping strands the node. A failure is only reported, and the interrupt flag is consumed for the same reason as in
      * runDecommissionHooks().
      */
     private void transferHintsWrittenAfterLeaving(boolean transferHints)
@@ -3797,14 +3796,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             long inFlightWrites = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS)
                                   + Math.max(DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS),
                                              DatabaseDescriptor.getCounterWriteRpcTimeout(MILLISECONDS));
-            setMode(Mode.LEAVING, "waiting " + inFlightWrites + " ms for the in-flight writes to complete", true);
+            logger.info("{}: waiting {} ms for the in-flight writes to complete", Mode.LEAVING, inFlightWrites);
             Thread.sleep(inFlightWrites);
             // the hints of the writes that timed out are written on the mutation stage: give them as long again
             long deadline = nanoTime() + MILLISECONDS.toNanos(inFlightWrites);
             while (StorageMetrics.totalHintsInProgress.getCount() > 0 && nanoTime() < deadline)
                 Thread.sleep(100);
 
-            setMode(Mode.LEAVING, "streaming the hints written after leaving the ring to other nodes", true);
+            logger.info("{}: streaming the hints written after leaving the ring to other nodes", Mode.LEAVING);
             HintsService.instance.transferHints(this::getPreferredHintsStreamTarget).get();
             int filesLeft = HintsService.instance.getPendingHintsInfo().stream().mapToInt(info -> info.totalFiles).sum();
             if (filesLeft == 0)
@@ -3864,9 +3863,17 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         SingleNodeSequences.abortDecommission(nodeId);
     }
 
+    /**
+     * Last step of {@link #decommission(boolean)}, once this node has left the ring: runs the decommission hooks
+     * while messaging, the native transport and the stages are still up, then shuts them down.
+     */
     public void shutdownNetworking()
     {
+        // A failing hook is collected rather than thrown, see the report at the end
+        List<String> failedHooks = runDecommissionHooks();
+
         shutdownClientServers();
+        transferHintsWrittenAfterLeaving(DatabaseDescriptor.getTransferHintsOnDecommission());
         Gossiper.instance.stop();
         try
         {
@@ -3882,6 +3889,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         transientMode = Optional.of(Mode.DECOMMISSIONED);
         logger.info("{}", Mode.DECOMMISSIONED);
         // let op be responsible for killing the process
+
+        // Reported only now that the node is DECOMMISSIONED, and deliberately not by failing the decommission:
+        // the data has already streamed away and the node has left the ring, so there is nothing to roll back to.
+        // Finishing and then throwing still fails `nodetool decommission` loudly.
+        if (!failedHooks.isEmpty())
+            throw new RuntimeException("Node decommissioned, but decommission hook(s) failed: "
+                                       + String.join(", ", failedHooks) + "; see the log for details");
     }
 
     public Future<?> streamHints()
