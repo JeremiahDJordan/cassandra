@@ -257,7 +257,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                       limits,
                       partitionKey,
                       clusteringIndexFilter,
-                      findIndexQueryPlan(metadata, rowFilter),
+                      findIndexQueryPlan(metadata, rowFilter, clusteringIndexFilter),
                       false);
     }
 
