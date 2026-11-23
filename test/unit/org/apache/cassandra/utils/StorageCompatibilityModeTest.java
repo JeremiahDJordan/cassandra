@@ -68,6 +68,9 @@ public class StorageCompatibilityModeTest
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
 
+        // CASSANDRA_5 should use VERSION_50
+        assertEquals(MessagingService.VERSION_50, StorageCompatibilityMode.CASSANDRA_5.storageMessagingVersion());
+
         // HCD_2 should use the DataStax 5.0 serialization version
         assertEquals(MessagingService.VERSION_DS_20, StorageCompatibilityMode.HCD_2.storageMessagingVersion());
 
@@ -90,6 +93,10 @@ public class StorageCompatibilityModeTest
                 case HCD_1:
                     assertEquals("Mode " + mode + " should use VERSION_40 for storage",
                                  MessagingService.VERSION_40, version);
+                    break;
+                case CASSANDRA_5:
+                    assertEquals("Mode " + mode + " should use VERSION_50 for storage",
+                                 MessagingService.VERSION_50, version);
                     break;
                 case HCD_2:
                     assertEquals("Mode " + mode + " should use VERSION_DS_20 for storage",
