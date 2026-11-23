@@ -36,7 +36,6 @@ public class UserTypesTest extends CQLTester
         // Selecting partitioner for a table is not exposed on CREATE TABLE.
         StorageService.instance.setPartitionerUnsafe(ByteOrderedPartitioner.instance);
         prepareServer();
-        StorageService.instance.setUpDistributedSystemKeyspaces();
     }
 
     @Test

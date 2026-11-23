@@ -27,11 +27,9 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 
 import org.junit.Assert;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.exceptions.SyntaxException;
-import org.apache.cassandra.service.StorageService;
 import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
@@ -70,12 +68,6 @@ public abstract class KeywordTestBase extends CQLTester
     {
         this.keyword = keyword;
         this.isReserved = isReserved;
-    }
-
-    @BeforeClass
-    public static void beforeClass()
-    {
-        StorageService.instance.setUpDistributedSystemKeyspaces();
     }
 
     @Test
