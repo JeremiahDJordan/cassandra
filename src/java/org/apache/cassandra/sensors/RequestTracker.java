@@ -38,6 +38,6 @@ public class RequestTracker extends ExecutorLocals.Impl
     public void set(RequestSensors sensors)
     {
         ExecutorLocals current = ExecutorLocals.current();
-        ExecutorLocals.Impl.set(current.traceState, current.clientWarnState, sensors, current.operationContext);
+        ExecutorLocals.Impl.set(current.traceState, current.clientWarnState, sensors, current.operationContext, current.eligibleForArtificialLatency);
     }
 }
