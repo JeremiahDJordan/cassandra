@@ -114,7 +114,6 @@ import org.apache.cassandra.hints.DTestSerializer;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
-import org.apache.cassandra.index.sasi.disk.PerSSTableIndexWriter;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
@@ -142,6 +141,7 @@ import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.DiskErrorsHandlerService;
+import org.apache.cassandra.service.NodeToolServerExtensions;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.StorageServiceMBean;
@@ -848,7 +848,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         // Replay any CommitLogSegments found on disk
         try
         {
-            CommitLog.instance.recoverSegmentsOnDisk();
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
             NodeId self = ClusterMetadata.current().myNodeId();
             if (self != NodeId.UNREGISTERED)
                 AccordService.localStartup(self);
@@ -858,8 +858,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             throw new RuntimeException(e);
         }
 
-        // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
-        //StorageService.instance.populateTokenMetadata();
+        Nodes.getInstance().reload();
 
         try
         {
@@ -873,6 +872,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         Verb.HINT_REQ.unsafeSetSerializer(DTestSerializer::new);
 
         JVMStabilityInspector.replaceKiller(new InstanceKiller(Instance.this::shutdown));
+
+        // see org.apache.cassandra.service.CassandraDaemon.setup: before the node joins the ring
+        NodeToolServerExtensions.setupAll(NodeToolServerExtensions.load());
 
         StorageService.instance.registerDaemon(CassandraDaemon.getInstanceForTesting());
 
@@ -892,7 +894,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw new RuntimeException("Unable to bind, run the following in a termanl and try again:\nfor subnet in $(seq 0 5); do for id in $(seq 0 5); do sudo ifconfig lo0 alias \"127.0.$subnet.$id\"; done; done;", e);
                 throw e;
             }
-            StorageService.instance.removeShutdownHook();
+            JVMStabilityInspector.removeShutdownHooks();
         }
         else
         {
@@ -1092,8 +1094,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> IndexStatusManager.instance.shutdownAndWait(1L, MINUTES),
                                 DiskErrorsHandlerService::close,
                                 () -> ThreadLocalMetrics.shutdownCleaner(1L, MINUTES),
-                                () -> JavaBasedUDFunction.shutdownAndWait(1L, MINUTES),
-                                () -> PerSSTableIndexWriter.shutdownAndWait(1L, MINUTES)
+                                () -> JavaBasedUDFunction.shutdownAndWait(1L, MINUTES)
             );
 
             internodeMessagingStarted = false;
