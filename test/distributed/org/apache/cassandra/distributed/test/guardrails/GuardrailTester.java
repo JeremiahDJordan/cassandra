@@ -19,11 +19,14 @@
 package org.apache.cassandra.distributed.test.guardrails;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.exceptions.AuthenticationException;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.assertj.core.api.Assertions;
 import org.assertj.core.api.ListAssert;
@@ -70,10 +73,22 @@ public abstract class GuardrailTester extends TestBaseImpl
 
         // create a regular user, since the default superuser is excluded from guardrails
         com.datastax.driver.core.Cluster.Builder builder = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1");
-        try (com.datastax.driver.core.Cluster c = builder.withCredentials("cassandra", "cassandra").build();
-             Session session = c.connect())
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        while (true)
         {
-            session.execute("CREATE USER test WITH PASSWORD 'test'");
+            try (com.datastax.driver.core.Cluster c = builder.withCredentials("cassandra", "cassandra").build();
+                 Session session = c.connect())
+            {
+                session.execute("CREATE USER test WITH PASSWORD 'test'");
+                break;
+            }
+            catch (AuthenticationException e)
+            {
+                // the default superuser may not be readable yet
+                if (System.nanoTime() - deadline > 0)
+                    throw e;
+                Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+            }
         }
 
         // connect using that superuser, we use the driver to get access to the client warnings
