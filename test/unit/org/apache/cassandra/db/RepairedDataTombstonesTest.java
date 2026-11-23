@@ -511,7 +511,7 @@ public class RepairedDataTombstonesTest extends CQLTester
             IPartitioner partitioner = cfs.getPartitioner();
             Token split = partitioner.midpoint(partitioner.getMinimumToken(), Util.dk(ByteBufferUtil.bytes(1)).getToken());
             List<AbstractBounds<PartitionPosition>> ranges = Arrays.asList(new Range<>(partitioner.getMinimumToken().maxKeyBound(), split.maxKeyBound()),
-                                                                           new Range<>(split.maxKeyBound(), partitioner.getMaximumToken().maxKeyBound()));
+                                                                           new Range<>(split.maxKeyBound(), partitioner.getMaximumTokenForSplitting().maxKeyBound()));
             cmd = MultiRangeReadCommand.create((PartitionRangeReadCommand) cmd, ranges, true);
         }
         assertNotNull(cmd.indexQueryPlan());
@@ -622,7 +622,7 @@ public class RepairedDataTombstonesTest extends CQLTester
         Token second = Util.dk(ByteBufferUtil.bytes(2)).getToken();
         Token split = first.compareTo(second) < 0 ? partitioner.midpoint(first, second) : partitioner.midpoint(second, first);
         List<AbstractBounds<PartitionPosition>> ranges = Arrays.asList(new Range<>(partitioner.getMinimumToken().maxKeyBound(), split.maxKeyBound()),
-                                                                       new Range<>(split.maxKeyBound(), partitioner.getMaximumToken().maxKeyBound()));
+                                                                       new Range<>(split.maxKeyBound(), partitioner.getMaximumTokenForSplitting().maxKeyBound()));
         ReadCommand cmd = MultiRangeReadCommand.create((PartitionRangeReadCommand) rangeSearch(cfs), ranges, true);
         assertNotNull(cmd.indexQueryPlan());
         return cmd;

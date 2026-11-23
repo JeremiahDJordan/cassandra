@@ -366,7 +366,7 @@ public class MultiRangeReadCommandTest
 
         List<Token> tokens = new ArrayList<>(numTokens);
         tokens.add(partitioner.getMinimumToken());
-        tokens.add(partitioner.getMaximumToken());
+        tokens.add(partitioner.getMaximumTokenForSplitting());
 
         while (tokens.size() < numTokens)
         {

@@ -84,7 +84,7 @@ public class FlushingTest extends CQLTester
         {
             // split the range to ensure there are partitions to write
             ranges.add(cfs.getPartitioner().split(cfs.getPartitioner().getMinimumToken(),
-                                                  cfs.getPartitioner().getMaximumToken(),
+                                                  cfs.getPartitioner().getMaximumTokenForSplitting(),
                                                   (i+1) * 1.0 / rangeCount));
             locations.add(null);
         }

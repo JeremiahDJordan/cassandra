@@ -41,7 +41,7 @@ public class MultiRangeReadCommandCQLTest extends ReadCommandCQLTester<MultiRang
 
         // prepare a token to query and the midpoints of the left and right ranges
         Token token = partitioner.getToken(Int32Type.instance.decompose(0));
-        AbstractBounds<PartitionPosition> boundsRight = new Range<>(token.minKeyBound(), partitioner.getMaximumToken().minKeyBound());
+        AbstractBounds<PartitionPosition> boundsRight = new Range<>(token.minKeyBound(), partitioner.getMaximumTokenForSplitting().minKeyBound());
         Token right = partitioner.midpoint(boundsRight.left.getToken(), boundsRight.right.getToken());
         AbstractBounds<PartitionPosition> boundsLeft = new Range<>(partitioner.getMinimumToken().minKeyBound(), token.maxKeyBound());
         Token left = partitioner.midpoint(boundsLeft.left.getToken(), boundsLeft.right.getToken());
