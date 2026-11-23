@@ -30,6 +30,7 @@ import java.util.function.UnaryOperator;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.MapMaker;
 import com.google.common.primitives.Ints;
@@ -961,6 +962,22 @@ public class TrieBackedRow extends AbstractRow
     public boolean hasDeletion(long nowInSec)
     {
         return nowInSec >= minLocalDeletionTime;
+    }
+
+    @Override
+    public long minLocalDeletionTime()
+    {
+        return minLocalDeletionTime;
+    }
+
+    @Override
+    public boolean hasLiveData(long nowInSec, boolean enforceStrictLiveness)
+    {
+        if (primaryKeyLivenessInfo().isLive(nowInSec))
+            return true;
+        else if (enforceStrictLiveness)
+            return false;
+        return Iterables.any(cells(), cell -> cell.isLive(nowInSec));
     }
 
     @Override
