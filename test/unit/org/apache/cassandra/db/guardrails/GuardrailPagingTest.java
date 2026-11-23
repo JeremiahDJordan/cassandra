@@ -38,6 +38,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -191,7 +192,7 @@ public class GuardrailPagingTest extends GuardrailTester
 
         // ask for more rows per page than can fit with the current guardrail
         ResultMessage.Rows result = selectWithPaging(countQuery, PageSize.inRows(limit), ClientState.forExternalCalls(AuthenticatedUser.ANONYMOUS_USER));
-        Long rowsCounted = LongSerializer.instance.deserialize(result.result.rows.get(0).get(0));
+        Long rowsCounted = LongSerializer.instance.deserialize(result.result.rows.get(0).get(0), ByteArrayAccessor.instance);
         Assertions.assertThat(rowsCounted.intValue()).isEqualTo(limit);
     }
 }
