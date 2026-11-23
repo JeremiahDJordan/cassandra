@@ -1266,34 +1266,34 @@ public class SelectMultiColumnRelationTest extends CQLTester
         execute("INSERT INTO %s (k, i, j, s) VALUES (?, ?, ?, ?)", 0, 2, 1, "c");
 
         beforeAndAfterFlush(() -> {
-            assertInvalidMessage("Invalid null value for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) = ?", (Object) null);
-            assertInvalidMessage("Invalid null value for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i) = ?", (Object) null);
-            assertInvalidMessage("Invalid null value in condition for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) > ?", (Object) null);
-            assertInvalidMessage("Invalid null value in condition for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) > (?, ?) AND (i, j) < ?", 1, 1, null);
-            assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) IN (?, ?)", null, tuple(1, 1));
-            assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) IN (?, ?)", tuple(1, 1), null);
-            assertInvalidMessage("Invalid null value in condition for columns: [i]",
+            assertInvalidMessage("Invalid null value for i in tuple (i)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i) IN (?, ?)", null, tuple(1));
-            assertInvalidMessage("Invalid null value in condition for columns: [j]",
+            assertInvalidMessage("Invalid null value for j in tuple (j)",
                                  "SELECT * FROM %s WHERE k = 0 AND i = 1 AND (j) IN (?, ?)", null, tuple(1));
-            assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "SELECT * FROM %s WHERE (i, j) IN (?, ?) ALLOW FILTERING", null, tuple(1, 1));
-            assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
+            assertInvalidMessage("Invalid null value for tuple (i, j)",
                                  "SELECT * FROM %s WHERE k = 0 AND (i, j) IN ?",
                                  listOfTuples(null, TupleType.pack(ByteBufferAccessor.instance,
                                                                    Int32Type.instance.decompose(1),
                                                                    Int32Type.instance.decompose(1))));
-            assertInvalidMessage("Invalid null value in condition for columns: [i, j]",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "DELETE FROM %s WHERE k = 0 AND (i, j) IN (?, ?)", null, tuple(1, 1));
-            assertInvalidMessage("Invalid null value for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "UPDATE %s SET s = 'x' WHERE k = 0 AND (i, j) = ?", (Object) null);
-            assertInvalidMessage("Invalid null value in condition for column i",
+            assertInvalidMessage("Invalid null value for i in tuple (i, j)",
                                  "DELETE FROM %s WHERE k = 0 AND (i, j) > ?", (Object) null);
 
             // In NOT IN, a null tuple is handled like a tuple with null elements, which excludes no row
@@ -1311,7 +1311,7 @@ public class SelectMultiColumnRelationTest extends CQLTester
                        row(0, 2, 1, "c"));
 
             // When used for filtering, a null tuple is handled like a tuple with a null element
-            assertInvalidMessage("Unsupported null value for column j",
+            assertInvalidMessage("Invalid null value for j in tuple (j)",
                                  "SELECT * FROM %s WHERE (j) = ? ALLOW FILTERING", (Object) null);
             assertRows(execute("SELECT * FROM %s WHERE (j) IN (?, ?) ALLOW FILTERING", tuple(2), null),
                        row(0, 1, 2, "b"));
