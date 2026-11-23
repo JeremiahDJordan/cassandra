@@ -51,6 +51,7 @@ import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.btree.UpdateFunction;
 
@@ -69,17 +70,36 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
 
     private final boolean canHaveShadowedData;
 
+    private final Epoch serializedAtEpoch;
+
     private BTreePartitionUpdate(TableMetadata metadata,
                                  DecoratedKey key,
                                  BTreePartitionData holder,
                                  MutableDeletionInfo deletionInfo,
                                  boolean canHaveShadowedData)
     {
+        this(metadata, key, holder, deletionInfo, canHaveShadowedData, metadata.epoch);
+    }
+
+    private BTreePartitionUpdate(TableMetadata metadata,
+                                 DecoratedKey key,
+                                 BTreePartitionData holder,
+                                 MutableDeletionInfo deletionInfo,
+                                 boolean canHaveShadowedData,
+                                 Epoch serializedAtEpoch)
+    {
         super(key);
         this.metadata = metadata;
         this.holder = holder;
         this.deletionInfo = deletionInfo;
         this.canHaveShadowedData = canHaveShadowedData;
+        this.serializedAtEpoch = serializedAtEpoch;
+    }
+
+    @Override
+    public Epoch serializedAtEpoch()
+    {
+        return serializedAtEpoch;
     }
 
     /**
@@ -194,12 +214,17 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
      * Warning: this method does not close the provided iterator, it is up to
      * the caller to close it.
      */
-    @SuppressWarnings("resource")
     public static BTreePartitionUpdate fromIterator(UnfilteredRowIterator iterator)
+    {
+        return fromIterator(iterator, iterator.metadata().epoch);
+    }
+
+    @SuppressWarnings("resource")
+    public static BTreePartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
     {
         BTreePartitionData holder = build(iterator, 16);
         MutableDeletionInfo deletionInfo = (MutableDeletionInfo) holder.deletionInfo;
-        return new BTreePartitionUpdate(iterator.metadata(), iterator.partitionKey(), holder, deletionInfo, false);
+        return new BTreePartitionUpdate(iterator.metadata(), iterator.partitionKey(), holder, deletionInfo, false, serializedAtEpoch);
     }
 
     /**
@@ -641,6 +666,12 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
         public PartitionUpdate fromIterator(UnfilteredRowIterator iterator)
         {
             return BTreePartitionUpdate.fromIterator(iterator);
+        }
+
+        @Override
+        public PartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
+        {
+            return BTreePartitionUpdate.fromIterator(iterator, serializedAtEpoch);
         }
 
         @Override

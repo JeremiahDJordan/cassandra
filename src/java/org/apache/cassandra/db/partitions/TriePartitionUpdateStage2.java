@@ -54,6 +54,7 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -72,6 +73,8 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
 
     final int dataSize;
 
+    private final Epoch serializedAtEpoch;
+
     private TriePartitionUpdateStage2(TableMetadata metadata,
                                       DecoratedKey key,
                                       RegularAndStaticColumns columns,
@@ -81,8 +84,28 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                       Trie<Object> trie,
                                       boolean canHaveShadowedData)
     {
+        this(metadata, key, columns, stats, rowCountIncludingStatic, dataSize, trie, canHaveShadowedData, metadata.epoch);
+    }
+
+    private TriePartitionUpdateStage2(TableMetadata metadata,
+                                      DecoratedKey key,
+                                      RegularAndStaticColumns columns,
+                                      EncodingStats stats,
+                                      int rowCountIncludingStatic,
+                                      int dataSize,
+                                      Trie<Object> trie,
+                                      boolean canHaveShadowedData,
+                                      Epoch serializedAtEpoch)
+    {
         super(key, columns, stats, rowCountIncludingStatic, trie, metadata, canHaveShadowedData);
         this.dataSize = dataSize;
+        this.serializedAtEpoch = serializedAtEpoch;
+    }
+
+    @Override
+    public Epoch serializedAtEpoch()
+    {
+        return serializedAtEpoch;
     }
 
     @Override
@@ -216,8 +239,13 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
      * Warning: this method does not close the provided iterator, it is up to
      * the caller to close it.
      */
-    @SuppressWarnings("resource")
     public static TriePartitionUpdateStage2 fromIterator(UnfilteredRowIterator iterator)
+    {
+        return fromIterator(iterator, iterator.metadata().epoch);
+    }
+
+    @SuppressWarnings("resource")
+    public static TriePartitionUpdateStage2 fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
     {
         ContentBuilder builder = build(iterator, true);
 
@@ -228,7 +256,8 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                              builder.rowCountIncludingStatic(),
                                              builder.dataSize(),
                                              builder.trie(),
-                                             false);
+                                             false,
+                                             serializedAtEpoch);
     }
 
     public static TriePartitionUpdateStage2 asTrieUpdate(PartitionUpdate update)
@@ -652,6 +681,12 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
         public PartitionUpdate fromIterator(UnfilteredRowIterator iterator)
         {
             return TriePartitionUpdateStage2.fromIterator(iterator);
+        }
+
+        @Override
+        public PartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
+        {
+            return TriePartitionUpdateStage2.fromIterator(iterator, serializedAtEpoch);
         }
 
         @Override

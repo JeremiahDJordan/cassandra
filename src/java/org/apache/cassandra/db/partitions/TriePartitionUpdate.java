@@ -62,6 +62,7 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -83,6 +84,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
 
     final int dataSize;
 
+    private final Epoch serializedAtEpoch;
+
     private TriePartitionUpdate(TableMetadata metadata,
                                 DecoratedKey key,
                                 RegularAndStaticColumns columns,
@@ -93,8 +96,29 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                 InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                                 Trie<byte[][]> originalClusterings)
     {
+        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, originalClusterings, metadata.epoch);
+    }
+
+    private TriePartitionUpdate(TableMetadata metadata,
+                                DecoratedKey key,
+                                RegularAndStaticColumns columns,
+                                EncodingStats stats,
+                                int rowCountIncludingStatic,
+                                int tombstoneCount,
+                                int dataSize,
+                                InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                Trie<byte[][]> originalClusterings,
+                                Epoch serializedAtEpoch)
+    {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, originalClusterings, metadata);
         this.dataSize = dataSize;
+        this.serializedAtEpoch = serializedAtEpoch;
+    }
+
+    @Override
+    public Epoch serializedAtEpoch()
+    {
+        return serializedAtEpoch;
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -174,8 +198,13 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     }
 
     /** @see PartitionUpdate.Factory#fromIterator(UnfilteredRowIterator)  */
-    @SuppressWarnings("resource")
     public static TriePartitionUpdate fromIterator(UnfilteredRowIterator iterator)
+    {
+        return fromIterator(iterator, iterator.metadata().epoch);
+    }
+
+    @SuppressWarnings("resource")
+    public static TriePartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
     {
         ContentBuilder builder = build(iterator, true);
 
@@ -187,7 +216,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        builder.tombstoneCount(),
                                        builder.dataSize(),
                                        builder.trie(),
-                                       builder.originalClusterings());
+                                       builder.originalClusterings(),
+                                       serializedAtEpoch);
     }
 
     /**
@@ -852,6 +882,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public PartitionUpdate fromIterator(UnfilteredRowIterator iterator)
         {
             return TriePartitionUpdate.fromIterator(iterator);
+        }
+
+        @Override
+        public PartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch)
+        {
+            return TriePartitionUpdate.fromIterator(iterator, serializedAtEpoch);
         }
 
         @Override

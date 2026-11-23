@@ -179,6 +179,12 @@ public interface PartitionUpdate extends Partition
      */
     PartitionUpdate withUpdatedTimestamps(long timestamp);
 
+    /**
+     * The schema epoch the sender serialized this update at (null if it sent none), or the epoch of the table
+     * metadata for an update built locally.
+     */
+    Epoch serializedAtEpoch();
+
     static Builder builder(TableMetadata metadata, DecoratedKey partitionKey, RegularAndStaticColumns columns, int initialRowCapacity)
     {
         return metadata.partitionUpdateFactory().builder(metadata, partitionKey, columns, initialRowCapacity);
@@ -585,7 +591,7 @@ public interface PartitionUpdate extends Partition
             assert header.rowEstimate >= 0;
             try (UnfilteredRowIterator partition = UnfilteredRowIteratorSerializer.serializer.deserialize(in, version, tableMetadata, flag, header))
             {
-                return factory.fromIterator(partition);
+                return factory.fromIterator(partition, remoteVersion);
             }
         }
 
@@ -785,6 +791,14 @@ public interface PartitionUpdate extends Partition
          * the caller to close it.
          */
         PartitionUpdate fromIterator(UnfilteredRowIterator iterator);
+
+        /**
+         * Turns the given iterator into an update deserialized at the given schema epoch.
+         *
+         * Warning: this method does not close the provided iterator, it is up to
+         * the caller to close it.
+         */
+        PartitionUpdate fromIterator(UnfilteredRowIterator iterator, Epoch serializedAtEpoch);
 
         /**
          * Turns the given iterator into an update, filtering data through the given column filter.
