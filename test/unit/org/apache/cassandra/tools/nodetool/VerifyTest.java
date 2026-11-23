@@ -21,7 +21,6 @@ package org.apache.cassandra.tools.nodetool;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.collect.Iterables;
 
@@ -30,7 +29,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -144,8 +142,7 @@ public class VerifyTest extends CQLTester
         assertNotNull("SAI group should exist", group);
 
         SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        Set<Component> saiComponents = StorageAttachedIndexGroup.getLiveComponents(sstable,
-                                                                                   group.getIndexes().stream().map(i -> (StorageAttachedIndex)i).collect(Collectors.toSet()));
+        Set<Component> saiComponents = group.activeComponents(sstable);
 
         assertFalse("SAI components should exist", saiComponents.isEmpty());
 
