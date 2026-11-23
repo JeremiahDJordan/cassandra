@@ -666,7 +666,7 @@ public class SchemaCQLHelperTest extends CQLTester
             try
             {
                 ColumnFamilyStore cfs = Keyspace.open(keyspace()).getColumnFamilyStore(tableName);
-                cfs.snapshot(SNAPSHOT);
+                SnapshotManager.instance.takeSnapshot(SNAPSHOT, cfs.getKeyspaceTableName());
                 String schema = Files.asCharSource(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).toJavaIOFile(),
                                                    Charset.defaultCharset()).read();
 
@@ -684,6 +684,7 @@ public class SchemaCQLHelperTest extends CQLTester
                                     "frozen<tuple<varint, varint, varint>>, " +
                                     "frozen<tuple<varint, varint, varint>>, " +
                                     "frozen<tuple<varint, varint, varint>>>");
+                SnapshotManager.instance.clearSnapshot(keyspace(), tableName, SNAPSHOT);
             }
             catch (Exception e)
             {
