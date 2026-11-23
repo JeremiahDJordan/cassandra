@@ -200,7 +200,7 @@ public class BatchAuthTest extends CQLTester
         for (String query : queries)
             statements.add((ModificationStatement) QueryProcessor.getStatement(query, clientState));
 
-        return new BatchStatement(BatchStatement.Type.LOGGED, VariableSpecifications.empty(), statements, Attributes.none());
+        return new BatchStatement(null, BatchStatement.Type.LOGGED, VariableSpecifications.empty(), statements, Attributes.none());
     }
 
     private static String insert(String table, int k)
