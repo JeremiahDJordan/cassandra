@@ -44,6 +44,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
@@ -315,7 +316,7 @@ public class TxnNamedRead extends AbstractParameterisedVersionedSerialized<ReadC
             @Override
             public String toString()
             {
-                return command.toCQLString();
+                return command.toCQLString(Redaction.REDACT);
             }
         };
 
@@ -396,7 +397,7 @@ public class TxnNamedRead extends AbstractParameterisedVersionedSerialized<ReadC
             @Override
             public String toString()
             {
-                return command.toCQLString();
+                return command.toCQLString(Redaction.REDACT);
             }
         };
         return submit(executor, callable, callable);
