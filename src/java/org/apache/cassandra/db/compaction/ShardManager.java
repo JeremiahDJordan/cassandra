@@ -72,7 +72,7 @@ public interface ShardManager
                                                              .getPartitioner()
                                                              .equals(localRanges.getRealm().getPartitioner()))
             localRanges = new SortedLocalRanges(localRanges.getRealm(),
-                                                localRanges.getRingVersion(),
+                                                localRanges.getEpoch(),
                                                 null);
 
 

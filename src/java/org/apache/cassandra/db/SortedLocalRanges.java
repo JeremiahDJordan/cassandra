@@ -35,10 +35,9 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.RangesAtEndpoint;
-import org.apache.cassandra.locator.TokenMetadata;
-import org.apache.cassandra.service.PendingRangeCalculatorService;
-import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 
 /**
  * This class contains the local ranges for a given table, sorted.  At least one range is always present.
@@ -48,16 +47,16 @@ public class SortedLocalRanges
     private static final Logger logger = LoggerFactory.getLogger(SortedLocalRanges.class);
 
     private final CompactionRealm realm;
-    private final long ringVersion;
+    private final Epoch epoch;
     private final List<Splitter.WeightedRange> ranges;
     private final Map<Integer, List<Token>> splits;
 
     private volatile boolean valid;
 
-    public SortedLocalRanges(CompactionRealm realm, long ringVersion, List<Splitter.WeightedRange> ranges)
+    public SortedLocalRanges(CompactionRealm realm, Epoch epoch, List<Splitter.WeightedRange> ranges)
     {
         this.realm = realm;
-        this.ringVersion = ringVersion;
+        this.epoch = epoch;
 
         if (ranges == null)
         {
@@ -91,7 +90,7 @@ public class SortedLocalRanges
     }
 
     /**
-     * Create a set of sorted local ranges based on the current token metadata and ring version.
+     * Create a set of sorted local ranges based on the current cluster metadata.
      *
      * This method should preferably only be called by {@link ColumnFamilyStore} because later on,
      * ranges may need invalidating, see {@link this#invalidate()} and so a reference must be
@@ -99,62 +98,32 @@ public class SortedLocalRanges
      */
     static SortedLocalRanges create(ColumnFamilyStore cfs)
     {
-        // If the table's partitioner differs from the system partitioner, the TokenMetadata
-        // ranges will contain incompatible token types. Fall back to a full range using the
-        // table's own partitioner. This can happen when CQLSSTableWriter overrides the partitioner.
-        if (cfs.getPartitioner() != DatabaseDescriptor.getPartitioner())
-            return new SortedLocalRanges(cfs, 0, null);
+        // If the table's partitioner differs from the system partitioner or the one of the cluster metadata, the
+        // placement ranges will contain incompatible token types. Fall back to a full range using the table's own
+        // partitioner. This can happen when CQLSSTableWriter overrides the partitioner. Tables of local keyspaces can
+        // also be opened before cluster metadata is available.
+        if (cfs.getPartitioner() != DatabaseDescriptor.getPartitioner()
+            || ClusterMetadataService.instance() == null
+            || cfs.getPartitioner() != ClusterMetadata.current().partitioner)
+            return new SortedLocalRanges(cfs, Epoch.EMPTY, null);
 
-        RangesAtEndpoint localRanges;
-        List<Splitter.WeightedRange> weightedRanges;
-        long ringVersion;
-        TokenMetadata tmd;
+        DiskBoundaryManager.VersionedRangesAtEndpoint versionedRanges = DiskBoundaryManager.getVersionedLocalRanges(cfs);
+        RangesAtEndpoint localRanges = versionedRanges.rangesAtEndpoint;
 
-        do
-        {
-            tmd = cfs.keyspace.getReplicationStrategy().getTokenMetadata();
-            ringVersion = tmd.getRingVersion();
-            localRanges = getLocalRanges(cfs, tmd);
+        List<Splitter.WeightedRange> weightedRanges = new ArrayList<>(localRanges.size());
+        for (Range<Token> r : localRanges.onlyFull().ranges())
+            weightedRanges.add(new Splitter.WeightedRange(1.0, r));
 
-            weightedRanges = new ArrayList<>(localRanges.size());
-            for (Range<Token> r : localRanges.onlyFull().ranges())
-                weightedRanges.add(new Splitter.WeightedRange(1.0, r));
+        for (Range<Token> r : localRanges.onlyTransient().ranges())
+            weightedRanges.add(new Splitter.WeightedRange(0.1, r));
 
-            for (Range<Token> r : localRanges.onlyTransient().ranges())
-                weightedRanges.add(new Splitter.WeightedRange(0.1, r));
-
-            if (logger.isTraceEnabled())
-                logger.trace("Got local ranges {} (ringVersion = {})", localRanges, ringVersion);
-        }
-        while (ringVersion != tmd.getRingVersion()); // if ringVersion is different here it means that
-        // it might have changed before we calculated localRanges - recalculate
-
-        return new SortedLocalRanges(cfs, ringVersion, weightedRanges);
-    }
-
-    private static RangesAtEndpoint getLocalRanges(ColumnFamilyStore cfs, TokenMetadata tmd)
-    {
-        RangesAtEndpoint localRanges;
-        if (StorageService.instance.isBootstrapMode()
-            && !StorageService.isReplacingSameAddress()) // When replacing same address, the node marks itself as UN locally
-        {
-            PendingRangeCalculatorService.instance.blockUntilFinished();
-            localRanges = tmd.getPendingRanges(cfs.keyspace.getName(), FBUtilities.getBroadcastAddressAndPort());
-        }
-        else
-        {
-            // Reason we use use the future settled TMD is that if we decommission a node, we want to stream
-            // from that node to the correct location on disk, if we didn't, we would put new files in the wrong places.
-            // We do this to minimize the amount of data we need to move in rebalancedisks once everything settled
-            localRanges = cfs.keyspace.getReplicationStrategy().getAddressReplicas(tmd.cloneAfterAllSettled(), FBUtilities.getBroadcastAddressAndPort());
-        }
-        return localRanges;
+        return new SortedLocalRanges(cfs, versionedRanges.epoch, weightedRanges);
     }
 
     @VisibleForTesting
     public static SortedLocalRanges forTesting(CompactionRealm realm, List<Splitter.WeightedRange> ranges)
     {
-        return new SortedLocalRanges(realm, 0, ranges);
+        return new SortedLocalRanges(realm, Epoch.EMPTY, ranges);
     }
 
     public static SortedLocalRanges forTestingFull(CompactionRealm realm)
@@ -163,11 +132,12 @@ public class SortedLocalRanges
     }
 
     /**
-     * check if the given disk boundaries are out of date due not being set or to having too old diskVersion/ringVersion
+     * Check if the ranges are out of date. Placement changes invalidate them, see
+     * {@link ColumnFamilyStore#invalidateLocalRangesAndDiskBoundaries()}.
      */
     public boolean isOutOfDate()
     {
-        return !valid || ringVersion != realm.getKeyspaceReplicationStrategy().getTokenMetadata().getRingVersion();
+        return !valid;
     }
 
     public void invalidate()
@@ -180,9 +150,9 @@ public class SortedLocalRanges
         return ranges;
     }
 
-    public long getRingVersion()
+    public Epoch getEpoch()
     {
-        return ringVersion;
+        return epoch;
     }
 
     /**
@@ -237,7 +207,7 @@ public class SortedLocalRanges
         if (o == null || getClass() != o.getClass()) return false;
 
         SortedLocalRanges that = (SortedLocalRanges) o;
-        if (ringVersion != that.ringVersion)
+        if (!epoch.equals(that.epoch))
             return false;
 
         if (!realm.equals(that.realm))
@@ -249,7 +219,7 @@ public class SortedLocalRanges
     public int hashCode()
     {
         int result = realm.hashCode();
-        result = 31 * result + Long.hashCode(ringVersion);
+        result = 31 * result + epoch.hashCode();
         result = 31 * result + ranges.hashCode();
         return result;
     }
@@ -258,7 +228,7 @@ public class SortedLocalRanges
     {
         return "LocalRanges{" +
                "table=" + realm.getKeyspaceName() + "." + realm.getTableName() +
-               ", ring version=" + ringVersion +
+               ", epoch=" + epoch +
                ", num ranges=" + ranges.size() + '}';
     }
 
