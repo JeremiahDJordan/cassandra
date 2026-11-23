@@ -32,9 +32,7 @@ import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.SplitterTest;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.locator.AbstractReplicationStrategy;
-import org.apache.cassandra.locator.TokenMetadata;
-import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 import org.mockito.Mock;
 import org.mockito.Mockito;
@@ -45,7 +43,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 public class SortedLocalRangesTest
@@ -57,15 +54,6 @@ public class SortedLocalRangesTest
 
     @Mock
     Keyspace keyspace;
-
-    @Mock
-    StorageService storageService;
-
-    @Mock
-    TokenMetadata tmd;
-
-    @Mock
-    AbstractReplicationStrategy replicationStrategy;
 
     IPartitioner partitioner;
 
@@ -88,24 +76,19 @@ public class SortedLocalRangesTest
         when(cfs.getTableName()).thenReturn("table");
 
         FBUtilities.getProtectedField(ColumnFamilyStore.class, "keyspace").set(cfs, keyspace);
-
-        when(cfs.getKeyspaceReplicationStrategy()).thenReturn(replicationStrategy);
-        when(storageService.getTokenMetadataForKeyspace(eq("keyspace"))).thenReturn(tmd);
-        when(replicationStrategy.getTokenMetadata()).thenReturn(tmd);
     }
 
-    SortedLocalRanges makeRanges(long ringVersion, List<Splitter.WeightedRange> ranges)
+    SortedLocalRanges makeRanges(Epoch epoch, List<Splitter.WeightedRange> ranges)
     {
-        when(tmd.getRingVersion()).thenReturn(ringVersion);
-        return new SortedLocalRanges(cfs, ringVersion, ranges);
+        return new SortedLocalRanges(cfs, epoch, ranges);
     }
 
     @Test
     public void testNoRanges()
     {
-        long ringVersion = 1;
+        Epoch epoch = Epoch.create(1);
         List<Splitter.WeightedRange> ranges = ImmutableList.of();
-        SortedLocalRanges sortedRanges = makeRanges(ringVersion, ranges);
+        SortedLocalRanges sortedRanges = makeRanges(epoch, ranges);
 
         assertNotNull(sortedRanges);
         assertNotNull(sortedRanges.toString());
@@ -117,7 +100,7 @@ public class SortedLocalRangesTest
 
         assertFalse(sortedRanges.isOutOfDate());
         assertEquals(0, sortedRanges.getRanges().size());
-        assertEquals(ringVersion, sortedRanges.getRingVersion());
+        assertEquals(epoch, sortedRanges.getEpoch());
 
         // split(x) returns 1 range for all x when empty
         assertEquals(1, sortedRanges.split(0).size());
@@ -128,7 +111,7 @@ public class SortedLocalRangesTest
     @Test
     public void testSplit()
     {
-        long ringVersion = 1;
+        Epoch epoch = Epoch.create(1);
 
         for (int i = 1; i <= 100; i++)
         {
@@ -140,7 +123,7 @@ public class SortedLocalRangesTest
                                                                                    getSplitter(partitioner),
                                                                                    random,
                                                                                    partitioner instanceof RandomPartitioner);
-            SortedLocalRanges sortedRanges = makeRanges(ringVersion, ranges);
+            SortedLocalRanges sortedRanges = makeRanges(epoch, ranges);
 
             List<Token> boundaries = sortedRanges.split(parts);
             assertNotNull(boundaries);
@@ -151,7 +134,7 @@ public class SortedLocalRangesTest
     @Test
     public void testSplitNoSplitter()
     {
-        long ringVersion = 1;
+        Epoch epoch = Epoch.create(1);
         int numTokens = 172 + random.nextInt(128);
         int rf = random.nextInt(4) + 2;
         int parts = random.nextInt(5) + 1;
@@ -166,7 +149,7 @@ public class SortedLocalRangesTest
         when(cfs.getPartitioner()).thenReturn(partitioner);
         when(partitioner.splitter()).thenReturn(Optional.empty());
 
-        SortedLocalRanges sortedRanges = makeRanges(ringVersion, ranges);
+        SortedLocalRanges sortedRanges = makeRanges(epoch, ranges);
 
         List<Token> boundaries = sortedRanges.split(parts);
         assertNotNull(boundaries);
@@ -176,7 +159,7 @@ public class SortedLocalRangesTest
     @Test
     public void testEquals()
     {
-        long ringVersion = 1;
+        Epoch epoch = Epoch.create(1);
         int numTokens = 172 + random.nextInt(128);
         int rf = random.nextInt(4) + 2;
         List<Splitter.WeightedRange> ranges = SplitterTest.generateLocalRanges(numTokens,
@@ -185,8 +168,8 @@ public class SortedLocalRangesTest
                                                                                random,
                                                                                partitioner instanceof RandomPartitioner);
 
-        SortedLocalRanges sortedRanges1 = makeRanges(ringVersion, ranges);
-        SortedLocalRanges sortedRanges2 = makeRanges(ringVersion, ranges);
+        SortedLocalRanges sortedRanges1 = makeRanges(epoch, ranges);
+        SortedLocalRanges sortedRanges2 = makeRanges(epoch, ranges);
 
         assertEquals(sortedRanges1, sortedRanges2);
         assertEquals(sortedRanges1.hashCode(), sortedRanges2.hashCode());
@@ -198,10 +181,10 @@ public class SortedLocalRangesTest
         sortedRanges2.invalidate();
         assertEquals(sortedRanges1, sortedRanges2);
 
-        ringVersion++;
+        epoch = epoch.nextEpoch();
 
-        // different ring version
-        SortedLocalRanges sortedRanges3 = makeRanges(ringVersion, ranges);
+        // different epoch
+        SortedLocalRanges sortedRanges3 = makeRanges(epoch, ranges);
         assertNotEquals(sortedRanges1, sortedRanges3);
         assertNotEquals(sortedRanges1.hashCode(), sortedRanges3.hashCode());
         assertNotEquals(sortedRanges1.toString(), sortedRanges3.toString());
@@ -212,7 +195,7 @@ public class SortedLocalRangesTest
                                                   getSplitter(partitioner),
                                                   random,
                                                   partitioner instanceof RandomPartitioner);
-        SortedLocalRanges sortedRanges4 = makeRanges(ringVersion, ranges);
+        SortedLocalRanges sortedRanges4 = makeRanges(epoch, ranges);
         assertNotEquals(sortedRanges1, sortedRanges4);
         assertNotEquals(sortedRanges1.hashCode(), sortedRanges4.hashCode());
         assertNotEquals(sortedRanges1.toString(), sortedRanges4.toString());
