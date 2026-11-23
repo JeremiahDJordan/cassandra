@@ -46,7 +46,6 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.BiLongAccumulator;
 import org.apache.cassandra.utils.LongAccumulator;
 import org.apache.cassandra.utils.ObjectSizes;
-import org.apache.cassandra.utils.SearchIterator;
 import org.apache.cassandra.utils.memory.Cloner;
 
 /**
@@ -207,13 +206,6 @@ public class RowWithSource implements Row
     public long minLocalDeletionTime()
     {
         return row.minLocalDeletionTime();
-    }
-
-    @Override
-    public SearchIterator<ColumnMetadata, ColumnData> searchIterator()
-    {
-        SearchIterator<ColumnMetadata, ColumnData> iterator = row.searchIterator();
-        return key -> wrapColumnData(iterator.next(key));
     }
 
     @Override

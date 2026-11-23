@@ -272,7 +272,7 @@ public class CellWithSource<T> extends Cell<T>
         if (maybeNewColumnData instanceof Cell)
             return wrapIfNew((Cell<?>) maybeNewColumnData);
         if (maybeNewColumnData instanceof ComplexColumnData)
-            return ((ComplexColumnData) maybeNewColumnData).transform(this::wrapIfNew);
+            return new ComplexColumnWithSource((ComplexColumnData) maybeNewColumnData, source);
 
         // It's not clear when we would hit this code path, but it seems we should not
         // hit this from SAI.

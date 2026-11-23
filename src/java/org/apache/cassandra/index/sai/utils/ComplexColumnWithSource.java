@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.Iterator;
 
+
 import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.db.CellSourceIdentifier;
@@ -28,6 +29,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.Digest;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.utils.BiLongAccumulator;
 import org.apache.cassandra.utils.LongAccumulator;
@@ -97,6 +99,13 @@ public class ComplexColumnWithSource extends ComplexColumnData
     public ComplexColumnData updateAllTimestamp(long newTimestamp)
     {
         return wrapIfNew(((ComplexColumnData) wrapped.updateAllTimestamp(newTimestamp)));
+    }
+
+    @Override
+    public ColumnData updateTimesForAccord(long newTimestamp, long nowInSec)
+    {
+        ColumnData updated = wrapped.updateTimesForAccord(newTimestamp, nowInSec);
+        return updated instanceof ComplexColumnData ? wrapIfNew((ComplexColumnData) updated) : updated;
     }
 
     @Override
