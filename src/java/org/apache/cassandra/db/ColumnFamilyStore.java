@@ -3761,40 +3761,50 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return strategyContainer.getPerLevelSizeBytes();
     }
 
+    /**
+     * The per-level UCS statistics are computed by {@link CompactionStrategyManager}; other strategy containers
+     * report none.
+     */
+    private double[] ucsLevelStats(Function<CompactionStrategyManager, double[]> stats)
+    {
+        CompactionStrategyContainer container = strategyContainer;
+        return container instanceof CompactionStrategyManager ? stats.apply((CompactionStrategyManager) container) : null;
+    }
+
     @Override
     public double[] getPerLevelAvgTokenSpace()
     {
-        return compactionStrategyManager.getPerLevelAvgTokenSpace();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgTokenSpace);
     }
 
     @Override
     public double[] getPerLevelMaxDensityThreshold()
     {
-        return compactionStrategyManager.getPerLevelMaxDensityThreshold();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelMaxDensityThreshold);
     }
 
     @Override
     public double[] getPerLevelAvgSize()
     {
-        return compactionStrategyManager.getPerLevelAvgSize();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgSize);
     }
 
     @Override
     public double[] getPerLevelAvgDensity()
     {
-        return compactionStrategyManager.getPerLevelAvgDensity();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgDensity);
     }
 
     @Override
     public double[] getPerLevelAvgDensityMaxDensityThresholdRatio()
     {
-        return compactionStrategyManager.getPerLevelAvgDensityMaxDensityThresholdRatio();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelAvgDensityMaxDensityThresholdRatio);
     }
 
     @Override
     public double[] getPerLevelMaxDensityMaxDensityThresholdRatio()
     {
-        return compactionStrategyManager.getPerLevelMaxDensityMaxDensityThresholdRatio();
+        return ucsLevelStats(CompactionStrategyManager::getPerLevelMaxDensityMaxDensityThresholdRatio);
     }
 
     @Override
