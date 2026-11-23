@@ -17,12 +17,14 @@
 package org.apache.cassandra.index.sai.analyzer;
 
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.Map;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.exceptions.InvalidRequestException;
+
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * Index config property for defining the behaviour of the equals operator (=) when the index is analyzed.
@@ -57,14 +59,14 @@ public class AnalyzerEqOperatorSupport
                   "Future versions will remove support for '=' on analyzed indexes. " +
                   "If you want to forbid the use of '=' on analyzed indexes now, " +
                   "please use '%s':'%s' in the index options.",
-                  OPTION, Value.UNSUPPORTED.toString().toLowerCase(Locale.US));
+                  OPTION, toLowerCaseLocalized(Value.UNSUPPORTED.toString()));
 
     public static final String EQ_AMBIGUOUS_ERROR =
     String.format("Column [%%s] equality predicate is ambiguous.  It has both analyzed indexes [%%s] configured with '%s':'%s', " +
                   "and an un-analyzed indexes [%%s].  " +
                   "To avoid ambiguity, drop the analyzed indexes and recreate them with option '%s':'%s', " +
                   "or use index hints to disambiguate, as in SELECT ... WITH included_indexes={%%s}.",
-                  OPTION, Value.MATCH.toString().toLowerCase(Locale.US), OPTION, Value.UNSUPPORTED.toString().toLowerCase(Locale.US));
+                  OPTION, toLowerCaseLocalized(Value.MATCH.toString()), OPTION, toLowerCaseLocalized(Value.UNSUPPORTED.toString()));
 
 
     public static final String LWT_CONDITION_ON_ANALYZED_WARNING =
@@ -95,7 +97,7 @@ public class AnalyzerEqOperatorSupport
         if (!AbstractAnalyzer.isAnalyzed(options))
             throw new InvalidRequestException(NOT_ANALYZED_ERROR);
 
-        String option = options.get(OPTION).toUpperCase(Locale.US);
+        String option = toUpperCaseLocalized(options.get(OPTION));
         try
         {
             return Value.valueOf(option);

@@ -18,7 +18,6 @@
 
 package org.apache.cassandra.index.sai.disk.vector;
 
-import java.util.Locale;
 import java.util.function.Function;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -31,6 +30,7 @@ import static java.lang.Math.max;
 import static java.lang.Math.pow;
 import static org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType.NONE;
 import static org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType.PRODUCT_QUANTIZATION;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 public enum VectorSourceModel
 {
     ADA002((dimension) -> new VectorCompression(PRODUCT_QUANTIZATION, dimension, 0.125), 1.25, true),
@@ -90,7 +90,7 @@ public enum VectorSourceModel
 
     public static VectorSourceModel fromString(String value)
     {
-        return valueOf(value.toUpperCase(Locale.US));
+        return valueOf(toUpperCaseLocalized(value));
     }
 
     private static VectorCompression genericCompressionFor(int dimension)
