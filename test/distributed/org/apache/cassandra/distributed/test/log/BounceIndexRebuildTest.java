@@ -42,7 +42,7 @@ public class BounceIndexRebuildTest extends TestBaseImpl
                 cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, x) values (?, ?)"), ConsistencyLevel.ALL, i, i);
 
             cluster.schemaChange(withKeyspace("create index idx on %s.tbl (x) using 'sai'"));
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
 
             Object[][] res = cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl where x=5"), ConsistencyLevel.ALL);
             assert res.length > 0;

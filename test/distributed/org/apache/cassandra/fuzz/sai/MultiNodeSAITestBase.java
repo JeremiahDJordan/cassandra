@@ -52,6 +52,6 @@ public abstract class MultiNodeSAITestBase extends SingleNodeSAITestBase
     @Override
     protected void waitForIndexesQueryable(SchemaSpec schema)
     {
-        SAIUtil.waitForIndexQueryable(cluster, schema.keyspace);
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, schema.keyspace);
     }
 }

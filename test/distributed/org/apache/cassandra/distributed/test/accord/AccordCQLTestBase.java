@@ -584,7 +584,7 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     {
         test(cluster -> {
             cluster.schemaChange("CREATE INDEX ON " + qualifiedAccordTableName + "(v) USING 'sai';");
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
             for (int i = 0; i < 3; i++)
                 cluster.coordinator(1).execute(wrapInTxn("INSERT INTO " + qualifiedAccordTableName + " (k, c, v) VALUES (?, ?, ?)"), ConsistencyLevel.ALL, 42, 43 + i, 44 + i);
 
@@ -605,7 +605,7 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     {
         test(cluster -> {
             cluster.schemaChange("CREATE INDEX ON " + qualifiedAccordTableName + "(v) USING 'org.apache.cassandra.index.sasi.SASIIndex';");
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
             for (int i = 0; i < 3; i++)
                 cluster.coordinator(1).execute(wrapInTxn("INSERT INTO " + qualifiedAccordTableName + " (k, c, v) VALUES (?, ?, ?)"), ConsistencyLevel.ALL, 42, 43 + i, 44 + i);
 
@@ -625,7 +625,7 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     {
         test(cluster -> {
             cluster.schemaChange("CREATE INDEX ON " + qualifiedAccordTableName + "(v);");
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
             for (int i = 0; i < 3; i++)
                 cluster.coordinator(1).execute(wrapInTxn("INSERT INTO " + qualifiedAccordTableName + " (k, c, v) VALUES (?, ?, ?)"), ConsistencyLevel.ALL, 42, 43 + i, 44 + i);
 
@@ -745,7 +745,7 @@ public abstract class AccordCQLTestBase extends AccordTestBase
                  ICoordinator node = cluster.coordinator(1);
                  cluster.schemaChange(withKeyspace("CREATE TABLE %s.testRangeReadSingleToken (pk0 int, ck0 int, static0 int, regular0 int, PRIMARY KEY (pk0, ck0)) WITH " + transactionalMode.asCqlParam() + " AND CLUSTERING ORDER BY (ck0 ASC);"));
                  cluster.schemaChange(withKeyspace("CREATE INDEX ck0_sai_idx ON %s.testRangeReadSingleToken (ck0) USING 'sai';"));
-                 SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+                 SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
                  node.executeWithResult(withKeyspace("INSERT INTO %s.testRangeReadSingleToken (pk0, ck0, static0, regular0) VALUES (?, ?, ?, ?)"), QUORUM, 42, 43, 44, 45);
                  assertThat(node.executeWithResult(withKeyspace("SELECT pk0, ck0, static0, regular0 FROM %s.testRangeReadSingleToken WHERE pk0 = ? AND ck0 = ? AND static0 <= ? AND regular0 >= ? ALLOW FILTERING;"), ConsistencyLevel.ALL, 42, 43, 44, 45))
                             .isEqualTo(42, 43, 44, 45);
