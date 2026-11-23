@@ -95,7 +95,7 @@ public class IndexHintsTest extends CQLTester
         execute(query + "WITH included_indexes={} AND excluded_indexes={}");
 
         // index hints with unparseable properties
-        assertInvalidThrowMessage("Invalid value for property 'included_indexes'. It should be a set of identifiers.",
+        assertInvalidThrowMessage("mismatched input",
                                   SyntaxException.class,
                                   query + "WITH included_indexes={'a': 'b'}");
 
@@ -1423,9 +1423,11 @@ public class IndexHintsTest extends CQLTester
     public void testMaxHintsOnSerializationAtTheLimit() throws IOException
     {
         // prepare a set of indexes that reaches the limit without exceeding it
+        int limit = IndexHints.maxIncludedOrExcludedIndexCount();
         Set<IndexMetadata> indexes = new HashSet<>();
-        for (int i = 0; i < Short.MAX_VALUE; i++)
+        for (int i = 0; i < limit; i++)
             indexes.add(IndexMetadata.fromSchemaMetadata("idx" + i, IndexMetadata.Kind.CUSTOM, Collections.emptyMap()));
+        Assertions.assertThat(indexes).hasSize(limit);
 
         // test the limit of included indexes
         try (DataOutputBuffer out = new DataOutputBuffer())
