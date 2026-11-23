@@ -460,7 +460,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 }
 
                 UntypedResultSet.Row row = result.one();
-                ReplayingBatch batch = new ReplayingBatch(id, row.getInt("version"), row.getList("mutations", BytesType.instance), ClusterMetadata.current());
+                ReplayingBatch batch = new ReplayingBatch(id, row.getInt("version"), row.getList("mutations", BytesType.instance), ClusterMetadata.current(), new HashSet<>());
                 rateLimiter.acquire(batch.replayedBytes);
                 if (tryNotifyInterceptor(batch))
                 {
@@ -491,18 +491,21 @@ public class BatchlogManager implements BatchlogManagerMBean
 
     private void dispatchBatch(RateLimiter rateLimiter, Row row, TimeUUID id, int version, Set<UUID> hintedNodes, ArrayList<ReplayingBatch> unfinishedBatches) throws IOException
     {
+        // kept across retries, so a retried batch keeps the hosts hinted by its failed attempts
+        Set<UUID> batchHintedNodes = new HashSet<>();
         while (true)
         {
             ClusterMetadata cm = ClusterMetadata.current();
             try
             {
-                ReplayingBatch batch = new ReplayingBatch(id, version, row.getList("mutations", BytesType.instance), cm);
-                if (batch.replay(rateLimiter, hintedNodes))
+                ReplayingBatch batch = new ReplayingBatch(id, version, row.getList("mutations", BytesType.instance), cm, batchHintedNodes);
+                if (batch.replay(rateLimiter))
                 {
                     unfinishedBatches.add(batch);
                 }
                 else
                 {
+                    hintedNodes.addAll(batchHintedNodes);
                     remove(id); // no write mutations were sent (either expired or all CFs involved truncated).
                     ++totalBatchesReplayed;
                 }
@@ -523,7 +526,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         // schedule hints for timed out deliveries
         for (ReplayingBatch batch : batches)
         {
-            batch.finish(batch.hintedNodes());
+            batch.finish();
             Set<UUID> batchHintedNodes = batch.hintedNodes();
             // Metered now, even if the interceptor fails below: the retry path re-sends no mutations and writes
             // no hints, so the batch would otherwise never be accounted for.
@@ -587,16 +590,17 @@ public class BatchlogManager implements BatchlogManagerMBean
         private final int replayedBytes;
         private final ClusterMetadata cm;
         private final List<Mutation> mutations;
-        private final Set<UUID> hintedNodes = new HashSet<>();
+        private final Set<UUID> hintedNodes;
 
         private List<ReplayWriteResponseHandler<Mutation>> replayHandlers = ImmutableList.of();
         private IAccordResult<TxnResult> accordResult;
         @Nullable
         private Dispatcher.RequestTime accordTxnStart;
 
-        ReplayingBatch(TimeUUID id, int version, List<ByteBuffer> serializedMutations, ClusterMetadata cm) throws IOException
+        ReplayingBatch(TimeUUID id, int version, List<ByteBuffer> serializedMutations, ClusterMetadata cm, Set<UUID> hintedNodes) throws IOException
         {
             this.id = id;
+            this.hintedNodes = hintedNodes;
             this.writtenAt = id.unix(MILLISECONDS);
             List<Mutation> unsplitMutations = new ArrayList<>(serializedMutations.size());
             this.replayedBytes = addMutations(unsplitMutations, writtenAt, version, serializedMutations);
@@ -620,7 +624,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             return hintedNodes;
         }
 
-        public boolean replay(RateLimiter rateLimiter, Set<UUID> hintedNodes) throws IOException
+        public boolean replay(RateLimiter rateLimiter) throws IOException
         {
             logger.trace("Replaying batch {}", id);
 
@@ -661,7 +665,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             {
                 logger.trace("Failed replaying a batched mutation on Accord, will write a hint");
                 logger.trace("Failure was : {}", e.getMessage());
-                writeHintsForUndeliveredAccordTxns(hintedNodes);
+                writeHintsForUndeliveredAccordTxns();
             }
             catch (Exception e)
             {
@@ -682,7 +686,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                         logger.trace("Failed replaying a batched mutation to a node, will write a hint");
                         logger.trace("Failure was : {}", e.getMessage());
                         // writing hints for the rest to hints, starting from i
-                        writeHintsForUndeliveredEndpoints(i, hintedNodes);
+                        writeHintsForUndeliveredEndpoints(i);
                         break;
                     }
                 }
@@ -738,7 +742,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         // Write the hint assuming that when it is replayed it will probably be replayed
         // as an Accord transaction so no reason to record per endpoint hints for all the endpoints
         // Hints will still have to split and re-route on replay
-        private void writeHintsForUndeliveredAccordTxns(Set<UUID> hintedNodes)
+        private void writeHintsForUndeliveredAccordTxns()
         {
             if (accordMutations == null)
                 return;
