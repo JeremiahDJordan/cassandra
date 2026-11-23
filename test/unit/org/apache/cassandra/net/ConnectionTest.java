@@ -609,9 +609,9 @@ public class ConnectionTest
         MessagingService.instance().callbacks.addWithExpiration(new RequestCallback<Object>()
         {
             @Override
-            public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+            public void onFailure(InetAddressAndPort from, RequestFailure failure)
             {
-                reason.set(failureReason);
+                reason.set(failure.reason);
                 done.countDown();
             }
 

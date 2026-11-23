@@ -76,7 +76,7 @@ public class ResponseVerbHandlerTest
             Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(preciseTime.now());
             assertTrue(requestTime.startedAtNanos() > approxTime.now());
 
-            Message<NoPayload> request = Message.outWithFlags(Verb.ECHO_REQ, NoPayload.noPayload, requestTime, Collections.emptyList());
+            Message<NoPayload> request = Message.outWithFlags(Verb.ECHO_REQ, NoPayload.noPayload, requestTime, 0);
             MessagingService.instance().callbacks.addWithExpiration(new RequestCallback<NoPayload>()
             {
                 @Override
