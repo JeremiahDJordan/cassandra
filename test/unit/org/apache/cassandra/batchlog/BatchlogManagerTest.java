@@ -23,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 import com.google.common.base.Throwables;
@@ -55,6 +54,7 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.HintsService;
@@ -63,7 +63,6 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -72,7 +71,6 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -505,9 +503,7 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testReplayWithDownPeer() throws Exception
     {
-        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
-        UUID peerHostId = UUID.randomUUID();
 
         long initialReplayedBatches = BatchlogManager.instance.getTotalBatchesReplayed();
         long initialHintedBatches = BatchlogManager.instance.getHintedBatchesReplayed();
@@ -528,8 +524,7 @@ public class BatchlogManagerTest extends CassandraTestBase
 
         try
         {
-            metadata.updateNormalToken(mutation.key().getToken(), peer);
-            metadata.updateHostId(peerHostId, peer);
+            ClusterMetadataTestHelper.addEndpoint(peer, mutation.key().getToken());
 
             // The peer has no live gossip state, so batchlog replay considers it down.
             assertFalse(IFailureDetector.instance.isAlive(peer));
@@ -560,7 +555,7 @@ public class BatchlogManagerTest extends CassandraTestBase
         finally
         {
             HintsService.instance.deleteAllHintsForEndpoint(peer);
-            metadata.removeEndpoint(peer);
+            ClusterMetadataTestHelper.removeEndpoint(peer, true);
         }
     }
 
