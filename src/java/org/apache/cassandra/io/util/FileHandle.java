@@ -143,17 +143,25 @@ public class FileHandle extends SharedCloseableImpl
 
     public Builder toBuilder()
     {
-        return new FileHandle.Builder(file())
-               .withDiskAccessMode(diskAccessMode)
-               .withCrcCheckChance(crcCheckChanceSupplier)
-               .withMmappedRegionsCache(mmappedRegionsCache)
-               .withCompressionMetadata(compressionMetadata.orElse(null))
-               .withLengthOverride(lengthOverride)
-               .withChunkCache(chunkCache)
-               .bufferSize(bufferSize)
-               .bufferType(bufferType)
-               .order(order)
-               .slice(sliceDescriptor);
+        Builder builder = new FileHandle.Builder(file())
+                          .withDiskAccessMode(diskAccessMode)
+                          .withCrcCheckChance(crcCheckChanceSupplier)
+                          .withMmappedRegionsCache(mmappedRegionsCache)
+                          .withCompressionMetadata(compressionMetadata.orElse(null))
+                          .withLengthOverride(lengthOverride)
+                          .withChunkCache(chunkCache)
+                          .bufferSize(bufferSize)
+                          .bufferType(bufferType)
+                          .order(order)
+                          .slice(sliceDescriptor);
+        if (isEncryptionOnly())
+            builder.encryptionOnly();
+        return builder;
+    }
+
+    private boolean isEncryptionOnly()
+    {
+        return compressionMetadata.isPresent() && compressionMetadata.get().isEncryptionOnly();
     }
 
     /**
@@ -200,7 +208,8 @@ public class FileHandle extends SharedCloseableImpl
 
     public boolean supportsDirectIO()
     {
-        return FileUtils.isDirectIOSupported(file()) && compressionMetadata.isPresent();
+        // encrypted files are always read through EncryptedChunkReader
+        return FileUtils.isDirectIOSupported(file()) && compressionMetadata.isPresent() && !isEncryptionOnly();
     }
 
     @Override

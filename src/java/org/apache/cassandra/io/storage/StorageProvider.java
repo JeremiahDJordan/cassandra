@@ -263,9 +263,10 @@ public interface StorageProvider
         {
             // By default, no difference between accesses during sstable writing and "at query time", but subclasses may need
             // to differenciate both.
-            return fileHandleBuilderFor(descriptor, component)
-                   .mmapped(diskAccessMode)
-                   .withChunkCache(chunkCache);
+            FileHandle.Builder builder = fileHandleBuilderFor(descriptor, component).withChunkCache(chunkCache);
+            if (diskAccessMode != null)
+                builder.withDiskAccessMode(diskAccessMode);
+            return builder;
         }
 
         @Override
@@ -293,7 +294,7 @@ public interface StorageProvider
             {
                 builder = builder.adviseRandom();
             }
-            return builder.mmapped(true);
+            return builder.mmapped();
         }
 
         @Override
