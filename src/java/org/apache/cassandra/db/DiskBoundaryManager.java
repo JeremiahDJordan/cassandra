@@ -30,6 +30,7 @@ import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 
 public class DiskBoundaryManager
@@ -113,7 +114,8 @@ public class DiskBoundaryManager
         }
         while (directoriesVersion != DisallowedDirectories.getDirectoriesVersion()); // if directoriesVersion has changed we need to recalculate
 
-        if (localRanges == null || localRanges.getRanges().isEmpty())
+        // an offline tool opens the tables before its cluster metadata service is set
+        if (ClusterMetadataService.instance() == null || localRanges == null || localRanges.getRanges().isEmpty())
             return new DiskBoundaries(cfs, dirs, null, localRanges, directoriesVersion);
 
         List<Token> positions = getDiskBoundaries(localRanges.getRanges(), partitioner, dirs);
