@@ -565,7 +565,9 @@ public class GossiperTest
     @Test
     public void testShutdownMarksNodeAsDead() throws UnknownHostException
     {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
         try
         {
             InetAddressAndPort remoteHostAddress = hosts.get(1);
@@ -573,7 +575,7 @@ public class GossiperTest
             EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
             HeartBeatState initialRemoteHeartBeat = initialRemoteState.getHeartBeatState();
 
-            // Util.createInitialRing should have initialized remoteHost's HeartBeatState's generation to 1
+            // Util.initGossipTokens should have initialized remoteHost's HeartBeatState's generation to 1
             assertEquals(initialRemoteHeartBeat.getGeneration(), 1);
 
             VersionedValueFactory factory = new VersionedValueFactory(null);
@@ -728,7 +730,9 @@ public class GossiperTest
     @Test
     public void testShutdownStateIsWiredToNodes() throws UnknownHostException
     {
-        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
         try
         {
             InetAddressAndPort remoteHostAddress = hosts.get(1);
@@ -771,7 +775,7 @@ public class GossiperTest
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         Gossiper.instance.liveEndpoints.add(peer);
         List<Message<?>> sent = new CopyOnWriteArrayList<>();
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (message.verb() == Verb.GOSSIP_SHUTDOWN && to.equals(peer))
                 sent.add(message);
             return false;
