@@ -209,7 +209,7 @@ public class BytePagingUpgradeTest extends CQLTester
 
     private long readCount()
     {
-        return Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.getCount();
+        return Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount();
     }
 
     private static void setPeerVersion(NodeVersion version)
