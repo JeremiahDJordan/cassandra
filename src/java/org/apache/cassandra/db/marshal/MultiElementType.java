@@ -23,6 +23,8 @@ import java.util.List;
 
 import javax.annotation.Nullable;
 
+import com.google.common.collect.ImmutableList;
+
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 
@@ -41,6 +43,16 @@ public abstract class MultiElementType<T> extends AbstractType<T>
     protected MultiElementType(ComparisonType comparisonType, int valueLengthIfFixed)
     {
         super(comparisonType, valueLengthIfFixed);
+    }
+
+    protected MultiElementType(ComparisonType comparisonType, boolean isMultiCell, ImmutableList<AbstractType<?>> subTypes)
+    {
+        super(comparisonType, isMultiCell, subTypes);
+    }
+
+    protected MultiElementType(ComparisonType comparisonType, int valueLengthIfFixed, boolean isMultiCell, ImmutableList<AbstractType<?>> subTypes)
+    {
+        super(comparisonType, valueLengthIfFixed, isMultiCell, subTypes);
     }
 
     /**
