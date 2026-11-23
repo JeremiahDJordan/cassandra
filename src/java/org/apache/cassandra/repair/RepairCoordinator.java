@@ -528,7 +528,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         Preconditions.checkArgument(!allNeighbors.isEmpty(), "There should be at least 1 neighbor when repairing via offline service");
 
         commonRanges.add(new CommonRange(allNeighbors, Collections.emptySet(), options.getRanges()));
-        return new NeighborsAndRanges(false, allNeighbors, commonRanges);
+        return new NeighborsAndRanges(false, false, allNeighbors, commonRanges);
     }
 
     private void maybeStoreParentRepairStart(String[] cfnames)
