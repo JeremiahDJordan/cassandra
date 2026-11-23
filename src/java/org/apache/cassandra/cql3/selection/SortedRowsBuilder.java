@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.cql3.selection;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -50,12 +49,12 @@ public abstract class SortedRowsBuilder
      *
      * @param row the row to add
      */
-    public abstract void add(List<ByteBuffer> row);
+    public abstract void add(List<byte[]> row);
 
     /**
      * @return a list of query result rows based on the specified order, limit and offset.
      */
-    public abstract List<List<ByteBuffer>> build();
+    public abstract List<List<byte[]>> build();
 
     /**
      * Returns a new row builder that keeps insertion order.
@@ -87,7 +86,7 @@ public abstract class SortedRowsBuilder
      * @param comparator the comparator to use for ordering
      * @return a rows builder that orders results based on a comparator.
      */
-    public static SortedRowsBuilder create(int limit, int offset, Comparator<List<ByteBuffer>> comparator)
+    public static SortedRowsBuilder create(int limit, int offset, Comparator<List<byte[]>> comparator)
     {
         return new WithHybridSort(limit, offset, comparator);
     }
@@ -99,7 +98,7 @@ public abstract class SortedRowsBuilder
      */
     private static class WithInsertionOrder extends SortedRowsBuilder
     {
-        private final List<List<ByteBuffer>> rows = new ArrayList<>();
+        private final List<List<byte[]>> rows = new ArrayList<>();
         private int toSkip = offset;
 
         private WithInsertionOrder(int limit, int offset)
@@ -108,14 +107,14 @@ public abstract class SortedRowsBuilder
         }
 
         @Override
-        public void add(List<ByteBuffer> row)
+        public void add(List<byte[]> row)
         {
             if (toSkip-- <= 0 && rows.size() < limit)
                 rows.add(row);
         }
 
         @Override
-        public List<List<ByteBuffer>> build()
+        public List<List<byte[]>> build()
         {
             return rows;
         }
@@ -130,25 +129,25 @@ public abstract class SortedRowsBuilder
      */
     public static class WithListSort extends SortedRowsBuilder
     {
-        private final List<List<ByteBuffer>> rows = new ArrayList<>();
-        private final Comparator<List<ByteBuffer>> comparator;
+        private final List<List<byte[]>> rows = new ArrayList<>();
+        private final Comparator<List<byte[]>> comparator;
 
         private WithListSort(int limit,
                              int offset,
-                             Comparator<List<ByteBuffer>> comparator)
+                             Comparator<List<byte[]>> comparator)
         {
             super(limit, offset);
             this.comparator = comparator;
         }
 
         @Override
-        public void add(List<ByteBuffer> row)
+        public void add(List<byte[]> row)
         {
             rows.add(row);
         }
 
         @Override
-        public List<List<ByteBuffer>> build()
+        public List<List<byte[]>> build()
         {
             rows.sort(comparator);
             return rows.subList(Math.min(offset, rows.size()),
@@ -163,27 +162,27 @@ public abstract class SortedRowsBuilder
      */
     public static class WithHeapSort extends SortedRowsBuilder
     {
-        private final TopKSelector<List<ByteBuffer>> heap;
+        private final TopKSelector<List<byte[]>> heap;
 
-        private WithHeapSort(int limit, int offset, Comparator<List<ByteBuffer>> comparator)
+        private WithHeapSort(int limit, int offset, Comparator<List<byte[]>> comparator)
         {
             super(limit, offset);
             this.heap = new TopKSelector<>(comparator, fetchLimit);
         }
 
         @Override
-        public void add(List<ByteBuffer> row)
+        public void add(List<byte[]> row)
         {
             heap.add(row);
         }
 
-        public void addAll(Iterable<List<ByteBuffer>> rows)
+        public void addAll(Iterable<List<byte[]>> rows)
         {
             heap.addAll(rows);
         }
 
         @Override
-        public List<List<ByteBuffer>> build()
+        public List<List<byte[]>> build()
         {
             return heap.getSliced(offset);
         }
@@ -214,7 +213,7 @@ public abstract class SortedRowsBuilder
         private WithHeapSort heap;
 
         @SuppressWarnings("UnstableApiUsage")
-        private WithHybridSort(int limit, int offset, Comparator<List<ByteBuffer>> comparator)
+        private WithHybridSort(int limit, int offset, Comparator<List<byte[]>> comparator)
         {
             super(limit, offset);
             this.list = new WithListSort(limit, offset, comparator);
@@ -225,7 +224,7 @@ public abstract class SortedRowsBuilder
         }
 
         @Override
-        public void add(List<ByteBuffer> row)
+        public void add(List<byte[]> row)
         {
             // start using the heap if the list is full
             if (list != null && threshold > 0 && list.rows.size() >= threshold)
@@ -242,7 +241,7 @@ public abstract class SortedRowsBuilder
         }
 
         @Override
-        public List<List<ByteBuffer>> build()
+        public List<List<byte[]>> build()
         {
             return list != null ? list.build() : heap.build();
         }
