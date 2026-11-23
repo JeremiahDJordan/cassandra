@@ -47,29 +47,29 @@ public class AccordClientRequestMetrics extends ClientRequestMetrics
     public final Meter topologyMismatches;
     public final boolean isWrite;
 
-    public AccordClientRequestMetrics(String scope, ClientRequestMetrics shared, boolean isWrite)
+    public AccordClientRequestMetrics(String scope, String namePrefix, ClientRequestMetrics shared, boolean isWrite)
     {
-        super(scope);
+        super(scope, namePrefix);
         this.shared = shared;
         this.isWrite = isWrite;
 
-        keySize = Metrics.histogram(factory.createMetricName("KeySizeHistogram"), false);
-        migrationSkippedReads = Metrics.meter(factory.createMetricName("MigrationSkippedReads"));
-        paxosKeyMigrations = Metrics.meter(factory.createMetricName("PaxosKeyMigrations"));
-        accordMigrationRejects = Metrics.meter(factory.createMetricName("AccordMigrationRejects"));
-        preempted = Metrics.meter(factory.createMetricName("Preempted"));
-        topologyMismatches = Metrics.meter(factory.createMetricName("TopologyMismatches"));
+        keySize = Metrics.histogram(factory.createMetricName(namePrefix + "KeySizeHistogram"), false);
+        migrationSkippedReads = Metrics.meter(factory.createMetricName(namePrefix + "MigrationSkippedReads"));
+        paxosKeyMigrations = Metrics.meter(factory.createMetricName(namePrefix + "PaxosKeyMigrations"));
+        accordMigrationRejects = Metrics.meter(factory.createMetricName(namePrefix + "AccordMigrationRejects"));
+        preempted = Metrics.meter(factory.createMetricName(namePrefix + "Preempted"));
+        topologyMismatches = Metrics.meter(factory.createMetricName(namePrefix + "TopologyMismatches"));
     }
 
     @Override
     public void release()
     {
         super.release();
-        Metrics.remove(factory.createMetricName("KeySizeHistogram"));
-        Metrics.remove(factory.createMetricName("MigrationSkippedReads"));
-        Metrics.remove(factory.createMetricName("PaxosKeyMigrations"));
-        Metrics.remove(factory.createMetricName("AccordMigrationRejects"));
-        Metrics.remove(factory.createMetricName("Preempted"));
-        Metrics.remove(factory.createMetricName("TopologyMismatches"));
+        Metrics.remove(factory.createMetricName(namePrefix + "KeySizeHistogram"));
+        Metrics.remove(factory.createMetricName(namePrefix + "MigrationSkippedReads"));
+        Metrics.remove(factory.createMetricName(namePrefix + "PaxosKeyMigrations"));
+        Metrics.remove(factory.createMetricName(namePrefix + "AccordMigrationRejects"));
+        Metrics.remove(factory.createMetricName(namePrefix + "Preempted"));
+        Metrics.remove(factory.createMetricName(namePrefix + "TopologyMismatches"));
     }
 }
