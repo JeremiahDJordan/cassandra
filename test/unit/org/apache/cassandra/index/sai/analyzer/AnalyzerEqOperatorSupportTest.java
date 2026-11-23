@@ -23,15 +23,17 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 
+import org.assertj.core.api.Assertions;
+import org.assertj.core.api.ListAssert;
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.conditions.ColumnCondition;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.FilteredPartition;
@@ -41,8 +43,6 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientWarn;
-import org.assertj.core.api.Assertions;
-import org.assertj.core.api.ListAssert;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MV_ALLOW_FILTERING_NONKEY_COLUMNS_UNSAFE;
@@ -723,7 +723,7 @@ public class AnalyzerEqOperatorSupportTest extends SAITester
             // been failing for a while, so this at least produces a nice error message.
             assertThatThrownBy(() -> execute("SELECT * FROM %s WHERE z : 'c'"))
             .isInstanceOf(InvalidRequestException.class)
-            .hasMessageContaining(String.format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_RESTRICTED_BY_CLUSTERING_ERROR, "z"));
+            .hasMessageContaining(String.format(Relation.ANALYZER_MATCHES_ON_CLUSTERING_ERROR, "z"));
 
             // Expect failure for eq on partition key column since it is interpreted as eq and forms an incomplete
             // partition key restriction.
@@ -779,7 +779,7 @@ public class AnalyzerEqOperatorSupportTest extends SAITester
             // been failing for a while, so this at least produces a nice error message.
             assertThatThrownBy(() -> execute("SELECT * FROM %s WHERE z : 'c'"))
             .isInstanceOf(InvalidRequestException.class)
-            .hasMessageContaining(String.format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_RESTRICTED_BY_CLUSTERING_ERROR, "z"));
+            .hasMessageContaining(String.format(Relation.ANALYZER_MATCHES_ON_CLUSTERING_ERROR, "z"));
         });
     }
 

@@ -22,7 +22,7 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -879,7 +879,7 @@ public class PlanWithIndexHintsTest extends SAITester.Versioned
     {
         Assertions.assertThatThrownBy(() -> execute(query))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessage(format(SingleColumnRestriction.AnalyzerMatchesRestriction.CANNOT_BE_RESTRICTED_BY_CLUSTERING_ERROR, column));
+                  .hasMessage(format(Relation.ANALYZER_MATCHES_ON_CLUSTERING_ERROR, column));
     }
 
     private void assertBM25OnNonRegularColumnIsRejected(String query, ColumnMetadata.Kind kind, String column)
