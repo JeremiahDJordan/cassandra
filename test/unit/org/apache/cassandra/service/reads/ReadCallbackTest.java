@@ -34,6 +34,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadResponse;
+import org.apache.cassandra.db.RepairedDataInfo;
 import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -147,6 +148,32 @@ public class ReadCallbackTest extends AbstractReadResponseTest
                    ReplicaResponseSizeMetrics.readResponseBytesPerResponse.getCount() >= initialHistogramCount + 3);
     }
     
+    /**
+     * Test that a local in-memory response, which has no serialized form, is not tracked
+     */
+    @Test
+    public void testReadResponseMetricsSkipsInMemoryResponse() throws Throwable
+    {
+        long initialHistogramCount = ReplicaResponseSizeMetrics.readResponseBytesPerResponse.getCount();
+
+        ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.ONE, targetReplicas);
+        DigestResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver =
+            new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker());
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(resolver, command, plan, queryStartNanoTime());
+
+        PartitionUpdate.Builder updateBuilder = PartitionUpdate.builder(cfm, dk, cfm.regularAndStaticColumns(), 1);
+        updateBuilder.add(createRow(1000, 1, "value1"));
+        ReadResponse inMemoryResponse = command.createLocalObjectResponse(iter(updateBuilder.build()),
+                                                                          RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO,
+                                                                          true);
+
+        callback.response(inMemoryResponse);
+        callback.awaitResults();
+
+        assertEquals(initialHistogramCount, ReplicaResponseSizeMetrics.readResponseBytesPerResponse.getCount());
+    }
+
     /**
      * Test that metrics collection handles unsupported responses
      */

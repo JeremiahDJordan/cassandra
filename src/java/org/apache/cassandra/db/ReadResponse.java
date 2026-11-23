@@ -743,6 +743,12 @@ public abstract class ReadResponse
         {
             throw new UnsupportedOperationException("InMemoryDataResponse cannot be serialized over the network");
         }
+
+        @Override
+        public boolean supportsResponseSizeTracking()
+        {
+            return false;
+        }
     }
 
     private static class Serializer implements IVersionedSerializer<ReadResponse>
