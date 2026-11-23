@@ -100,9 +100,8 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -280,11 +279,10 @@ public class RowFilter
     {
         MessagingService messaging = MessagingService.instance();
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
+        Locator locator = DatabaseDescriptor.getLocator();
+        for (InetAddressAndPort endpoint : StorageService.instance.getEndpointsForKeyspace(keyspace))
         {
-            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(snitch.getDatacenter(endpoint))))
+            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(locator.location(endpoint).datacenter)))
                 continue;
 
             if (messaging.hasConnectionWithVersionNotMatching(endpoint,
