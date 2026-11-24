@@ -149,7 +149,7 @@ public class TermsReaderTest extends SaiRandomizedTest
                 for (ByteComparable term = actualTermsEnum.next(); term != null; term = actualTermsEnum.next())
                 {
                     final ByteComparable expected = termsEnum.get(i++).byteComparableBytes;
-                    assertEquals(0, ByteComparable.compare(expected, term, VERSION));
+                    assertEquals(0, ByteComparable.compare(expected, term, TypeUtil.byteComparableVersionForTermsData(version)));
                 }
             }
         }
@@ -186,13 +186,14 @@ public class TermsReaderTest extends SaiRandomizedTest
                                                   termsFooterPointer,
                                                   version))
         {
+            ByteComparable.Version termsVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
             var iter = termsEnum.stream()
                     .map(InvertedIndexBuilder::toTermWithFrequency)
                     .collect(Collectors.toList());
             for (Pair<ByteComparable.Preencoded, List<RowMapping.RowIdWithFrequency>> pair : iter)
             {
-                final byte[] bytes = ByteSourceInverse.readBytes(pair.left.asComparableBytes(VERSION));
-                try (PostingList actualPostingList = reader.exactMatch(ByteComparable.preencoded(VERSION, bytes),
+                final byte[] bytes = ByteSourceInverse.readBytes(pair.left.asComparableBytes(termsVersion));
+                try (PostingList actualPostingList = reader.exactMatch(ByteComparable.preencoded(termsVersion, bytes),
                                                                        (QueryEventListener.TrieIndexEventListener)NO_OP_TRIE_LISTENER,
                                                                        new QueryContext()))
                 {
@@ -213,7 +214,7 @@ public class TermsReaderTest extends SaiRandomizedTest
                 }
 
                 // test skipping
-                try (PostingList actualPostingList = reader.exactMatch(ByteComparable.preencoded(VERSION, bytes),
+                try (PostingList actualPostingList = reader.exactMatch(ByteComparable.preencoded(termsVersion, bytes),
                                                                        (QueryEventListener.TrieIndexEventListener)NO_OP_TRIE_LISTENER,
                                                                        new QueryContext()))
                 {
@@ -280,8 +281,9 @@ public class TermsReaderTest extends SaiRandomizedTest
 
         long termsFooterPointer = Long.parseLong(indexMetas.get(IndexComponentType.TERMS_DATA).attributes.get(SAICodecUtils.FOOTER_POINTER));
 
+        ByteComparable.Version termsVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         List<byte[]> terms = termsEnum.stream()
-                                      .map(t -> ByteSourceInverse.readBytes(t.byteComparableBytes.asComparableBytes(VERSION)))
+                                      .map(t -> ByteSourceInverse.readBytes(t.byteComparableBytes.asComparableBytes(termsVersion)))
                                       .collect(Collectors.toList());
         try (TermsReader reader = new TermsReader(indexContext,
                                                   termsData,
@@ -319,7 +321,7 @@ public class TermsReaderTest extends SaiRandomizedTest
                 Set<Integer> expectedRows = new TreeSet<>();
                 for (InvertedIndexBuilder.TermsEnum term : termsEnum)
                 {
-                    byte[] bytes = ByteSourceInverse.readBytes(term.byteComparableBytes.asComparableBytes(VERSION));
+                    byte[] bytes = ByteSourceInverse.readBytes(term.byteComparableBytes.asComparableBytes(termsVersion));
                     if (isAbove(bytes, lower, lowerInclusive) && isBelow(bytes, upper, upperInclusive))
                     {
                         expectedTerms.add(bytes);
@@ -376,20 +378,20 @@ public class TermsReaderTest extends SaiRandomizedTest
                     }
                 }
 
-                assertEquals(range, toStrings(expectedTerms), scannedTerms(reader.rangeTerms(expression, true)));
+                assertEquals(range, toStrings(expectedTerms), scannedTerms(reader.rangeTerms(expression, true), termsVersion));
                 Collections.reverse(expectedTerms);
-                assertEquals(range, toStrings(expectedTerms), scannedTerms(reader.rangeTerms(expression, false)));
+                assertEquals(range, toStrings(expectedTerms), scannedTerms(reader.rangeTerms(expression, false), termsVersion));
             }
         }
     }
 
-    private List<String> scannedTerms(TermsIterator iterator) throws IOException
+    private List<String> scannedTerms(TermsIterator iterator, ByteComparable.Version termsVersion) throws IOException
     {
         try (iterator)
         {
             List<String> terms = new ArrayList<>();
             while (iterator.hasNext())
-                terms.add(toString(ByteSourceInverse.readBytes(iterator.next().asComparableBytes(VERSION))));
+                terms.add(toString(ByteSourceInverse.readBytes(iterator.next().asComparableBytes(termsVersion))));
             return terms;
         }
     }
