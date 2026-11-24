@@ -97,6 +97,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadQuery;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -605,13 +606,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         RowFilter rowFilter = getRowFilter(options, state, indexRegistry);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
-        // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
-        // deserialize them, such as Apache Cassandra nodes during an upgrade. Local tables are never sent to them.
-        // Other queries that only run locally (e.g. internal ones) are rejected too unless at NODE_LOCAL, as where they
-        // run isn't known here.
-        if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
-            rowFilter.validateForPeers(table.keyspace, options.getConsistency());
-
         if (restrictions.isKeyRange() && restrictions.usesSecondaryIndexing() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
             Guardrails.nonPartitionRestrictedIndexQueryEnabled.ensureEnabled(state);
 
@@ -650,6 +644,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         else
             query = getSliceCommands(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
 
+        // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
+        // deserialize them, or evaluate them differently, such as Apache Cassandra nodes during an upgrade. Local
+        // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too unless
+        // at NODE_LOCAL, as where they run isn't known here.
+        if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
+            rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
+
         query.validateSelectOptions(selectOptions, state, options.getConsistency());
         checkGroupByFunctionPeers(query, options.getConsistency());
 
@@ -672,6 +673,25 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(table.keyspace, consistency, MessagingService::isVersion50OrLater);
         if (!unsupported.isEmpty())
             throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
+    }
+
+    /**
+     * Returns whether SAI filters the given read, or any of the single-partition reads that it groups.
+     */
+    private static boolean isFilteredBySAI(ReadQuery query)
+    {
+        if (query instanceof ReadCommand)
+            return ((ReadCommand) query).isFilteredBySAI();
+
+        if (query instanceof SinglePartitionReadQuery.Group)
+        {
+            for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
+            {
+                if (partitionQuery instanceof ReadCommand && ((ReadCommand) partitionQuery).isFilteredBySAI())
+                    return true;
+            }
+        }
+        return false;
     }
 
     private ResultMessage.Rows execute(ReadQuery query,
