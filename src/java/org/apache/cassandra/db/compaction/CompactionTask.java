@@ -210,7 +210,8 @@ public class CompactionTask extends AbstractCompactionTask
         if (DatabaseDescriptor.isSnapshotBeforeCompaction())
         {
             Instant creationTime = now();
-            realm.snapshotWithoutMemtable(creationTime.toEpochMilli() + "-compact-" + realm.getTableName(), creationTime);
+            // the tasks of a parallel compaction can start in the same millisecond
+            realm.snapshotWithoutMemtable(creationTime.toEpochMilli() + "-compact-" + transaction.opId(), creationTime);
         }
 
         // The set of sstables given here may be later modified by buildCompactionCandidatesForAvailableDiskSpace() and
