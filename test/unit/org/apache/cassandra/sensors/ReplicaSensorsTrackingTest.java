@@ -262,7 +262,8 @@ public class ReplicaSensorsTrackingTest
                                             Arrays.asList(plan, plan).iterator(),
                                             2,
                                             Dispatcher.RequestTime.forImmediateExecution(),
-                                            QueryInfoTracker.ReadTracker.NOOP);
+                                            QueryInfoTracker.ReadTracker.NOOP,
+                                            (replicaPlan, isFirst, groupedResponse) -> groupedResponse);
 
         // Capture the request sent to each endpoint, and drop it.
         Map<InetAddressAndPort, Message<?>> requests = new HashMap<>();

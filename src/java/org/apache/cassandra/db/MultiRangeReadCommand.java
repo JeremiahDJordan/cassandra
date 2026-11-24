@@ -204,13 +204,13 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     }
 
     /**
-     * Nodes below DS 10, such as Apache Cassandra nodes, don't know {@link Verb#MULTI_RANGE_REQ} (see
-     * {@code EndpointGroupingRangeCommandIterator#canSendMultiRangeRead}).
+     * Nodes on the versions that don't support it, such as Apache Cassandra nodes, don't know
+     * {@link Verb#MULTI_RANGE_REQ} (see {@link MessagingService#supportsMultiRangeRead}).
      */
     @Override
     protected void checkSerializable(int version)
     {
-        if (version < MessagingService.VERSION_DS_10)
+        if (!MessagingService.supportsMultiRangeRead(version))
             throw new IncompatibleMessagingVersionException(String.format("Cannot serialize a multi-range read command for messaging version %d: " +
                                                                           "nodes on that version don't know %s",
                                                                           version, Verb.MULTI_RANGE_REQ));

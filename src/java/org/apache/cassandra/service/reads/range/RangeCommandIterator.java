@@ -216,8 +216,9 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         if (command.isDigestQuery())
             return false;
 
-        // Endpoint grouping neither splits the ranges read through Accord from the others nor retries the ranges
-        // whose consensus system changed, so it's only used when no range of the table can be read through Accord.
+        // Endpoint grouping doesn't split the ranges read through Accord from the others, so it's only used when no
+        // range of the table can be read through Accord. A range whose consensus system changed since is read again
+        // without grouping, see EndpointGroupingRangeCommandIterator.
         if (!readCoordinator.isEventuallyConsistent())
             return false;
         TableMetadata table = ConsensusRequestRouter.getTableMetadata(ClusterMetadata.current(), command.metadata().id);

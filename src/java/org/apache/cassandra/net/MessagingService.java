@@ -374,6 +374,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes speaking the given messaging version accept {@link Verb#MULTI_RANGE_REQ}: DataStax nodes do,
+     * Apache Cassandra nodes and DSE 6.8 nodes ({@link #VERSION_DSE_68}) don't.
+     */
+    public static boolean supportsMultiRangeRead(int version)
+    {
+        return version >= VERSION_DS_10 && version != VERSION_DSE_68;
+    }
+
+    /**
      * Whether the given messaging version is {@link #VERSION_DS_21} (the messaging version of 5.0.10) or a later
      * DataStax version, whose nodes support the features that need every node of a request on DataStax 5.0.10 or later
      * (see {@link org.apache.cassandra.gms.DataStaxFeatureSupport}).

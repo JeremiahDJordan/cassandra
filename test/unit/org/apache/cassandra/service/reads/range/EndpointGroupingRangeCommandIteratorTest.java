@@ -39,7 +39,9 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.transport.Dispatcher;
@@ -49,6 +51,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.MAX_CONCUR
 
 import static org.apache.cassandra.service.QueryInfoTracker.*;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
 {
@@ -104,6 +108,20 @@ public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
         }
     }
 
+    @Test
+    public void testNoMultiRangeReadToNodesNotSupportingIt() throws Throwable
+    {
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName("127.0.0.250");
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DSE_68 })
+        {
+            MessagingService.instance().versions.set(endpoint, version);
+            assertFalse(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
+        }
+
+        MessagingService.instance().versions.set(endpoint, MessagingService.current_version);
+        assertTrue(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
+    }
+
     private static List<Token> setTokens(int... values)
     {
         return new TokenUpdater().withKeys(values).update().getTokens();
@@ -140,7 +158,8 @@ public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
     {
         CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = replicaPlanIterator(command);
         DataLimits.Counter counter = DataLimits.NONE.newCounter(command.nowInSec(), true, command.selectsFullPartition(), true);
-        return new EndpointGroupingCoordinator(command, ReadCoordinator.DEFAULT, counter, replicaPlans, concurrencyFactor, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
+        return new EndpointGroupingCoordinator(command, ReadCoordinator.DEFAULT, counter, replicaPlans, concurrencyFactor, Dispatcher.RequestTime.forImmediateExecution(), readTracker,
+                                               (replicaPlan, isFirst, groupedResponse) -> groupedResponse);
     }
 
     private static EndpointGroupingRangeCommandIterator endpointGroupingIterator(PartitionRangeReadCommand command, int vnodeCount, int concurrencyFactor, ReadTracker readTracker)

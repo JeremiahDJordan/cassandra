@@ -25,12 +25,14 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.ReadCoordinator;
+import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -50,9 +52,9 @@ import org.apache.cassandra.utils.FBUtilities;
  *     requests to their respective replicas. So coordinator will cache up to "num_of_nodes" responses.
  * </ul>
  *
- * Nodes on a messaging version below {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra nodes, don't know
- * the multi-range requests, so a batch of ranges that has such a replica is queried as {@link
- * NonGroupingRangeCommandIterator} does.
+ * Nodes on a messaging version that doesn't support them (see {@link MessagingService#supportsMultiRangeRead}), such as
+ * Apache Cassandra nodes, don't know the multi-range requests, so a batch of ranges that has such a replica is queried as
+ * {@link NonGroupingRangeCommandIterator} does.
  */
 public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeCommandIterator
 {
@@ -91,29 +93,55 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
 
         counter = command.createUnlimitedCounter(true);
 
+        // the read repairs of the ranges read again with single-range requests
+        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>();
         EndpointGroupingCoordinator coordinator = new EndpointGroupingCoordinator(command,
                                                                                   readCoordinator,
                                                                                   counter,
                                                                                   plans.iterator(),
                                                                                   concurrencyFactor(),
                                                                                   requestTime,
-                                                                                  readTracker);
+                                                                                  readTracker,
+                                                                                  (replicaPlan, isFirst, groupedResponse) -> singleRangeQuery(replicaPlan, isFirst, groupedResponse, readRepairs));
         PartitionIterator partitions = coordinator.execute();
 
         rangesQueried += coordinator.vnodeRanges();
         batchesRequested++;
         Tracing.trace("Submitted concurrent grouped range read requests to {} endpoints", coordinator.endpoints());
-        return partitions;
+        return PartitionIterators.doOnClose(partitions, () -> {
+            readRepairs.forEach(ReadRepair::maybeSendAdditionalWrites);
+            readRepairs.forEach(ReadRepair::awaitWrites);
+        });
     }
 
     /**
-     * Whether the given node can be sent a multi-range read: this node and the given one are on DS 10 or later, as is
-     * every messaging connection to it. A node whose version isn't known yet may be below DS 10.
+     * Returns the multi-range read response of the range first, and reads the range with single-range requests on a
+     * retry after a misrouted read, as {@link NonGroupingRangeCommandIterator} does.
+     */
+    private PartitionIterator singleRangeQuery(ReplicaPlan.ForRangeRead replicaPlan,
+                                               boolean isFirst,
+                                               PartitionIterator groupedResponse,
+                                               List<ReadRepair<?, ?>> readRepairs)
+    {
+        boolean[] grouped = { true };
+        return retryingPartitionIterator(metadata -> {
+            if (grouped[0])
+            {
+                grouped[0] = false;
+                return groupedResponse;
+            }
+            return query(metadata, replicaPlan, readCoordinator, readRepairs, isFirst);
+        }, replicaPlan.consistencyLevel());
+    }
+
+    /**
+     * Whether the given node can be sent a multi-range read: this node and the given one are on versions that support
+     * it, as is every messaging connection to it. A node whose version isn't known yet may be on another version.
      */
     @VisibleForTesting
     static boolean canSendMultiRangeRead(InetAddressAndPort endpoint)
     {
-        if (MessagingService.current_version < MessagingService.VERSION_DS_10)
+        if (!MessagingService.supportsMultiRangeRead(MessagingService.current_version))
             return false;
 
         if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
@@ -122,7 +150,7 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
         MessagingService messaging = MessagingService.instance();
         Integer version = messaging.versions.getRawIfKnown(endpoint);
         return version != null
-               && version >= MessagingService.VERSION_DS_10
-               && !messaging.hasConnectionWithVersionNotMatching(endpoint, v -> v >= MessagingService.VERSION_DS_10);
+               && MessagingService.supportsMultiRangeRead(version)
+               && !messaging.hasConnectionWithVersionNotMatching(endpoint, MessagingService::supportsMultiRangeRead);
     }
 }
