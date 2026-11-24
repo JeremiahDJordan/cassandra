@@ -183,12 +183,16 @@ public class LegacyStateListener implements ChangeListener
             else if (next.directory.peerState(change) == LEFT)
             {
                 Gossiper.instance.mergeNodeToGossip(change, next, prev.tokenMap.tokens(change));
+                // a snapshot catch-up may have no earlier entry for a peer that left
                 InetAddressAndPort endpoint = prev.directory.endpoint(change);
+                if (endpoint == null)
+                    endpoint = next.directory.endpoint(change);
                 if (endpoint != null)
                 {
-                    PeersTable.updateLegacyPeerTable(change, prev, next);
+                    // out of gossip first, so that gossip about the peer can't add it back to Nodes
                     if (!endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
                         GossipHelper.removeFromGossip(endpoint);
+                    PeersTable.updateLegacyPeerTable(change, prev, next);
                 }
             }
             else if(next.directory.peerState(change) == MOVING)

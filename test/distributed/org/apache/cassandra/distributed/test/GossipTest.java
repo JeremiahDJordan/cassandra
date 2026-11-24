@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
@@ -32,6 +33,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
@@ -40,7 +42,11 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.IPeerInfo;
@@ -50,10 +56,12 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
+import org.apache.cassandra.tcm.transformations.Startup;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
@@ -68,6 +76,8 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCo
 import static org.apache.cassandra.distributed.shared.ClusterUtils.replaceHostAndStart;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.singleDcNetworkTopology;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -251,6 +261,75 @@ public class GossipTest extends TestBaseImpl
             awaitRingJoin(coordinator, peer);
             assertRingIs(coordinator, coordinator, peer);
             assertNotAPeer(coordinator, removed);
+        }
+    }
+
+    @Test
+    public void removedNodeStaysOutOfNodesWhenItsLeftStateIsGossipedAgain() throws Exception
+    {
+        try (Cluster cluster = Cluster.build(3)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK).set("gossip_quarantine_disabled", true))
+                                      .start())
+        {
+            IInvokableInstance coordinator = cluster.get(1);
+            IInvokableInstance observer = cluster.get(2);
+            IInvokableInstance removed = cluster.get(3);
+            String removedHostId = removed.callOnInstance(() -> StorageService.instance.getLocalHostId());
+
+            stopUnchecked(removed);
+            awaitRingStatus(coordinator, removed, "Down");
+            coordinator.nodetoolResult("removenode", removedHostId, "--force").asserts().success();
+            await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertNotAPeer(observer, removed));
+
+            // a LEFT announcement with a newer generation arrives after the observer removed the peer
+            observer.acceptsOnInstance((InetSocketAddress address) -> {
+                InetAddressAndPort endpoint = toCassandraInetAddressAndPort(address);
+                ClusterMetadata metadata = ClusterMetadata.current();
+                EndpointState current = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+                int generation = current == null ? 1 : current.getHeartBeatState().getGeneration() + 1;
+                Collection<Token> tokens = Collections.singleton(metadata.partitioner.getRandomToken());
+                VersionedValue.VersionedValueFactory values = StorageService.instance.valueFactory;
+                EndpointState announced = new EndpointState(new HeartBeatState(generation, 0));
+                announced.addApplicationState(ApplicationState.STATUS_WITH_PORT, values.left(tokens, currentTimeMillis() + 60_000));
+                announced.addApplicationState(ApplicationState.HOST_ID, values.hostId(metadata.directory.peerId(endpoint).toUUID()));
+                announced.addApplicationState(ApplicationState.TOKENS, values.tokens(tokens));
+                Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(Collections.singletonMap(endpoint, announced)));
+            }).accept(removed.broadcastAddress());
+            assertNotAPeer(observer, removed);
+        }
+    }
+
+    @Test
+    public void peerStaysInNodesWhenOnlyItsNativeAddressChanges() throws Exception
+    {
+        try (Cluster cluster = Cluster.build(2).withConfig(c -> c.with(GOSSIP, NETWORK)).start())
+        {
+            IInvokableInstance observer = cluster.get(1);
+            InetSocketAddress peerAddress = cluster.get(2).broadcastAddress();
+            // only the metadata listener changes the observer's view of the peer
+            cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id, Verb.GOSSIP_DIGEST_ACK.id, Verb.GOSSIP_DIGEST_ACK2.id).from(2).to(1).drop();
+            int nativePort = observer.appliesOnInstance((InetSocketAddress address) -> {
+                InetAddressAndPort peer = toCassandraInetAddressAndPort(address);
+                ClusterMetadata metadata = ClusterMetadata.current();
+                NodeId peerId = metadata.directory.peerId(peer);
+                NodeAddresses addresses = metadata.directory.getNodeAddresses(peerId);
+                InetAddressAndPort nativeAddress = InetAddressAndPort.getByAddressOverrideDefaults(addresses.nativeAddress.getAddress(),
+                                                                                                   addresses.nativeAddress.getPort() + 1);
+                NodeAddresses changed = new NodeAddresses(UUID.randomUUID(), addresses.broadcastAddress, addresses.localAddress, nativeAddress);
+                ClusterMetadataService.instance().commit(new Startup(peerId, changed, metadata.directory.version(peerId)));
+                return nativeAddress.getPort();
+            }).apply(peerAddress);
+
+            // the listener writes the new native port to system.peers_v2 once it has processed the change
+            await().atMost(1, TimeUnit.MINUTES).until(() -> {
+                Object[][] rows = observer.executeInternal("SELECT native_port FROM system.peers_v2 WHERE peer = ? AND peer_port = ?",
+                                                           peerAddress.getAddress(), peerAddress.getPort());
+                return rows.length == 1 && Integer.valueOf(nativePort).equals(rows[0][0]);
+            });
+            observer.acceptsOnInstance((InetSocketAddress address) -> {
+                IPeerInfo peerInfo = Nodes.peers().get(toCassandraInetAddressAndPort(address));
+                assertTrue("Peer " + address + " doesn't exist in Nodes: " + peerInfo, peerInfo != null && peerInfo.isExisting());
+            }).accept(peerAddress);
         }
     }
 
