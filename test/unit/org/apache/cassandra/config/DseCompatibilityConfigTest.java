@@ -590,7 +590,7 @@ public class DseCompatibilityConfigTest
             assertThatThrownBy(DseCompatibilityConfig::clientStorageCompatibilityMode)
             .isInstanceOf(ConfigurationException.class)
             .hasMessage("cassandra.client.storage_compatibility_mode: dse6 is not accepted, expected one of " +
-                        "[CASSANDRA_4, HCD_1, DSE_6_8, DSE_6_9, DSE_5_1, UPGRADING, NONE]");
+                        "[CASSANDRA_4, HCD_1, DSE_6_8, DSE_6_9, DSE_5_1, CASSANDRA_5, UPGRADING, NONE]");
         }
     }
 
