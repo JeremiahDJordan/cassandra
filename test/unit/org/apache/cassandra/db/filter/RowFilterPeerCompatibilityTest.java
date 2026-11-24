@@ -99,6 +99,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     {
         createTable("CREATE TABLE %s (k int, c text, v text, m map<text, text>, PRIMARY KEY (k, c))");
         createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
         createIndex("CREATE CUSTOM INDEX ON %s(keys(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(values(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -106,6 +107,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE c = 'X'", "The = operator on an analyzed index");
         queries.put("SELECT * FROM %s WHERE m CONTAINS KEY 'apple'", "The CONTAINS KEY operator on an analyzed index");
         queries.put("SELECT * FROM %s WHERE m CONTAINS 'pear'", "The CONTAINS operator on an analyzed index");
+        queries.put("SELECT * FROM %s WHERE v != 'X' ALLOW FILTERING", "A != or NOT IN on an analyzed index");
+        queries.put("SELECT * FROM %s WHERE v NOT IN ('X', 'Y') ALLOW FILTERING", "A != or NOT IN on an analyzed index");
         assertFeatures(queries);
     }
 
