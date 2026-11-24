@@ -47,6 +47,9 @@ import org.apache.cassandra.index.sai.analyzer.NoOpAnalyzer;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.RAMStringIndexer;
 import org.apache.cassandra.index.sai.disk.TermsIterator;
+import org.apache.cassandra.index.sai.disk.apache.ApacheLiteralIndexWriter;
+import org.apache.cassandra.index.sai.disk.apache.ApacheNumericIndexWriter;
+import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -101,6 +104,8 @@ public abstract class SegmentBuilder
     protected final IndexComponents.ForWrite components;
 
     final AbstractType<?> termComparator;
+    // orders the terms for the segment's bounds: Apache Cassandra doesn't reverse inet, varint, decimal and bigint
+    private final AbstractType<?> boundsComparator;
     final AbstractAnalyzer analyzer;
 
     // track memory usage for this segment so we can flush when it gets too big
@@ -230,12 +235,62 @@ public abstract class SegmentBuilder
         @Override
         protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
         {
+            if (components.version().isApache())
+            {
+                TermsIterator termsWithPostings = ramIndexer.getTermsWithPostings(minTerm, maxTerm, byteComparableVersion);
+                metadataBuilder.setComponentsMetadata(ApacheLiteralIndexWriter.writeCompleteSegment(components, metadataBuilder.intercept(termsWithPostings)));
+                return;
+            }
+
             try (InvertedIndexWriter writer = new InvertedIndexWriter(components, writeFrequencies()))
             {
                 TermsIterator termsWithPostings = ramIndexer.getTermsWithPostings(minTerm, maxTerm, byteComparableVersion);
                 var docLengths = ramIndexer.getDocLengths();
                 var metadataMap = writer.writeAll(metadataBuilder.intercept(termsWithPostings), docLengths);
                 metadataBuilder.setComponentsMetadata(metadataMap);
+            }
+        }
+
+        @Override
+        public boolean requiresFlush()
+        {
+            return ramIndexer.requiresFlush();
+        }
+    }
+
+    /**
+     * Builds the balanced tree segments of a numeric index in Apache Cassandra's format, from its terms sorted as Apache
+     * sorts them: its fixed-length byte-comparable values.
+     */
+    public static class ApacheNumericSegmentBuilder extends SegmentBuilder
+    {
+        final RAMStringIndexer ramIndexer = new RAMStringIndexer(false);
+        private final ApacheTermType termType = ApacheTermType.of(termComparator);
+
+        ApacheNumericSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
+        {
+            super(components, rowIdOffset, limiter);
+            totalBytesAllocated = ramIndexer.estimatedBytesUsed();
+            totalBytesAllocatedConcurrent.add(totalBytesAllocated);
+        }
+
+        public boolean isEmpty()
+        {
+            return ramIndexer.isEmpty();
+        }
+
+        @Override
+        protected long addInternal(List<ByteBuffer> terms, int segmentRowId)
+        {
+            return ramIndexer.addAll(terms.stream().map(term -> new BytesRef(termType.toComparableBytes(term))).collect(Collectors.toList()), segmentRowId);
+        }
+
+        @Override
+        protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
+        {
+            try (TermsIterator terms = ramIndexer.getTermsWithPostings(minTerm, maxTerm, ApacheTermType.VERSION))
+            {
+                metadataBuilder.setComponentsMetadata(ApacheNumericIndexWriter.writeCompleteSegment(components, termType.fixedSizeOf(), terms));
             }
         }
 
@@ -374,7 +429,9 @@ public abstract class SegmentBuilder
         public VectorOnHeapSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, long keyCount, NamedMemoryLimiter limiter)
         {
             super(components, rowIdOffset, limiter);
-            graphIndex = new CassandraOnHeapGraph<>(components.context(), false, null);
+            // Apache Cassandra's format decides the options of its graphs, ours take those of the index's version
+            Version version = components.version().isApache() ? components.version() : components.context().version();
+            graphIndex = new CassandraOnHeapGraph<>(components.context(), false, null, version);
             totalBytesAllocated = graphIndex.ramBytesUsed();
             totalBytesAllocatedConcurrent.add(totalBytesAllocated);
         }
@@ -446,6 +503,7 @@ public abstract class SegmentBuilder
         IndexContext context = Objects.requireNonNull(components.context(), "IndexContext must be set on segment builder");
         this.components = components;
         this.termComparator = context.getValidator();
+        this.boundsComparator = components.version().isApache() && !ApacheTermType.of(termComparator).isReversed() ? termComparator.unwrap() : termComparator;
         this.analyzer = context.getAnalyzerFactory().create();
         this.limiter = limiter;
         this.segmentRowIdOffset = rowIdOffset;
@@ -459,7 +517,8 @@ public abstract class SegmentBuilder
         assert !flushed;
         flushed = true;
 
-        if (getRowCount() == 0)
+        // the terms of a row can be split between segments, and the row counted in the last one only
+        if (totalTermCount == 0)
         {
             logger.warn(components.logMessage("No rows to index during flush of SSTable {}."), components.descriptor());
             return null;
@@ -469,7 +528,8 @@ public abstract class SegmentBuilder
         metadataBuilder.setKeyRange(minKey, maxKey);
         metadataBuilder.setRowIdRange(minSSTableRowId, maxSSTableRowId);
         metadataBuilder.setTermRange(minTerm, maxTerm);
-        metadataBuilder.setNumRows(getRowCount());
+        // Apache Cassandra counts the terms added to the segment
+        metadataBuilder.setNumRows(components.version().isApache() ? totalTermCount : getRowCount());
         metadataBuilder.setTotalTermCount(totalTermCount);
 
         flushInternal(metadataBuilder);
@@ -526,8 +586,8 @@ public abstract class SegmentBuilder
         for (ByteBuffer term : terms)
         {
             assert term != null : "term must not be null";
-            minTerm = TypeUtil.min(term, minTerm, termComparator, components.version());
-            maxTerm = TypeUtil.max(term, maxTerm, termComparator, components.version());
+            minTerm = TypeUtil.min(term, minTerm, boundsComparator, components.version());
+            maxTerm = TypeUtil.max(term, maxTerm, boundsComparator, components.version());
         }
 
         assert minTerm != null : "minTerm should not be null at this point";
@@ -639,7 +699,7 @@ public abstract class SegmentBuilder
      */
     boolean exceedsSegmentLimit(long ssTableRowId)
     {
-        if (getRowCount() == 0)
+        if (totalTermCount == 0)
             return false;
 
         // To handle the case where there are many non-indexable rows. eg. rowId-1 and rowId-3B are indexable,
