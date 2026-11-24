@@ -433,6 +433,10 @@ Upgrading
       index_analyzer) is served as the disjunction of the analyzed equalities of its values, as v = 'a' OR v = 'b'
       would be, and logs the same client warning as = on such a column. With both an analyzed and a non-analyzed
       index on the column, IN is refused unless index hints choose one of them, as = is.
+    - != and NOT IN on a regular or static column with an analyzed storage-attached index that = uses as a match
+      (equals_behaviour_when_analyzed: match, the default) compare analyzed values, as = does. They compared raw
+      values. With a case-insensitive index, v != 'quick fox' no longer returns a row with 'Quick fox'. Until every
+      replica runs this release, the replicas of an earlier release still compare raw values.
 
 4.0.20
 ======
