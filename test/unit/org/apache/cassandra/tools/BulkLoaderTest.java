@@ -29,10 +29,10 @@ import com.datastax.driver.core.exceptions.NoHostAvailableException;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.hamcrest.CoreMatchers;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThat;
 
 public class BulkLoaderTest extends OfflineToolUtils
@@ -239,7 +239,10 @@ public class BulkLoaderTest extends OfflineToolUtils
                                                  noEntireSSTables.toString(),
                                                  OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
         assertEquals(-1, tool.getExitCode());
-        assertFalse(DatabaseDescriptor.streamEntireSSTables());
+        // the file's stream_entire_sstables applies only in HCD_1
+        assertEquals(StorageCompatibilityMode.onDisk() != StorageCompatibilityMode.HCD_1, DatabaseDescriptor.streamEntireSSTables());
+        // the configuration sets no storage_compatibility_mode
+        assertEquals(DatabaseDescriptor.getDefaultStorageCompatibilityMode(), StorageCompatibilityMode.onDisk());
         throw tool.getException().getCause().getCause().getCause();
     }
 }
