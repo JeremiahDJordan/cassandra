@@ -96,6 +96,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
+import static org.apache.cassandra.config.CassandraRelevantProperties.AUTOREPAIR_ENABLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_CORRUPTED_SCHEMA_TABLES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
@@ -151,6 +152,18 @@ public final class SchemaKeyspace
               + "graph_engine text,"
               + "PRIMARY KEY ((keyspace_name)))");
 
+    // CC4 and CC5 schema without fast_path
+    // Used in the storage compatibility modes before 6.0 to support downgrade to CC4 or CC5
+    private static final TableMetadata KeyspacesLegacy =
+        parse(KEYSPACES,
+              "keyspace definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "durable_writes boolean,"
+              + "replication frozen<map<text, text>>,"
+              + "graph_engine text,"
+              + "PRIMARY KEY ((keyspace_name)))");
+
     // CC4-compatible schema with memtable as frozen<map<text, text>>
     // Used when storage_compatibility_mode is HCD_1 to support downgrade to CC4
     private static final TableMetadata TablesLegacy =
@@ -185,8 +198,44 @@ public final class SchemaKeyspace
               + "read_repair text,"
               + "PRIMARY KEY ((keyspace_name), table_name))");
 
-    // CC5 schema with memtable as text
-    // Used when storage_compatibility_mode is NONE (no downgrade support)
+    // CC5 schema with memtable as text, without fast_path; auto_repair only with AUTOREPAIR_ENABLE, as in Cassandra 5.0
+    // and DataStax 5.0
+    // Used when storage_compatibility_mode is CASSANDRA_5 or HCD_2 to support downgrade to CC5
+    private static final TableMetadata TablesCC5 =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "allow_auto_snapshot boolean,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "memtable text," // CC5 format
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>," // SUPER, COUNTER, DENSE, COMPOUND
+              + "gc_grace_seconds int,"
+              + "incremental_backups boolean,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "read_repair text,"
+              + (AUTOREPAIR_ENABLE.getBoolean() ? "auto_repair frozen<map<text, text>>," : "")
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    // CC5 schema with memtable as text, with fast_path and auto_repair
+    // Used when storage_compatibility_mode is CASSANDRA_5, UPGRADING or NONE
     private static final TableMetadata Tables =
         parse(TABLES,
               "table definitions",
@@ -309,7 +358,45 @@ public final class SchemaKeyspace
               + "read_repair text,"
               + "PRIMARY KEY ((keyspace_name), view_name))");
 
-    // CC5 schema with memtable as text
+    // CC5 schema with memtable as text; auto_repair only with AUTOREPAIR_ENABLE, as in Cassandra 5.0 and DataStax 5.0
+    private static final TableMetadata ViewsCC5 =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "allow_auto_snapshot boolean,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "memtable text," // CC5 format
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "incremental_backups boolean,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "version int,"
+              + "read_repair text,"
+              + (AUTOREPAIR_ENABLE.getBoolean() ? "auto_repair frozen<map<text, text>>," : "")
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    // CC5 schema with memtable as text, with auto_repair
     private static final TableMetadata Views =
         parse(VIEWS,
               "view definitions",
@@ -442,7 +529,7 @@ public final class SchemaKeyspace
      */
     private static List<TableMetadata> allTableMetadata()
     {
-        return ImmutableList.of(Keyspaces,
+        return ImmutableList.of(keyspacesTableMetadata(),
                                 // Use legacy schema (frozen<map>) when in HCD_1 compatibility mode to support downgrade
                                 tablesTableMetadata(),
                                 Columns,
@@ -457,25 +544,46 @@ public final class SchemaKeyspace
     }
 
     /**
+     * Returns the appropriate Keyspaces schema table metadata based on current storage compatibility mode.
+     * Uses KeyspacesLegacy (no fast_path) in the modes before 6.0, Keyspaces otherwise.
+     */
+    private static TableMetadata keyspacesTableMetadata()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6) ? KeyspacesLegacy : Keyspaces;
+    }
+
+    /**
      * Returns the appropriate Tables schema table metadata based on current storage compatibility mode.
-     * Uses TablesLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, Tables (text for memtable) otherwise.
+     * Uses TablesLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, TablesCC5 (text for memtable, no 6.0
+     * columns) in CASSANDRA_4, CASSANDRA_5 and HCD_2 modes, Tables otherwise.
      */
     private static TableMetadata tablesTableMetadata()
     {
-        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
-               ? TablesLegacy
-               : Tables;
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode == StorageCompatibilityMode.HCD_1)
+            return TablesLegacy;
+        return mode.isBefore(6) ? TablesCC5 : Tables;
     }
 
     /**
      * Returns the appropriate Views schema table metadata based on current storage compatibility mode.
-     * Uses ViewsLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, Views (text for memtable) otherwise.
+     * Uses ViewsLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, ViewsCC5 (text for memtable, no 6.0
+     * columns) in CASSANDRA_4, CASSANDRA_5 and HCD_2 modes, Views otherwise.
      */
     private static TableMetadata viewsTableMetadata()
     {
-        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
-               ? ViewsLegacy
-               : Views;
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode == StorageCompatibilityMode.HCD_1)
+            return ViewsLegacy;
+        return mode.isBefore(6) ? ViewsCC5 : Views;
+    }
+
+    /**
+     * Whether the Tables and Views schema tables of the current storage compatibility mode have the auto_repair column.
+     */
+    public static boolean hasAutoRepairColumn()
+    {
+        return hasColumn(tablesTableMetadata(), "auto_repair");
     }
 
     /**
@@ -734,15 +842,18 @@ public final class SchemaKeyspace
 
     private static Mutation.SimpleBuilder makeCreateKeyspaceMutation(String name, KeyspaceParams params, long timestamp)
     {
-        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(Keyspaces.keyspace, decorate(Keyspaces, name))
+        TableMetadata keyspacesTable = keyspacesTableMetadata();
+        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(keyspacesTable.keyspace, decorate(keyspacesTable, name))
                                                  .timestamp(timestamp);
 
-        builder.update(Keyspaces)
-               .row()
-               .add(KeyspaceParams.Option.DURABLE_WRITES.toString(), params.durableWrites)
-               .add(KeyspaceParams.Option.REPLICATION.toString(),
-                    (params.replication.isMeta() ? params.replication.asNonMeta() : params.replication).asMap())
-               .add(KeyspaceParams.Option.FAST_PATH.toString(), params.fastPath.asMap());
+        Row.SimpleBuilder rowBuilder = builder.update(keyspacesTable)
+                                              .row()
+                                              .add(KeyspaceParams.Option.DURABLE_WRITES.toString(), params.durableWrites)
+                                              .add(KeyspaceParams.Option.REPLICATION.toString(),
+                                                   (params.replication.isMeta() ? params.replication.asNonMeta() : params.replication).asMap());
+
+        if (isWritable(keyspacesTable, KeyspaceParams.Option.FAST_PATH.toString()))
+            rowBuilder.add(KeyspaceParams.Option.FAST_PATH.toString(), params.fastPath.asMap());
 
         return builder;
     }
@@ -763,7 +874,7 @@ public final class SchemaKeyspace
 
     private static Mutation.SimpleBuilder makeDropKeyspaceMutation(KeyspaceMetadata keyspace, long timestamp)
     {
-        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(SchemaConstants.SCHEMA_KEYSPACE_NAME, decorate(Keyspaces, keyspace.name))
+        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(SchemaConstants.SCHEMA_KEYSPACE_NAME, decorate(keyspacesTableMetadata(), keyspace.name))
                                                  .timestamp(timestamp);
 
         for (TableMetadata schemaTable : allTableMetadata())
@@ -866,17 +977,18 @@ public final class SchemaKeyspace
         if (!params.incrementalBackups)
             builder.add("incremental_backups", false);
 
-        // The CC4-compatible schema tables used in HCD_1 and CASSANDRA_4 modes have no fast_path or auto_repair column
+        // The CC4 and CC5 schema tables used in the modes before 6.0 have no fast_path column, and auto_repair only in
+        // CC5 tables with AUTOREPAIR_ENABLE
         TableMetadata schemaTable = forView ? viewsTableMetadata() : tablesTableMetadata();
 
-        if (DatabaseDescriptor.getAccordTransactionsEnabled() && !forView && hasColumn(schemaTable, "fast_path"))
+        if (DatabaseDescriptor.getAccordTransactionsEnabled() && !forView && isWritable(schemaTable, "fast_path"))
             builder.add("fast_path", params.fastPath.asMap());
 
         // As above, only add the auto_repair column if the scheduler is enabled
         // to avoid RTE in pre-5.1 versioned node during upgrades
         if (DatabaseDescriptor.getRawConfig() != null
             && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled()
-            && hasColumn(schemaTable, "auto_repair"))
+            && isWritable(schemaTable, "auto_repair"))
         {
             builder.add("auto_repair", params.autoRepair.asMap());
         }

@@ -99,7 +99,9 @@ public class SchemaKeyspaceTest
             StorageCompatibilityMode.NONE,      // CC5 mode
             StorageCompatibilityMode.HCD_1,      // CC4 compatibility mode
             StorageCompatibilityMode.CASSANDRA_4, // Cassandra 4 compatibility mode
-            StorageCompatibilityMode.UPGRADING
+            StorageCompatibilityMode.UPGRADING,
+            StorageCompatibilityMode.CASSANDRA_5, // Cassandra 5 compatibility mode
+            StorageCompatibilityMode.HCD_2       // CC5 compatibility mode
         };
 
         for (StorageCompatibilityMode mode : modes)
@@ -161,6 +163,19 @@ public class SchemaKeyspaceTest
         for (String column : new String[]{ "deterministic", "monotonic", "monotonic_on" })
             assertEquals("Functions " + column + " column in mode " + mode, hasDeterminismColumns, functionsTable.getColumn(new ColumnIdentifier(column, true)) != null);
         assertEquals("Aggregates deterministic column in mode " + mode, hasDeterminismColumns, aggregatesTable.getColumn(new ColumnIdentifier("deterministic", true)) != null);
+
+        // fast_path and auto_repair are 6.0 columns, absent from the CC4 and CC5 layouts
+        boolean has60Columns = !mode.isBefore(6);
+        TableMetadata keyspacesTable = ksm.tables.getNullable(SchemaKeyspaceTables.KEYSPACES);
+        assertEquals("Keyspaces fast_path column in mode " + mode, has60Columns, hasColumn(keyspacesTable, "fast_path"));
+        assertEquals("Tables fast_path column in mode " + mode, has60Columns, hasColumn(tablesTable, "fast_path"));
+        assertEquals("Tables auto_repair column in mode " + mode, has60Columns, hasColumn(tablesTable, "auto_repair"));
+        assertEquals("Views auto_repair column in mode " + mode, has60Columns, hasColumn(viewsTable, "auto_repair"));
+    }
+
+    private static boolean hasColumn(TableMetadata table, String name)
+    {
+        return table.getColumn(new ColumnIdentifier(name, true)) != null;
     }
 
     @FunctionalInterface
@@ -248,6 +263,24 @@ public class SchemaKeyspaceTest
                 return true;
         }
         return false;
+    }
+
+    @Test
+    public void testKeyspaceMutation() throws Exception
+    {
+        runWithAllCompatibilityModes(mode -> {
+            KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
+            Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
+            PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.KEYSPACES));
+            boolean hasFastPath = false;
+            for (ColumnMetadata column : update.columns().regulars)
+                hasFastPath |= column.name.toString().equals("fast_path");
+            // the live table keeps the layout of the mode the node started in
+            boolean liveHasFastPath = hasColumn(Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES), "fast_path");
+            assertEquals("fast_path written in mode " + mode,
+                         liveHasFastPath && !mode.isBefore(6),
+                         hasFastPath);
+        }, true);
     }
 
     @Test
