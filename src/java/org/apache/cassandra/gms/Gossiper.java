@@ -2417,7 +2417,11 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         });
     }
 
-    private void unsafeUpdateEpStates(InetAddressAndPort endpoint, EndpointState epstate)
+    /**
+     * @param keepsNodeInfo whether a new endpoint state gets the updater of its node information, which writes the
+     *                      peers tables: in gossip mode, where nothing else writes them
+     */
+    private void unsafeUpdateEpStates(InetAddressAndPort endpoint, EndpointState epstate, boolean keepsNodeInfo)
     {
         checkProperThreadForStateMutation();
         assert !endpoint.equals(getBroadcastAddressAndPort()) || epstate.getHeartBeatState().getGeneration() > 0 :
@@ -2425,7 +2429,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                       "(endpoint: %s, broadcast: %s, generation: %s)",
                       endpoint, getBroadcastAddressAndPort(), epstate.getHeartBeatState().getGeneration());
         EndpointState old = endpointStateMap.get(endpoint);
-        if (old == null)
+        if (old == null && keepsNodeInfo)
+            putEndpointState(endpoint, epstate);
+        else if (old == null)
             endpointStateMap.put(endpoint, epstate);
         else
             old.addApplicationStates(epstate.states());
@@ -2506,7 +2512,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                         case HOST_ID:
                             // If still running in gossip mode, meaning the upgrade to TCM isn't fully complete,
                             // continue to gossip the old host id value here, not the node id
-                            UUID uuid = ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP
+                            UUID uuid = ClusterMetadataService.state(metadata) == ClusterMetadataService.State.GOSSIP
                                         ? metadata.directory.hostId(nodeId)
                                         : nodeId.toUUID();
                             newValue = valueFactory.hostId(uuid);
@@ -2578,7 +2584,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 }
                 HeartBeatState heartBeatState = new HeartBeatState(epstate.getHeartBeatState().getGeneration(), isLocal ? VersionGenerator.getNextVersion() : 0);
                 EndpointState newepstate = new EndpointState(heartBeatState, newStates);
-                unsafeUpdateEpStates(endpoint, newepstate);
+                unsafeUpdateEpStates(endpoint, newepstate, ClusterMetadataService.state(metadata) == ClusterMetadataService.State.GOSSIP);
                 logger.debug("Updated epstates for {}: {}", endpoint, newepstate);
             });
         }

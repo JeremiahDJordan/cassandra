@@ -39,6 +39,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.CommitLogReplayer;
 import org.apache.cassandra.db.commitlog.IntervalSet;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.virtual.SystemViewsKeyspace;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.dht.Token;
@@ -53,6 +54,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -64,8 +66,10 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.LegacyStateListener;
+import org.apache.cassandra.tcm.migration.GossipCMSListener;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -102,7 +106,11 @@ public class StorageServiceGossipModeHostIdTest
         Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
         for (Map.Entry<InetAddressAndPort, UUID> entry : hostIds.entrySet())
             states.put(entry.getKey(), gossipState(entry.getKey(), entry.getValue()));
+        return setGossipModeMetadataFromStates(states);
+    }
 
+    private static ClusterMetadata setGossipModeMetadataFromStates(Map<InetAddressAndPort, EndpointState> states)
+    {
         ClusterMetadata metadata = GossipHelper.fromEndpointStates(states, DatabaseDescriptor.getPartitioner(), DistributedSchema.empty());
         LocalLog log = LocalLog.logSpec()
                                .withInitialState(new ClusterMetadata(DatabaseDescriptor.getPartitioner()).forceEpoch(Epoch.UPGRADE_STARTUP))
@@ -117,13 +125,19 @@ public class StorageServiceGossipModeHostIdTest
         log.readyUnchecked();
         ClusterMetadataService.instance().setFromGossip(metadata);
         assertEquals(ClusterMetadataService.State.GOSSIP, ClusterMetadataService.state());
+        Nodes.getInstance().awaitInflightUpdateCompletion();
         return ClusterMetadata.current();
     }
 
     private static EndpointState gossipState(InetAddressAndPort endpoint, UUID hostId)
     {
+        return gossipState(endpoint, hostId, 1);
+    }
+
+    private static EndpointState gossipState(InetAddressAndPort endpoint, UUID hostId, int generation)
+    {
         VersionedValue.VersionedValueFactory vvf = new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
-        Gossiper.instance.initializeNodeUnsafe(endpoint, hostId, MessagingService.VERSION_DS_21, 1);
+        Gossiper.instance.initializeNodeUnsafe(endpoint, hostId, MessagingService.VERSION_DS_21, generation);
         EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
         Set<Token> tokens = Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken());
         epState.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));
@@ -261,6 +275,123 @@ public class StorageServiceGossipModeHostIdTest
             new LegacyStateListener().notifyPostCommit(metadata, metadata.forceEpoch(Epoch.FIRST), true);
             Util.spinAssertEquals(peerId.toUUID(), () -> peerRow(peer, true).getUUID("host_id"), 10);
             Util.spinAssertEquals(peerId.toUUID(), () -> peerRow(peer, false).getUUID("host_id"), 10);
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
+    @Test
+    public void testPeersTablesAfterAddressChangeInGossipMode() throws Exception
+    {
+        assertPeersTablesAfterAddressChange(InetAddressAndPort.getByName("127.0.0.4"));
+    }
+
+    @Test
+    public void testPeersTablesAfterPortChangeInGossipMode() throws Exception
+    {
+        // system.peers has a row per address, which the peer keeps
+        assertPeersTablesAfterAddressChange(InetAddressAndPort.getByAddressOverrideDefaults(peer.getAddress(), peer.getPort() + 1));
+    }
+
+    @Test
+    public void testPeersTablesAfterPortChangeLearntFirstInGossipMode() throws Exception
+    {
+        // a start in gossip mode that found the new endpoint, then learns the state of the old one, whose node
+        // information gossip saves too
+        InetAddressAndPort moved = InetAddressAndPort.getByAddressOverrideDefaults(peer.getAddress(), peer.getPort() + 1);
+        try
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadataFromStates(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), gossipState(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID),
+                                                            moved, gossipState(moved, PEER_HOST_ID, 2)));
+            EndpointState oldState = gossipState(peer, PEER_HOST_ID, 1);
+            Gossiper.runInGossipStageBlocking(() -> new GossipCMSListener().onJoin(peer, oldState));
+            Nodes.getInstance().awaitInflightUpdateCompletion();
+            assertEquals(moved, ClusterMetadata.current().directory.endpoint(ClusterMetadata.current().directory.peerId(moved)));
+            assertPeerRows(moved, PEER_HOST_ID);
+            assertTrue(QueryProcessor.executeInternal("SELECT * FROM system.peers_v2 WHERE peer = ? AND peer_port = ?", peer.getAddress(), peer.getPort()).isEmpty());
+            assertLegacyRowOf(moved);
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
+    /**
+     * The system.peers row of the endpoint's address has the values of the endpoint's system.peers_v2 row.
+     */
+    private static void assertLegacyRowOf(InetAddressAndPort endpoint)
+    {
+        UntypedResultSet.Row v2 = QueryProcessor.executeInternal("SELECT tokens FROM system.peers_v2 WHERE peer = ? AND peer_port = ?", endpoint.getAddress(), endpoint.getPort()).one();
+        UntypedResultSet.Row legacy = QueryProcessor.executeInternal("SELECT tokens FROM system.peers WHERE peer = ?", endpoint.getAddress()).one();
+        assertEquals(v2.getSet("tokens", UTF8Type.instance), legacy.getSet("tokens", UTF8Type.instance));
+    }
+
+    private static void assertPeersTablesAfterAddressChange(InetAddressAndPort moved)
+    {
+        NodeId peerId = ClusterMetadata.current().directory.peerId(peer);
+        try
+        {
+            EndpointState movedState = gossipState(moved, PEER_HOST_ID);
+            Gossiper.runInGossipStageBlocking(() -> new GossipCMSListener().onJoin(moved, movedState));
+            Nodes.getInstance().awaitInflightUpdateCompletion();
+            assertEquals(moved, ClusterMetadata.current().directory.endpoint(peerId));
+            assertPeerRows(moved, PEER_HOST_ID);
+            assertTrue(QueryProcessor.executeInternal("SELECT * FROM system.peers_v2 WHERE peer = ? AND peer_port = ?", peer.getAddress(), peer.getPort()).isEmpty());
+            if (!moved.getAddress().equals(peer.getAddress()))
+                assertTrue(QueryProcessor.executeInternal("SELECT * FROM system.peers WHERE peer = ?", peer.getAddress()).isEmpty());
+            else
+                assertLegacyRowOf(moved);
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
+    @Test
+    public void testPeersTablesAfterStartupInGossipMode()
+    {
+        // a start in gossip mode clears gossip, which removes the peers rows, and adds the peers of the gossip-mode
+        // metadata back, a peer that is down included
+        ClusterMetadata metadata = ClusterMetadata.current();
+        try
+        {
+            Gossiper.instance.clearUnsafe();
+            Gossiper.instance.mergeNodeToGossip(metadata.directory.peerId(peer), metadata, false);
+            Nodes.getInstance().awaitInflightUpdateCompletion();
+            assertPeerRows(peer, PEER_HOST_ID);
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
+    @Test
+    public void testPeersTablesForPeersMergedAfterInitialization()
+    {
+        // after initialization the peers tables follow the metadata log, which leaves out departed and joining peers
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId peerId = metadata.directory.peerId(peer);
+        try
+        {
+            for (NodeState state : new NodeState[]{ NodeState.LEFT, NodeState.BOOTSTRAPPING })
+            {
+                Gossiper.instance.clearUnsafe();
+                ClusterMetadata initialized = metadata.transformer().withNodeState(peerId, state).build().metadata.forceEpoch(Epoch.create(5));
+                Gossiper.instance.mergeNodeToGossip(peerId, initialized, metadata.tokenMap.tokens(peerId));
+                Nodes.getInstance().awaitInflightUpdateCompletion();
+                assertTrue(state.toString(), QueryProcessor.executeInternal("SELECT * FROM system.peers_v2 WHERE peer = ? AND peer_port = ?", peer.getAddress(), peer.getPort()).isEmpty());
+                assertTrue(state.toString(), QueryProcessor.executeInternal("SELECT * FROM system.peers WHERE peer = ?", peer.getAddress()).isEmpty());
+            }
         }
         finally
         {
