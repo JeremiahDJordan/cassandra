@@ -1106,11 +1106,11 @@ public final class SchemaKeyspace
         if (DatabaseDescriptor.getAccordTransactionsEnabled() && !forView && isWritable(schemaTable, "fast_path"))
             builder.add("fast_path", params.fastPath.asMap());
 
-        // As above, only add the auto_repair column if the scheduler is enabled
-        // to avoid RTE in pre-5.1 versioned node during upgrades
-        if (DatabaseDescriptor.getRawConfig() != null
-            && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled()
-            && isWritable(schemaTable, "auto_repair"))
+        // In the 5.0 layouts, only add the auto_repair column if the scheduler is enabled, as 5.0 does, so that the
+        // schema digests agree with 5.0 nodes
+        if (isWritable(schemaTable, "auto_repair")
+            && (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6)
+                || (DatabaseDescriptor.getRawConfig() != null && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())))
         {
             builder.add("auto_repair", params.autoRepair.asMap());
         }

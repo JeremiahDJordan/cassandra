@@ -75,7 +75,9 @@ public abstract class CqlConstraintValidationTester extends CQLTester
                "    AND read_repair = 'BLOCKING'\n" +
                "    AND transactional_mode = 'off'\n" +
                "    AND transactional_migration_from = 'none'\n" +
-               "    AND speculative_retry = '99p';";
+               "    AND speculative_retry = '99p'" +
+               (describesDefaultAutoRepair() ? "\n    AND auto_repair = {'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '0'}" : "") +
+               ';';
     }
 
     private static String cqlQuoted(Map<String, String> map)

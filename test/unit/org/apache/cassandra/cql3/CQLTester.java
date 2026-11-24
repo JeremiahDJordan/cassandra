@@ -514,6 +514,28 @@ public abstract class CQLTester
         prepareServer();
     }
 
+    /**
+     * Whether the schema tables store a table's auto_repair option: always in the 6.0 layouts, in the 5.0 ones with
+     * AUTOREPAIR_ENABLE and scheduling enabled.
+     */
+    protected static boolean schemaTablesStoreAutoRepair()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isBefore(6))
+            return true;
+        return !mode.isBefore(5) && CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean()
+               && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+    }
+
+    /**
+     * Whether DESCRIBE prints a table's default auto_repair option: where the schema tables store it, with scheduling
+     * enabled.
+     */
+    protected static boolean describesDefaultAutoRepair()
+    {
+        return schemaTablesStoreAutoRepair() && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+    }
+
     protected static void prePrepareServer()
     {
         CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS.setLong(0);

@@ -44,6 +44,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
@@ -293,6 +294,41 @@ public class SchemaKeyspaceTest
             assertEquals("fast_path written in mode " + mode,
                          liveHasFastPath && !mode.isBefore(6),
                          hasFastPath);
+        }, true);
+    }
+
+    @Test
+    public void testAutoRepairMutation() throws Exception
+    {
+        TableMetadata original = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        TableMetadata table = original.unbuild()
+                                      .params(TableParams.builder(original.params)
+                                                         .automatedRepair(AutoRepairParams.fromMap(ImmutableMap.of("full_enabled", "false")))
+                                                         .build())
+                                      .build();
+        TableMetadata viewTable = TableMetadata.builder(KEYSPACE1, "auto_repair_view")
+                                               .kind(TableMetadata.Kind.VIEW)
+                                               .addPartitionKeyColumn("k", Int32Type.instance)
+                                               .params(table.params)
+                                               .build();
+        ViewMetadata view = new ViewMetadata(original.id, original.name, true, WhereClause.empty(), viewTable);
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
+        KeyspaceMetadata withView = keyspace.withSwapped(Views.of(Collections.singleton(view)));
+        boolean scheduling = DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+        runWithAllCompatibilityModes(mode -> {
+            long timestamp = FBUtilities.timestampMicros();
+            Mutation tableMutation = SchemaKeyspace.makeCreateTableMutation(keyspace, table, timestamp).build();
+            Mutation viewMutation = SchemaKeyspace.makeCreateKeyspaceMutation(withView, timestamp).build();
+            for (String schemaTable : new String[]{ SchemaKeyspaceTables.TABLES, SchemaKeyspaceTables.VIEWS })
+            {
+                // written where both the mode's layout and the live one have it, and in the 5.0 layouts only with
+                // scheduling enabled, as 5.0 does
+                boolean liveHasAutoRepair = hasColumn(Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, schemaTable), "auto_repair");
+                boolean layoutHasAutoRepair = hasColumn(SchemaKeyspace.metadata().tables.getNullable(schemaTable), "auto_repair");
+                boolean expected = layoutHasAutoRepair && liveHasAutoRepair && (!mode.isBefore(6) || scheduling);
+                Mutation mutation = SchemaKeyspaceTables.TABLES.equals(schemaTable) ? tableMutation : viewMutation;
+                assertEquals("auto_repair written to " + schemaTable + " in mode " + mode, expected, writesColumn(mutation, schemaTable, "auto_repair"));
+            }
         }, true);
     }
 

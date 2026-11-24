@@ -288,6 +288,7 @@ public class DescribeStatementTest extends CQLTester
     {
         // the auto_repair option needs schema tables with the auto_repair column
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean scheduling = DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         try
         {
@@ -296,6 +297,26 @@ public class DescribeStatementTest extends CQLTester
         }
         finally
         {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(scheduling);
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void testDescribeWithAutoRepairNotScheduled() throws Throwable
+    {
+        // the 6.0 schema tables store auto_repair whatever the scheduling, DESCRIBE prints the default only with it
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean scheduling = DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(false);
+            helperTestDescribe();
+        }
+        finally
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(scheduling);
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
@@ -1363,7 +1384,7 @@ public class DescribeStatementTest extends CQLTester
         String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
         String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
 
-        if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        if (!describesDefaultAutoRepair())
         {
             return "additional_write_policy = '99p'\n" +
                    autoSnapshot +
@@ -1434,7 +1455,7 @@ public class DescribeStatementTest extends CQLTester
         String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
         String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
 
-        if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        if (!describesDefaultAutoRepair())
         {
             return "additional_write_policy = '99p'\n" +
                    autoSnapshot +
