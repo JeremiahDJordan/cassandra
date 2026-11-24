@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.Collections;
 
 import com.google.common.collect.Iterables;
+
 import org.assertj.core.data.Offset;
 import org.junit.After;
 import org.junit.Assume;

@@ -19,6 +19,7 @@ package org.apache.cassandra.db.partitions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;

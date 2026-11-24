@@ -24,6 +24,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import com.google.common.collect.Streams;
+
+import org.assertj.core.api.SoftAssertions;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -35,7 +37,6 @@ import org.apache.cassandra.io.sstable.format.AbstractTestVersionSupportedFeatur
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
-import org.assertj.core.api.SoftAssertions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
