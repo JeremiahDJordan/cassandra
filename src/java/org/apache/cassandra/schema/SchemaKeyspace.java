@@ -1058,6 +1058,7 @@ public final class SchemaKeyspace
                .add("deterministic", function.isDeterministic())
                .add("monotonic", function.isMonotonic())
                .add("monotonic_on", function.monotonicOn().stream().map((c) -> bbToString(c.bytes)).collect(toList()));
+        addDropLegacyFunctionRowToSchemaMutation(Functions, function, builder);
     }
 
     private static String bbToString(ByteBuffer bb)
@@ -1075,6 +1076,7 @@ public final class SchemaKeyspace
     private static void addDropFunctionToSchemaMutation(UDFunction function, Mutation.SimpleBuilder builder)
     {
         builder.update(Functions).row(function.name().name, function.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(Functions, function, builder);
     }
 
     private static void addAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
@@ -1090,11 +1092,60 @@ public final class SchemaKeyspace
                                 // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
                                 ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition())
                                 : null);
+        addDropLegacyFunctionRowToSchemaMutation(Aggregates, aggregate, builder);
     }
 
     private static void addDropAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
     {
         builder.update(Aggregates).row(aggregate.name().name, aggregate.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(Aggregates, aggregate, builder);
+    }
+
+    /**
+     * Earlier versions wrote the elements of vectors in schema type strings without their {@code frozen<>}, for example
+     * {@code vector<tuple<int, int>, 2>} for {@code vector<frozen<tuple<int, int>>, 2>}. Function and aggregate rows are
+     * keyed by their argument types, so the row such a version may have written for the function is deleted too.
+     */
+    private static void addDropLegacyFunctionRowToSchemaMutation(TableMetadata table,
+                                                                 UserFunction function,
+                                                                 Mutation.SimpleBuilder builder)
+    {
+        List<String> legacyArguments = new ArrayList<>(function.argTypes().size());
+        for (AbstractType<?> type : function.argTypes())
+            legacyArguments.add(legacySchemaString(type));
+        if (!legacyArguments.equals(function.argumentsList()))
+            builder.update(table).row(function.name().name, legacyArguments).delete();
+    }
+
+    private static String legacySchemaString(AbstractType<?> type)
+    {
+        if (type instanceof ReversedType)
+            return legacySchemaString(((ReversedType<?>) type).baseType);
+
+        if (type.isVector())
+        {
+            VectorType<?> vector = (VectorType<?>) type;
+            return "vector<" + vector.elementType.asCQL3Type() + ", " + vector.dimension + '>';
+        }
+
+        String body;
+        if (type instanceof ListType)
+            body = "list<" + legacySchemaString(((ListType<?>) type).getElementsType()) + '>';
+        else if (type instanceof SetType)
+            body = "set<" + legacySchemaString(((SetType<?>) type).getElementsType()) + '>';
+        else if (type instanceof MapType)
+            body = "map<" + legacySchemaString(((MapType<?, ?>) type).getKeysType()) + ", " +
+                   legacySchemaString(((MapType<?, ?>) type).getValuesType()) + '>';
+        else if (type.isTuple() && !type.isUDT())
+        {
+            StringJoiner elements = new StringJoiner(", ", "tuple<", ">");
+            for (AbstractType<?> element : type.subTypes())
+                elements.add(legacySchemaString(element));
+            body = elements.toString();
+        }
+        else
+            return type.asCQL3Type().toSchemaString();
+        return type.isMultiCell() ? body : "frozen<" + body + '>';
     }
 
     /*
