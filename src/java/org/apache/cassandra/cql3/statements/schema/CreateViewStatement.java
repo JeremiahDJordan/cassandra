@@ -85,7 +85,6 @@ public final class CreateViewStatement extends AlterSchemaStatement
     private final TableAttributes attrs;
 
     private final boolean ifNotExists;
-    private final boolean hasMemtableMap;
 
     private ClientState state;
     private String expandedCql;
@@ -120,7 +119,6 @@ public final class CreateViewStatement extends AlterSchemaStatement
         this.attrs = attrs;
 
         this.ifNotExists = ifNotExists;
-        this.hasMemtableMap = attrs.hasMemtableMap();
     }
 
     @Override
@@ -131,6 +129,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         super.validate(state);
         attrs.validateStorageCompatibility();
+        Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 
         // save the query state to use it for guardrails validation in #apply
         this.state = state;
@@ -180,9 +179,6 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         if (table.isView())
             throw ire("Materialized views cannot be created against other materialized views");
-
-        // Guardrails on table properties
-        Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 
         // Guardrail to limit number of mvs per table
         Iterable<ViewMetadata> tableViews = keyspace.views.forTable(table.id);
@@ -384,16 +380,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
         view.metadata.validate(table);
 
-        // Cassandra 6.0 nodes replaying the statement from the metadata log can't read the map form of the memtable
-        // option, so the log gets the view with the options the guardrails left and the memtable in its string form
-        if (hasMemtableMap)
-        {
-            String options = attrs.toCqlWithMemtableKey();
-            expandedCql = options == null
-                          ? view.toCqlString(false, attrs.hasProperty(TableAttributes.ID), ifNotExists)
-                          : view.toCqlString(ifNotExists, options);
-            verifyExpandedCql(expandedCql);
-        }
+        expandedCql = view.toCqlStringWithAllOptions(attrs.hasProperty(TableAttributes.ID), ifNotExists);
+        verifyExpandedCql(expandedCql);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
     }

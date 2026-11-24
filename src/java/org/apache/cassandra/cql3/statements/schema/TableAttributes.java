@@ -21,7 +21,6 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
@@ -206,33 +205,18 @@ public final class TableAttributes extends PropertyDefinitions
      */
     String toCqlWithMemtableKey()
     {
-        CqlBuilder builder = new CqlBuilder();
-        boolean first = true;
-        for (Map.Entry<String, Object> property : new TreeMap<>(properties).entrySet())
-        {
-            String name = property.getKey();
-            Object value = property.getValue();
-            if (obsoleteKeywords.contains(name))
-                continue;
+        return toCql(obsoleteKeywords);
+    }
 
-            if (!first)
-                builder.append(" AND ");
-            first = false;
-            builder.append(name).append(" = ");
+    @Override
+    protected boolean appendValue(CqlBuilder builder, String name, Object value)
+    {
+        if (!name.equals(Option.MEMTABLE.toString()))
+            return super.appendValue(builder, name, value);
 
-            if (name.equals(Option.MEMTABLE.toString()))
-            {
-                String key = memtableConfigurationKey();
-                builder.appendWithSingleQuotes(key == null ? MemtableParams.DEFAULT.configurationKey() : key);
-            }
-            else if (value instanceof String)
-                builder.appendWithSingleQuotes((String) value);
-            else if (value instanceof Map)
-                builder.append((Map<String, String>) value);
-            else
-                return null;
-        }
-        return builder.toString();
+        String key = memtableConfigurationKey();
+        builder.appendWithSingleQuotes(key == null ? MemtableParams.DEFAULT.configurationKey() : key);
+        return true;
     }
 
     public TableId getId() throws ConfigurationException

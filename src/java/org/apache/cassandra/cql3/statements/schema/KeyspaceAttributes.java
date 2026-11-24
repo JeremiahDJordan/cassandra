@@ -61,6 +61,15 @@ public final class KeyspaceAttributes extends PropertyDefinitions
             throw new ConfigurationException("Cannot use keyspace inheriting fast path strategy with keyspaces");
     }
     
+    /**
+     * The options as they follow {@code WITH} in CQL, without the obsolete options, which are ignored; {@code null} if
+     * an option has a value that can't be written back.
+     */
+    String toCql()
+    {
+        return toCql(obsoleteKeywords);
+    }
+
     public static Set<String> allKeywords()
     {
         return Sets.union(validKeywords, obsoleteKeywords);

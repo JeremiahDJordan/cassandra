@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -32,6 +33,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.exceptions.SyntaxException;
 
@@ -227,5 +229,42 @@ public class PropertyDefinitions
             throw new SyntaxException(String.format("Invalid value for property '%s'. It should not be null.", name));
 
         return ret;
+    }
+
+    /**
+     * The properties as they follow {@code WITH} in CQL, without the excluded ones; {@code null} if a property has a
+     * value that can't be written back.
+     */
+    @Nullable
+    protected String toCql(Set<String> excluded)
+    {
+        CqlBuilder builder = new CqlBuilder();
+        boolean first = true;
+        for (Map.Entry<String, Object> property : new TreeMap<>(properties).entrySet())
+        {
+            String name = property.getKey();
+            if (excluded.contains(name))
+                continue;
+
+            if (!first)
+                builder.append(" AND ");
+            first = false;
+            builder.append(name).append(" = ");
+            if (!appendValue(builder, name, property.getValue()))
+                return null;
+        }
+        return builder.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    protected boolean appendValue(CqlBuilder builder, String name, Object value)
+    {
+        if (value instanceof String)
+            builder.appendWithSingleQuotes((String) value);
+        else if (value instanceof Map)
+            builder.append((Map<String, String>) value);
+        else
+            return false;
+        return true;
     }
 }

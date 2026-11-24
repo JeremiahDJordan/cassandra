@@ -34,6 +34,7 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -72,6 +73,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
     private final boolean ifNotExists;
     private final TableAttributes attrs;
     private final Set<CreateLikeOption> createLikeOptions;
+    private boolean hasIgnoredOptions;
 
     public CopyTableStatement(String queryString,
                               String sourceKeyspace,
@@ -92,6 +94,31 @@ public final class CopyTableStatement extends AlterSchemaStatement
                                  ? EnumSet.copyOf(createLikeOptions)
                                  : EnumSet.noneOf(CreateLikeOption.class);
         this.attrs = attrs;
+    }
+
+    /**
+     * The statement is replayed from the metadata log as this text, so it is written without the options the
+     * guardrails ignored.
+     */
+    @Override
+    public String cql()
+    {
+        String options = hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
+        if (options == null)
+            return super.cql();
+
+        List<String> clauses = new ArrayList<>();
+        for (CreateLikeOption option : createLikeOptions)
+            clauses.add(option.name().replace('_', ' '));
+        if (!options.isEmpty())
+            clauses.add(options);
+        return String.format("CREATE TABLE %s%s.%s LIKE %s.%s%s",
+                             ifNotExists ? "IF NOT EXISTS " : "",
+                             ColumnIdentifier.maybeQuote(targetKeyspace),
+                             ColumnIdentifier.maybeQuote(targetTableName),
+                             ColumnIdentifier.maybeQuote(sourceKeyspace),
+                             ColumnIdentifier.maybeQuote(sourceTableName),
+                             clauses.isEmpty() ? "" : " WITH " + String.join(" AND ", clauses));
     }
 
     @Override
@@ -245,7 +272,10 @@ public final class CopyTableStatement extends AlterSchemaStatement
             MemtableParams.get(attrs.getString(TableParams.Option.MEMTABLE.toString()));
 
         // Guardrail on table properties
-        Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
+        Guardrails.tableProperties.guard(attrs.updatedProperties(), property -> {
+            attrs.removeProperty(property);
+            hasIgnoredOptions = true;
+        }, state);
 
         // Guardrail on number of tables
         if (Guardrails.tables.enabled(state))

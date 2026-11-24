@@ -43,9 +43,9 @@ public final class AlterViewStatement extends AlterSchemaStatement
 {
     private final String viewName;
     private final TableAttributes attrs;
-    private ClientState state;
     private final boolean ifExists;
     private final boolean hasMemtableMap;
+    private boolean hasIgnoredOptions;
 
     public AlterViewStatement(String queryString, String keyspaceName, String viewName,
             TableAttributes attrs, boolean ifExists)
@@ -58,13 +58,14 @@ public final class AlterViewStatement extends AlterSchemaStatement
     }
 
     /**
-     * The statement is replayed from the metadata log as this text, so the map form of the memtable option, which
-     * Cassandra 6.0 nodes can't read, is written in its string form, and with the options the guardrails left.
+     * The statement is replayed from the metadata log as this text, so it is written without the options the
+     * guardrails ignored, and with the map form of the memtable option, which Cassandra 6.0 nodes can't read, in
+     * its string form.
      */
     @Override
     public String cql()
     {
-        String options = hasMemtableMap ? attrs.toCqlWithMemtableKey() : null;
+        String options = hasMemtableMap || hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
         if (options == null || options.isEmpty())
             return super.cql();
         return String.format("ALTER MATERIALIZED VIEW %s%s.%s WITH %s",
@@ -79,9 +80,10 @@ public final class AlterViewStatement extends AlterSchemaStatement
     {
         super.validate(state);
         attrs.validateStorageCompatibility();
-
-        // save the query state to use it for guardrails validation in #apply
-        this.state = state;
+        Guardrails.tableProperties.guard(attrs.updatedProperties(), property -> {
+            attrs.removeProperty(property);
+            hasIgnoredOptions = true;
+        }, state);
     }
 
     @Override
@@ -107,9 +109,6 @@ public final class AlterViewStatement extends AlterSchemaStatement
         }
 
         attrs.validate(keyspaceName);
-
-        // Guardrails on table properties
-        Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 
         TableParams params = attrs.asAlteredTableParams(view.metadata.params);
 
