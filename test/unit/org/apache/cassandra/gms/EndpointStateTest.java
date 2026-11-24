@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -37,6 +38,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -198,5 +200,27 @@ public class EndpointStateTest
         input = new DataInputBuffer(buffer.buffer(), false);
         EndpointState deserializedOld = EndpointState.serializer.deserialize(input, MessagingService.VERSION_3014);
         assertEquals(c3safeVersionString, deserializedOld.getApplicationState(ApplicationState.RELEASE_VERSION).value);
+    }
+
+    @Test
+    public void testStatesPastApache40NotSentAtVersion40() throws IOException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.X8, VersionedValue.unsafeMakeVersionedValue("x8", 1));
+        states.put(ApplicationState.X9, VersionedValue.unsafeMakeVersionedValue("x9", 2));
+        states.put(ApacheUpgradePath.GOSSIP_STATE, valueFactory.compatibilityModes("mode=CASSANDRA_4;compat=CASSANDRA_4"));
+        EndpointState state = new EndpointState(new HeartBeatState(0), states);
+
+        // Apache Cassandra 4.0 knows 29 states and 4.1 30
+        assertEquals(Set.of(ApplicationState.HOST_ID, ApplicationState.X8), receivedStates(state, MessagingService.VERSION_40));
+
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+            assertEquals(states.keySet(), receivedStates(state, version));
+    }
+
+    private static Set<ApplicationState> receivedStates(EndpointState state, int version) throws IOException
+    {
+        return EndpointStateIndexStatusTest.roundTrip(state, version).states().stream().map(Map.Entry::getKey).collect(Collectors.toSet());
     }
 }

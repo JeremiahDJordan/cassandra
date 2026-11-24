@@ -44,15 +44,19 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
+import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.schema.TableMetadata;
@@ -74,6 +78,10 @@ import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 {
     protected static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexBuilder.class);
+
+    public static final String REBUILD_ALL_INDEXES = "Rebuild all the SAI indexes of the table in one command, " +
+                                                      "nodetool rebuild_index <keyspace> <table> <index> [<index> ...], " +
+                                                      "which rewrites those components.";
 
     // make sure only one builder can write to per sstable files when multiple storage-attached indexes are created simultaneously.
     private static final Map<SSTableReader, CountDownLatch> inProgress = Maps.newConcurrentMap();
@@ -219,8 +227,11 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // the indexes we were asked to build, without the ones we also rebuild with them (see withAllIndexes)
         Set<StorageAttachedIndex> requestedIndexes = indexes;
         CountDownLatch replacingApache = null;
+        boolean rewritingApache = false;
         registered = false;
         boolean succeeded = false;
+        PrimaryKeyMap.Factory existingRowIdsFactory = null;
+        PrimaryKeyMap existingRowIds = null;
 
         try (RandomAccessReader dataFile = sstable.openDataReader(ReadPattern.SEQUENTIAL);
              LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
@@ -241,8 +252,11 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 }
 
                 indexDescriptor = group.descriptorFor(sstable);
+                // decided before shouldWritePerSSTableFiles deletes the components that a full rebuild rewrites
+                boolean replacesApache = hasApacheComponents(indexDescriptor.perSSTableComponents())
+                                         || (isFullRebuild && numbersLiveRows(indexDescriptor.perSSTableComponents()));
                 perSSTableFileLock = shouldWritePerSSTableFiles(sstable, indexDescriptor, replacedComponents);
-                if (perSSTableFileLock != null && hasApacheComponents(indexDescriptor.perSSTableComponents()))
+                if (perSSTableFileLock != null && replacesApache)
                 {
                     replacingApache = CountDownLatch.newCountDownLatch(1);
                     rebuildingAllIndexes.put(sstable, replacingApache);
@@ -259,6 +273,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 // The per-SSTable components were written by Apache Cassandra, and we're replacing them with ours, so
                 // no index can use its current components on this sstable afterwards: rebuild all of them. The Apache
                 // files are removed once the build is complete (see StorageAttachedIndexGroup#removeApacheComponents).
+                // In storage_compatibility_mode CASSANDRA_5, a full rebuild deletes them and rewrites them under the
+                // same names in Apache Cassandra's format, whose row IDs may differ from theirs (see numbersLiveRows).
+                rewritingApache = writesApacheFormat(indexDescriptor.perSSTableComponents());
                 indexes = withAllIndexes(indexes, indexDescriptor, "Apache Cassandra components are replaced");
                 Set<StorageAttachedIndex> others = Sets.difference(indexes, requestedIndexes);
                 if (!others.isEmpty())
@@ -270,12 +287,24 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // build the per-index components
             boolean perIndexComponentsOnly = perSSTableFileLock == null;
             for (StorageAttachedIndex index : indexes)
-                prepareForRebuild(indexDescriptor.perIndexComponents(index.getIndexContext()), replacedComponents);
+                prepareForRebuild(sstable, indexDescriptor.perIndexComponents(index.getIndexContext()), replacedComponents);
 
             long keyCount = SSTableReader.getApproximateKeyCount(Set.of(sstable));
+            // Apache Cassandra's per-SSTable components number the rows that were live when they were written: the
+            // indexes built on them take their row IDs from them, as some of those rows may have expired since
+            IndexComponents.ForRead existingPerSSTable = indexDescriptor.perSSTableComponents();
+            if (perIndexComponentsOnly && numbersLiveRows(existingPerSSTable))
+            {
+                OnDiskFormat format = existingPerSSTable.onDiskFormat();
+                existingRowIdsFactory = format.newPrimaryKeyMapFactory(existingPerSSTable, format.newPrimaryKeyFactory(metadata.comparator), sstable);
+                existingRowIds = existingRowIdsFactory.newPerSSTablePrimaryKeyMap();
+            }
             // If the build fails, only the indexes we were asked to build become non-queryable: the others keep using
-            // the Apache Cassandra components, which are only removed once the build has succeeded.
-            indexWriter = new StorageAttachedIndexWriter(indexDescriptor, metadata, indexes, requestedIndexes, txn, keyCount, perIndexComponentsOnly, group.table().metric);
+            // the Apache Cassandra components, which are only removed once the build has succeeded. A build that
+            // rewrites them has deleted them, so every index it builds becomes non-queryable.
+            Set<StorageAttachedIndex> nonQueryableOnAbort = rewritingApache ? indexes : requestedIndexes;
+            indexWriter = new StorageAttachedIndexWriter(indexDescriptor, metadata, indexes, nonQueryableOnAbort, txn, keyCount,
+                                                         perIndexComponentsOnly, existingRowIds, group.table().metric);
 
             indexWriter.begin();
 
@@ -358,9 +387,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         finally
         {
             // A build that replaces the Apache Cassandra components and fails before registering ours leaves them as
-            // they were, so that their indexes keep using them, and the next build replaces them all again.
-            if (replacingApache != null && !succeeded && !registered)
+            // they were, so that their indexes keep using them, and the next build replaces them all again. A build
+            // that rewrites them has nothing to restore.
+            if (replacingApache != null && !rewritingApache && !succeeded && !registered)
                 restoreApacheComponents(sstable, indexDescriptor, indexes);
+            FileUtils.closeQuietly(existingRowIds);
+            FileUtils.closeQuietly(existingRowIdsFactory);
             ref.release();
             // release current lock in case of error
             if (perSSTableFileLock != null)
@@ -393,26 +425,36 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
      */
     private CountDownLatch shouldWritePerSSTableFiles(SSTableReader sstable, IndexDescriptor indexDescriptor, Set<Component> replacedComponents)
     {
-        // if per-table files are incomplete or checksum failed during full rebuild, or if they were written by Apache
-        // Cassandra (we never write new components in that format, see IndexDescriptor#versionForNewComponents).
+        // if per-table files are incomplete or checksum failed during full rebuild, or if they are Apache Cassandra's,
+        // which a build replaces outside storage_compatibility_mode CASSANDRA_5 (see hasApacheComponents).
         if (!indexDescriptor.perSSTableComponents().isComplete() || isFullRebuild || hasApacheComponents(indexDescriptor.perSSTableComponents()))
         {
             CountDownLatch latch = CountDownLatch.newCountDownLatch(1);
             if (inProgress.putIfAbsent(sstable, latch) == null)
             {
-                prepareForRebuild(indexDescriptor.perSSTableComponents(), replacedComponents);
+                prepareForRebuild(sstable, indexDescriptor.perSSTableComponents(), replacedComponents);
                 return latch;
             }
         }
         return null;
     }
 
-    private static void prepareForRebuild(IndexComponents.ForRead components, Set<Component> replacedComponents)
+    private void prepareForRebuild(SSTableReader sstable, IndexComponents.ForRead components, Set<Component> replacedComponents)
     {
-        // Apache Cassandra's components are never overwritten (we write other file names), and they are streamable,
-        // so they stay in the TOC and on disk until the build is complete, and StorageAttachedIndexGroup#removeApacheComponents removes them.
+        // Apache Cassandra's components are never overwritten outside storage_compatibility_mode CASSANDRA_5 (we write
+        // other file names), and they are streamable, so they stay in the TOC and on disk until the build is complete,
+        // and StorageAttachedIndexGroup#removeApacheComponents removes them. In the mode, the build writes the same
+        // names, and deletes them first, as ours. They leave the TOC with their files: the build may not write them all
+        // again, or may fail.
         if (components.version().isApache())
+        {
+            if (writesApacheFormat(components))
+            {
+                sstable.unregisterComponents(components.allAsCustomComponents(), tracker);
+                components.forWrite().forceDeleteAllComponents();
+            }
             return;
+        }
 
         // The current components are "replaced" (by "other" components) if the build create different components than
         // the existing ones. This will happen in the following cases:
@@ -431,6 +473,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         if (!components.version().useImmutableComponentFiles())
             components.forWrite().forceDeleteAllComponents();
+    }
+
+    /** Whether builds on the SSTable of the provided components write Apache Cassandra's format (see {@link Version#forNewComponents}). */
+    private static boolean writesApacheFormat(IndexComponents.ForRead components)
+    {
+        return Version.forNewComponents(components.descriptor().ksname).isApache();
     }
 
     /**
@@ -557,9 +605,22 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         }
     }
 
+    /**
+     * Whether the components are Apache Cassandra's, which a build replaces with ours, unless it writes Apache
+     * Cassandra's format too (see {@link Version#forNewComponents(String)}).
+     */
     private static boolean hasApacheComponents(IndexComponents.ForRead components)
     {
-        return components.isComplete() && components.version().isApache();
+        return components.isComplete() && components.version().isApache() && !writesApacheFormat(components);
+    }
+
+    /**
+     * Whether the components are Apache Cassandra's, which number the rows that were live when they were written, some
+     * of which may have expired since, kept by builds that write Apache Cassandra's format.
+     */
+    private static boolean numbersLiveRows(IndexComponents.ForRead components)
+    {
+        return components.isComplete() && components.version().isApache() && writesApacheFormat(components);
     }
 
     /**

@@ -39,7 +39,6 @@ import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.EmptyIndex;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
-import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -50,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
+import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
 import org.apache.cassandra.index.sai.disk.v3.V3VectorIndexSearcher;
@@ -57,6 +57,7 @@ import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.codecs.CodecUtil;
@@ -64,7 +65,7 @@ import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
 
 /**
- * The SAI on-disk format of Apache Cassandra 5.0 (its version "aa", {@link Version#APACHE_AA}), read-only.
+ * The SAI on-disk format of Apache Cassandra 5.0 (its version "aa", {@link Version#APACHE_AA}).
  * The row ids of Apache's per-index components are only valid against Apache's per-SSTable components (Apache does
  * not index rows without live data), so the Apache components of an sstable are used, and replaced, as a unit:
  * see {@link IndexDescriptor} and {@code StorageAttachedIndexBuilder}.
@@ -152,8 +153,21 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
         }
     };
 
+    // Apache Cassandra's per-index completion markers: a header, whether the index is empty, and a footer with the
+    // CRC32C of the bytes before it
+    private static final byte[] COMPLETION_MARKER_OF_INDEX = Hex.hexToBytes("3fd76c1702616100c02893e80000000000000000af214a74");
+    private static final byte[] COMPLETION_MARKER_OF_EMPTY_INDEX = Hex.hexToBytes("3fd76c1702616101c02893e800000000000000005b1f9c3c");
+
     protected ApacheOnDiskFormat()
     {}
+
+    /**
+     * @return the content of the completion marker Apache Cassandra writes for its per-index components
+     */
+    public static byte[] completionMarkerContent(boolean emptyIndex)
+    {
+        return (emptyIndex ? COMPLETION_MARKER_OF_EMPTY_INDEX : COMPLETION_MARKER_OF_INDEX).clone();
+    }
 
     /**
      * Formats the component part of a file name the way Apache Cassandra 5.0 does:
@@ -172,6 +186,14 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
         if (indexName != null)
             builder.append(indexName).append(Version.SAI_SEPARATOR);
         return builder.append(name).append(Version.EXTENSION).toString();
+    }
+
+    /**
+     * @return whether Apache Cassandra's format has files of the provided component type.
+     */
+    public static boolean hasFileName(IndexComponentType indexComponentType)
+    {
+        return FILE_NAMES.containsKey(indexComponentType);
     }
 
     /**
@@ -231,16 +253,20 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
                : new ApacheNumericIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
     }
 
-    @Override
-    public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor)
-    {
-        throw new UnsupportedOperationException("The Apache Cassandra SAI format is read-only");
-    }
-
+    /**
+     * Apache's segments are built from the sstable rows, at flush too: the row ids of a memtable index count the rows
+     * without live data, which Apache's row ids leave out.
+     */
     @Override
     public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index, IndexDescriptor indexDescriptor, LifecycleNewTracker tracker, RowMapping rowMapping, long keyCount)
     {
-        throw new UnsupportedOperationException("The Apache Cassandra SAI format is read-only");
+        // Every index, vector indexes too, is built from the sstable's rows: the graph of a memtable index has the
+        // options of the index's version, and its flush writes our segment metadata
+        return new SSTableIndexWriter(indexDescriptor.newPerIndexComponentsForWrite(index.getIndexContext()),
+                                      SEGMENT_BUILD_MEMORY_LIMITER,
+                                      index.isDropped(),
+                                      index.isUnloaded(),
+                                      keyCount);
     }
 
     @Override

@@ -106,7 +106,7 @@ public class IndexDescriptor
     private IndexDescriptor(Descriptor descriptor, ClusteringComparator comparator)
     {
         this.descriptor = descriptor;
-        this.emptyGroupMarker = ComponentsBuildId.of(Version.current(descriptor.ksname), -1);
+        this.emptyGroupMarker = ComponentsBuildId.of(Version.forNewComponents(descriptor.ksname), -1);
         this.comparator = comparator;
         this.hasClustering = comparator.size() > 0;
     }
@@ -247,13 +247,14 @@ public class IndexDescriptor
     }
 
     /**
-     * The set of per-index components _expected_ to be written for a newly flushed sstable for the provided index.
+     * The set of per-index components _expected_ to be written in the given version for a newly flushed sstable for the
+     * provided index.
      * <p>
      * This is a subset of {@link #componentsForNewlyFlushedSSTable(Collection, Version, boolean)} and has the same caveats.
      */
-    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context)
+    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context, Version version)
     {
-        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(context.version()), context);
+        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(version), context);
     }
 
     private static Set<Component> addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
@@ -319,15 +320,15 @@ public class IndexDescriptor
 
     /**
      * Returns the version that should be used for new components for the sstable of this descriptor.
-     * It is the version of the per-sstable components, which is either the version of the existing per-sstable
-     * components if any, or the current version if there is no existing components or if they were written by
-     * Apache Cassandra (whose format is read-only).
+     * It is the version of the existing per-sstable components if any, or {@link Version#forNewComponents(String)}
+     * if there are none, or if they were written in Apache Cassandra's format outside storage_compatibility_mode
+     * CASSANDRA_5.
      */
     public Version versionForNewComponents()
     {
         Version version = perSSTableComponents().version();
-        // We never write Apache Cassandra's format: new components for an sstable that has some replace them.
-        return version.isApache() ? Version.current(descriptor.ksname) : version;
+        // Outside the mode, new components for an sstable with Apache Cassandra's replace them, in the current version.
+        return version.isApache() ? Version.forNewComponents(descriptor.ksname) : version;
     }
 
     public IndexComponents.ForRead perSSTableComponents()
@@ -626,6 +627,10 @@ public class IndexDescriptor
         @Override
         public void forceDeleteAllComponents()
         {
+            // the completion marker first: the group is incomplete as soon as any of its files is gone
+            IndexComponentImpl marker = components.remove(completionMarkerComponent());
+            if (marker != null)
+                marker.delete();
             components.values().forEach(IndexComponentImpl::delete);
             components.clear();
         }
@@ -633,7 +638,12 @@ public class IndexDescriptor
         @Override
         public void markComplete() throws IOException
         {
-            addOrGet(completionMarkerComponent()).createEmpty();
+            IndexComponentImpl marker = (IndexComponentImpl) addOrGet(completionMarkerComponent());
+            if (isPerIndexGroup() && buildId.version().isApache())
+                // the marker is the only component of an empty index
+                marker.create(ApacheOnDiskFormat.completionMarkerContent(components.size() == 1));
+            else
+                marker.createEmpty();
             sealed = true;
             // Until this call, the group is not attached to the parent. This create the link.
             updateParentLink(this);
@@ -790,6 +800,15 @@ public class IndexDescriptor
             public void createEmpty() throws IOException
             {
                 com.google.common.io.Files.touch(file().toJavaIOFile());
+            }
+
+            private void create(byte[] content) throws IOException
+            {
+                // synced on close, as the other components are
+                try (IndexOutputWriter output = openOutput(false))
+                {
+                    output.writeBytes(content, content.length);
+                }
             }
 
             @Override
