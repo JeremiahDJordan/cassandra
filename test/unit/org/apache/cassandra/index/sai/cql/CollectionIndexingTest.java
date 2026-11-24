@@ -24,6 +24,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.Relation;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.sai.SAITester;
 
 import static org.junit.Assert.assertEquals;
@@ -288,6 +289,31 @@ public class CollectionIndexingTest extends SAITester.Versioned
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
         assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "value"),
                 "SELECT * FROM %s WHERE value[1] = 'v1'");
+    }
+
+    @Test
+    public void frozenMapEntriesWithIndexOnOtherColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int primary key, v int, value frozen<map<int, text>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, v, value) VALUES (1, 0, {1: 'v1', 2: 'v2'})");
+        execute("INSERT INTO %s (pk, v, value) VALUES (2, 0, {1: 'v1', 2: 'v3'})");
+        execute("INSERT INTO %s (pk, v, value) VALUES (3, 0, {3: 'v3'})");
+        execute("INSERT INTO %s (pk, v) VALUES (4, 0)");
+
+        beforeAndAfterFlush(() -> {
+            for (boolean internal : new boolean[]{ false, true })
+            {
+                String query = "SELECT pk FROM %%s WHERE v = 0 AND value[%d] %s '%s' ALLOW FILTERING";
+                assertRowsIgnoringOrder(select(internal, String.format(query, 1, "=", "v1")), row(1), row(2));
+                assertRowsIgnoringOrder(select(internal, String.format(query, 2, "!=", "v2")), row(2), row(3), row(4));
+            }
+        });
+    }
+
+    private UntypedResultSet select(boolean internal, String query)
+    {
+        return internal ? executeInternal(query) : execute(query);
     }
 
     @Test

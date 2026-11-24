@@ -3529,43 +3529,29 @@ public class RowFilter
         @Override
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            return isSatisfiedByEq(metadata, partitionKey, row, nowInSec) ^ (operator == Operator.NEQ);
-        }
-
-        private boolean isSatisfiedByEq(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
-        {
             assert key != null;
             // We support null conditions for LWT (in ColumnCondition) but not for RowFilter.
             // TODO: we should try to merge both code someday.
             assert value != null;
 
             if (row.isStatic() != column.isStatic())
-                return true;
+                return operator != Operator.NEQ;
 
-            int comp;
-            MapType<?, ?> mt = (MapType<?, ?>)column.type;
-            if (column.isComplex())
-            {
-                Cell<?> cell = row.getCell(column, CellPath.create(key));
-                if (cell == null || !cell.isLive(nowInSec))
-                    return false;
-                comp = mt.valueComparator().compare(cell.buffer(), value);
-            }
-            else
-            {
-                ByteBuffer serializedMap = getValue(metadata, partitionKey, row, nowInSec);
-                if (serializedMap == null)
-                    return false;
+            return isSatisfiedByEntryValue(getEntryValue(metadata, partitionKey, row, nowInSec));
+        }
 
-                ByteBuffer foundValue = mt.getSerializer().getSerializedValue(serializedMap, key, mt.getKeysType());
-                if (foundValue == null)
-                    return false;
-                comp = mt.valueComparator().compare(foundValue, value);
-            }
+        private boolean isSatisfiedByEntryValue(@Nullable ByteBuffer foundValue)
+        {
+            // a row without the entry satisfies !=
+            if (foundValue == null)
+                return operator == Operator.NEQ;
+
+            int comp = ((MapType<?, ?>) column.type).valueComparator().compare(foundValue, value);
             switch (operator) {
                 case EQ:
-                case NEQ: // NEQ is inverted in calling method. We do this to simplify handling of null cells.
                     return comp == 0;
+                case NEQ:
+                    return comp != 0;
                 case LT:
                     return comp < 0;
                 case LTE:
@@ -3577,6 +3563,26 @@ public class RowFilter
                 default:
                     throw new AssertionError("Unsupported operator: " + operator);
             }
+        }
+
+        @Nullable
+        private ByteBuffer getEntryValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            return column.isComplex() ? cellValue(row, nowInSec) : entryValue(getValue(metadata, partitionKey, row, nowInSec));
+        }
+
+        @Nullable
+        private ByteBuffer cellValue(@Nullable Row row, long nowInSec)
+        {
+            Cell<?> cell = row == null ? null : row.getCell(column, CellPath.create(key));
+            return cell == null || !cell.isLive(nowInSec) ? null : cell.buffer();
+        }
+
+        @Nullable
+        private ByteBuffer entryValue(@Nullable ByteBuffer serializedMap)
+        {
+            MapType<?, ?> mt = (MapType<?, ?>) column.type;
+            return serializedMap == null ? null : mt.getSerializer().getSerializedValue(serializedMap, key, mt.getKeysType());
         }
 
         @Override

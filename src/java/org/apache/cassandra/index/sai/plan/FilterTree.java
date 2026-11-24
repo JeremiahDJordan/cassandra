@@ -276,7 +276,8 @@ public class FilterTree
         {
             return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
-        else if (TypeUtil.isNonFrozenCollection(column.type))
+
+        if (TypeUtil.isNonFrozenCollection(column.type))
         {
             Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
             return filter.isSatisfiedBy(valueIterator);
