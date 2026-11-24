@@ -94,6 +94,8 @@ public class ReplicaPlans
     private static final int REQUIRED_BATCHLOG_REPLICA_COUNT
             = Math.max(1, Math.min(2, CassandraRelevantProperties.REQUIRED_BATCHLOG_REPLICA_COUNT.getInt()));
 
+    private static final boolean USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER = CassandraRelevantProperties.USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER.getBoolean();
+
     private static final Range<Token> FULL_TOKEN_RANGE = new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(), DatabaseDescriptor.getPartitioner().getMinimumToken());
 
     static
@@ -246,6 +248,14 @@ public class ReplicaPlans
         // We have a keyspace, so filter by affinity too
         replicas = replicas.filter(proximity.filterByAffinityForReads(keyspaceName));
 
+        // Counter leader involves local read, coordinator will prioritize faster replica if configured
+        boolean endpointsSorted = false;
+        if (DatabaseDescriptor.isDynamicEndpointSnitch() && USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER)
+        {
+            replicas = proximity.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
+            endpointsSorted = true;
+        }
+
         // TODO have a way to compute the consistency level
         if (replicas.isEmpty())
             throw UnavailableException.create(cl, cl.blockFor(replicationStrategy), 0);
@@ -263,11 +273,16 @@ public class ReplicaPlans
                 throw UnavailableException.create(cl, cl.blockFor(replicationStrategy), 0);
 
             // No endpoint in local DC, pick the closest endpoint according to the configured proximity measures
-            replicas = proximity.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
+            if (!endpointsSorted)
+                replicas = proximity.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
             return Pair.create(replicas.get(0), allReplicas);
         }
 
-        return Pair.create(localReplicas.get(ThreadLocalRandom.current().nextInt(localReplicas.size())), allReplicas);
+        // if it's ordered, exclude the slowest one and pick randomly from the rest to avoid overloading single replica
+        int replicasToPick = localReplicas.size();
+        if (endpointsSorted && localReplicas.size() > 1)
+            replicasToPick--;
+        return Pair.create(localReplicas.get(ThreadLocalRandom.current().nextInt(replicasToPick)), allReplicas);
     }
 
     /**

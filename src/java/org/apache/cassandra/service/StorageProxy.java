@@ -267,8 +267,6 @@ public class StorageProxy implements StorageProxyMBean
 
     private static final Mutator mutator = MutatorProvider.instance;
 
-    private static final boolean useDynamicSnitchForCounterLeader = CassandraRelevantProperties.USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER.getBoolean();
-
     public static class DefaultMutator implements Mutator
     {
         @Override
