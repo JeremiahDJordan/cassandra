@@ -37,6 +37,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
@@ -379,6 +380,9 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
         view.metadata.validate(table);
+        // masks copied from the base table are refused as new ones are, where the statement is submitted
+        if (state != null && Iterables.any(view.metadata.columns(), ColumnMetadata::isMasked))
+            ColumnMask.validateStorageCompatibility();
 
         expandedCql = view.toCqlStringWithAllOptions(attrs.hasProperty(TableAttributes.ID), ifNotExists);
         verifyExpandedCql(expandedCql);

@@ -106,6 +106,19 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
         return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
     }
 
+    /**
+     * Only done where the statement is submitted: a node replaying a committed statement from the metadata log must
+     * not refuse it.
+     */
+    @Override
+    public void validate(ClientState state)
+    {
+        super.validate(state);
+        if ((deterministic || monotonic || !monotonicOn.isEmpty()) && !SchemaKeyspace.hasDeterminismColumns())
+            throw ire("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is %s; " +
+                      "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
+    }
+
     // TODO: replace affected aggregates !!
     public Keyspaces apply(ClusterMetadata metadata)
     {
@@ -124,10 +137,6 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
 
         if (!argumentNamesSet.containsAll(monotonicOn))
             throw ire("Monotony should be declared on one of the arguments, '%s' is not an argument", monotonicOn.get(0));
-
-        if ((deterministic || monotonic || !monotonicOn.isEmpty()) && !SchemaKeyspace.hasDeterminismColumns())
-            throw ire("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is %s; " +
-                      "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
 
         rawArgumentTypes.stream()
                         .filter(raw -> !raw.isImplicitlyFrozen() && raw.isFrozen())

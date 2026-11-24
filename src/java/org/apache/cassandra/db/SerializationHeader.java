@@ -148,7 +148,7 @@ public class SerializationHeader
      * The header of an sstable written with {@code columns}, such as by a flush. A deprecated system column is left
      * out, as in {@link #make(TableMetadata, Collection)}.
      */
-    public static SerializationHeader make(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+    public static SerializationHeader make(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats, boolean columnsMayChanged)
     {
         RegularAndStaticColumns written = columns;
         for (ColumnMetadata column : columns)
@@ -156,7 +156,12 @@ public class SerializationHeader
             if (isDeprecatedSystemColumn(metadata, column))
                 written = written.without(column);
         }
-        return new SerializationHeader(true, metadata, written, stats);
+        return new SerializationHeader(true, metadata, written, stats, columnsMayChanged);
+    }
+
+    public static SerializationHeader make(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+    {
+        return make(metadata, columns, stats, true);
     }
 
     private static boolean isDeprecatedSystemColumn(TableMetadata metadata, ColumnMetadata column)

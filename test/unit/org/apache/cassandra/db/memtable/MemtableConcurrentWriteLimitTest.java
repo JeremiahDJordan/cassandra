@@ -50,8 +50,8 @@ public class MemtableConcurrentWriteLimitTest extends CQLTester
     {
         prePrepareServer();
 
-        // The sharded memtable configurations cannot be written to the schema in the CC4-compatible storage
-        // compatibility modes (HCD_1, the test default, and CASSANDRA_4), see MemtableParams.asSchemaValueMap
+        // The sharded memtable configurations cannot be written to the schema in HCD_1, the CC4-compatible storage
+        // compatibility mode, see MemtableParams.asSchemaValueMap
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
 
         LinkedHashMap<String, InheritingClass> memtableConfig = new LinkedHashMap<>();

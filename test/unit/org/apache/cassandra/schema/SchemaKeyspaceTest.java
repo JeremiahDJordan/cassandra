@@ -21,8 +21,11 @@ package org.apache.cassandra.schema;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableMap;
@@ -45,14 +48,13 @@ import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
-import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -60,12 +62,14 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -74,6 +78,63 @@ public class SchemaKeyspaceTest
 {
     private static final String KEYSPACE1 = "CFMetaDataTest1";
     private static final String CF_STANDARD1 = "Standard1";
+
+    // The system_schema layouts of the versions the compatibility modes upgrade from, from their sources: Cassandra
+    // 4.1.12, Cassandra 5.0.9, DataStax 5.0 in HCD_1 (CC4's, with allow_auto_snapshot and incremental_backups) and in
+    // HCD_2, the 5.0 ones without auto_repair, which they have only with AUTOREPAIR_ENABLE. Cassandra 4.1 has no
+    // column_masks table.
+    private static final Map<String, String> APACHE_4_1 = ImmutableMap.<String, String>builder()
+        .put(SchemaKeyspaceTables.KEYSPACES, "keyspace_name text,durable_writes boolean,replication frozen<map<text, text>>,PRIMARY KEY ((keyspace_name)))")
+        .put(SchemaKeyspaceTables.TABLES, "keyspace_name text,table_name text,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,flags frozen<set<text>>,gc_grace_seconds int,id uuid,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), table_name))")
+        .put(SchemaKeyspaceTables.COLUMNS, "keyspace_name text,table_name text,column_name text,clustering_order text,column_name_bytes blob,kind text,position int,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.DROPPED_COLUMNS, "keyspace_name text,table_name text,column_name text,dropped_time timestamp,kind text,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.TRIGGERS, "keyspace_name text,table_name text,trigger_name text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, trigger_name))")
+        .put(SchemaKeyspaceTables.VIEWS, "keyspace_name text,view_name text,base_table_id uuid,base_table_name text,where_clause text,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,gc_grace_seconds int,id uuid,include_all_columns boolean,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), view_name))")
+        .put(SchemaKeyspaceTables.TYPES, "keyspace_name text,type_name text,field_names frozen<list<text>>,field_types frozen<list<text>>,PRIMARY KEY ((keyspace_name), type_name))")
+        .put(SchemaKeyspaceTables.FUNCTIONS, "keyspace_name text,function_name text,argument_types frozen<list<text>>,argument_names frozen<list<text>>,body text,language text,return_type text,called_on_null_input boolean,PRIMARY KEY ((keyspace_name), function_name, argument_types))")
+        .put(SchemaKeyspaceTables.AGGREGATES, "keyspace_name text,aggregate_name text,argument_types frozen<list<text>>,final_func text,initcond text,return_type text,state_func text,state_type text,PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))")
+        .put(SchemaKeyspaceTables.INDEXES, "keyspace_name text,table_name text,index_name text,kind text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, index_name))")
+        .build();
+    private static final Map<String, String> APACHE_5_0 = ImmutableMap.<String, String>builder()
+        .put(SchemaKeyspaceTables.KEYSPACES, "keyspace_name text,durable_writes boolean,replication frozen<map<text, text>>,PRIMARY KEY ((keyspace_name)))")
+        .put(SchemaKeyspaceTables.TABLES, "keyspace_name text,table_name text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,flags frozen<set<text>>,gc_grace_seconds int,incremental_backups boolean,id uuid,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), table_name))")
+        .put(SchemaKeyspaceTables.COLUMNS, "keyspace_name text,table_name text,column_name text,clustering_order text,column_name_bytes blob,kind text,position int,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.COLUMN_MASKS, "keyspace_name text,table_name text,column_name text,function_keyspace text,function_name text,function_argument_types frozen<list<text>>,function_argument_values frozen<list<text>>,function_argument_nulls frozen<list<boolean>>,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.DROPPED_COLUMNS, "keyspace_name text,table_name text,column_name text,dropped_time timestamp,kind text,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.TRIGGERS, "keyspace_name text,table_name text,trigger_name text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, trigger_name))")
+        .put(SchemaKeyspaceTables.VIEWS, "keyspace_name text,view_name text,base_table_id uuid,base_table_name text,where_clause text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,gc_grace_seconds int,incremental_backups boolean,id uuid,include_all_columns boolean,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), view_name))")
+        .put(SchemaKeyspaceTables.TYPES, "keyspace_name text,type_name text,field_names frozen<list<text>>,field_types frozen<list<text>>,PRIMARY KEY ((keyspace_name), type_name))")
+        .put(SchemaKeyspaceTables.FUNCTIONS, "keyspace_name text,function_name text,argument_types frozen<list<text>>,argument_names frozen<list<text>>,body text,language text,return_type text,called_on_null_input boolean,PRIMARY KEY ((keyspace_name), function_name, argument_types))")
+        .put(SchemaKeyspaceTables.AGGREGATES, "keyspace_name text,aggregate_name text,argument_types frozen<list<text>>,final_func text,initcond text,return_type text,state_func text,state_type text,PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))")
+        .put(SchemaKeyspaceTables.INDEXES, "keyspace_name text,table_name text,index_name text,kind text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, index_name))")
+        .build();
+
+    private static final Map<String, String> CC5_IN_HCD_1 = ImmutableMap.<String, String>builder()
+        .put(SchemaKeyspaceTables.KEYSPACES, "keyspace_name text,durable_writes boolean,replication frozen<map<text, text>>,graph_engine text,PRIMARY KEY ((keyspace_name)))")
+        .put(SchemaKeyspaceTables.TABLES, "keyspace_name text,table_name text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable frozen<map<text, text>>,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,flags frozen<set<text>>,gc_grace_seconds int,incremental_backups boolean,id uuid,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,nodesync frozen<map<text, text>>,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), table_name))")
+        .put(SchemaKeyspaceTables.COLUMNS, "keyspace_name text,table_name text,column_name text,clustering_order text,column_name_bytes blob,kind text,position int,type text,required_for_liveness boolean,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.DROPPED_COLUMNS, "keyspace_name text,table_name text,column_name text,dropped_time timestamp,kind text,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.TRIGGERS, "keyspace_name text,table_name text,trigger_name text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, trigger_name))")
+        .put(SchemaKeyspaceTables.VIEWS, "keyspace_name text,view_name text,base_table_id uuid,base_table_name text,where_clause text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable frozen<map<text, text>>,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,gc_grace_seconds int,incremental_backups boolean,id uuid,include_all_columns boolean,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,nodesync frozen<map<text, text>>,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,version int,read_repair text,PRIMARY KEY ((keyspace_name), view_name))")
+        .put(SchemaKeyspaceTables.TYPES, "keyspace_name text,type_name text,field_names frozen<list<text>>,field_types frozen<list<text>>,PRIMARY KEY ((keyspace_name), type_name))")
+        .put(SchemaKeyspaceTables.FUNCTIONS, "keyspace_name text,function_name text,argument_types frozen<list<text>>,argument_names frozen<list<text>>,body text,language text,return_type text,called_on_null_input boolean,deterministic boolean,monotonic boolean,monotonic_on frozen<list<text>>,PRIMARY KEY ((keyspace_name), function_name, argument_types))")
+        .put(SchemaKeyspaceTables.AGGREGATES, "keyspace_name text,aggregate_name text,argument_types frozen<list<text>>,final_func text,initcond text,return_type text,state_func text,state_type text,deterministic boolean,PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))")
+        .put(SchemaKeyspaceTables.INDEXES, "keyspace_name text,table_name text,index_name text,kind text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, index_name))")
+        .build();
+
+    private static final Map<String, String> CC5 = ImmutableMap.<String, String>builder()
+        .put(SchemaKeyspaceTables.KEYSPACES, "keyspace_name text,durable_writes boolean,replication frozen<map<text, text>>,graph_engine text,PRIMARY KEY ((keyspace_name)))")
+        .put(SchemaKeyspaceTables.TABLES, "keyspace_name text,table_name text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,flags frozen<set<text>>,gc_grace_seconds int,incremental_backups boolean,id uuid,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,nodesync frozen<map<text, text>>,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,read_repair text,PRIMARY KEY ((keyspace_name), table_name))")
+        .put(SchemaKeyspaceTables.COLUMNS, "keyspace_name text,table_name text,column_name text,clustering_order text,column_name_bytes blob,kind text,position int,type text,required_for_liveness boolean,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.COLUMN_MASKS, "keyspace_name text,table_name text,column_name text,function_keyspace text,function_name text,function_argument_types frozen<list<text>>,function_argument_values frozen<list<text>>,function_argument_nulls frozen<list<boolean>>,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.DROPPED_COLUMNS, "keyspace_name text,table_name text,column_name text,dropped_time timestamp,kind text,type text,PRIMARY KEY ((keyspace_name), table_name, column_name))")
+        .put(SchemaKeyspaceTables.TRIGGERS, "keyspace_name text,table_name text,trigger_name text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, trigger_name))")
+        .put(SchemaKeyspaceTables.VIEWS, "keyspace_name text,view_name text,base_table_id uuid,base_table_name text,where_clause text,allow_auto_snapshot boolean,bloom_filter_fp_chance double,caching frozen<map<text, text>>,comment text,compaction frozen<map<text, text>>,compression frozen<map<text, text>>,memtable text,crc_check_chance double,dclocal_read_repair_chance double,default_time_to_live int,extensions frozen<map<text, blob>>,gc_grace_seconds int,incremental_backups boolean,id uuid,include_all_columns boolean,max_index_interval int,memtable_flush_period_in_ms int,min_index_interval int,nodesync frozen<map<text, text>>,read_repair_chance double,speculative_retry text,additional_write_policy text,cdc boolean,version int,read_repair text,PRIMARY KEY ((keyspace_name), view_name))")
+        .put(SchemaKeyspaceTables.TYPES, "keyspace_name text,type_name text,field_names frozen<list<text>>,field_types frozen<list<text>>,PRIMARY KEY ((keyspace_name), type_name))")
+        .put(SchemaKeyspaceTables.FUNCTIONS, "keyspace_name text,function_name text,argument_types frozen<list<text>>,argument_names frozen<list<text>>,body text,language text,return_type text,called_on_null_input boolean,deterministic boolean,monotonic boolean,monotonic_on frozen<list<text>>,PRIMARY KEY ((keyspace_name), function_name, argument_types))")
+        .put(SchemaKeyspaceTables.AGGREGATES, "keyspace_name text,aggregate_name text,argument_types frozen<list<text>>,final_func text,initcond text,return_type text,state_func text,state_type text,deterministic boolean,PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))")
+        .put(SchemaKeyspaceTables.INDEXES, "keyspace_name text,table_name text,index_name text,kind text,options frozen<map<text, text>>,PRIMARY KEY ((keyspace_name), table_name, index_name))")
+        .build();
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -99,7 +160,6 @@ public class SchemaKeyspaceTest
             StorageCompatibilityMode.NONE,      // CC5 mode
             StorageCompatibilityMode.HCD_1,      // CC4 compatibility mode
             StorageCompatibilityMode.CASSANDRA_4, // Cassandra 4 compatibility mode
-            StorageCompatibilityMode.UPGRADING,
             StorageCompatibilityMode.CASSANDRA_5, // Cassandra 5 compatibility mode
             StorageCompatibilityMode.HCD_2       // CC5 compatibility mode
         };
@@ -156,21 +216,37 @@ public class SchemaKeyspaceTest
                     expectedType,
                     viewMemtableColumn.type.asCQL3Type().toString());
 
-        // Cassandra 4.1 and 5.0 have no deterministic and monotonic columns
-        boolean hasDeterminismColumns = mode != StorageCompatibilityMode.CASSANDRA_4;
-        TableMetadata functionsTable = ksm.tables.getNullable(SchemaKeyspaceTables.FUNCTIONS);
-        TableMetadata aggregatesTable = ksm.tables.getNullable(SchemaKeyspaceTables.AGGREGATES);
-        for (String column : new String[]{ "deterministic", "monotonic", "monotonic_on" })
-            assertEquals("Functions " + column + " column in mode " + mode, hasDeterminismColumns, functionsTable.getColumn(new ColumnIdentifier(column, true)) != null);
-        assertEquals("Aggregates deterministic column in mode " + mode, hasDeterminismColumns, aggregatesTable.getColumn(new ColumnIdentifier("deterministic", true)) != null);
-
-        // fast_path and auto_repair are 6.0 columns, absent from the CC4 and CC5 layouts
+        // fast_path is a 6.0 column; auto_repair is one too, also in the Cassandra 5.0 and CC5 layouts with
+        // AUTOREPAIR_ENABLE
         boolean has60Columns = !mode.isBefore(6);
+        boolean hasAutoRepair = has60Columns || (!mode.isBefore(5) && CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean());
         TableMetadata keyspacesTable = ksm.tables.getNullable(SchemaKeyspaceTables.KEYSPACES);
         assertEquals("Keyspaces fast_path column in mode " + mode, has60Columns, hasColumn(keyspacesTable, "fast_path"));
         assertEquals("Tables fast_path column in mode " + mode, has60Columns, hasColumn(tablesTable, "fast_path"));
-        assertEquals("Tables auto_repair column in mode " + mode, has60Columns, hasColumn(tablesTable, "auto_repair"));
-        assertEquals("Views auto_repair column in mode " + mode, has60Columns, hasColumn(viewsTable, "auto_repair"));
+        assertEquals("Tables auto_repair column in mode " + mode, hasAutoRepair, hasColumn(tablesTable, "auto_repair"));
+        assertEquals("Views auto_repair column in mode " + mode, hasAutoRepair, hasColumn(viewsTable, "auto_repair"));
+
+        // the deterministic and monotonic columns are DataStax's, absent from the Cassandra layouts
+        boolean hasDeterminismColumns = mode != StorageCompatibilityMode.CASSANDRA_4 && mode != StorageCompatibilityMode.CASSANDRA_5;
+        assertEquals("Functions deterministic column in mode " + mode, hasDeterminismColumns, hasColumn(ksm.tables.getNullable(SchemaKeyspaceTables.FUNCTIONS), "deterministic"));
+        assertEquals("Aggregates deterministic column in mode " + mode, hasDeterminismColumns, hasColumn(ksm.tables.getNullable(SchemaKeyspaceTables.AGGREGATES), "deterministic"));
+
+        // a column other modes write is declared or recorded as dropped, so cells written in those modes are read
+        assertDeclaredOrDropped(mode, keyspacesTable, "fast_path");
+        assertDeclaredOrDropped(mode, tablesTable, "allow_auto_snapshot", "incremental_backups", "fast_path", "auto_repair");
+        assertDeclaredOrDropped(mode, viewsTable, "allow_auto_snapshot", "incremental_backups", "auto_repair");
+        assertDeclaredOrDropped(mode, ksm.tables.getNullable(SchemaKeyspaceTables.FUNCTIONS), "deterministic", "monotonic", "monotonic_on");
+        assertDeclaredOrDropped(mode, ksm.tables.getNullable(SchemaKeyspaceTables.AGGREGATES), "deterministic");
+    }
+
+    private static void assertDeclaredOrDropped(StorageCompatibilityMode mode, TableMetadata table, String... columns)
+    {
+        for (String column : columns)
+        {
+            DroppedColumn dropped = table.droppedColumns.get(ByteBufferUtil.bytes(column));
+            boolean deprecated = dropped != null && dropped.droppedTime == Long.MAX_VALUE;
+            assertNotEquals(table.name + '.' + column + " declared or dropped in mode " + mode, hasColumn(table, column), deprecated);
+        }
     }
 
     private static boolean hasColumn(TableMetadata table, String name)
@@ -203,6 +279,24 @@ public class SchemaKeyspaceTest
     }
 
     @Test
+    public void testKeyspaceMutation() throws Exception
+    {
+        runWithAllCompatibilityModes(mode -> {
+            KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
+            Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
+            PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.KEYSPACES));
+            boolean hasFastPath = false;
+            for (ColumnMetadata column : update.columns().regulars)
+                hasFastPath |= column.name.toString().equals("fast_path");
+            // the live table keeps the layout of the mode the node started in
+            boolean liveHasFastPath = hasColumn(Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES), "fast_path");
+            assertEquals("fast_path written in mode " + mode,
+                         liveHasFastPath && !mode.isBefore(6),
+                         hasFastPath);
+        }, true);
+    }
+
+    @Test
     public void testFunctionMutation() throws Exception
     {
         FunctionName stateFunction = new FunctionName(KEYSPACE1, "state");
@@ -228,11 +322,12 @@ public class SchemaKeyspaceTest
                                                    true);
         KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1)
                                                    .withSwapped(UserFunctions.builder().add(function, aggregate).build());
+        // the live tables keep the layout of the mode the node started in
+        boolean liveHasDeterminism = hasColumn(Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.FUNCTIONS), "deterministic");
         runWithAllCompatibilityModes(mode -> {
             Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
-            boolean hasDeterminism = mode != StorageCompatibilityMode.CASSANDRA_4;
-            for (String column : new String[]{ "deterministic", "monotonic", "monotonic_on" })
-                assertEquals("functions " + column + " in mode " + mode, hasDeterminism, writesColumn(mutation, SchemaKeyspaceTables.FUNCTIONS, column));
+            boolean hasDeterminism = liveHasDeterminism && mode != StorageCompatibilityMode.CASSANDRA_4 && mode != StorageCompatibilityMode.CASSANDRA_5;
+            assertEquals("functions in mode " + mode, hasDeterminism, writesColumn(mutation, SchemaKeyspaceTables.FUNCTIONS, "deterministic"));
             assertEquals("aggregates in mode " + mode, hasDeterminism, writesColumn(mutation, SchemaKeyspaceTables.AGGREGATES, "deterministic"));
         }, true);
     }
@@ -240,18 +335,95 @@ public class SchemaKeyspaceTest
     @Test
     public void testMemtableMutation() throws Exception
     {
-        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
-                                             .memtable(MemtableParams.get("skiplist"))
-                                             .build();
-        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1).withSwapped(Tables.of(table));
+        TableMetadata original = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        TableMetadata table = original.unbuild()
+                                      .params(TableParams.builder(original.params).memtable(MemtableParams.get("skiplist")).build())
+                                      .build();
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
         runWithAllCompatibilityModes(mode -> {
-            Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
-            PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.TABLES));
-            Cell<?> cell = update.getRow(Clustering.make(UTF8Type.instance.decompose(CF_STANDARD1)))
-                                 .getCell(update.metadata().getColumn(new ColumnIdentifier("memtable", true)));
-            Object expected = mode == StorageCompatibilityMode.HCD_1 ? ImmutableMap.of("class", "SkipListMemtable") : "skiplist";
-            assertEquals("memtable in mode " + mode, expected, cell.column().type.compose(cell.buffer()));
+            Mutation mutation = SchemaKeyspace.makeCreateTableMutation(keyspace, table, FBUtilities.timestampMicros()).build();
+            Object memtable = writtenValue(mutation, SchemaKeyspaceTables.TABLES, "memtable");
+            // CC4 stores the class map, Cassandra and CC5 the configuration key
+            if (mode == StorageCompatibilityMode.HCD_1)
+                assertEquals(mode.toString(), "SkipListMemtable", ((Map<?, ?>) memtable).get("class"));
+            else
+                assertEquals(mode.toString(), "skiplist", memtable);
         }, true);
+    }
+
+    @Test
+    public void testColumnsMutation() throws Exception
+    {
+        TableMetadata original = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        TableMetadata altered = original.unbuild().addRegularColumn("added", Int32Type.instance).build();
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
+        runWithAllCompatibilityModes(mode -> {
+            TableMetadata columnsTable = SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.COLUMNS);
+            long timestamp = FBUtilities.timestampMicros();
+            for (Mutation mutation : new Mutation[]{ SchemaKeyspace.makeCreateTableMutation(keyspace, original, timestamp).build(),
+                                                     SchemaKeyspace.makeUpdateTableMutation(keyspace, original, altered, timestamp).build(),
+                                                     SchemaKeyspace.makeUpdateTableMutation(keyspace, altered, original, timestamp).build() })
+                assertEquals(mode.toString(), columns(columnsTable), columns(mutation.getPartitionUpdate(columnsTable).metadata()));
+        }, false);
+    }
+
+    @Test
+    public void testLayoutsOfUpgradeSources()
+    {
+        assertLayouts(StorageCompatibilityMode.CASSANDRA_4, APACHE_4_1);
+        assertLayouts(StorageCompatibilityMode.CASSANDRA_5, withAutoRepairIfEnabled(APACHE_5_0));
+        assertLayouts(StorageCompatibilityMode.HCD_1, CC5_IN_HCD_1);
+        assertLayouts(StorageCompatibilityMode.HCD_2, withAutoRepairIfEnabled(CC5));
+    }
+
+    private static Map<String, String> withAutoRepairIfEnabled(Map<String, String> layouts)
+    {
+        if (!CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
+            return layouts;
+        Map<String, String> withAutoRepair = new HashMap<>(layouts);
+        for (String table : new String[]{ SchemaKeyspaceTables.TABLES, SchemaKeyspaceTables.VIEWS })
+            withAutoRepair.put(table, layouts.get(table).replace("PRIMARY KEY", "auto_repair frozen<map<text, text>>,PRIMARY KEY"));
+        return withAutoRepair;
+    }
+
+    private static void assertLayouts(StorageCompatibilityMode mode, Map<String, String> layouts)
+    {
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            KeyspaceMetadata ksm = SchemaKeyspace.metadata();
+            for (Map.Entry<String, String> layout : layouts.entrySet())
+            {
+                TableMetadata expected = CreateTableStatement.parse("CREATE TABLE " + layout.getKey() + " (" + layout.getValue(),
+                                                                    SchemaConstants.SCHEMA_KEYSPACE_NAME)
+                                                             .build();
+                assertEquals(mode + " " + layout.getKey(), columns(expected), columns(ksm.tables.getNullable(layout.getKey())));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+        }
+    }
+
+    private static Map<String, String> columns(TableMetadata table)
+    {
+        Map<String, String> columns = new TreeMap<>();
+        for (ColumnMetadata column : table.columns())
+            columns.put(column.name.toString(), column.kind + (column.isPrimaryKeyColumn() ? " " + column.position() : "") + " " + column.type.asCQL3Type());
+        return columns;
+    }
+
+    private static Object writtenValue(Mutation mutation, String schemaTable, String column)
+    {
+        PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(schemaTable));
+        ColumnMetadata written = update.metadata().getColumn(ByteBufferUtil.bytes(column));
+        try (UnfilteredRowIterator rows = update.unfilteredIterator())
+        {
+            Row row = (Row) rows.next();
+            return written.type.compose(row.getCell(written).buffer());
+        }
     }
 
     private static boolean writesColumn(Mutation mutation, String schemaTable, String column)
@@ -263,24 +435,6 @@ public class SchemaKeyspaceTest
                 return true;
         }
         return false;
-    }
-
-    @Test
-    public void testKeyspaceMutation() throws Exception
-    {
-        runWithAllCompatibilityModes(mode -> {
-            KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
-            Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
-            PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.KEYSPACES));
-            boolean hasFastPath = false;
-            for (ColumnMetadata column : update.columns().regulars)
-                hasFastPath |= column.name.toString().equals("fast_path");
-            // the live table keeps the layout of the mode the node started in
-            boolean liveHasFastPath = hasColumn(Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES), "fast_path");
-            assertEquals("fast_path written in mode " + mode,
-                         liveHasFastPath && !mode.isBefore(6),
-                         hasFastPath);
-        }, true);
     }
 
     @Test

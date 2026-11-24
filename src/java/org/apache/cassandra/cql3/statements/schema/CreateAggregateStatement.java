@@ -106,6 +106,19 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
         return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
     }
 
+    /**
+     * Only done where the statement is submitted: a node replaying a committed statement from the metadata log must
+     * not refuse it.
+     */
+    @Override
+    public void validate(ClientState state)
+    {
+        super.validate(state);
+        if (deterministic && !SchemaKeyspace.hasDeterminismColumns())
+            throw ire("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is %s; " +
+                      "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
+    }
+
     @Override
     public Keyspaces apply(ClusterMetadata metadata)
     {
@@ -122,10 +135,6 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
 
         if (!rawStateType.isImplicitlyFrozen() && rawStateType.isFrozen())
             throw ire("State type '%s' cannot be frozen; remove frozen<> modifier from '%s'", rawStateType, rawStateType);
-
-        if (deterministic && !SchemaKeyspace.hasDeterminismColumns())
-            throw ire("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is %s; " +
-                      "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
 
         Keyspaces schema = metadata.schema.getKeyspaces();
         KeyspaceMetadata keyspace = schema.getNullable(keyspaceName);

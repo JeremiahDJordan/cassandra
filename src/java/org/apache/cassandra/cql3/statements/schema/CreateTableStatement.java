@@ -771,7 +771,10 @@ public final class CreateTableStatement extends AlterSchemaStatement
                 rawType.validate(state, "Column " + name);
 
                 if (rawMask != null)
+                {
                     ColumnMask.ensureEnabled();
+                    ColumnMask.validateStorageCompatibility();
+                }
             }
 
             public ColumnProperties prepare(String keyspace, String table, ColumnIdentifier column, Types udts, UserFunctions functions)

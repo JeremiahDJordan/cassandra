@@ -229,7 +229,10 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
             // we don't allow creating masks if they are disabled, but we still allow dropping them
             if (rawMask != null)
+            {
                 ColumnMask.ensureEnabled();
+                ColumnMask.validateStorageCompatibility();
+            }
         }
 
         @Override
@@ -327,6 +330,8 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         {
             super.validate(state);
             newColumns.forEach(c -> c.type.validate(state, "Column " + c.name));
+            if (newColumns.stream().anyMatch(c -> c.mask != null))
+                ColumnMask.validateStorageCompatibility();
         }
 
         @Override

@@ -36,6 +36,7 @@ import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
@@ -74,6 +75,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
     private final TableAttributes attrs;
     private final Set<CreateLikeOption> createLikeOptions;
     private boolean hasIgnoredOptions;
+    private boolean submitted;
 
     public CopyTableStatement(String queryString,
                               String sourceKeyspace,
@@ -178,6 +180,10 @@ public final class CopyTableStatement extends AlterSchemaStatement
             throw new AlreadyExistsException(targetKeyspace, targetTableName);
         }
 
+        // masks copied from the source table are refused as new ones are, where the statement is submitted
+        if (submitted && sourceTableMeta.columns().stream().anyMatch(ColumnMetadata::isMasked))
+            ColumnMask.validateStorageCompatibility();
+
         if (!sourceKeyspace.equalsIgnoreCase(targetKeyspace))
         {
             Set<String> missingUserTypes = Sets.newHashSet();
@@ -266,6 +272,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
         // create table ... like ... with security_label='xxx';
         attrs.validate(targetKeyspace);
         attrs.validateStorageCompatibility();
+        submitted = true;
 
         // If a memtable configuration is specified, validate it against config
         if (attrs.hasOption(TableParams.Option.MEMTABLE))

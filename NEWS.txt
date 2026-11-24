@@ -74,34 +74,32 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
-SCHEMA TABLES IN STORAGE COMPATIBILITY MODE CASSANDRA_4
-=======================================================
+SCHEMA TABLES IN STORAGE COMPATIBILITY MODES CASSANDRA_4 AND CASSANDRA_5
+=======================================================================
 
-With storage_compatibility_mode CASSANDRA_4, system_schema.functions and system_schema.aggregates have the columns of
-Cassandra 4.x and 5.0, without the deterministic, monotonic and monotonic_on columns of the other modes, and the
-memtable column of system_schema.tables and system_schema.views is text, as in Cassandra 4.1 and 5.0, not the map of
-HCD_1:
+With storage_compatibility_mode CASSANDRA_4 or CASSANDRA_5, system_schema.functions and system_schema.aggregates have
+the columns of Cassandra 4.x and 5.0, without the deterministic, monotonic and monotonic_on columns of the other modes,
+and the memtable column of system_schema.tables and system_schema.views is text, as in Cassandra 4.1 and 5.0, not the
+map of HCD_1:
     - CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and CREATE AGGREGATE with DETERMINISTIC, are refused.
-    - Functions and aggregates created in another mode, or by an earlier release, are neither deterministic nor
-      monotonic, so GROUP BY on a monotonic user function fails.
-    - Nodes that use different definitions of the function tables report different schema versions as soon as a
-      function or aggregate exists: during a rolling upgrade in CASSANDRA_4 from an earlier release, which uses the
-      other definitions, and while some nodes are in CASSANDRA_4 and others in another mode. Avoid schema changes
-      until every node runs the same release in the same mode.
-    - Earlier releases wrote the three function columns in CASSANDRA_4 too, and Cassandra 4.x can't read sstables
-      that have them. Before a rollback to Cassandra 4.x, run
-      `nodetool upgradesstables -a system_schema functions aggregates` on every node in CASSANDRA_4, then drain it.
+    - The definitions of functions and aggregates come from the cluster metadata, which every node shares, so a
+      function or aggregate created in another mode keeps its DETERMINISTIC and MONOTONIC flags; only the schema
+      tables of these modes don't store them. The schema version comes from the cluster metadata too, so nodes whose
+      schema tables have different layouts don't report different schema versions.
+    - Earlier releases wrote the three function columns in CASSANDRA_4 too, and so does this release in the other
+      modes; Cassandra 4.x and 5.0 can't read sstables that have them. Before a rollback to Cassandra 4.x or 5.0, run
+      `nodetool upgradesstables -a system_schema functions aggregates` on every node in CASSANDRA_4 or CASSANDRA_5,
+      then drain it.
     - Earlier releases also wrote the memtable option as a map in CASSANDRA_4, which Cassandra 4.1 reads as an invalid
       memtable configuration, or fails to read. Before a rollback, once every node runs this release, rewrite the
       schema of each table and view with a non-default memtable by changing one of its options, for example its
       comment, and set its memtable option in the same statement if DESCRIBE doesn't show the intended configuration;
       setting the memtable option to its current value alone doesn't rewrite it. Then drain the nodes.
-    - As in Cassandra 5.0.8 and later, `-Dcassandra.autorepair.enable=true` adds the auto_repair column to
-      system_schema.tables and system_schema.views in CASSANDRA_4 too; HCD_1 and earlier releases don't have it.
-      Nodes with and without the column report different schema versions, so enable the property for the first time
-      only once every node runs this release in a mode other than HCD_1, and not on a cluster that may roll back to
-      Cassandra 4.x, which can't read the column. Nodes that already have it enabled, such as Cassandra 5.0.8 nodes
-      being upgraded, keep it enabled (see the 5.0.8 upgrading notes).
+    - system_schema.tables and system_schema.views never have the auto_repair column in CASSANDRA_4 and HCD_1. In
+      CASSANDRA_5 and HCD_2 they have it only if the node is started with `-Dcassandra.autorepair.enable=true`, as in
+      Cassandra 5.0.8 and later and DataStax 5.0: keep the property on the nodes upgraded from a version that had it
+      enabled, and don't enable it for the first time while the cluster may roll back to a version without it. In
+      UPGRADING and NONE they always have it.
 
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
@@ -300,6 +298,14 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - storage_compatibility_mode CASSANDRA_4 is for upgrades from Apache Cassandra 4.x: an Apache Cassandra 5.0 or 6.0
+      cluster finishes its own upgrade (storage_compatibility_mode NONE) before it is upgraded to this version.
+    - storage_compatibility_mode HCD_1 stores the memtable option of system_schema.tables and views as a map, the
+      other modes as text, and a node fails at startup if its commit log holds the other form. Run nodetool drain
+      before switching a node into or out of HCD_1; after a crash, start the node once in its previous mode and drain
+      it before switching. Draining only empties the commit log.
+    - In CASSANDRA_4 and HCD_1, new column masks are refused: Cassandra 4.1 and HCD 1 have none. Drop the masks of
+      existing tables before rolling back to those versions, which read the masked columns unmasked.
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       6.0-alpha3 or later, or 5.0.10 or later. Earlier versions, including 6.0-alpha1 and 6.0-alpha2, do not
       recognize the option. When one of them coordinates a schema change that validates the whole table definition,

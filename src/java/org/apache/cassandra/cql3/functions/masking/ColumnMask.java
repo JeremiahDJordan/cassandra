@@ -54,6 +54,7 @@ import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static java.lang.String.format;
@@ -173,6 +174,18 @@ public class ColumnMask
     {
         if (!DatabaseDescriptor.getDynamicDataMaskingEnabled())
             throw new InvalidRequestException(DISABLED_ERROR_MESSAGE);
+    }
+
+    /**
+     * Refuses new masks in the storage compatibility modes whose rollback targets, Cassandra 4.1 and CC4, have no
+     * column masks. Only done where the statement is submitted.
+     */
+    public static void validateStorageCompatibility()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.HCD_1)
+            throw new InvalidRequestException("Column masks are not supported while storage_compatibility_mode is "
+                                              + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
     }
 
     @Override

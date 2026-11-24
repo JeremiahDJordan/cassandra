@@ -28,6 +28,7 @@ import java.util.Optional;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -924,6 +925,7 @@ public class UFTest extends CQLTester
     @Test
     public void testReplaceChangingOnlyDeterminism() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         String body = "(state double, input double) CALLED ON NULL INPUT RETURNS double %s LANGUAGE java AS 'return input;'";
         String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s " + String.format(body, "MONOTONIC ON state"));
         execute("CREATE OR REPLACE FUNCTION " + function + ' ' + String.format(body, "MONOTONIC ON input"));
@@ -953,6 +955,7 @@ public class UFTest extends CQLTester
     @Test
     public void testReloadChangingOnlyDeterminism() throws Throwable
     {
+        Assume.assumeTrue("The schema tables of the storage compatibility mode have no deterministic and monotonic columns", SchemaKeyspace.hasDeterminismColumns());
         String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s (state double, input double) CALLED ON NULL INPUT " +
                                                                      "RETURNS double MONOTONIC ON state LANGUAGE java AS 'return input;'");
         // rows as a schema mutation from another node writes them
@@ -977,6 +980,7 @@ public class UFTest extends CQLTester
     @Test
     public void testReplaceWithoutDeterminismInCassandra4() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         String body = "(state double, input double) CALLED ON NULL INPUT RETURNS double %s LANGUAGE java AS 'return input;'";
         String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s " + String.format(body, "DETERMINISTIC MONOTONIC"));
         String aggregate = createAggregate(KEYSPACE, "double", "CREATE AGGREGATE %s (double) SFUNC " + shortFunctionName(function) + " STYPE double DETERMINISTIC");
@@ -1236,7 +1240,7 @@ public class UFTest extends CQLTester
     }
 
     @Test
-    public void testDeterministicInCassandra4CompatibilityMode() throws Throwable
+    public void testDeterministicInCassandraCompatibilityModes() throws Throwable
     {
         String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s (state double, input double) " +
                                                                      "CALLED ON NULL INPUT " +
@@ -1246,33 +1250,36 @@ public class UFTest extends CQLTester
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
-            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
-                                 "CREATE FUNCTION " + KEYSPACE + ".f_deterministic (input double) " +
-                                 "CALLED ON NULL INPUT " +
-                                 "RETURNS double " +
-                                 "DETERMINISTIC " +
-                                 "LANGUAGE java " +
-                                 "AS 'return input;'");
-            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
-                                 "CREATE FUNCTION " + KEYSPACE + ".f_monotonic (input double) " +
-                                 "CALLED ON NULL INPUT " +
-                                 "RETURNS double " +
-                                 "MONOTONIC " +
-                                 "LANGUAGE java " +
-                                 "AS 'return input;'");
-            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
-                                 "CREATE FUNCTION " + KEYSPACE + ".f_monotonic_on (state double, input double) " +
-                                 "CALLED ON NULL INPUT " +
-                                 "RETURNS double " +
-                                 "MONOTONIC ON input " +
-                                 "LANGUAGE java " +
-                                 "AS 'return input;'");
-            assertInvalidMessage("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is CASSANDRA_4",
-                                 "CREATE AGGREGATE " + KEYSPACE + ".a_deterministic (double) " +
-                                 "SFUNC " + shortFunctionName(function) + " " +
-                                 "STYPE double " +
-                                 "DETERMINISTIC");
+            for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.CASSANDRA_5 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
+                assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is " + compatibilityMode,
+                                     "CREATE FUNCTION " + KEYSPACE + ".f_deterministic (input double) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS double " +
+                                     "DETERMINISTIC " +
+                                     "LANGUAGE java " +
+                                     "AS 'return input;'");
+                assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is " + compatibilityMode,
+                                     "CREATE FUNCTION " + KEYSPACE + ".f_monotonic (input double) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS double " +
+                                     "MONOTONIC " +
+                                     "LANGUAGE java " +
+                                     "AS 'return input;'");
+                assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is " + compatibilityMode,
+                                     "CREATE FUNCTION " + KEYSPACE + ".f_monotonic_on (state double, input double) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS double " +
+                                     "MONOTONIC ON input " +
+                                     "LANGUAGE java " +
+                                     "AS 'return input;'");
+                assertInvalidMessage("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is " + compatibilityMode,
+                                     "CREATE AGGREGATE " + KEYSPACE + ".a_deterministic (double) " +
+                                     "SFUNC " + shortFunctionName(function) + " " +
+                                     "STYPE double " +
+                                     "DETERMINISTIC");
+            }
         }
         finally
         {
@@ -1283,6 +1290,7 @@ public class UFTest extends CQLTester
     @Test
     public void testParseDeterministic() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         testParseDeterministic("", false);
         testParseDeterministic("DETERMINISTIC", true);
     }
@@ -1325,6 +1333,7 @@ public class UFTest extends CQLTester
     @Test
     public void testParseMonotonic() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         testParseMonotonic("a int", "", false);
         testParseMonotonic("a int", "MONOTONIC", true, "a");
         testParseMonotonic("a int", "MONOTONIC ON a", true, "a");
@@ -1357,6 +1366,7 @@ public class UFTest extends CQLTester
     @Test
     public void testUDFOnGroupByClause() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         createTable("CREATE TABLE %s (pk int, ck int, PRIMARY KEY (pk, ck))");
         execute("INSERT into %s (pk, ck) values (0, 0)");
         execute("INSERT into %s (pk, ck) values (0, 1)");
@@ -1434,6 +1444,7 @@ public class UFTest extends CQLTester
     @Test
     public void testFunctionsAreNonMonotonicAndNonDeterministicByDefault() throws Throwable
     {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
         String name = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (x int) " +
                                                       "CALLED ON NULL INPUT " +
                                                       "RETURNS int " +

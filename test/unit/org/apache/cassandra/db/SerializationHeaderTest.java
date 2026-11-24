@@ -458,7 +458,7 @@ public class SerializationHeaderTest
         TableMetadata user = TableMetadata.builder(KEYSPACE, "tab")
                                           .addPartitionKeyColumn("k", Int32Type.instance)
                                           .addRegularColumn("v", Int32Type.instance)
-                                          .recordColumnDrop(ColumnMetadata.regularColumn(KEYSPACE, "tab", "old", Int32Type.instance), Long.MAX_VALUE)
+                                          .recordColumnDrop(ColumnMetadata.regularColumn(KEYSPACE, "tab", "old", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID), Long.MAX_VALUE)
                                           .build();
         assertThat(columnNames(user)).containsExactly("old", "v");
     }
