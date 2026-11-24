@@ -81,7 +81,8 @@ class ViewBuilder
         this.baseCfs = baseCfs;
         this.view = view;
         ksName = baseCfs.metadata.keyspace;
-        this.localHostId = ClusterMetadata.current().myNodeId().toUUID();
+        ClusterMetadata metadata = ClusterMetadata.current();
+        this.localHostId = StorageService.hostId(metadata, metadata.myNodeId());
     }
 
     public void start()

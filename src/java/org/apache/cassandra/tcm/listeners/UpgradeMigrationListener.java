@@ -18,12 +18,15 @@
 
 package org.apache.cassandra.tcm.listeners;
 
+import java.util.Objects;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -42,15 +45,15 @@ public class UpgradeMigrationListener implements ChangeListener
     private static final Logger logger = LoggerFactory.getLogger(UpgradeMigrationListener.class);
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
-        if (prev.epoch.equals(Epoch.UPGRADE_GOSSIP))
-        {
-            logger.info("Detected upgrade from gossip mode");
-            return;
-        }
-        else if (prev.epoch.equals(Epoch.FIRST) && !next.directory.isEmpty())
+        // the initialization commits after Epoch.FIRST, and a node in gossip mode may apply it from a snapshot; system.local
+        // gets the node id only if it holds the node's pre-upgrade host id, not when the log is replayed at startup or a
+        // new node catches up, as the node at the broadcast address may be another one
+        if ((ClusterMetadataService.state(prev) == ClusterMetadataService.State.GOSSIP || prev.epoch.is(Epoch.FIRST))
+            && next.epoch.isAfter(Epoch.FIRST)
+            && !next.directory.isEmpty())
         {
             NodeId localId = next.myNodeId();
-            if (localId != NodeId.UNREGISTERED)
+            if (localId != NodeId.UNREGISTERED && Objects.equals(SystemKeyspace.getLocalHostId(), next.directory.hostId(localId)))
             {
                 // assigning the local node id is done in Epoch.FIRST in one of two scenarios:
                 // * during an upgrade from gossip, as all pre-existing nodes will have an id assigned
@@ -64,6 +67,12 @@ public class UpgradeMigrationListener implements ChangeListener
                         Gossiper.instance.clearQuarantinedEndpoints();
                 }
             }
+        }
+
+        if (prev.epoch.equals(Epoch.UPGRADE_GOSSIP))
+        {
+            logger.info("Detected upgrade from gossip mode");
+            return;
         }
 
         CassandraVersion prevMinVersion = prev.directory.clusterMinVersion.cassandraVersion;

@@ -50,6 +50,7 @@ import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.HintedHandoffMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -415,6 +416,9 @@ public final class HintsService implements HintsServiceMBean
         if (hostId == null)
             throw new IllegalArgumentException("Can't delete hints for unknown address " + target);
         catalog.deleteAllHints(hostId);
+        // hints written before the upgrade to TCM was complete are stored under the node's other id
+        for (UUID alias : StorageService.instance.getHostIdAliases(target))
+            catalog.deleteAllHints(alias);
     }
 
     /**
@@ -524,6 +528,21 @@ public final class HintsService implements HintsServiceMBean
     public long findOldestHintTimestamp(UUID hostId)
     {
         return catalog.get(hostId).findOldestHintTimestamp();
+    }
+
+    /**
+     * The timestamp of the oldest hint for the node at the endpoint, under any of its ids.
+     */
+    public long findOldestHintTimestamp(InetAddressAndPort endpoint, UUID hostId)
+    {
+        long oldest = findOldestHintTimestamp(hostId);
+        for (UUID alias : StorageService.instance.getHostIdAliases(endpoint))
+        {
+            HintsStore store = catalog.getNullable(alias);
+            if (store != null)
+                oldest = Math.min(oldest, store.findOldestHintTimestamp());
+        }
+        return oldest;
     }
     
     /**

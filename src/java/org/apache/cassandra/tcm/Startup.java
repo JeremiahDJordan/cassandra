@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
@@ -228,7 +229,16 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                                                       ClusterMetadataService::state,
                                                                       logSpec));
         ClusterMetadataService.instance().log().ready();
-        NodeId nodeId = ClusterMetadata.current().myNodeId();
+        checkLocalHostId(ClusterMetadata.current());
+    }
+
+    /**
+     * Checks the host id in system.local against the node id of the broadcast address in the replayed metadata.
+     */
+    @VisibleForTesting
+    public static void checkLocalHostId(ClusterMetadata metadata)
+    {
+        NodeId nodeId = metadata.myNodeId();
         UUID currentHostId = SystemKeyspace.getLocalHostId();
         if (nodeId != NodeId.UNREGISTERED && !Objects.equals(nodeId.toUUID(), currentHostId))
         {
@@ -241,6 +251,14 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             if (currentHostId == null)
             {
                 logger.debug("No host id set for node {} in system.local", nodeId);
+                return;
+            }
+
+            // the node applied the initialization of the metadata service, but stopped before it recorded its node id
+            if (currentHostId.equals(metadata.directory.hostId(nodeId)))
+            {
+                logger.info("Updating local host id {} to {}, as the metadata service was initialized", currentHostId, nodeId);
+                SystemKeyspace.setLocalHostId(nodeId.toUUID());
                 return;
             }
 

@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
@@ -188,9 +189,11 @@ public class MetadataCollector implements PartitionStatisticsCollector
         IntervalSet.Builder<CommitLogPosition> intervals = new IntervalSet.Builder<>();
         if (originatingHostId != null)
         {
+            Set<UUID> localHostIds = StorageService.instance.getLocalHostUUIDs();
             for (SSTableReader sstable : sstables)
             {
-                if (originatingHostId.equals(sstable.getSSTableMetadata().originatingHostId))
+                UUID sstableHostId = sstable.getSSTableMetadata().originatingHostId;
+                if (originatingHostId.equals(sstableHostId) || (sstableHostId != null && localHostIds.contains(sstableHostId)))
                     intervals.addAll(sstable.getSSTableMetadata().commitLogIntervals);
             }
         }
