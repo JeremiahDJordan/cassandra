@@ -69,6 +69,8 @@ import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NoOpProximity;
@@ -278,7 +280,7 @@ public class HintsServiceTest
     }
 
     @Test
-    public void testDispatchDecodesHintsStoredBelowThePeerVersion() throws Exception
+    public void testDispatchSendsHintsStoredBelowThePeerVersionAsStored() throws Exception
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         // hints are stored at the HCD_2 storage version, the peer is at the current version
@@ -286,8 +288,13 @@ public class HintsServiceTest
         try (MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, -1))
         {
             Message<?> message = spy.captureMessageOut().get(30, SECONDS);
-            assertTrue(message.payload instanceof HintMessage);
-            assertEquals(metadata.id, ((HintMessage) message.payload).hint().mutation().getTableIds().iterator().next());
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                HintMessage.serializer.serialize((HintMessage.Encoded) message.payload, out, MessagingService.current_version);
+                HintMessage received = HintMessage.serializer.deserialize(new DataInputBuffer(out.buffer(), false), MessagingService.current_version);
+                assertEquals(metadata.id, received.hint().mutation().getTableIds().iterator().next());
+            }
         }
         finally
         {

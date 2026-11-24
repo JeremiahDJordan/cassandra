@@ -86,10 +86,10 @@ import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeConditio
 /**
  * Dispatches a single hints file to a specified node in a batched manner.
  *
- * For hints stored at the serialization version of the connection to the node, endpoint writability is checked by
- * peeking at the first few bytes of the buffer to extract the keyspace (via {@link Hint.Serializer#getKeyspaceFromBuffer})
- * rather than fully deserializing the hint. Full deserialization is only performed when the file's version differs from
- * the connection's and re-encoding is required.
+ * For hints stored at the serialization version of the connection to the node, or sent at the version they are stored
+ * at (see {@link MessagingService#supportsHintVersion}), endpoint writability is checked by peeking at the first few
+ * bytes of the buffer to extract the keyspace (via {@link Hint.Serializer#getKeyspaceFromBuffer}) rather than fully
+ * deserializing the hint. Full deserialization is only performed when re-encoding is required.
  */
 final class HintsDispatcher implements AutoCloseable
 {
@@ -201,8 +201,9 @@ final class HintsDispatcher implements AutoCloseable
         List<Callback> callbacks = new ArrayList<>();
 
         /*
-         * If hints file messaging version matches the version of the target host, we'll use the optimised path -
-         * skipping the redundant decoding/encoding cycle of the already encoded hint.
+         * If hints file messaging version matches the version of the target host, or the connection to the target host
+         * carries the version of each hint, we'll use the optimised path - skipping the redundant decoding/encoding
+         * cycle of the already encoded hint. That also delivers hints for tables this node doesn't know.
          *
          * If that is not the case, we'll need to perform conversion to a newer (or an older) format, and decoding the hint
          * is an unavoidable intermediate step.
@@ -216,8 +217,7 @@ final class HintsDispatcher implements AutoCloseable
          */
         boolean isBatchLogHints = hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID);
         int fileVersion = reader.descriptor().messagingVersion();
-        boolean sendEncodedHints = MessagingService.serializationVersion(fileVersion) == MessagingService.serializationVersion(messagingVersion)
-                                   && !isBatchLogHints && hintsFilter == null;
+        boolean sendEncodedHints = canSendEncoded(fileVersion) && !isBatchLogHints && hintsFilter == null;
         // If the hints filter is set then splitting the hints is needed and encoded hints can't do that
         checkState(!sendEncodedHints || hintsFilter == null, "Should not send encoded hints if hints filter is set");
         // Peek at the buffer to get the keyspace without deserializing the hint.
@@ -273,6 +273,13 @@ final class HintsDispatcher implements AutoCloseable
             rehintHintsNeedingRehinting();
             return Action.CONTINUE;
         }
+    }
+
+    private boolean canSendEncoded(int fileVersion)
+    {
+        if (MessagingService.supportsHintVersion(messagingVersion))
+            return HintMessage.canSendAtStoredVersion(fileVersion, messagingVersion);
+        return MessagingService.serializationVersion(fileVersion) == MessagingService.serializationVersion(messagingVersion);
     }
 
     private void rehintHintsNeedingRehinting()
@@ -468,7 +475,7 @@ final class HintsDispatcher implements AutoCloseable
 
     private Callback sendEncodedHint(ByteBuffer hint)
     {
-        HintMessage.Encoded message = new HintMessage.Encoded(hostId, hint, messagingVersion);
+        HintMessage.Encoded message = new HintMessage.Encoded(hostId, hint, reader.descriptor().messagingVersion());
         Callback callback = new Callback(address, message.getHintCreationTime());
         MessagingService.instance().sendWithCallback(Message.out(HINT_REQ, message), address, callback);
         return callback;

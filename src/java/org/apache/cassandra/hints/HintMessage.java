@@ -105,6 +105,8 @@ public final class HintMessage implements SerializableHintMessage
                 Objects.requireNonNull(message.hint); // we should never *send* a HintMessage with null hint
 
                 long size = UUIDSerializer.serializer.serializedSize(message.hostId, version);
+                if (MessagingService.supportsHintVersion(version))
+                    size += TypeSizes.sizeofUnsignedVInt(version);
                 long hintSize = Hint.serializer.serializedSize(message.hint, version);
                 size += TypeSizes.sizeofUnsignedVInt(hintSize);
                 size += hintSize;
@@ -115,8 +117,10 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                // the size doesn't depend on the version, and the outbound connection computes it at the current version
+                // the outbound connection also computes the size at the current version, so the version isn't checked here
                 long size = UUIDSerializer.serializer.serializedSize(message.hostId, version);
+                if (MessagingService.supportsHintVersion(version))
+                    size += TypeSizes.sizeofUnsignedVInt(message.version);
                 size += TypeSizes.sizeofUnsignedVInt(message.hint.remaining());
                 size += message.hint.remaining();
                 return size;
@@ -136,6 +140,8 @@ public final class HintMessage implements SerializableHintMessage
                 Objects.requireNonNull(message.hint); // we should never *send* a HintMessage with null hint
 
                 UUIDSerializer.serializer.serialize(message.hostId, out, version);
+                if (MessagingService.supportsHintVersion(version))
+                    out.writeUnsignedVInt32(version);
 
                 /*
                  * We are serializing the hint size so that the receiver of the message could gracefully handle
@@ -149,10 +155,21 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                if (MessagingService.serializationVersion(version) != MessagingService.serializationVersion(message.version))
-                    throw new IllegalArgumentException("serialize() called with non-matching version " + version);
+                if (MessagingService.supportsHintVersion(version))
+                {
+                    if (!canSendAtStoredVersion(message.version, version))
+                        throw new IllegalArgumentException("serialize() called with version " + version + " for a hint encoded at " + message.version);
 
-                UUIDSerializer.serializer.serialize(message.hostId, out, version);
+                    UUIDSerializer.serializer.serialize(message.hostId, out, version);
+                    out.writeUnsignedVInt32(message.version);
+                }
+                else
+                {
+                    if (MessagingService.serializationVersion(version) != MessagingService.serializationVersion(message.version))
+                        throw new IllegalArgumentException("serialize() called with non-matching version " + version);
+
+                    UUIDSerializer.serializer.serialize(message.hostId, out, version);
+                }
                 out.writeUnsignedVInt32(message.hint.remaining());
                 out.write(message.hint);
             }
@@ -170,12 +187,19 @@ public final class HintMessage implements SerializableHintMessage
         public HintMessage deserialize(DataInputPlus in, int version) throws IOException
         {
             UUID hostId = UUIDSerializer.serializer.deserialize(in, version);
+            int hintVersion = version;
+            if (MessagingService.supportsHintVersion(version))
+            {
+                hintVersion = in.readUnsignedVInt32();
+                if (!canSendAtStoredVersion(hintVersion, MessagingService.current_version))
+                    throw new IOException("Unsupported hint messaging version " + hintVersion);
+            }
 
             long hintSize = in.readUnsignedVInt();
             TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
             try
             {
-                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version));
+                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
             }
             catch (UnknownTableException e)
             {
@@ -194,10 +218,21 @@ public final class HintMessage implements SerializableHintMessage
     }
 
     /**
+     * Whether a hint serialized at {@code hintVersion} can be sent as it is on a connection at {@code version} that
+     * carries the hint's version (see {@link MessagingService#supportsHintVersion}): the peer reads every known version
+     * from {@link MessagingService#minimum_version} to the connection's.
+     */
+    static boolean canSendAtStoredVersion(int hintVersion, int version)
+    {
+        return MessagingService.minimum_version <= hintVersion && hintVersion <= version && MessagingService.isKnownVersion(hintVersion);
+    }
+
+    /**
      * A specialized version of {@link HintMessage} that takes an already encoded in a bytebuffer hint and sends it verbatim.
      *
      * An optimization for when dispatching a hint file of the current messaging version to a node of the same messaging version,
-     * which is the most common case. Saves on extra ByteBuffer allocations one redundant hint deserialization-serialization cycle.
+     * which is the most common case, or to a node whose connection carries the hint's version. Saves on extra ByteBuffer
+     * allocations one redundant hint deserialization-serialization cycle.
      *
      * Never deserialized as an HintMessage.Encoded - the receiving side will always deserialize the message as vanilla
      * {@link HintMessage}.

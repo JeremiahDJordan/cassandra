@@ -492,8 +492,7 @@ final class HintsDispatchExecutor
                     return false;
                 }
 
-                // The version of the connection to the peer, which the peer deserializes the hints with; hints
-                // stored at another version are re-encoded
+                // The version of the connection to the peer; see HintsDispatcher for which hints are re-encoded
                 dispatchVersion = Math.min(optVersion.get(), MessagingService.current_version);
             }
 
