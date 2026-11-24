@@ -61,7 +61,6 @@ import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Simulate;
@@ -157,7 +156,7 @@ public final class SchemaKeyspace
               + "PRIMARY KEY ((keyspace_name), table_name))");
 
     // CC5 schema with memtable as text
-    // Used when storage_compatibility_mode is NONE (no downgrade support)
+    // Used when storage_compatibility_mode stores the memtable option as text
     // auto_repair column is only included if AUTOREPAIR_ENABLE is true to avoid schema disagreement
     // with pre-5.0.8 nodes that don't have this column in their system_schema.tables definition
     private static final TableMetadata Tables =
@@ -433,11 +432,12 @@ public final class SchemaKeyspace
     /**
      * Returns the appropriate Tables schema table metadata based on the storage compatibility mode that governs what
      * is written on disk ({@link StorageCompatibilityMode#onDisk()}, the configured one for tools and clients).
-     * Uses TablesLegacy ({@code frozen<map>} for memtable) in CC4 mode, Tables (text for memtable) otherwise.
+     * Uses TablesLegacy ({@code frozen<map>} for memtable) where {@link StorageCompatibilityMode#storesMemtableAsMap()},
+     * Tables (text for memtable) otherwise.
      */
     private static TableMetadata tablesTableMetadata()
     {
-        return StorageCompatibilityMode.onDisk().isBefore(CassandraVersion.CASSANDRA_5_0.major)
+        return StorageCompatibilityMode.onDisk().storesMemtableAsMap()
                ? TablesLegacy
                : Tables;
     }
@@ -445,11 +445,12 @@ public final class SchemaKeyspace
     /**
      * Returns the appropriate Views schema table metadata based on the storage compatibility mode that governs what
      * is written on disk ({@link StorageCompatibilityMode#onDisk()}).
-     * Uses ViewsLegacy ({@code frozen<map>} for memtable) in CC4 mode, Views (text for memtable) otherwise.
+     * Uses ViewsLegacy ({@code frozen<map>} for memtable) where {@link StorageCompatibilityMode#storesMemtableAsMap()},
+     * Views (text for memtable) otherwise.
      */
     private static TableMetadata viewsTableMetadata()
     {
-        return StorageCompatibilityMode.onDisk().isBefore(CassandraVersion.CASSANDRA_5_0.major)
+        return StorageCompatibilityMode.onDisk().storesMemtableAsMap()
                ? ViewsLegacy
                : Views;
     }
@@ -836,7 +837,7 @@ public final class SchemaKeyspace
         // Write in CC4 format (map) or CC5 format (text) based on the on-disk storage compatibility mode
         if (params.memtable != MemtableParams.DEFAULT)
         {
-            if (StorageCompatibilityMode.onDisk().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            if (StorageCompatibilityMode.onDisk().storesMemtableAsMap())
                 builder.add("memtable", params.memtable.asSchemaValueMap());
             else
                 builder.add("memtable", params.memtable.asSchemaValueText());
