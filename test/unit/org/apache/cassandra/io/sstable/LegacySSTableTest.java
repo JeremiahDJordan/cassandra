@@ -763,7 +763,7 @@ public class LegacySSTableTest
 
         SerializationHeader.Component header = statsComponent.serializationHeader();
         assertEquals(UTF8Type.instance, header.getKeyType());
-        assertEquals(hasClustering ? Collections.singletonList(UTF8Type.instance) : Collections.emptyList(), header.getClusteringTypes());
+        assertEquals(hasClustering ? Collections.singletonList(UTF8Type.instance) : Collections.emptyList(), Arrays.asList(header.getClusteringTypes()));
         assertThat(header.getRegularColumns()).containsOnlyKeys(ByteBufferUtil.bytes("val"));
         assertThat(header.getStaticColumns()).isEmpty();
 
