@@ -72,7 +72,8 @@ public class UDFTest extends TestBaseImpl
         "$$;",
         };
 
-        try (Cluster cluster = init(Cluster.create(1, config -> config.set("enable_user_defined_functions", "true"))))
+        try (Cluster cluster = init(Cluster.create(1, config -> config.set("enable_user_defined_functions", "true")
+                                                                      .set("sstable", Map.of("selected_format", "big")))))
         {
             for (String stmt : createStmts)
                 cluster.schemaChange(stmt);
