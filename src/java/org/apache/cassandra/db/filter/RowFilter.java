@@ -71,10 +71,12 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -201,6 +203,7 @@ public class RowFilter
     "A map entry range with a map entry equality, CONTAINS or CONTAINS KEY on the same map";
     public static final String NEGATION_SEMANTICS = "%s with this node's semantics for rows without the collection or entry";
     public static final String ANALYZED_NEGATION = "%s with an analyzer";
+    public static final String SAI_INET_RESTRICTION = "A restriction on an inet value that SAI filters";
 
     public static final String DATASTAX_50_UNSUPPORTED_FEATURE_ERROR =
     "%s is not supported while the query can contact nodes on a messaging version from DS 10 to DS 21, such as " +
@@ -2600,7 +2603,10 @@ public class RowFilter
          * {@link MessagingService#VERSION_DS_30}, nodes compare the whole frozen map with the entry of a map entry
          * restriction on a frozen partition key, or on any frozen map when SAI filters the read, and the negations of
          * collection elements and map entries count too: Apache Cassandra 6.0 nodes evaluate them with three-valued
-         * logic.
+         * logic. When SAI filters the read, so do the element restrictions on frozen collections for nodes other than
+         * Apache Cassandra 6.0 ones, and some restrictions on inet values (see {@link #comparesInetDifferently}), but
+         * for the negations below {@link MessagingService#VERSION_DS_10}, which the SAI filtering of Apache Cassandra
+         * nodes doesn't compare.
          *
          * @param filteredBySAI whether the replicas filter the read with SAI
          */
@@ -2628,7 +2634,9 @@ public class RowFilter
             {
                 if (operator != null && !operator.isSerializableFor(version))
                     return String.format("The %s operator", operator);
-                return null;
+                if (version >= MessagingService.VERSION_DS_30)
+                    return null;
+                return filteredBySAI && comparesInetDifferently(expression) ? SAI_INET_RESTRICTION : null;
             }
 
             if (expression.kind() == Kind.VECTOR_RADIUS || operator == Operator.BOUNDED_ANN)
@@ -2660,8 +2668,11 @@ public class RowFilter
             if (operator == Operator.NEQ && expression.analyzer() != null)
                 return "A != or NOT IN on an analyzed index";
 
+            // the SAI filtering of Apache Cassandra nodes doesn't compare negations
             if (operator.isSerializableFor(version))
-                return null;
+                return filteredBySAI && !isPostFilteredByApache60(operator) && comparesInetDifferently(expression)
+                       ? SAI_INET_RESTRICTION
+                       : null;
 
             switch (operator)
             {
@@ -2710,6 +2721,74 @@ public class RowFilter
         private static String negationSemantics(Expression expression)
         {
             return String.format(NEGATION_SEMANTICS, operatorName(expression));
+        }
+
+        /**
+         * Whether the SAI filtering of Apache Cassandra nodes, and of DataStax nodes before DS 30 (some builds of DS 21
+         * included), can select other rows than this node's for the given expression: it compares inet values in their
+         * 16-byte form, where an IPv4 address and its IPv4-mapped IPv6 address are equal, and orders them otherwise,
+         * while this node compares them as the column type does. That is any range on inet values, and an equality or
+         * an inequality, as a value or an element, with an IPv4 address or an IPv4-mapped IPv6 address. A map entry is
+         * compared as a whole, as this node does.
+         */
+        private static boolean comparesInetDifferently(Expression expression)
+        {
+            if (expression.kind() != Kind.SIMPLE)
+                return false;
+
+            AbstractType<?> type = expression.column().type.unwrap();
+            Operator operator = expression.operator();
+            AbstractType<?> compared;
+            switch (operator)
+            {
+                case CONTAINS:
+                case NOT_CONTAINS:
+                    compared = type instanceof SetType ? ((SetType<?>) type).getElementsType()
+                             : type instanceof ListType ? ((ListType<?>) type).getElementsType()
+                             : type instanceof MapType ? ((MapType<?, ?>) type).getValuesType()
+                             : null;
+                    break;
+                case CONTAINS_KEY:
+                case NOT_CONTAINS_KEY:
+                    compared = type instanceof MapType ? ((MapType<?, ?>) type).getKeysType() : null;
+                    break;
+                default:
+                    compared = type;
+            }
+            if (compared == null || !(compared.unwrap() instanceof InetAddressType))
+                return false;
+
+            if (operator == Operator.LT
+                || operator == Operator.LTE
+                || operator == Operator.GT
+                || operator == Operator.GTE
+                || operator == Operator.BETWEEN)
+                return true;
+
+            List<ByteBuffer> values = operator == Operator.IN || operator == Operator.NOT_IN
+                                      ? ListType.getInstance(compared, false).unpack(expression.getIndexValue())
+                                      : Collections.singletonList(expression.getIndexValue());
+            for (ByteBuffer value : values)
+            {
+                if (value != null && isIPv4OrIPv4Mapped(value))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isIPv4OrIPv4Mapped(ByteBuffer address)
+        {
+            if (address.remaining() == 4)
+                return true;
+            if (address.remaining() != 16)
+                return false;
+            int position = address.position();
+            for (int i = 0; i < 10; i++)
+            {
+                if (address.get(position + i) != 0)
+                    return false;
+            }
+            return address.get(position + 10) == (byte) 0xff && address.get(position + 11) == (byte) 0xff;
         }
 
         /**
