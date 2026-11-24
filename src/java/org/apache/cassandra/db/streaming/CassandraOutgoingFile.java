@@ -32,8 +32,10 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -43,7 +45,6 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -59,7 +60,7 @@ public class CassandraOutgoingFile implements OutgoingStream
     private final String filename;
     private final boolean shouldStreamEntireSSTable;
     private final StreamOperation operation;
-    private final BtiDaReceiver receiver;
+    private final Receiver receiver;
     private final CassandraStreamHeader header;
     private final List<Range<Token>> ranges;
 
@@ -70,15 +71,15 @@ public class CassandraOutgoingFile implements OutgoingStream
                                  List<SSTableReader.PartitionPositionBounds> sections, List<Range<Token>> normalizedRanges,
                                  long estimatedKeys)
     {
-        this(operation, ref, sections, normalizedRanges, estimatedKeys, BtiDaReceiver.ENTIRE);
+        this(operation, ref, sections, normalizedRanges, estimatedKeys, Receiver.ENTIRE);
     }
 
     /**
-     * @param receiver what the peer reads of bti sstables of major version "d"
+     * @param receiver what the peer reads of the sstable versions that not every peer reads
      */
     public CassandraOutgoingFile(StreamOperation operation, Ref<? extends SSTableReader> ref,
                                  List<SSTableReader.PartitionPositionBounds> sections, List<Range<Token>> normalizedRanges,
-                                 long estimatedKeys, BtiDaReceiver receiver)
+                                 long estimatedKeys, Receiver receiver)
     {
         Preconditions.checkNotNull(ref.get());
         Range.assertNormalized(normalizedRanges);
@@ -197,6 +198,11 @@ public class CassandraOutgoingFile implements OutgoingStream
 
         if (shouldStreamEntireSSTable)
         {
+            // the peer may have restarted on an earlier version since the stream was planned
+            if (!Receiver.readsEntireAt(version, sstable.descriptor.version))
+                throw new IOException(String.format("Cannot stream %s entire to %s, whose messaging version is now %d; " +
+                                                    "the stream can be retried", sstable.descriptor, session.peer, version));
+
             // Acquire lock to avoid concurrent sstable component mutation because of stats update or index summary
             // redistribution, otherwise file sizes recorded in component manifest will be different from actual
             // file sizes.
@@ -213,6 +219,10 @@ public class CassandraOutgoingFile implements OutgoingStream
         }
         else
         {
+            if (isBtiD(sstable.descriptor.version) && Receiver.forVersion(version) == null)
+                throw new IOException(Receiver.refusal(sstable.descriptor, session.peer,
+                                                       "whose messaging version " + version + " doesn't read it"));
+
             // legacy streaming is not affected by stats metadata mutation and index sumary redistribution
             CassandraStreamHeader.serializer.serialize(header, out, version);
             out.flush();
@@ -240,15 +250,13 @@ public class CassandraOutgoingFile implements OutgoingStream
             ref.get().descriptor.version.hasOldBfFormat())
             return false;
 
-        // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the
-        // data in its own version; only HCD_1 and an explicit bti version write a version older than one they read
+        // an sstable of a version newer than the one written, such as one HCD_1 or HCD_2 reads but its releases don't,
+        // is streamed by partitions, so the receiver writes the data in its own version
         Version version = ref.get().descriptor.version;
-        if ((DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1
-             || BtiFormat.is(version.format) && CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
-            && version.version.compareTo(version.format.getLatestVersion().version) > 0)
+        if (version.version.compareTo(version.format.getLatestVersion().version) > 0)
             return false;
 
-        if (!receiver.entire && isBtiD(version))
+        if (!receiver.readsEntire(version))
             return false;
 
         return contained(sections, ref.get());
@@ -258,16 +266,17 @@ public class CassandraOutgoingFile implements OutgoingStream
     public void checkCanSend()
     {
         if (receiver.refusal != null && isBtiD(ref.get().descriptor.version))
-            throw new IllegalStateException(String.format(BtiDaReceiver.REFUSAL, ref.get().descriptor, receiver.peer, receiver.refusal,
-                                                          BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
-                                                          CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
-                                                          CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
-                                                          BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION));
+            throw new IllegalStateException(Receiver.refusal(ref.get().descriptor, receiver.peer, receiver.refusal));
     }
 
     private static boolean isBtiD(Version version)
     {
         return BtiFormat.is(version.format) && version.version.charAt(0) > BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION.charAt(0);
+    }
+
+    private static boolean isBigP(Version version)
+    {
+        return BigFormat.is(version.format) && version.version.charAt(0) > BigFormat.STORAGE_COMPATIBILITY_5_VERSION.charAt(0);
     }
 
     @VisibleForTesting
@@ -325,52 +334,100 @@ public class CassandraOutgoingFile implements OutgoingStream
     }
 
     /**
-     * What a peer reads of bti sstables of major version "d", from one snapshot of its messaging version.
+     * What a peer reads of the sstable versions that not every peer reads, bti "d" and big after "o", from one
+     * snapshot of its messaging version.
      */
-    public static final class BtiDaReceiver
+    public static final class Receiver
     {
-        // a peer that reads them, entire: this node, an Apache Cassandra node or a DataStax node of this release's
-        // messaging version
-        public static final BtiDaReceiver ENTIRE = new BtiDaReceiver(true, null, null);
+        // a peer that reads them all, entire: this node or a node of a 6.0 messaging version
+        public static final Receiver ENTIRE = new Receiver(true, true, null, null);
         // a peer that may not read them entire, as for sstableloader, which doesn't know the versions of its targets
-        public static final BtiDaReceiver PARTITIONS = new BtiDaReceiver(false, null, null);
+        public static final Receiver PARTITIONS = new Receiver(false, false, null, null);
+        // an Apache Cassandra 4.0 or 5.0 node, or a DataStax node of a later 5.0 messaging version
+        private static final Receiver ENTIRE_BTI_D = new Receiver(true, false, null, null);
 
         private static final String REFUSAL = "Cannot stream %s to %s, %s: make the sending node write bti %s " +
                                               "(storage_compatibility_mode HCD_1 without a later -D%s, or -D%s=%s), " +
                                               "then rewrite it with nodetool upgradesstables -a";
 
+        // whether the peer reads entire bti sstables of major version "d"
         @VisibleForTesting
-        final boolean entire;
+        final boolean entireBtiD;
+        // whether the peer reads entire big sstables of a major version after "o"
+        @VisibleForTesting
+        final boolean entireBigP;
         @Nullable
         private final InetAddressAndPort peer;
-        // why the peer can't receive an sstable of major version "d" at all, if it can't
+        // why the peer can't receive a bti sstable of major version "d" at all, if it can't
         @VisibleForTesting
         @Nullable
         final String refusal;
 
-        private BtiDaReceiver(boolean entire, @Nullable InetAddressAndPort peer, @Nullable String refusal)
+        private Receiver(boolean entireBtiD, boolean entireBigP, @Nullable InetAddressAndPort peer, @Nullable String refusal)
         {
-            this.entire = entire;
+            this.entireBtiD = entireBtiD;
+            this.entireBigP = entireBigP;
             this.peer = peer;
             this.refusal = refusal;
         }
 
         /**
+         * Only the nodes of a 6.0 messaging version read big sstables after "o"; the others receive them by partitions.
          * The DataStax nodes of earlier 5.0 messaging versions accept an entire bti sstable of major version "d" but
          * don't read it, so they receive it by partitions. The DataStax nodes before 5.0 (DS 10 to DS 12, DSE 6.8) can't
          * decode its partitions either, nor can a node whose version isn't known yet be shown not to be one of them.
          */
-        public static BtiDaReceiver of(InetAddressAndPort peer)
+        public static Receiver of(InetAddressAndPort peer)
         {
             if (peer.equals(FBUtilities.getBroadcastAddressAndPort()))
                 return ENTIRE;
             Integer version = MessagingService.instance().versions.getRawIfKnown(peer);
-            if (version != null && (version < MessagingService.VERSION_DS_10 || MessagingService.isDataStax21OrLater(version)))
+            Receiver receiver = version == null ? null : forVersion(version);
+            if (receiver != null)
+                return receiver;
+            return new Receiver(false, false, peer, version == null ? "whose messaging version isn't known yet"
+                                                                    : "whose messaging version " + version + " doesn't read it");
+        }
+
+        static String refusal(Descriptor descriptor, InetAddressAndPort peer, String reason)
+        {
+            return String.format(REFUSAL, descriptor, peer, reason,
+                                 BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
+                                 CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                                 CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                                 BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
+        }
+
+        /**
+         * What a node of the given messaging version reads entire, or null if it can't receive bti sstables of major
+         * version "d" at all.
+         */
+        @Nullable
+        static Receiver forVersion(int version)
+        {
+            if (MessagingService.isVersion60OrLater(version))
                 return ENTIRE;
-            if (version != null && MessagingService.isDataStax50OrLater(version))
+            if (version < MessagingService.VERSION_DS_10 || MessagingService.isDataStax21OrLater(version))
+                return ENTIRE_BTI_D;
+            if (MessagingService.isDataStax50OrLater(version))
                 return PARTITIONS;
-            return new BtiDaReceiver(false, peer, version == null ? "whose messaging version isn't known yet"
-                                                                  : "whose messaging version " + version + " doesn't read it");
+            return null;
+        }
+
+        /**
+         * Whether a node of the given messaging version reads an sstable of the given version entire. The versions
+         * without a receiver, which can't decode bti "d" partitions, read the other sstables entire as
+         * {@link #PARTITIONS} does.
+         */
+        static boolean readsEntireAt(int messagingVersion, Version version)
+        {
+            Receiver receiver = forVersion(messagingVersion);
+            return (receiver == null ? PARTITIONS : receiver).readsEntire(version);
+        }
+
+        boolean readsEntire(Version version)
+        {
+            return (entireBtiD || !isBtiD(version)) && (entireBigP || !isBigP(version));
         }
     }
 }

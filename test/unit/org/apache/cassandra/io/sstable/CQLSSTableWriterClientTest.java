@@ -73,13 +73,16 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
     }
 
     /**
-     * A client whose configuration doesn't set storage_compatibility_mode writes the versions of HCD_1.
+     * A client whose configuration doesn't set storage_compatibility_mode writes the versions of the default mode of a
+     * node, HCD_2 outside of tests, if it is a DataStax mode, and those of NONE otherwise.
      */
     @Test
     public void testVersionsWithoutConfiguredMode() throws Exception
     {
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
+        StorageCompatibilityMode mode = defaultModeForWrites();
         assertEquals(StorageCompatibilityMode.NONE, DatabaseDescriptor.getStorageCompatibilityMode());
+        assertEquals(mode, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
 
         for (SSTableFormat<?, ?> format : List.of(BtiFormat.getInstance(), BigFormat.getInstance()))
         {
@@ -94,7 +97,8 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
             {
                 writer.addRow(1, 1);
             }
-            String expected = BtiFormat.is(format) ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : BigFormat.STORAGE_COMPATIBILITY_4_VERSION;
+            String expected = BtiFormat.is(format) ? mode == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da"
+                                                   : mode.isBefore(6) ? BigFormat.storageCompatibilityVersion(mode) : "pa";
             File[] dataFiles = dir.tryList(file -> file.name().endsWith("Data.db"));
             assertTrue(dataFiles.length > 0);
             for (File dataFile : dataFiles)
@@ -103,12 +107,20 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
     }
 
     /**
-     * A client whose configuration doesn't set storage_compatibility_mode limits expirations to 2038, as HCD_1 does.
+     * A client whose configuration doesn't set storage_compatibility_mode limits expirations to 2038 only if the mode it
+     * writes for is HCD_1.
      */
     @Test
     public void testMaxExpirationWithoutConfiguredMode()
     {
-        assertEquals(CellData.MAX_DELETION_TIME_2038_LEGACY_CAP, CellData.getVersionedMaxDeletiontionTime());
+        assertEquals(defaultModeForWrites().isBefore(5) ? CellData.MAX_DELETION_TIME_2038_LEGACY_CAP : CellData.MAX_DELETION_TIME,
+                     CellData.getVersionedMaxDeletiontionTime());
+    }
+
+    private static StorageCompatibilityMode defaultModeForWrites()
+    {
+        StorageCompatibilityMode mode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+        return mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2 ? mode : StorageCompatibilityMode.NONE;
     }
 
     @After

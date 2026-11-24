@@ -160,10 +160,13 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     public static final String NAME = "big";
     // the version written in the 4.x storage compatibility modes
     public static final String STORAGE_COMPATIBILITY_4_VERSION = "nb";
+    // the version written in the 5.x storage compatibility modes
+    public static final String STORAGE_COMPATIBILITY_5_VERSION = "oa";
 
     // the version written, "nb" in the 4.x storage compatibility modes, "oa" in the 5.x ones and "pa" in the others
-    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION :
-                                          DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(6) ? "oa" : "pa";
+    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(6)
+                                          ? storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityModeForWrites())
+                                          : "pa";
     private final Version latestVersion = new BigVersion(this, currentVersion);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
     private final BigTableWriterFactory writerFactory = new BigTableWriterFactory();
@@ -419,10 +422,19 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         }
     }
 
+    /**
+     * @return the version that the releases of the given 4.x or 5.x storage compatibility mode write and read last
+     */
+    public static String storageCompatibilityVersion(StorageCompatibilityMode mode)
+    {
+        return mode.isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION : STORAGE_COMPATIBILITY_5_VERSION;
+    }
+
     static class BigVersion extends Version
     {
         public static final String earliest_supported_version = "ma";
-        // the newest version read except in storage compatibility mode CASSANDRA_4, whatever version is written
+        // the newest version read except in storage compatibility modes CASSANDRA_4 and CASSANDRA_5, whatever version
+        // is written
         public static final String latest_supported_version = "pa";
 
         // ma (3.0.0): swap bf hash order
@@ -635,18 +647,20 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         @Override
         public boolean isRefusedByStorageCompatibilityMode()
         {
-            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            return (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5) && isNewerThan(mode);
         }
 
         @Override
         public boolean isNewerThanStorageCompatibilityMode()
         {
-            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1;
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            return (mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2) && isNewerThan(mode);
         }
 
-        private boolean isNewerThan4x()
+        private boolean isNewerThan(StorageCompatibilityMode mode)
         {
-            return isSupported() && version.charAt(0) > STORAGE_COMPATIBILITY_4_VERSION.charAt(0);
+            return isSupported() && version.charAt(0) > storageCompatibilityVersion(mode).charAt(0);
         }
 
         private boolean isSupported()

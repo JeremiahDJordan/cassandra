@@ -481,24 +481,25 @@ Upgrading
       changes reach every node during the upgrade; without it, the earlier releases neither pull schema from 5.0.10
       nodes nor push schema to them. LIKE and blob indexes stay unavailable until the option is removed: a node
       started with it counts as a node that supports neither.
-    - The sstable versions written by default follow storage_compatibility_mode. In CASSANDRA_4, UPGRADING and NONE,
-      the modes of Apache Cassandra 5.0, a node and its offline tools write what Apache Cassandra 5.0 writes: big "nb"
-      in CASSANDRA_4 and "oa" in the others, and bti "da" (in CASSANDRA_4, where bti can't be the selected format, for
-      the bti tables it receives by partitions). In HCD_1, the DataStax mode, they write big "nb" and bti "cc", the
-      versions its releases read. Earlier releases wrote bti "cc" in every mode, which can't hold local deletion times
-      after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version still sets the bti version
-      in every mode, see the entry about the sstable versions read for its values; a node in HCD_1 that it makes write
-      a version later than "cc" logs a warning at startup.
+    - The sstable versions written by default follow storage_compatibility_mode. A node and its offline tools write
+      big "nb" in CASSANDRA_4 and HCD_1, "oa" in CASSANDRA_5 and HCD_2, and "pa", the version of Apache Cassandra 6.0,
+      in UPGRADING and NONE. They write bti "cc" in HCD_1, the version its releases read, and "da", the version
+      Apache Cassandra 5.0 writes and reads, in the others (in CASSANDRA_4, where bti can't be the selected format, for
+      the bti tables it receives by partitions). Earlier releases wrote bti "cc" in every mode, which can't hold local
+      deletion times after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version still sets
+      the bti version in every mode, see the entry about the sstable versions read for its values; a node in HCD_1 that
+      it makes write a version later than "cc" logs a warning at startup.
       A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
-      every node runs this release. In CASSANDRA_4, UPGRADING and NONE an upgraded node writes bti "da" (in
-      CASSANDRA_4, for the bti tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an
-      entire "da" sstable but don't read it, so a node streams its "da" sstables by partitions to the nodes of earlier
+      every node runs this release. In the other modes an upgraded node writes bti "da" (in CASSANDRA_4, for the bti
+      tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an entire "da" sstable but
+      don't read it, so a node streams its "da" sstables by partitions to the nodes of earlier
       DataStax 5.0 messaging versions: those of the earlier releases, and those of this release started with
       -Dds.current_messaging_version=110, which advertise the same version. The DataStax nodes before 5.0 (HCD 1.x,
       DSE 6.8) can't decode them even by partitions, so a stream of a "da" sstable to them, or to a node whose
       messaging version isn't known yet, fails, naming the sstable to rewrite as "cc" first: a cluster that still has
       such nodes must neither import "da" sstables nor set -Dcassandra.trie_index_format_version=da. Apache Cassandra
-      nodes and nodes of this release's messaging version receive "da" sstables entire, as before. Starting each
+      nodes, DataStax 5.0 nodes from 5.0.10 on (messaging version DS 21) and the nodes of this release receive "da"
+      sstables entire, as before. Starting each
       upgraded node with -Dcassandra.trie_index_format_version=cc until every node runs this release avoids writing
       "da" at all, so that a rollback needs no rewrite; set -Dcassandra.trie_index_format_version=da only once every
       node runs this release. Nodes in UPGRADING and NONE stream "da" sstables entire to nodes of this release in
@@ -506,15 +507,22 @@ Upgrading
       NONE, flushes and compactions write "da", and nodetool upgradesstables, or automatic_sstable_upgrade if enabled,
       rewrites the "cc" sstables as "da".
       The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
-      storage_compatibility_mode of their cassandra.yaml, HCD_1 if it sets none, as in Apache Cassandra, instead of
-      NONE: they write the versions of that mode and, in CASSANDRA_4, refuse big "oa" as the node does. Clients run in
-      NONE, as in Apache Cassandra, but unless their configuration sets one of its modes they write the versions of
-      HCD_1, bti "cc" and big "nb" (instead of "oa" before), and limit expirations to 2038 as HCD_1 does.
-      sstableloader takes the storage_compatibility_mode of its --conf-path file: without one or with HCD_1, it writes
-      the versions of HCD_1 and so streams big "oa" sstables by partitions; with CASSANDRA_4, UPGRADING or NONE, the
-      file doesn't set its stream_entire_sstables, as in Apache Cassandra. It doesn't know the messaging versions of
-      the nodes it loads into, so it always streams bti "da" sstables by partitions; don't load them into DataStax
-      nodes before 5.0.
+      storage_compatibility_mode of their cassandra.yaml, HCD_2 if it sets none, as a node does, instead of NONE: they
+      write the versions of that mode and refuse the big versions the node refuses. Clients run in NONE, as in Apache
+      Cassandra, but write the versions of the DataStax mode of their configuration: HCD_1 (bti "cc", big "nb", and
+      expirations limited to 2038), or HCD_2 if it sets HCD_2 or no mode (bti "da", big "oa").
+      sstableloader takes the storage_compatibility_mode of its --conf-path file: without one, with HCD_1 or HCD_2, it
+      writes the versions of that mode and so streams the sstables of newer versions by partitions; with CASSANDRA_4,
+      CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra. It
+      doesn't know the messaging versions of the nodes it loads into, so it always streams bti "da" sstables and big
+      sstables after "o" by partitions; don't load bti "da" sstables into DataStax nodes before 5.0.
+      A rollback to a DataStax 5.0 release is possible only before the cluster metadata service is initialized (see
+      the upgrade notes about it). To rewrite the sstables for it once nodes have run in UPGRADING or NONE, which write
+      big "pa", restart every node in HCD_2, rewrite the sstables of every node with nodetool upgradesstables -a, which
+      writes big sstables as "oa", and check that no node logs the warning about sstables of versions newer than a
+      release of HCD_2 reads when it next starts. DataStax 5.0 releases before 5.0.10 read bti "da" sstables only when
+      started with -Dcassandra.trie_index_format_version=da: before rolling back to one of them without it, also
+      rewrite the bti sstables as "cc", as described next for an earlier release that ran in UPGRADING or NONE.
       To roll back to an earlier release that ran in HCD_1, restart every node in HCD_1 without
       -Dcassandra.trie_index_format_version set to a version later than "cc", rewrite the sstables of every node with
       nodetool upgradesstables -a, and check that no node logs the warning about sstables of versions newer than a
@@ -544,9 +552,10 @@ Upgrading
       passed it can be purged as soon as it is written, and a replica that missed the deletion can bring the deleted
       data back; reads that start inside a range tombstone through the row index can likewise drop it too early. Every
       node must write sstables in a version with unsigned deletion times before 2038, then rewrite its older sstables
-      with nodetool upgradesstables -a: BTI da (sstable.selected_format: bti, with storage_compatibility_mode NONE or
-      UPGRADING, or in HCD_1 with -Dcassandra.trie_index_format_version=da, both once every node runs this release) or
-      BIG oa (sstable.selected_format: big with storage_compatibility_mode NONE or UPGRADING).
+      with nodetool upgradesstables -a: BTI da (sstable.selected_format: bti, with storage_compatibility_mode
+      CASSANDRA_5, HCD_2, UPGRADING or NONE, or in HCD_1 with -Dcassandra.trie_index_format_version=da once every
+      node runs this release) or BIG oa or pa (sstable.selected_format: big, with storage_compatibility_mode
+      CASSANDRA_5, HCD_2, UPGRADING or NONE). CASSANDRA_4 writes neither.
     - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1 and
       CASSANDRA_4, on a node that first ran this release in HCD_1 or CASSANDRA_4; only a node in NONE accepts them up to
       2106, or, once every node supports them, a node in CASSANDRA_5 or HCD_2, or in UPGRADING after one of them.

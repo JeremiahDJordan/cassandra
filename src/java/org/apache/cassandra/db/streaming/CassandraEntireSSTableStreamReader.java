@@ -106,6 +106,15 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             throw new IOException("Table " + tableId + " was dropped during streaming");
         }
 
+        // an entire sstable keeps its version, which the storage compatibility mode may not read, such as big "pa" in
+        // CASSANDRA_5: refused before anything is written, or the node would refuse to start with it
+        if (!header.version.isCompatible())
+            throw new IOException(format("[Stream #%s] Refused an entire sstable of version %s from %s: %s",
+                                         session.planId(), header.version, session.peer,
+                                         header.version.isRefusedByStorageCompatibilityMode()
+                                         ? "storage_compatibility_mode " + DatabaseDescriptor.getStorageCompatibilityMode() + " doesn't read it"
+                                         : "this version doesn't read it"));
+
         ComponentManifest manifest = header.componentManifest;
         long totalSize = manifest.totalSize();
 

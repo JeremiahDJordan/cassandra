@@ -203,29 +203,33 @@ public class StartupChecksTest
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            for (String version : new String[]{ "na", "oa", "da" })
+            for (String version : new String[]{ "na", "oa", "pa", "da" })
             {
                 new File(sstableDir).deleteRecursive();
                 Files.createDirectories(sstableDir);
                 copyLegacySSTables(version, sstableDir);
 
-                boolean newer = !version.equals("na");
-                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
-                // as in Apache Cassandra, CASSANDRA_4 refuses big oa but reads bti da
-                testAppender.list.clear();
-                if (version.equals("oa"))
-                    verifyFailure(startupChecks, "newer than storage_compatibility_mode CASSANDRA_4");
-                else
-                    startupChecks.verify(options);
-                assertTrue(testAppender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+                // as in Apache Cassandra, CASSANDRA_4 refuses big oa and pa, CASSANDRA_5 big pa, and both read bti da
+                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.CASSANDRA_5 })
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
+                    testAppender.list.clear();
+                    if (version.equals("pa") || (version.equals("oa") && compatibilityMode == StorageCompatibilityMode.CASSANDRA_4))
+                        verifyFailure(startupChecks, "newer than storage_compatibility_mode " + compatibilityMode);
+                    else
+                        startupChecks.verify(options);
+                    assertTrue(testAppender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+                }
 
-                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
                 {
                     DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                     testAppender.list.clear();
                     startupChecks.verify(options);
+                    boolean newer = compatibilityMode == StorageCompatibilityMode.HCD_1 ? !version.equals("na")
+                                                                                         : compatibilityMode == StorageCompatibilityMode.HCD_2 && version.equals("pa");
                     assertEquals(version + " in " + compatibilityMode,
-                                 newer && compatibilityMode == StorageCompatibilityMode.HCD_1,
+                                 newer,
                                  testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
                 }
             }
@@ -243,6 +247,19 @@ public class StartupChecksTest
                                                                     event.getFormattedMessage().contains("Found 1 sstables of versions newer than a release of storage_compatibility_mode HCD_1 " +
                                                                                                          "reads (big nb, bti cc), in Keyspace1.Standard1. A downgrade to such a release " +
                                                                                                          "isn't possible while they exist; see NEWS.txt for how to rewrite them")));
+
+            new File(sstableDir).deleteRecursive();
+            Files.createDirectories(sstableDir);
+            copyLegacySSTables("pa", sstableDir);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+            verifyFailure(startupChecks, "To use this mode, restart with storage_compatibility_mode HCD_2 and the big sstable format, rewrite these sstables " +
+                                         "with nodetool upgradesstables -a, which writes them as oa, then restart with storage_compatibility_mode CASSANDRA_5");
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+            testAppender.list.clear();
+            startupChecks.verify(options);
+            assertTrue(testAppender.list.stream().anyMatch(event -> Level.WARN == event.getLevel() &&
+                                                                    event.getFormattedMessage().contains("Found 1 sstables of versions newer than a release of storage_compatibility_mode HCD_2 " +
+                                                                                                         "reads (big oa, bti da), in Keyspace1.Standard1.")));
         }
         finally
         {
@@ -722,14 +739,19 @@ public class StartupChecksTest
         }
     }
 
+    /**
+     * Copies the legacy sstables of a version; for big "pa", which has none, the "oa" ones under "pa" names, which the
+     * startup check reads.
+     */
     private void copyLegacySSTables(String version, Path targetDir) throws IOException
     {
+        String source = version.equals("pa") ? "oa" : version;
         File legacySSTableDir = new File(Paths.get(TEST_LEGACY_SSTABLE_ROOT.getString(),
-                                                   version,
+                                                   source,
                                                    "legacy_tables",
-                                                   String.format("legacy_%s_simple", version)));
+                                                   String.format("legacy_%s_simple", source)));
         for (File f : legacySSTableDir.tryList())
-            Files.copy(f.toPath(), targetDir.resolve(f.name()));
+            Files.copy(f.toPath(), targetDir.resolve(f.name().replaceFirst("^" + source + "-", version + "-")));
     }
 
     private void copyInvalidLegacySSTables(Path targetDir) throws IOException

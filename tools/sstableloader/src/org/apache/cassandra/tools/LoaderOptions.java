@@ -834,7 +834,7 @@ public class LoaderOptions
         String footer = System.lineSeparator() +
                 "You can provide cassandra.yaml file with -f command line option to set up streaming throughput, client and server encryption options. " +
                 "Only stream_throughput_outbound, stream_entire_sstables, storage_compatibility_mode, server_encryption_options and client_encryption_options are read from yaml, " +
-                "stream_entire_sstables only without storage_compatibility_mode or with HCD_1. " +
+                "stream_entire_sstables only without storage_compatibility_mode or with HCD_1 or HCD_2. " +
                 "You can override options read from cassandra.yaml with corresponding command line options.";
         new HelpFormatter().printHelp(usage, header, options, footer);
     }

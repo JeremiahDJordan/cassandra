@@ -105,7 +105,7 @@ set up streaming throughput, and client and server encryption options.
 Only stream_throughput_outbound, stream_entire_sstables,
 storage_compatibility_mode, server_encryption_options, and
 client_encryption_options are read from yaml; stream_entire_sstables
-only without storage_compatibility_mode or with HCD_1. You can override options read from cassandra.yaml with
+only without storage_compatibility_mode or with HCD_1 or HCD_2. You can override options read from cassandra.yaml with
 corresponding command line options.
 
 == Load sstables from a Snapshot

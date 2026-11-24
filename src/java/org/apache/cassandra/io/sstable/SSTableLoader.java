@@ -170,9 +170,9 @@ public class SSTableLoader implements StreamEventHandler
                                                   long estimatedKeys = sstable.estimatedKeysForRanges(tokenRanges);
                                                   Ref<SSTableReader> ref = sstable.ref();
                                                   // sstableloader doesn't know the messaging versions of its targets, a node loading sstables does
-                                                  CassandraOutgoingFile.BtiDaReceiver receiver = DatabaseDescriptor.isClientInitialized()
-                                                                                               ? CassandraOutgoingFile.BtiDaReceiver.PARTITIONS
-                                                                                               : CassandraOutgoingFile.BtiDaReceiver.of(endpoint);
+                                                  CassandraOutgoingFile.Receiver receiver = DatabaseDescriptor.isClientInitialized()
+                                                                                            ? CassandraOutgoingFile.Receiver.PARTITIONS
+                                                                                            : CassandraOutgoingFile.Receiver.of(endpoint);
                                                   CassandraOutgoingFile stream = new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys, receiver);
                                                   streamingDetails.put(endpoint, stream);
                                               }
