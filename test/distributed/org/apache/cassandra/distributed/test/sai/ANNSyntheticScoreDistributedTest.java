@@ -109,7 +109,7 @@ public class ANNSyntheticScoreDistributedTest extends TestBaseImpl
     public void testPeerRestartsOnApache50() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                           .addInstanceInitializer((classLoader, threadGroup, node, generation) -> {
                                                if (generation > 0)
                                                    SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 2).accept(classLoader, node);
                                            })

@@ -124,7 +124,7 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
         try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
              Cluster cluster = init(Cluster.build(3)
                                            .withTokenCount(1)
-                                           .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                           .addInstanceInitializer((classLoader, threadGroup, node, generation) -> {
                                                if (generation > 0)
                                                    SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 3).accept(classLoader, node);
                                            })

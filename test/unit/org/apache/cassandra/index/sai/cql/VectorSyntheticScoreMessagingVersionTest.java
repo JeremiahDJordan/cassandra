@@ -181,7 +181,7 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
         {
             Row.Builder builder = BTreeRow.sortedBuilder();
             builder.newRow(Clustering.EMPTY);
-            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(2_000_000L, command.nowInSec()));
+            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(2_000_000L));
             builder.addCell(BufferCell.live(score, 2L, FloatType.instance.decompose((float) k)));
             builder.addCell(BufferCell.live(text, 2_000_000L, UTF8Type.instance.decompose("apple")));
             Row row = builder.build();

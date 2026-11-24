@@ -25,7 +25,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
@@ -41,6 +41,8 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.SharedContext;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.mockito.ArgumentCaptor;
@@ -51,7 +53,9 @@ public class PaxosCleanupTest
     @BeforeClass
     public static void setUpClass()
     {
-        DatabaseDescriptor.daemonInitialization();
+        // PaxosCleanup reads the replication of the table's keyspace
+        SchemaLoader.prepareServer();
+        SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1), TableMetadata.builder("ks", "tbl").addPartitionKeyColumn("k", Int32Type.instance));
     }
 
     @Test
@@ -70,7 +74,7 @@ public class PaxosCleanupTest
         Mockito.doReturn(gossiper).when(ctx).gossiper();
         Mockito.doReturn(messaging).when(ctx).messaging();
 
-        TableMetadata table = TableMetadata.builder("ks", "tbl").addPartitionKeyColumn("k", Int32Type.instance).build();
+        TableMetadata table = Schema.instance.getTableMetadata("ks", "tbl");
         Token token = Murmur3Partitioner.instance.getMinimumToken();
         PaxosCleanup.cleanup(ctx, Collections.singleton(self), table, Collections.singleton(new Range<>(token, token)), false, Runnable::run);
 

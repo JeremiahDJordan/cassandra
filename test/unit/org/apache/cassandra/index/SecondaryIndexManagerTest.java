@@ -72,6 +72,7 @@ import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
@@ -738,7 +739,7 @@ public class SecondaryIndexManagerTest extends CQLTester
                     new RowUpdateBuilder(metadata, 10, 0).add("v", 1).build().apply();
 
                     Mutation rewrite = new RowUpdateBuilder(metadata, 10, ttl, 0).add("v", 1).build();
-                    (deserialized ? SerializationUtils.cycleSerialization(rewrite, Mutation.serializer) : rewrite).apply();
+                    (deserialized ? SerializationUtils.cycleSerialization(rewrite, Mutation.serializer, MessagingService.current_version) : rewrite).apply();
                     beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(0)));
                 }
             }

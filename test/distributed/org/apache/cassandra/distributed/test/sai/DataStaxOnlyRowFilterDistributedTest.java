@@ -203,7 +203,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
     public void testRollingUpgradeFromApache50Messaging() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
-                                           .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                           .addInstanceInitializer((classLoader, threadGroup, node, generation) -> {
                                                if (generation == 0)
                                                    SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1, 2).accept(classLoader, node);
                                            })

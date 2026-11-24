@@ -54,9 +54,9 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaTransformations;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -130,7 +130,7 @@ public abstract class OfflineToolSSTableVersionTest
     {
         assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(configured);
         assertThat(DatabaseDescriptor.getStorageCompatibilityModeForWrites()).isEqualTo(configured);
-        assertThat(BigFormat.getInstance().getLatestVersion().version).isEqualTo(configured.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa");
+        assertThat(BigFormat.getInstance().getLatestVersion().version).isEqualTo(configured.isBefore(6) ? BigFormat.storageCompatibilityVersion(configured) : "pa");
         assertThat(BigFormat.getInstance().getVersion("oa").isCompatible()).isEqualTo(configured != StorageCompatibilityMode.CASSANDRA_4);
         assertThat(BtiFormat.getInstance().getVersion("da").isCompatible()).isTrue();
         if (configured != StorageCompatibilityMode.UPGRADING)
@@ -150,13 +150,13 @@ public abstract class OfflineToolSSTableVersionTest
         String legacyVersion = configured == StorageCompatibilityMode.HCD_1 ? "da" : "cc";
         String expected = BtiFormat.isSelected()
                           ? configured == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da"
-                          : configured.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa";
+                          : configured.isBefore(6) ? BigFormat.storageCompatibilityVersion(configured) : "pa";
         String table = "legacy_" + legacyVersion + "_simple";
 
-        Schema.instance.transform(SchemaTransformations.addKeyspace(KeyspaceMetadata.create(KEYSPACE,
-                                                                                            KeyspaceParams.simple(1),
-                                                                                            Tables.of(CreateTableStatement.parse("CREATE TABLE " + table + " (pk text PRIMARY KEY, val text)", KEYSPACE).build())),
-                                                                    true));
+        ClusterMetadataService.initializeForTools(false);
+        SchemaTestUtil.addOrUpdateKeyspace(KeyspaceMetadata.create(KEYSPACE,
+                                                                   KeyspaceParams.simple(1),
+                                                                   Tables.of(CreateTableStatement.parse("CREATE TABLE " + table + " (pk text PRIMARY KEY, val text)", KEYSPACE).build())));
         Keyspace.setInitialized();
         ColumnFamilyStore cfs = Keyspace.openWithoutSSTables(KEYSPACE).getColumnFamilyStore(table);
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();

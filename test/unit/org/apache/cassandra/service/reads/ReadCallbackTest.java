@@ -42,7 +42,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
-import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -275,9 +275,9 @@ public class ReadCallbackTest extends AbstractReadResponseTest
     {
         ReplicaPlan.SharedForTokenRead plan = plan(Keyspace.open(KEYSPACE_RF3), ConsistencyLevel.QUORUM, targetReplicas, targetReplicas.subList(0, 2));
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
-            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+            new ReadCallback<>(new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
 
-        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP1, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertTrue(callback.await(0, TimeUnit.MILLISECONDS));
     }
 
@@ -289,11 +289,11 @@ public class ReadCallbackTest extends AbstractReadResponseTest
     {
         ReplicaPlan.SharedForTokenRead plan = plan(Keyspace.open(KEYSPACE_RF3), ConsistencyLevel.QUORUM, targetReplicas, targetReplicas.subList(0, 2));
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
-            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
+            new ReadCallback<>(new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
 
-        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP1, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertFalse(callback.await(0, TimeUnit.MILLISECONDS));
-        callback.onFailure(EP2, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP2, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertTrue(callback.await(0, TimeUnit.MILLISECONDS));
     }
 
@@ -305,16 +305,16 @@ public class ReadCallbackTest extends AbstractReadResponseTest
     {
         ReplicaPlan.SharedForTokenRead plan = plan(Keyspace.open(KEYSPACE_RF3), ConsistencyLevel.QUORUM, targetReplicas, targetReplicas.subList(0, 2));
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
-            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
-        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+            new ReadCallback<>(new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
+        callback.onFailure(EP1, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertFalse(callback.await(0, TimeUnit.MILLISECONDS));
         callback.onNoSpeculativeRetry();
         assertTrue(callback.await(0, TimeUnit.MILLISECONDS));
 
-        callback = new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
+        callback = new ReadCallback<>(new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
         callback.onNoSpeculativeRetry();
         assertFalse(callback.await(0, TimeUnit.MILLISECONDS));
-        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP1, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertTrue(callback.await(0, TimeUnit.MILLISECONDS));
     }
 
@@ -330,12 +330,12 @@ public class ReadCallbackTest extends AbstractReadResponseTest
                                                              full(InetAddressAndPort.getByName("127.0.0.5")));
         ReplicaPlan.SharedForTokenRead plan = plan(Keyspace.open(KEYSPACE_RF5), ConsistencyLevel.QUORUM, candidates, candidates.subList(0, 3));
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
-            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
+            new ReadCallback<>(new DigestResolver<>(ReadCoordinator.DEFAULT, command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
         plan.addToContacts(candidates.get(3));
 
-        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP1, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertFalse(callback.await(0, TimeUnit.MILLISECONDS));
-        callback.onFailure(EP2, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP2, RequestFailure.READ_TOO_MANY_TOMBSTONES);
         assertTrue(callback.await(0, TimeUnit.MILLISECONDS));
     }
 

@@ -60,7 +60,6 @@ import org.apache.cassandra.index.internal.CustomCassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
-import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -245,7 +244,7 @@ public class SecondaryIndexTest extends CQLTester
             raw.prepare(ClientState.forInternalCalls());
             CreateIndexStatement statement = raw.prepare(ClientState.forInternalCalls());
             statement.validate(ClientState.forInternalCalls());
-            IndexMetadata index = statement.apply(Schema.instance.distributedKeyspaces())
+            IndexMetadata index = statement.apply(ClusterMetadata.current())
                                            .getNullable(keyspace())
                                            .getTableNullable(currentTable())
                                            .indexes

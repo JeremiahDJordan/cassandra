@@ -205,9 +205,12 @@ public class KeyValuesMemtableTest extends CQLTester
         createTable(withMemtable("CREATE TABLE %s (pk int, ck frozen<tuple<int, int>>, s set<frozen<tuple<int, int>>>, PRIMARY KEY (pk, ck))"));
         disableCompaction();
         execute("INSERT INTO %s (pk, ck, s) VALUES (0, (1), {(2)})");
-        // a null of length -2 and an empty int
-        execute("INSERT INTO %s (pk, ck, s) VALUES (1, ?, ?)", ByteBufferUtil.hexToBytes("00000004000000ff" + "fffffffe"),
-                set(ByteBufferUtil.hexToBytes("00000000" + "0000000400000003")));
+        // a null of length -2, which bound tuple values write as -1 but mutations from 5.0 nodes can carry, and an
+        // empty int
+        PartitionUpdate.SimpleBuilder update = PartitionUpdate.simpleBuilder(currentTableMetadata(), 1);
+        update.row(ByteBufferUtil.hexToBytes("00000004000000ff" + "fffffffe"))
+              .add("s", set(ByteBufferUtil.hexToBytes("00000000" + "0000000400000003")));
+        update.buildAsMutation().apply();
 
         assertTupleForms();
         flush();

@@ -143,7 +143,7 @@ public abstract class CQLSSTableWriterTest
     private static final int NUMBER_WRITES_IN_RUNNABLE = 10;
 
     private String keyspace;
-    private String table;
+    protected String table;
     private String qualifiedTable;
     protected File dataDir;
     protected boolean verifyDataAfterLoading = true;

@@ -58,7 +58,7 @@ public class BulkLoaderStorageCompatibilityModeTest extends OfflineToolUtils
                                                  OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
         assertEquals(-1, tool.getExitCode());
         assertEquals(StorageCompatibilityMode.NONE, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
-        assertEquals("oa", BigFormat.getInstance().getLatestVersion().version);
+        assertEquals("pa", BigFormat.getInstance().getLatestVersion().version);
         // as in Apache Cassandra, the file doesn't set stream_entire_sstables
         assertTrue(DatabaseDescriptor.streamEntireSSTables());
         if (!CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())

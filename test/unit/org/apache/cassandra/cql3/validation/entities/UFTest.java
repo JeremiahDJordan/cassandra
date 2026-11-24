@@ -962,19 +962,20 @@ public class UFTest extends CQLTester
         String update = String.format("UPDATE %s.%s SET %%s WHERE keyspace_name = ? AND function_name = ? AND argument_types = ['double', 'double']",
                                       SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.FUNCTIONS);
         QueryProcessor.executeInternal(String.format(update, "monotonic_on = ['input']"), KEYSPACE, shortFunctionName(function));
-        Schema.instance.reloadSchemaAndAnnounceVersion();
-        UDFunction f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
-        Assert.assertEquals("input", f.monotonicOn().get(0).toString());
+        Assert.assertEquals("input", loadedFunction(function).monotonicOn().get(0).toString());
 
         QueryProcessor.executeInternal(String.format(update, "deterministic = true"), KEYSPACE, shortFunctionName(function));
-        Schema.instance.reloadSchemaAndAnnounceVersion();
-        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
-        Assert.assertTrue(f.isDeterministic());
+        Assert.assertTrue(loadedFunction(function).isDeterministic());
 
         QueryProcessor.executeInternal(String.format(update, "monotonic = true"), KEYSPACE, shortFunctionName(function));
-        Schema.instance.reloadSchemaAndAnnounceVersion();
-        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
-        Assert.assertTrue(f.isMonotonic());
+        Assert.assertTrue(loadedFunction(function).isMonotonic());
+    }
+
+    /** The function as this node loads it from the schema tables, reusing the one it has if they're the same. */
+    private static UDFunction loadedFunction(String function)
+    {
+        FunctionName name = parseFunctionName(function);
+        return (UDFunction) SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(name.keyspace).userFunctions.get(name).iterator().next();
     }
 
     @Test
