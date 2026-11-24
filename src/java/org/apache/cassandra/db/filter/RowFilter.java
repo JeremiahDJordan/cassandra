@@ -2850,10 +2850,20 @@ public class RowFilter
             // TODO: we should try to merge both code someday.
             assert value != null;
 
-            if (row.isStatic() != column.isStatic())
+            // the map of a partition key column is in the key, whatever the row
+            if (!column.isPartitionKey() && row.isStatic() != column.isStatic())
                 return operator != Operator.NEQ;
 
             return isSatisfiedByEntryValue(getEntryValue(metadata, partitionKey, row, nowInSec));
+        }
+
+        /**
+         * @param serializedMap the frozen map of a primary key column
+         */
+        @Override
+        protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer serializedMap)
+        {
+            return isSatisfiedByEntryValue(entryValue(serializedMap));
         }
 
         private boolean isSatisfiedByEntryValue(@Nullable ByteBuffer foundValue)
