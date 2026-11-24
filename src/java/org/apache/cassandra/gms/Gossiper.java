@@ -49,6 +49,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
@@ -80,6 +81,8 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.LocalInfo;
+import org.apache.cassandra.nodes.NodeInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -2143,7 +2146,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         EndpointState localState = endpointStateMap.get(endpoint);
         localState.addApplicationState(state, value);
-        localState.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+        localState.maybeSetUpdater(update -> updateNodeInfo(endpoint, update));
         localState.maybeUpdate();
     }
 
@@ -2620,9 +2623,28 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         DatabaseDescriptor.setGossipQuarantineDisabled(enabled);
     }
 
+    /**
+     * Writes the node information gossip has for an endpoint. The local host id stays the one the node was given when
+     * it registered or the metadata service was initialized, whatever gossip has for the node at its address.
+     */
+    private static void updateNodeInfo(InetAddressAndPort endpoint, UnaryOperator<NodeInfo<?>> update)
+    {
+        if (endpoint.equals(getBroadcastAddressAndPort()))
+        {
+            Nodes.local().update(info -> {
+                UUID hostId = info.getHostId();
+                return ((LocalInfo) update.apply(info)).setHostId(hostId);
+            }, false);
+        }
+        else
+        {
+            Nodes.updateLocalOrPeer(endpoint, update, false);
+        }
+    }
+
     private EndpointState putEndpointState(InetAddressAndPort endpoint, @Nonnull EndpointState state)
     {
-        state.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+        state.maybeSetUpdater(update -> updateNodeInfo(endpoint, update));
 
         EndpointState prev = endpointStateMap.put(endpoint, state);
         if (prev != null && prev != state)
@@ -2637,7 +2659,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     private EndpointState putEndpointStateIfAbsent(InetAddressAndPort endpoint, @Nonnull EndpointState state)
     {
-        state.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+        state.maybeSetUpdater(update -> updateNodeInfo(endpoint, update));
 
         EndpointState prev = endpointStateMap.putIfAbsent(endpoint, state);
 

@@ -88,6 +88,10 @@ public class SystemKeyspaceStorage implements LogStorage
 
     public synchronized static boolean hasAnyEpoch()
     {
+        // a node may apply the initialization from a snapshot alone, and snapshots are of epochs after it
+        if (org.apache.cassandra.db.SystemKeyspace.findLastSnapshot() != null)
+            return true;
+
         String query = String.format("SELECT epoch, kind FROM %s.%s LIMIT 2", SchemaConstants.SYSTEM_KEYSPACE_NAME, NAME);
 
         int count = 0;

@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
+import com.google.common.collect.ImmutableSet;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -46,6 +48,7 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -202,14 +205,38 @@ public class CommitLogReplayerTest
         }
     }
 
+    @Test
+    public void testPersistedIntervalsUnderEveryLocalHostId()
+    {
+        UUID nodeId = UUID.randomUUID();
+        UUID preUpgradeHostId = UUID.randomUUID();
+        IntervalSet<CommitLogPosition> intervals = new IntervalSet<>(new CommitLogPosition(1, 0), new CommitLogPosition(1, 100));
+        List<SSTableReader> sstables = new ArrayList<>();
+        for (UUID origin : new UUID[]{ preUpgradeHostId, UUID.randomUUID() })
+        {
+            SSTableReader reader = mock(SSTableReader.class);
+            when(reader.getSSTableMetadata()).thenReturn(createMinimalStatsMetadata(origin, intervals));
+            when(reader.getFilename()).thenReturn("sstable-" + origin + ".db");
+            sstables.add(reader);
+        }
+
+        assertEquals(intervals, CommitLogReplayer.persistedIntervals(sstables, null, ImmutableSet.of(nodeId, preUpgradeHostId)));
+        assertEquals(IntervalSet.empty(), CommitLogReplayer.persistedIntervals(sstables, null, nodeId));
+    }
+
     /**
      * Creates a minimal StatsMetadata with only the fields needed for testing persistedIntervals.
      */
     private static StatsMetadata createMinimalStatsMetadata(UUID originatingHostId)
     {
+        return createMinimalStatsMetadata(originatingHostId, IntervalSet.empty());
+    }
+
+    private static StatsMetadata createMinimalStatsMetadata(UUID originatingHostId, IntervalSet<CommitLogPosition> commitLogIntervals)
+    {
         return new StatsMetadata(new EstimatedHistogram(150, true),
                                 new EstimatedHistogram(150, true),
-                                IntervalSet.empty(),
+                                commitLogIntervals,
                                 0L, // minTimestamp
                                 0L, // maxTimestamp
                                 Long.MAX_VALUE, // minLocalDeletionTime

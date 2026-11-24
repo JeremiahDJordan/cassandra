@@ -835,7 +835,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 if (replica == selfReplica || replicaPlan.liveAndDown().contains(replica))
                     continue;
 
-                UUID hostId = metadata.directory.peerId(replica.endpoint()).toUUID();
+                UUID hostId = StorageService.hostId(metadata, metadata.directory.peerId(replica.endpoint()));
                 if (null != hostId)
                 {
                     HintsService.instance.write(hostId, Hint.create(mutation, writtenAt));

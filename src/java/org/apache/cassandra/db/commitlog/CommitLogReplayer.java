@@ -131,7 +131,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
         this.commitLogReader = new CommitLogReader();
     }
 
-    public static CommitLogReplayer construct(CommitLog commitLog, UUID localHostId)
+    public static CommitLogReplayer construct(CommitLog commitLog, Set<UUID> localHostIds)
     {
         // compute per-CF and global replay intervals
         Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted = new HashMap<>();
@@ -169,7 +169,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
                 // normal path: snapshot position is not explicitly specified, find it from sstables
                 if (!cfs.memtableWritesAreDurable())
                 {
-                    filter = persistedIntervals(cfs.getLiveSSTables(), truncatedAt, localHostId);
+                    filter = persistedIntervals(cfs.getLiveSSTables(), truncatedAt, localHostIds);
                 }
                 else
                 {
@@ -474,12 +474,22 @@ public class CommitLogReplayer implements CommitLogReadHandler
                                                                     CommitLogPosition truncatedAt,
                                                                     UUID localhostId)
     {
+        return persistedIntervals(onDisk, truncatedAt, Collections.singleton(localhostId));
+    }
+
+    /**
+     * @param localHostIds the ids sstables written by this node may record as their origin
+     */
+    public static IntervalSet<CommitLogPosition> persistedIntervals(Iterable<SSTableReader> onDisk,
+                                                                    CommitLogPosition truncatedAt,
+                                                                    Set<UUID> localHostIds)
+    {
         IntervalSet.Builder<CommitLogPosition> builder = new IntervalSet.Builder<>();
         List<String> skippedSSTables = new ArrayList<>();
         for (SSTableReader reader : onDisk)
         {
             UUID originatingHostId = reader.getSSTableMetadata().originatingHostId;
-            if (originatingHostId != null && originatingHostId.equals(localhostId))
+            if (originatingHostId != null && localHostIds.contains(originatingHostId))
                 builder.addAll(reader.getSSTableMetadata().commitLogIntervals);
             else
                 skippedSSTables.add(reader.getFilename());

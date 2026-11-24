@@ -3764,7 +3764,7 @@ public class StorageProxy implements StorageProxyMBean
         // if persisting hints window, hintWindowExpired might be updated according to the timestamp of the earliest hint
         if (tryEnablePersistentWindow && !hintWindowExpired && DatabaseDescriptor.hintWindowPersistentEnabled())
         {
-            long oldestHint = HintsService.instance.findOldestHintTimestamp(hostIdForEndpoint);
+            long oldestHint = HintsService.instance.findOldestHintTimestamp(endpoint, hostIdForEndpoint);
             hintWindowExpired = Clock.Global.currentTimeMillis() - maxHintWindow > oldestHint;
             if (hintWindowExpired)
                 Tracing.trace("Not hinting {} for which there is the oldest hint stored at {}", replica, oldestHint);

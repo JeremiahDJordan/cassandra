@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +72,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -198,6 +200,7 @@ import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.streaming.StreamState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Transformation;
@@ -2144,7 +2147,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public String getLocalHostId()
     {
-        UUID localHostId = getLocalHostUUID();
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        UUID localHostId = metadata == null || metadata.myNodeId() == NodeId.UNREGISTERED
+                           ? getLocalHostUUID()
+                           : hostId(metadata, metadata.myNodeId());
         return localHostId != null ? localHostId.toString() : "UNKNOWN";
     }
 
@@ -2163,7 +2169,57 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             else
                 return null;
         }
-        return metadata.myNodeId().toUUID();
+        // the host id system.local holds: the one the node had before the upgrade to TCM until it has applied the
+        // initialization of the metadata service, which commits after Epoch.FIRST, the node id after
+        NodeId nodeId = metadata.myNodeId();
+        return metadata.epoch.isAfter(Epoch.FIRST) ? nodeId.toUUID() : metadata.directory.hostId(nodeId);
+    }
+
+    /**
+     * The ids this node's sstables and commit log intervals may record as their origin: its node id, and the host id
+     * it had before the upgrade to TCM.
+     */
+    public Set<UUID> getLocalHostUUIDs()
+    {
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        if (metadata == null || metadata.myNodeId() == NodeId.UNREGISTERED)
+        {
+            UUID localHostId = getLocalHostUUID();
+            return localHostId == null ? Collections.emptySet() : Collections.singleton(localHostId);
+        }
+        return hostIdAliases(metadata, metadata.myNodeId());
+    }
+
+    /**
+     * The host id other nodes know the node by: before the upgrade to TCM is complete, the host id the node had before
+     * the upgrade, which it gossips and keeps in system.local, otherwise the node id.
+     */
+    @Nullable
+    public static UUID hostId(ClusterMetadata metadata, @Nullable NodeId nodeId)
+    {
+        if (nodeId == null)
+            return null;
+        return ClusterMetadataService.state(metadata) == ClusterMetadataService.State.GOSSIP
+               ? metadata.directory.hostId(nodeId)
+               : nodeId.toUUID();
+    }
+
+    /**
+     * Both ids of the node: its node id and the host id it had before the upgrade to TCM (the same if it had none).
+     */
+    public static Set<UUID> hostIdAliases(ClusterMetadata metadata, NodeId nodeId)
+    {
+        return ImmutableSet.of(nodeId.toUUID(), metadata.directory.hostId(nodeId));
+    }
+
+    /**
+     * Both ids of the node at the given endpoint, or none if it isn't a member.
+     */
+    public Set<UUID> getHostIdAliases(InetAddressAndPort endpoint)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId nodeId = metadata.directory.peerId(endpoint);
+        return nodeId == null ? Collections.emptySet() : hostIdAliases(metadata, nodeId);
     }
 
     public Map<String, String> getHostIdMap()
@@ -2184,8 +2240,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     private  Map<String, String> getEndpointToHostId(boolean withPort)
     {
         Map<String, String> mapOut = new HashMap<>();
-        for (Map.Entry<NodeId, NodeAddresses> entry : ClusterMetadata.current().directory.addresses.entrySet())
-            mapOut.put(entry.getValue().broadcastAddress.getHostAddress(withPort), entry.getKey().toUUID().toString());
+        ClusterMetadata metadata = ClusterMetadata.current();
+        for (Map.Entry<NodeId, NodeAddresses> entry : metadata.directory.addresses.entrySet())
+            mapOut.put(entry.getValue().broadcastAddress.getHostAddress(withPort), hostId(metadata, entry.getKey()).toString());
         return mapOut;
     }
 
@@ -2223,8 +2280,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     private Map<String, String> getHostIdToEndpoint(boolean withPort)
     {
         Map<String, String> mapOut = new HashMap<>();
-        for (Map.Entry<NodeId, NodeAddresses> entry : ClusterMetadata.current().directory.addresses.entrySet())
-            mapOut.put(entry.getKey().toUUID().toString(), entry.getValue().broadcastAddress.getHostAddress(withPort));
+        ClusterMetadata metadata = ClusterMetadata.current();
+        for (Map.Entry<NodeId, NodeAddresses> entry : metadata.directory.addresses.entrySet())
+            mapOut.put(hostId(metadata, entry.getKey()).toString(), entry.getValue().broadcastAddress.getHostAddress(withPort));
         return mapOut;
     }
 
@@ -2588,9 +2646,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @Nullable
     public UUID getHostIdForEndpoint(InetAddressAndPort address)
     {
-        NodeId nodeId = ClusterMetadata.current().directory.peerId(address);
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId nodeId = metadata.directory.peerId(address);
         if (nodeId != null)
-            return nodeId.toUUID();
+            return hostId(metadata, nodeId);
         return null;
     }
 
@@ -3919,7 +3978,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // stream to the closest peer as chosen by the configured proximity measures
             candidates = DatabaseDescriptor.getNodeProximity().sortedByProximity(getBroadcastAddressAndPort(), candidates);
             InetAddressAndPort hintsDestinationHost = candidates.get(0).endpoint();
-            return ClusterMetadata.current().directory.peerId(hintsDestinationHost).toUUID();
+            return hostId(metadata, metadata.directory.peerId(hintsDestinationHost));
         }
     }
 
@@ -4712,18 +4771,27 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public Map<String, String> getViewBuildStatuses(String keyspace, String view, boolean withPort)
     {
         Map<UUID, String> coreViewStatus = SystemDistributedKeyspace.viewStatus(keyspace, view);
-        Map<NodeId, NodeAddresses> hostIdToEndpoint = ClusterMetadata.current().directory.addresses;
+        ClusterMetadata metadata = ClusterMetadata.current();
         Map<String, String> result = new HashMap<>();
 
-        for (Map.Entry<NodeId, NodeAddresses> entry : hostIdToEndpoint.entrySet())
+        for (Map.Entry<NodeId, NodeAddresses> entry : metadata.directory.addresses.entrySet())
         {
-            UUID hostId = entry.getKey().toUUID();
             InetAddressAndPort endpoint = entry.getValue().broadcastAddress;
-            result.put(endpoint.toString(withPort),
-                       coreViewStatus.getOrDefault(hostId, "UNKNOWN"));
+            result.put(endpoint.toString(withPort), viewBuildStatus(coreViewStatus, metadata, entry.getKey()));
         }
 
         return Collections.unmodifiableMap(result);
+    }
+
+    @VisibleForTesting
+    static String viewBuildStatus(Map<UUID, String> statuses, ClusterMetadata metadata, NodeId nodeId)
+    {
+        String status = statuses.get(hostId(metadata, nodeId));
+        // the row may have been written under the node's other id, before the upgrade to TCM was complete
+        Iterator<UUID> aliases = hostIdAliases(metadata, nodeId).iterator();
+        while (status == null && aliases.hasNext())
+            status = statuses.get(aliases.next());
+        return status == null ? "UNKNOWN" : status;
     }
 
     public Map<String, String> getViewBuildStatuses(String keyspace, String view)

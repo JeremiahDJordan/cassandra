@@ -295,7 +295,7 @@ public class CommitLog implements CommitLogMBean
     @VisibleForTesting
     public Map<Keyspace, Integer> recoverFiles(ColumnFamilyStore.FlushReason flushReason, File... clogs) throws IOException
     {
-        CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostId());
+        CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostIds());
         replayer.replayFiles(clogs);
 
         Map<Keyspace, Integer> res = replayer.blockForWrites(flushReason);
@@ -306,14 +306,14 @@ public class CommitLog implements CommitLogMBean
 
     public void recoverPath(String path, boolean tolerateTruncation) throws IOException
     {
-        CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostId());
+        CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostIds());
         replayer.replayPath(new File(PathUtils.getPath(path)), tolerateTruncation);
         replayer.blockForWrites(STARTUP);
     }
 
-    private static UUID getLocalHostId()
+    private static Set<UUID> getLocalHostIds()
     {
-        return StorageService.instance.getLocalHostUUID();
+        return StorageService.instance.getLocalHostUUIDs();
     }
 
     /**
