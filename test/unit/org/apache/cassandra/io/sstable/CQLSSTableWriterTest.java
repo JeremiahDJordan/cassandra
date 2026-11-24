@@ -1819,7 +1819,7 @@ public abstract class CQLSSTableWriterTest
                                 ColumnMetadata.regularColumn("sai", "internal", config.name, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 config,
-                                MockSchema.newCFS(keyspace));
+                                MockSchema.newCFS());
     }
 
     protected void loadSSTables(File dataDir, String ksName)
