@@ -2643,10 +2643,23 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 return ((LocalInfo) update.apply(info)).setHostId(hostId);
             }, false);
         }
-        else
+        else if (!hasLeft(endpoint))
         {
             Nodes.updateLocalOrPeer(endpoint, update, false);
         }
+    }
+
+    /**
+     * Whether the cluster metadata has the peer at the given address as one that left. Gossip keeps announcing such a
+     * peer for a while, and must not add it back to Nodes.
+     */
+    private static boolean hasLeft(InetAddressAndPort endpoint)
+    {
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        if (metadata == null)
+            return false;
+        NodeId nodeId = metadata.directory.peerId(endpoint);
+        return nodeId != null && metadata.directory.peerState(nodeId) == NodeState.LEFT;
     }
 
     private EndpointState putEndpointState(InetAddressAndPort endpoint, @Nonnull EndpointState state)
