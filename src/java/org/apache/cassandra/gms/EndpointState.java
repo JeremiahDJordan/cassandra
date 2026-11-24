@@ -500,6 +500,8 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         return version < MessagingService.VERSION_40 && DseCompat.isDse6();
     }
 
+    private static final int APACHE_40_STATES = 29;
+
     public void serialize(EndpointState epState, DataOutputPlus out, int version) throws IOException
     {
         /* serialize the HeartBeatState */
@@ -564,6 +566,8 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             return DseGossipStates.toDse(states).entrySet();
         if (version >= MessagingService.VERSION_DS_20)
             return states;
+        if (version == MessagingService.VERSION_40)
+            states = withApache40States(states);
         Set<Map.Entry<ApplicationState, VersionedValue>> legacy = withLegacyIndexStatus(states);
         return version < MessagingService.VERSION_40 ? withoutBuildSuffix(legacy, version) : legacy;
     }
@@ -587,6 +591,21 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             return filteredStates;
         }
         return states;
+    }
+
+    /**
+     * Apache Cassandra 4.0 knows {@link #APACHE_40_STATES} states and 4.1 one more, and their gossip fails on a state
+     * past those, so the later padding states are left out at {@link MessagingService#VERSION_40}.
+     */
+    private static Set<Map.Entry<ApplicationState, VersionedValue>> withApache40States(Set<Map.Entry<ApplicationState, VersionedValue>> states)
+    {
+        Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+        {
+            if (state.getKey().ordinal() < APACHE_40_STATES)
+                filteredStates.add(state);
+        }
+        return filteredStates;
     }
 
     /**

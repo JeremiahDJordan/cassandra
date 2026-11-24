@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,9 +33,12 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.*;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.DseUpgradeGuards;
@@ -42,6 +46,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.schema.KeyspaceMetadata.validateKeyspaceName;
 
@@ -133,8 +138,17 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
 
+        List<InetAddressAndPort> withoutModes = ApacheUpgradePath.membersWithoutModes();
+        if (!withoutModes.isEmpty())
+            throw ire("Refused while the Apache upgrade path is active, as the members %s don't advertise their " +
+                      "storage_compatibility_mode and may be Apache Cassandra nodes, which pull schema only from nodes at " +
+                      "messaging version %d. Run it on a node in storage_compatibility_mode %s or on an Apache " +
+                      "Cassandra node, or retry once these nodes advertise their mode.",
+                      withoutModes, MessagingService.VERSION_50, StorageCompatibilityMode.CASSANDRA_5);
+
         SchemaTransformation transformation = DseUpgradeGuards.schemaChangesFrozen() || DseCompat.isDse51()
-                                              ? new DseSchemaStatement(this) : this;
+                                              ? new DseSchemaStatement(this)
+                                              : ApacheUpgradePath.checksSchemaChanges() ? compatibleWithApache() : this;
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
         clientWarnings(result.diff).forEach(ClientWarn.instance::warn);
@@ -198,6 +212,22 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         {
             return statement.toString();
         }
+    }
+
+    /**
+     * This statement's transformation, refused when its result has elements Apache Cassandra 5.0 doesn't read or
+     * accept.
+     */
+    private SchemaTransformation compatibleWithApache()
+    {
+        return schema -> {
+            Keyspaces after = apply(schema);
+            List<String> incompatibilities = SchemaCompatibility.incompatibilities(schema, after);
+            if (!incompatibilities.isEmpty())
+                throw ire("Refused while the Apache upgrade path is active, as Apache Cassandra 5.0 doesn't support: %s",
+                          String.join("; ", incompatibilities));
+            return after;
+        };
     }
 
     protected void validateDefaultTimeToLive(TableParams params)
