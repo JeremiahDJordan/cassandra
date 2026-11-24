@@ -207,7 +207,10 @@ public class CompactionTask extends AbstractCompactionTask
             return;
 
         if (DatabaseDescriptor.isSnapshotBeforeCompaction())
-            realm.snapshotWithoutMemtable(System.currentTimeMillis() + "-compact-" + realm.getTableName());
+        {
+            // the tasks of a parallel compaction can start in the same millisecond
+            realm.snapshotWithoutMemtable(System.currentTimeMillis() + "-compact-" + transaction.opId());
+        }
 
         // The set of sstables given here may be later modified by buildCompactionCandidatesForAvailableDiskSpace() and
         // the compaction iterators in CompactionController and OverlapTracker will reflect the updated set of sstables.
