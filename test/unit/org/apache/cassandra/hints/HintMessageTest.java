@@ -18,6 +18,8 @@
 package org.apache.cassandra.hints;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import org.junit.BeforeClass;
@@ -32,6 +34,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -40,17 +43,22 @@ import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 
 public class HintMessageTest
 {
     private static final String KEYSPACE = "hint_message_test";
     private static final String TABLE = "table";
+    private static final String DROPPED_TABLE = "dropped_table";
 
     @BeforeClass
     public static void setup()
     {
         SchemaLoader.prepareServer();
-        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+        SchemaLoader.createKeyspace(KEYSPACE,
+                                    KeyspaceParams.simple(1),
+                                    SchemaLoader.standardCFMD(KEYSPACE, TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, DROPPED_TABLE));
     }
 
     @Test
@@ -119,6 +127,33 @@ public class HintMessageTest
         assertEquals(hostId, deserializedMessage.hostId());
         assertNotNull(deserializedMessage.hint());
         assertHintsEqual(hint, deserializedMessage.hint());
+    }
+
+    @Test
+    public void testDeserializerSkipsHintsForDroppedTable() throws IOException
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, DROPPED_TABLE);
+        long now = FBUtilities.timestampMicros();
+        Mutation mutation = new RowUpdateBuilder(table, now, bytes("key")).clustering("column").add("val", "val").build();
+        HintMessage message = new HintMessage(UUID.randomUUID(), Hint.create(mutation, now / 1000));
+        int[] versions = { MessagingService.VERSION_DS_20, MessagingService.VERSION_60, MessagingService.current_version };
+        List<DataOutputBuffer> serialized = new ArrayList<>();
+        for (int version : versions)
+        {
+            DataOutputBuffer dob = new DataOutputBuffer();
+            HintMessage.serializer.serialize(message, dob, version);
+            serialized.add(dob);
+        }
+
+        SchemaTestUtil.announceTableDrop(KEYSPACE, DROPPED_TABLE);
+        for (int i = 0; i < versions.length; i++)
+        {
+            DataInputBuffer in = new DataInputBuffer(serialized.get(i).buffer(), false);
+            HintMessage deserialized = HintMessage.serializer.deserialize(in, versions[i]);
+            assertNull(deserialized.hint());
+            assertEquals(table.id, deserialized.unknownTableID());
+            assertEquals(0, in.available());
+        }
     }
 
     @Test
