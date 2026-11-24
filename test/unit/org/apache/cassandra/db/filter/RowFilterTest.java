@@ -35,6 +35,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
@@ -432,6 +433,43 @@ public class RowFilterTest
         filter = new RowFilter(root, false, IndexHints.NONE, OptimizerOptions.NONE);
         assertTrue(filter.hasStaticExpression());
         assertTrue(filter.hasStaticExpression());
+    }
+
+    /**
+     * A map entry restriction doesn't apply to a row of the other kind, whatever its operator: one on a static map to
+     * a regular row, one on a regular map to the static row.
+     */
+    @Test
+    public void testMapEntryRestrictionsOnRowsOfTheOtherKind()
+    {
+        MapType<Integer, Integer> mapType = MapType.getInstance(Int32Type.instance, Int32Type.instance, true);
+        TableMetadata metadata = TableMetadata.builder("testks", "testcf")
+                                              .addPartitionKeyColumn("pk", Int32Type.instance)
+                                              .addClusteringColumn("ck", Int32Type.instance)
+                                              .addStaticColumn("s", Int32Type.instance)
+                                              .addStaticColumn("sm", mapType)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .addRegularColumn("m", mapType)
+                                              .build();
+        ColumnMetadata s = metadata.getColumn(new ColumnIdentifier("s", true));
+        ColumnMetadata sm = metadata.getColumn(new ColumnIdentifier("sm", true));
+        ColumnMetadata v = metadata.getColumn(new ColumnIdentifier("v", true));
+        ColumnMetadata m = metadata.getColumn(new ColumnIdentifier("m", true));
+        Row staticRow = BTreeRow.singleCellRow(Clustering.STATIC_CLUSTERING, BufferCell.live(s, 1, Int32Type.instance.decompose(1)));
+        Row row = BTreeRow.singleCellRow(Clustering.make(Int32Type.instance.decompose(1)),
+                                         BufferCell.live(v, 1, Int32Type.instance.decompose(1)));
+        DecoratedKey key = Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(1));
+
+        for (Operator operator : new Operator[]{ Operator.EQ, Operator.NEQ, Operator.GT })
+        {
+            RowFilter.Builder builder = RowFilter.builder(false);
+            builder.addMapComparison(sm, Int32Type.instance.decompose(1), operator, Int32Type.instance.decompose(1));
+            assertTrue(operator.toString(), builder.build().isSatisfiedBy(metadata, key, row, 1));
+
+            builder = RowFilter.builder(false);
+            builder.addMapComparison(m, Int32Type.instance.decompose(1), operator, Int32Type.instance.decompose(1));
+            assertTrue(operator.toString(), builder.build().isSatisfiedBy(metadata, key, staticRow, 1));
+        }
     }
 
     /**

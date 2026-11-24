@@ -3140,9 +3140,10 @@ public class RowFilter
             // TODO: we should try to merge both code someday.
             assert value != null;
 
-            // the map of a partition key column is in the key, whatever the row
+            // an expression on a static map doesn't apply to regular rows, nor one on a regular map to the static row
+            // (the map of a partition key column is in the key, whatever the row)
             if (!column.isPartitionKey() && row.isStatic() != column.isStatic())
-                return operator != Operator.NEQ;
+                return true;
 
             return isSatisfiedByEntryValue(getEntryValue(metadata, partitionKey, row, nowInSec));
         }
