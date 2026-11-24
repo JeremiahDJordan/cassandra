@@ -20,6 +20,13 @@ package org.apache.cassandra.db;
 
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Test;
 
@@ -28,6 +35,13 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.snapshot.SnapshotOptions;
+import org.apache.cassandra.service.snapshot.SnapshotType;
+import org.apache.cassandra.service.snapshot.TableSnapshot;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class SnapshotTest extends CQLTester
 {
@@ -44,5 +58,37 @@ public class SnapshotTest extends CQLTester
         }
 
         SnapshotManager.instance.takeSnapshot("hello", getCurrentColumnFamilyStore().getKeyspaceTableName());
+    }
+
+    @Test
+    public void testSnapshotIfAbsentWithNameOfSnapshotBeingTaken() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, k int)");
+        execute("INSERT INTO %s (id, k) VALUES (1, 1)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // a snapshot held while it selects its sstables
+        CountDownLatch selecting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        SnapshotOptions held = new SnapshotOptions.Builder("beingTaken", SnapshotType.USER, sstable -> {
+            selecting.countDown();
+            Uninterruptibles.awaitUninterruptibly(release, 1, TimeUnit.MINUTES);
+            return true;
+        }, cfs.getKeyspaceTableName()).skipFlush().cfs(cfs).build();
+        CompletableFuture<List<TableSnapshot>> taken = CompletableFuture.supplyAsync(() -> SnapshotManager.instance.takeSnapshot(held));
+        assertTrue(selecting.await(1, TimeUnit.MINUTES));
+        assertFalse(cfs.snapshotWithoutMemtableIfAbsent("beingTaken", Instant.now()));
+        assertFalse(taken.isDone());
+        release.countDown();
+        assertEquals(1, taken.get(1, TimeUnit.MINUTES).size());
+        assertFalse(cfs.snapshotWithoutMemtableIfAbsent("beingTaken", Instant.now()));
+
+        // a snapshot that fails releases its name
+        SnapshotOptions failing = new SnapshotOptions.Builder("failed", SnapshotType.USER, sstable -> {
+            throw new RuntimeException("failed");
+        }, cfs.getKeyspaceTableName()).skipFlush().cfs(cfs).build();
+        assertTrue(SnapshotManager.instance.takeSnapshot(failing).isEmpty());
+        assertTrue(cfs.snapshotWithoutMemtableIfAbsent("failed", Instant.now()));
     }
 }

@@ -23,9 +23,12 @@ import java.nio.file.FileStore;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.assertj.core.api.Assertions;
@@ -64,6 +67,7 @@ import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.utils.NonThrowingCloseable;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
@@ -1058,18 +1062,20 @@ public class CompactionsCQLTest extends CQLTester
             cfs.forceMajorCompaction(true, 8);
 
             assertTrue(Collections.disjoint(before, cfs.getLiveSSTables()));
-            long compactionSnapshots = cfs.listSnapshots().keySet().stream()
-                                       .map(tag -> Long.parseLong(tag.substring(0, tag.indexOf('-'))))
-                                       .filter(m -> m > millis + 20)
-                                       .count();
-            assertTrue(compactionSnapshots > 1);
+            List<Long> compactionSnapshots = SnapshotManager.instance.getSnapshots(s -> s.getKeyspaceName().equals(KEYSPACE) && s.getTableName().equals(cfs.name))
+                                                                     .stream()
+                                                                     .map(s -> Long.parseLong(s.getTag().substring(0, s.getTag().indexOf('-'))))
+                                                                     .filter(m -> m > millis + 20)
+                                                                     .collect(Collectors.toList());
+            assertTrue(compactionSnapshots.size() > 1);
+            assertEquals(compactionSnapshots.size(), compactionSnapshots.stream().distinct().count());
             assertEquals(8000, execute("SELECT * FROM %s").size());
         }
         finally
         {
             DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
             CompactionTask.setLastSnapshotMillis(0);
-            cfs.clearSnapshot("");
+            SnapshotManager.instance.clearAllSnapshots(KEYSPACE, cfs.name);
         }
     }
 

@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
+import javax.annotation.Nullable;
 import javax.management.openmbean.TabularData;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -424,6 +425,17 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
         return executeTask(new TakeSnapshotTask(this, options));
     }
 
+    /**
+     * Takes the snapshot unless a snapshot of the same name exists or is being taken for one of its tables.
+     *
+     * @return the snapshots taken, or null if the name is taken
+     */
+    @Nullable
+    public List<TableSnapshot> takeSnapshotIfAbsent(SnapshotOptions options)
+    {
+        return executeTask(new TakeSnapshotTask(this, options), false);
+    }
+
     // Super methods
 
     @Override
@@ -534,9 +546,15 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
     @VisibleForTesting
     List<TableSnapshot> executeTask(TakeSnapshotTask task)
     {
+        return executeTask(task, true);
+    }
+
+    private List<TableSnapshot> executeTask(TakeSnapshotTask task, boolean failIfExists)
+    {
         try
         {
-            prePopulateSnapshots(task);
+            if (!prePopulateSnapshots(task, failIfExists))
+                return null;
             return task.call();
         }
         catch (Throwable t)
@@ -569,8 +587,10 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
      * they would be present but in fact they are just going through the process of being taken.
      *
      * @param task task to process
+     * @param failIfExists whether a snapshot that already exists is an error
+     * @return false if a snapshot already exists and {@code failIfExists} is false, ephemeral or not
      */
-    private synchronized void prePopulateSnapshots(TakeSnapshotTask task)
+    private synchronized boolean prePopulateSnapshots(TakeSnapshotTask task, boolean failIfExists)
     {
         Map<ColumnFamilyStore, TableSnapshot> snapshotsToCreate = task.getSnapshotsToCreate();
         Map<ColumnFamilyStore, TableSnapshot> snapshotsToOverwrite = new HashMap<>();
@@ -583,6 +603,9 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
                 TableSnapshot snapshotToCreate = toCreateEntry.getValue();
                 if (existingSnapshot.equals(toCreateEntry.getValue()))
                 {
+                    if (!failIfExists)
+                        return false;
+
                     if (!task.options.ephemeral)
                     {
                         throw new RuntimeException(format("Snapshot %s for %s.%s already exists.",
@@ -600,6 +623,7 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
         snapshotsToCreate.putAll(snapshotsToOverwrite);
 
         snapshots.addAll(toCreate);
+        return true;
     }
 
     private static ScheduledExecutorPlus createSnapshotCleanupExecutor()

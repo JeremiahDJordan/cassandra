@@ -4432,13 +4432,27 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public TableSnapshot snapshotWithoutMemtable(String snapshotName, Instant creationTime)
     {
+        return snapshotWithoutMemtable(snapshotName, creationTime, true);
+    }
+
+    @Override
+    public boolean snapshotWithoutMemtableIfAbsent(String snapshotName, Instant creationTime)
+    {
+        return snapshotWithoutMemtable(snapshotName, creationTime, false) != null;
+    }
+
+    private TableSnapshot snapshotWithoutMemtable(String snapshotName, Instant creationTime, boolean failIfExists)
+    {
         // USER keeps the given name as is; system snapshot types add their own prefix to it
         SnapshotOptions options = new SnapshotOptions.Builder(snapshotName, SnapshotType.USER, sstable -> true, getKeyspaceTableName())
                                   .creationTime(creationTime)
                                   .skipFlush()
                                   .cfs(this)
                                   .build();
-        List<TableSnapshot> snapshots = SnapshotManager.instance.takeSnapshot(options);
+        List<TableSnapshot> snapshots = failIfExists ? SnapshotManager.instance.takeSnapshot(options)
+                                                     : SnapshotManager.instance.takeSnapshotIfAbsent(options);
+        if (snapshots == null)
+            return null;
         // TakeSnapshotTask logs and drops a snapshot it fails to create
         if (snapshots.isEmpty())
             throw new RuntimeException(String.format("Unable to create snapshot %s for %s", snapshotName, getKeyspaceTableName()));
