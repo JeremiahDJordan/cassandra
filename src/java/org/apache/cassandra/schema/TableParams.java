@@ -381,9 +381,20 @@ public final class TableParams
 
     public void appendCqlTo(CqlBuilder builder, boolean isView)
     {
-        StorageCompatibilityMode compatibilityMode = storageCompatibilityModeOverride != null
-                                                      ? storageCompatibilityModeOverride
-                                                      : StorageCompatibilityMode.current();
+        appendCqlTo(builder, isView, false);
+    }
+
+    /**
+     * @param allOptions whether to write every option in its current form, whatever this node's storage compatibility
+     *                   mode and auto-repair settings
+     */
+    public void appendCqlTo(CqlBuilder builder, boolean isView, boolean allOptions)
+    {
+        StorageCompatibilityMode compatibilityMode = allOptions
+                                                     ? StorageCompatibilityMode.NONE
+                                                     : storageCompatibilityModeOverride != null
+                                                       ? storageCompatibilityModeOverride
+                                                       : StorageCompatibilityMode.current();
         boolean usePre50Schema = compatibilityMode.isBefore(5);
 
         // option names should be in alphabetical order
@@ -463,10 +474,11 @@ public final class TableParams
 
         builder.append("AND speculative_retry = ").appendWithSingleQuotes(speculativeRetry.toString());
         // The 5.0 schema tables have an auto_repair column only with AUTOREPAIR_ENABLE, and the pre-5.0 ones never
-        if (!usePre50Schema
-            && (!compatibilityMode.isBefore(6) || CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
-            && DatabaseDescriptor.getRawConfig() != null
-            && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        if (allOptions
+            || (!usePre50Schema
+                && (!compatibilityMode.isBefore(6) || CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
+                && DatabaseDescriptor.getRawConfig() != null
+                && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled()))
         {
             builder.newLine()
                 .append("AND auto_repair = ").append(autoRepair.asMap());

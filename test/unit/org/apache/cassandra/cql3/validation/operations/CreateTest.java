@@ -33,6 +33,8 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Duration;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.PersistentMemoryMemtable;
@@ -48,11 +50,15 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.schema.AutoRepairParams;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableParams;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
@@ -812,6 +818,47 @@ public class CreateTest extends CQLTester
         assertThrowsConfigurationException("Unknown compression options unknownOption",
                                            "CREATE TABLE %s (a text, b int, c int, primary key (a, b))"
                                             + " WITH compression = { 'class' : 'SnappyCompressor', 'unknownOption' : 32 };");
+    }
+
+    @Test
+    public void testReplayedCreateTableKeepsEveryOption()
+    {
+        String options = " (k int PRIMARY KEY, v int) WITH auto_repair = {'full_enabled': 'false', 'priority': '3'} " +
+                         "AND allow_auto_snapshot = false AND incremental_backups = false";
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode statementMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1,
+                                                                                          StorageCompatibilityMode.HCD_2,
+                                                                                          StorageCompatibilityMode.NONE })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(statementMode);
+                String table = createTableName();
+                AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.getStatement("CREATE TABLE " + keyspace() + '.' + table + options,
+                                                                                                    ClientState.forInternalCalls());
+                TableParams created = appliedParams(statement, table);
+                AlterSchemaStatement replayed = (AlterSchemaStatement) QueryProcessor.getStatement(statement.cql(), ClientState.forInternalCalls());
+                assertEquals(statementMode.toString(), created, appliedParams(replayed, table));
+            }
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            String source = createTable("CREATE TABLE %s" + options);
+            AutoRepairParams sourceAutoRepair = currentTableMetadata().params.autoRepair;
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+            String copy = createTableName();
+            AlterSchemaStatement like = (AlterSchemaStatement) QueryProcessor.getStatement(String.format("CREATE TABLE %s.%s LIKE %s.%s", keyspace(), copy, keyspace(), source),
+                                                                                           ClientState.forInternalCalls());
+            assertEquals(sourceAutoRepair, appliedParams(like, copy).autoRepair);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    private TableParams appliedParams(AlterSchemaStatement statement, String table)
+    {
+        return statement.apply(ClusterMetadata.current()).getNullable(keyspace()).getTableNullable(table).params;
     }
 
     @Test

@@ -1836,11 +1836,32 @@ public class TableMetadata implements SchemaElement
         return builder.toString();
     }
 
+    /**
+     * The statement creating this table for text other nodes parse again, such as the metadata log: every table option
+     * is written in its current form, whatever this node's storage compatibility mode and auto-repair settings.
+     */
+    public String toCqlStringWithAllOptions(boolean withDroppedColumns, boolean withInternals, boolean ifNotExists)
+    {
+        CqlBuilder builder = new CqlBuilder(2048);
+        appendCqlTo(builder, false, withDroppedColumns, withInternals, ifNotExists, true);
+        return builder.toString();
+    }
+
     public void appendCqlTo(CqlBuilder builder,
                             boolean withWarnings,
                             boolean includeDroppedColumns,
                             boolean withInternals,
                             boolean ifNotExists)
+    {
+        appendCqlTo(builder, withWarnings, includeDroppedColumns, withInternals, ifNotExists, false);
+    }
+
+    void appendCqlTo(CqlBuilder builder,
+                     boolean withWarnings,
+                     boolean includeDroppedColumns,
+                     boolean withInternals,
+                     boolean ifNotExists,
+                     boolean allOptions)
     {
         assert !isView();
 
@@ -1877,7 +1898,7 @@ public class TableMetadata implements SchemaElement
         builder.append(" WITH ")
                .increaseIndent();
 
-        appendTableOptions(builder, withInternals, includeDroppedColumns);
+        appendTableOptions(builder, withInternals, includeDroppedColumns, allOptions);
 
         builder.decreaseIndent();
 
@@ -1935,7 +1956,7 @@ public class TableMetadata implements SchemaElement
         builder.append(')').newLine();
     }
 
-    void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns)
+    void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns, boolean allOptions)
     {
         if (withInternals)
             builder.append("ID = ")
@@ -1960,7 +1981,7 @@ public class TableMetadata implements SchemaElement
         {
             if (includeDroppedColumns)
                 appendDropColumns(builder);
-            params.appendCqlTo(builder, isView());
+            params.appendCqlTo(builder, isView(), allOptions);
         }
         builder.append(";");
     }
@@ -2175,11 +2196,12 @@ public class TableMetadata implements SchemaElement
         }
 
         @Override
-        public void appendCqlTo(CqlBuilder builder,
-                                boolean withWarnings,
-                                boolean includeDroppedColumns,
-                                boolean internals,
-                                boolean ifNotExists)
+        void appendCqlTo(CqlBuilder builder,
+                         boolean withWarnings,
+                         boolean includeDroppedColumns,
+                         boolean internals,
+                         boolean ifNotExists,
+                         boolean allOptions)
         {
             if (withWarnings)
             {
@@ -2196,7 +2218,7 @@ public class TableMetadata implements SchemaElement
                        .newLine();
             }
 
-            super.appendCqlTo(builder, withWarnings, includeDroppedColumns, internals, ifNotExists);
+            super.appendCqlTo(builder, withWarnings, includeDroppedColumns, internals, ifNotExists, allOptions);
 
             if (withWarnings)
             {
@@ -2206,7 +2228,7 @@ public class TableMetadata implements SchemaElement
         }
 
         @Override
-        void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns)
+        void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns, boolean allOptions)
         {
             builder.append("COMPACT STORAGE")
                    .newLine()
@@ -2242,7 +2264,7 @@ public class TableMetadata implements SchemaElement
             {
                 if (includeDroppedColumns)
                     super.appendDropColumns(builder);
-                params.appendCqlTo(builder, isView());
+                params.appendCqlTo(builder, isView(), allOptions);
             }
             builder.append(";");
         }

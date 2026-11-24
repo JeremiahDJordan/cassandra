@@ -193,7 +193,7 @@ public final class ViewMetadata implements SchemaElement
                .append(" WITH ")
                .increaseIndent();
 
-        metadata.appendTableOptions(builder, internals, false);
+        metadata.appendTableOptions(builder, internals, false, false);
     }
 
     /**
