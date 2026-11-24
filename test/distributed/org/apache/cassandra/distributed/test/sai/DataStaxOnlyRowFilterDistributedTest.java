@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.sai;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,7 +66,15 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         new String[]{ "SELECT k FROM %s.t WHERE n = 1 OR n = 2", "The OR operator" },
         new String[]{ "SELECT k FROM %s.t WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE" },
         new String[]{ "SELECT k FROM %s.t ORDER BY n ASC LIMIT 3", "ORDER BY on a non-clustering column" },
-        new String[]{ "SELECT k FROM %s.t ORDER BY v BM25 OF 'apple' LIMIT 3", "ORDER BY BM25" });
+        new String[]{ "SELECT k FROM %s.t ORDER BY v BM25 OF 'apple' LIMIT 3", "ORDER BY BM25" },
+        // the SAI filtering of Apache Cassandra 5.0 nodes ignores !=, which NOT IN is sent as
+        new String[]{ "SELECT k FROM %s.t WHERE n >= 0 AND n != 1 ALLOW FILTERING", RowFilter.SAI_EXCLUSION },
+        new String[]{ "SELECT k FROM %s.t WHERE a = 'APPLE' AND n NOT IN (1, 2) ALLOW FILTERING", RowFilter.SAI_EXCLUSION },
+        // the SAI filtering of Apache Cassandra 5.0 nodes compares the whole frozen collection with the element
+        new String[]{ "SELECT k FROM %s.t WHERE n = 1 AND fs CONTAINS 1 ALLOW FILTERING", RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION });
+
+    /** A query whose IN the SAI of Apache Cassandra 5.0 nodes refuses at a consistency level that needs reconciliation. */
+    private static final String NON_STRICT_IN_QUERY = "SELECT k FROM %s.t WHERE n IN (1, 5) AND m['a'] = 1 ALLOW FILTERING";
 
     /** Queries that Apache Cassandra 5.0 nodes can deserialize, with the number of rows they find. */
     private static final Map<String, Integer> APACHE_QUERIES = new LinkedHashMap<>();
@@ -76,7 +85,11 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n NOT IN (1, 2) ALLOW FILTERING", 1);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n > 0 AND n < 2", 1);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n != 2 ALLOW FILTERING", 2);
+        // a read of a single row doesn't use the index
+        APACHE_QUERIES.put("SELECT k FROM %s.t WHERE k = 1 AND n >= 0 AND n != 1 ALLOW FILTERING", 0);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE s CONTAINS 1 ALLOW FILTERING", 3);
+        APACHE_QUERIES.put("SELECT k FROM %s.t WHERE fs CONTAINS 1 ALLOW FILTERING", 3);
+        APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n = 1 AND fs = {1, 2} ALLOW FILTERING", 1);
         // sent as the analyzed equality it is on a non-tokenizing index
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE a = 'APPLE'", 3);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE a : 'APPLE'", 3);
@@ -105,12 +118,14 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
 
             for (String[] query : DATASTAX_ONLY_QUERIES)
             {
-                // BM25 needs a later SAI version than the default one of this cluster, and isn't about messaging
-                if (query[1].contains("BM25"))
+                // BM25 needs a later SAI version than the default one of this cluster, and isn't about messaging. SAI
+                // fails CONTAINS on an unindexed frozen collection.
+                if (query[1].contains("BM25") || query[1].equals(RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION))
                     continue;
                 assertAccepted(cluster, query[0]);
             }
             assertRowCounts(cluster, APACHE_QUERIES);
+            assertRowCounts(cluster, Collections.singletonMap(NON_STRICT_IN_QUERY, 1));
         }
     }
 
@@ -130,6 +145,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
 
             assertRejected(cluster, DATASTAX_ONLY_QUERIES);
             assertRowCounts(cluster, APACHE_QUERIES);
+            assertNonStrictInRejected(cluster);
         }
     }
 
@@ -153,6 +169,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             assertRowCounts(cluster, APACHE_QUERIES);
 
             assertRejected(cluster, DATASTAX_ONLY_QUERIES);
+            assertNonStrictInRejected(cluster);
         }
     }
 
@@ -181,7 +198,9 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             for (String query : Arrays.asList("SELECT k FROM %s.t WHERE n = 1 OR n = 2",
                                               "SELECT k FROM %s.t WHERE s NOT CONTAINS 7 ALLOW FILTERING",
                                               "SELECT k FROM %s.t WHERE k = 1 AND s NOT CONTAINS 7 ALLOW FILTERING",
-                                              "SELECT k FROM %s.t WHERE m['a'] > 0"))
+                                              "SELECT k FROM %s.t WHERE m['a'] > 0",
+                                              "SELECT k FROM %s.t WHERE n >= 0 AND n != 1 ALLOW FILTERING",
+                                              NON_STRICT_IN_QUERY))
             {
                 long start = System.nanoTime();
                 Assertions.assertThatThrownBy(() -> cluster.coordinator(2).execute(withKeyspace(query), ConsistencyLevel.ALL))
@@ -212,8 +231,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         for (int node = 1; node <= cluster.size(); node++)
         {
             cluster.get(node).schemaChangeInternal(withKeyspace("CREATE TABLE IF NOT EXISTS %s.t " +
-                                                                "(k int PRIMARY KEY, n int, s set<int>, v text, a text, u text, " +
-                                                                "m map<text, int>, vec vector<float, 2>) " +
+                                                                "(k int PRIMARY KEY, n int, s set<int>, fs frozen<set<int>>, v text, a text, " +
+                                                                "u text, m map<text, int>, vec vector<float, 2>) " +
                                                                 "WITH ID = " + tableId));
             cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX IF NOT EXISTS n_idx ON %s.t(n) USING 'StorageAttachedIndex'"));
             cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX IF NOT EXISTS v_idx ON %s.t(v) USING 'StorageAttachedIndex' " +
@@ -233,8 +252,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
 
         for (int k = 0; k < 3; k++)
         {
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, n, s, v, a, u, m, vec) " +
-                                                        "VALUES (?, ?, {1, 2}, 'apple pie', 'Apple', 'Apple', {'a': 1}, [1, 1])"),
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, n, s, fs, v, a, u, m, vec) " +
+                                                        "VALUES (?, ?, {1, 2}, {1, 2}, 'apple pie', 'Apple', 'Apple', {'a': 1}, [1, 1])"),
                                            ConsistencyLevel.ALL, k, k);
         }
     }
@@ -261,7 +280,26 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         }
     }
 
+    /**
+     * The IN of {@link #NON_STRICT_IN_QUERY} is rejected at ALL, and accepted at ONE, which needs no reconciliation.
+     */
+    private static void assertNonStrictInRejected(Cluster cluster)
+    {
+        String feature = String.format(RowFilter.SAI_NON_STRICT_OPERATOR, "IN");
+        assertRejected(cluster, Collections.singletonList(new String[]{ NON_STRICT_IN_QUERY, feature }), ConsistencyLevel.ALL);
+        for (int i = 1; i <= cluster.size(); i++)
+        {
+            Object[][] rows = cluster.coordinator(i).execute(withKeyspace(NON_STRICT_IN_QUERY), ConsistencyLevel.ONE);
+            Assertions.assertThat(rows.length).as("node" + i).isEqualTo(1);
+        }
+    }
+
     private static void assertRejected(Cluster cluster, List<String[]> queries)
+    {
+        assertRejected(cluster, queries, ConsistencyLevel.ONE);
+    }
+
+    private static void assertRejected(Cluster cluster, List<String[]> queries, ConsistencyLevel consistency)
     {
         List<String> notRejected = new ArrayList<>();
         for (String[] query : queries)
@@ -272,7 +310,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                 ICoordinator coordinator = cluster.coordinator(i);
                 try
                 {
-                    coordinator.execute(withKeyspace(query[0]), ConsistencyLevel.ONE);
+                    coordinator.execute(withKeyspace(query[0]), consistency);
                     notRejected.add("node" + i + ": " + query[0]);
                 }
                 catch (Throwable t)
