@@ -63,6 +63,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
@@ -1899,6 +1900,43 @@ public class SecondaryIndexTest extends CQLTester
 
         assertRows(execute("SELECT * FROM %s WHERE pk=1 AND ck=2"), row(1, 2, 3));
         assertRows(execute("SELECT * FROM %s WHERE v=3"), row(1, 2, 3));
+    }
+
+    @Test
+    public void testDefaultIndexClassOnReplay()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String create = formatQuery("CREATE INDEX v_idx ON %s (v)");
+
+        String legacy = loggedCreateIndex(create);
+        String sai;
+        try (WithProperties properties = new WithProperties().set(DEFAULT_INDEX_CLASS, StorageAttachedIndex.class.getName()))
+        {
+            // a node with a default index class replays a legacy index as legacy
+            assertFalse(replayedIndex(legacy).isCustom());
+            sai = loggedCreateIndex(create);
+        }
+        // a node without one replays the default index class of the node the statement was submitted to
+        assertEquals(StorageAttachedIndex.class.getName(), replayedIndex(sai).getIndexClassName());
+    }
+
+    private static String loggedCreateIndex(String cql)
+    {
+        CreateIndexStatement statement = (CreateIndexStatement) QueryProcessor.getStatement(cql, ClientState.forInternalCalls());
+        statement.validate(ClientState.forInternalCalls());
+        statement.apply(ClusterMetadata.current());
+        return statement.cql();
+    }
+
+    private IndexMetadata replayedIndex(String cql)
+    {
+        CreateIndexStatement statement = (CreateIndexStatement) QueryProcessor.getStatement(cql, ClientState.forInternalCalls());
+        return statement.apply(ClusterMetadata.current())
+                        .getNullable(keyspace())
+                        .getTableNullable(currentTable())
+                        .indexes
+                        .get("v_idx")
+                        .get();
     }
 
     private ResultMessage.Prepared prepareStatement(String cql)
