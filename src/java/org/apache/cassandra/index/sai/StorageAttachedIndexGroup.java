@@ -128,7 +128,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                             ? Optional.of(new TableStateMetrics(baseCfs.metadata(), this))
                             : Optional.empty();
         this.groupMetrics = new IndexGroupMetrics(baseCfs.metadata(), this);
-        this.contextManager = new SSTableContextManager(baseCfs.getTracker(), this::currentVersion);
+        this.contextManager = new SSTableContextManager(baseCfs.getTracker(), () -> currentVersion().forNewComponents());
         this.version = versionForNewSSTables(baseCfs);
 
         Tracker tracker = baseCfs.getTracker();
@@ -288,7 +288,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         // The version is decided for the indexes written, which a concurrent CREATE or DROP INDEX can't change.
         Set<StorageAttachedIndex> indexes = getIndexes();
-        IndexDescriptor indexDescriptor = IndexDescriptor.empty(descriptor, tableMetadata.comparator, currentVersion(indexes));
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(descriptor, tableMetadata.comparator, currentVersion(indexes).forNewComponents());
         try
         {
             return new StorageAttachedIndexWriter(indexDescriptor, tableMetadata, indexes, tracker, keyCount, baseCfs.metric);
@@ -314,7 +314,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public Set<Component> componentsForNewSSTable()
     {
         // The writer decides its version when it opens, and the TOC lists the components it writes.
-        return IndexDescriptor.componentsForNewlyFlushedSSTable(indices, version, baseCfs.metadata().hasClustering());
+        return IndexDescriptor.componentsForNewlyFlushedSSTable(indices, version.forNewComponents(), baseCfs.metadata().hasClustering());
     }
 
     @Override
@@ -449,6 +449,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      */
     void removeApacheComponents(SSTableReader sstable, boolean reserved)
     {
+        // builds that write Apache Cassandra's format replace none of its components
+        if (Version.writesApacheFormat())
+            return;
         Set<Component> apacheComponents = apacheComponents(sstable);
         if (apacheComponents.isEmpty())
             return;
@@ -554,7 +557,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 sstable.unregisterComponents(components, cfs.getTracker());
                 logger.debug("[{}.{}.{}] Unregistered the Apache Cassandra SAI components of the dropped index from {}",
                              cfs.getKeyspaceName(), cfs.name, indexName, sstable.descriptor);
-                deleteFilesWhenNotStreamed(sstable, components);
+                deleteFilesWhenNotStreamed(sstable, indexName, components);
             }
             catch (Throwable t)
             {
@@ -573,9 +576,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      * Discards the components written by Apache Cassandra for the provided index name from the provided SSTables of the
      * table, for an index of that name added to it: unregistered from the TOC and deleted right away, even if the TOC
      * can't be rewritten.
+     *
+     * @return false if the completion marker of such components is still on disk on an SSTable
      */
-    static void discardApacheIndexComponents(ColumnFamilyStore cfs, String indexName, Collection<SSTableReader> sstables)
+    static boolean discardApacheIndexComponents(ColumnFamilyStore cfs, String indexName, Collection<SSTableReader> sstables)
     {
+        boolean discarded = true;
         for (SSTableReader sstable : sstables)
         {
             Set<Component> components = apacheIndexComponents(sstable, indexName);
@@ -604,6 +610,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                                                        markerName));
                 if (marker.exists())
                 {
+                    discarded = false;
                     logger.error("[{}.{}.{}] Could not delete {}, the completion marker of the Apache Cassandra SAI " +
                                  "components of an index of the same name",
                                  cfs.getKeyspaceName(), cfs.name, indexName, marker);
@@ -619,6 +626,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 ref.release();
             }
         }
+        return discarded;
     }
 
     private static Set<Component> apacheIndexComponents(SSTableReader sstable, String indexName)
@@ -634,16 +642,22 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
-     * Deletes the files of the provided (unregistered) components of the provided SSTable under its stream/rebuild
-     * reservation, now if possible, or once no stream or rebuild holds it.
+     * Deletes the files of the provided (unregistered) components of the provided dropped index of the provided SSTable
+     * under its stream/rebuild reservation, now if possible, or once no stream or rebuild holds it. Not once an index
+     * of the same name has been created: it has discarded them (see {@link StorageAttachedIndex#onAddedToExistingTable}),
+     * and in storage_compatibility_mode CASSANDRA_5 it writes its own files under the same names.
      */
-    static void deleteFilesWhenNotStreamed(SSTableReader sstable, Set<Component> components)
+    static void deleteFilesWhenNotStreamed(SSTableReader sstable, String indexName, Set<Component> components)
     {
         if (sstable.streamRebuildState().tryBeginRebuild())
         {
             try
             {
-                deleteFiles(sstable, components);
+                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+                {
+                    if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
+                        deleteFiles(sstable, components);
+                }
             }
             finally
             {
@@ -653,7 +667,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         else
         {
             sstable.streamRebuildState().runWhenNormal(() -> ScheduledExecutors.optionalTasks.execute(
-                () -> deleteFilesWhenNotStreamed(sstable, components)));
+                () -> deleteFilesWhenNotStreamed(sstable, indexName, components)));
         }
     }
 
@@ -958,7 +972,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                          ? tracked
                                          : IndexDescriptor.load(sstable, Collections.emptySet());
             IndexComponents.ForRead components = descriptor.perSSTableComponents();
-            // a build replaces the components written by Apache Cassandra
+            // Apache Cassandra's format can have any index, and a build that doesn't write it replaces its components
             if (components.isComplete() && !components.version().isApache())
                 versions.add(components.version());
         }

@@ -111,6 +111,10 @@ public class PostingsWriter implements Closeable
     // multiple postings list for the segment, this number could exceed Integer.MAX_VALUE, so we use a long.
     private long totalPostings;
     private final boolean writeFrequencies;
+    // Apache Cassandra 5.0's layout: the first block of a list starts with its first posting, from which its deltas
+    // start, and every block has blockEntries values
+    private final boolean apache;
+    private long firstPosting = -1;
 
     public PostingsWriter(IndexComponents.ForWrite components) throws IOException
     {
@@ -141,6 +145,8 @@ public class PostingsWriter implements Closeable
         this.writeFrequencies = writeFrequencies;
         this.blockEntries = blockEntries;
         this.dataOutput = dataOutput;
+        this.apache = dataOutput.version().isApache();
+        assert !(apache && writeFrequencies) : "Apache Cassandra postings have no frequencies";
         startOffset = dataOutput.getFilePointer();
         deltaBuffer = new long[blockEntries];
         freqBuffer = new int[blockEntries];
@@ -224,7 +230,16 @@ public class PostingsWriter implements Closeable
             throw new IllegalArgumentException(String.format(POSTINGS_MUST_BE_SORTED_ERROR_MSG, segmentRowId, lastSegmentRowId));
 
         assert freq > 0;
-        final long delta = segmentRowId - lastSegmentRowId;
+        final long delta;
+        if (apache && bufferUpto == 0 && blockOffsets.isEmpty())
+        {
+            firstPosting = segmentRowId;
+            delta = 0;
+        }
+        else
+        {
+            delta = segmentRowId - lastSegmentRowId;
+        }
         deltaBuffer[bufferUpto] = delta;
         freqBuffer[bufferUpto] = min(freq, 255);
         bufferUpto++;
@@ -292,18 +307,26 @@ public class PostingsWriter implements Closeable
         // Use the maximum bits needed for either value type
         final int bitsPerValue = maxValue == 0 ? 0 : LuceneCompat.directWriterUnsignedBitsRequired(dataOutput.order(), maxValue);
         
+        if (firstPosting >= 0)
+        {
+            dataOutput.writeVLong(firstPosting);
+            firstPosting = -1;
+        }
         dataOutput.writeByte((byte) bitsPerValue);
         if (bitsPerValue > 0) {
             // Write interleaved [delta][freq] pairs
             final DirectWriterAdapter writer = LuceneCompat.directWriterGetInstance(dataOutput.order(),
                                                                                     dataOutput,
-                                                                                    writeFrequencies ? entries * 2L : entries,
+                                                                                    apache ? blockEntries : writeFrequencies ? entries * 2L : entries,
                                                                                     bitsPerValue);
             for (int i = 0; i < entries; ++i) {
                 writer.add(deltaBuffer[i]);
                 if (writeFrequencies)
                     writer.add(freqBuffer[i]);
             }
+            // Apache Cassandra pads the last block with zeros
+            for (int i = entries; apache && i < blockEntries; i++)
+                writer.add(0);
             writer.finish();
         }
     }
