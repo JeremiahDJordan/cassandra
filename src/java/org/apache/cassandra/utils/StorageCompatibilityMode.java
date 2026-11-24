@@ -135,6 +135,15 @@ public enum StorageCompatibilityMode
         return isDse6() || isDse51();
     }
 
+    /**
+     * Whether the memtable option is stored in system_schema as the {@code frozen<map<text, text>>} of HCD 1.x: in the
+     * modes before 5.0 but CASSANDRA_4, which stores it as text as Cassandra 4.1 does.
+     */
+    public boolean storesMemtableAsMap()
+    {
+        return isBefore(5) && this != CASSANDRA_4;
+    }
+
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
         if (selectedFormat.name().equals(BtiFormat.NAME) && this == StorageCompatibilityMode.CASSANDRA_4)
