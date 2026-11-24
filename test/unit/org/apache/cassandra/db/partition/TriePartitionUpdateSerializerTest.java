@@ -1985,8 +1985,8 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         ColumnMetadata column = metadata.getColumn(ByteBufferUtil.bytes("m"));
         CellPath path = CellPath.create(ByteBufferUtil.bytes("a"));
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> row = TrieBackedRow.newTrie();
-        row.putRecursive(ByteComparable.EMPTY, LivenessInfo.EMPTY, (existing, update) -> update);
-        row.putRecursive(v -> ByteSource.concat(TrieBackedRow.columnKey(metadata.regularAndStaticColumns().regulars, column),
+        row.putSingleton(ByteComparable.EMPTY, LivenessInfo.EMPTY, (existing, update) -> update);
+        row.putSingleton(v -> ByteSource.concat(TrieBackedRow.columnKey(metadata.regularAndStaticColumns().regulars, column),
                                                 TrieBackedRow.cellPathKey(column, path, v)),
                          BufferCell.live(column, 2000, ByteBufferUtil.bytes("1"), path),
                          (existing, update) -> update);

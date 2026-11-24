@@ -280,11 +280,11 @@ public class TrieBackedRowTest
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data = TrieBackedRow.newTrie();
         try
         {
-            data.putRecursive(ByteComparable.EMPTY, LivenessInfo.create(100, now), (x, y) -> y);
-            data.putRecursive(TrieBackedRow.encodeUnsignedInt(0), BufferCell.live(a, 100, ByteBufferUtil.bytes(1)), (x, y) -> y);
+            data.putSingleton(ByteComparable.EMPTY, LivenessInfo.create(100, now), (x, y) -> y);
+            data.putSingleton(TrieBackedRow.encodeUnsignedInt(0), BufferCell.live(a, 100, ByteBufferUtil.bytes(1)), (x, y) -> y);
             CellPath path = CellPath.create(ByteBufferUtil.bytes(1));
-            data.putRecursive(TrieBackedRow.cellKey(1, m, path), BufferCell.live(m, 102, ByteBufferUtil.bytes("x"), path), (x, y) -> y);
-            data.putRecursive(TrieBackedRow.encodeUnsignedInt(1), TrieBackedRow.COMPLEX_COLUMN_MARKER, (x, y) -> y);
+            data.putSingleton(TrieBackedRow.cellKey(1, m, path), BufferCell.live(m, 102, ByteBufferUtil.bytes("x"), path), (x, y) -> y);
+            data.putSingleton(TrieBackedRow.encodeUnsignedInt(1), TrieBackedRow.COMPLEX_COLUMN_MARKER, (x, y) -> y);
             data.mutator(noConflictInData(), mergeTombstoneRanges(), noIncomingSelfDeletion(), noExistingSelfDeletion(), true, Predicates.alwaysFalse())
                 .delete(RangeTrie.branch(TrieBackedRow.encodeUnsignedInt(1),
                                          TrieBackedPartition.BYTE_COMPARABLE_VERSION,

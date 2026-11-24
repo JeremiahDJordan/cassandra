@@ -195,7 +195,7 @@ public class TrieBackedRow extends AbstractRow
         LivenessInfo info = row.primaryKeyLivenessInfo();
         boolean hasLiveness = !info.isEmpty() && !rowDeletion.deletes(info);
         if (hasLiveness)
-            trie.putRecursive(rowKey, info, (x, y) -> y);
+            trie.putSingleton(rowKey, info, (x, y) -> y);
         if (!rowDeletion.isLive())
             mutator.delete(rowDeletionTrie(rowDeletion).prefixedBy(rowKey));
 
@@ -226,12 +226,12 @@ public class TrieBackedRow extends AbstractRow
             for (Cell<?> cell : ccd)
                 hasColumnCells |= putCellInPartitionTrie(trie, columnIds, rowKey, cell, rowDeletion, complexDeletion);
             if (hasColumnCells)
-                trie.putRecursive(concat(rowKey, columnKey(columnIds, column)), COMPLEX_COLUMN_MARKER, Builder::addIfNotPresent);
+                trie.putSingleton(concat(rowKey, columnKey(columnIds, column)), COMPLEX_COLUMN_MARKER, Builder::addIfNotPresent);
             hasCells |= hasColumnCells;
         }
 
         if (hasCells && !hasLiveness)
-            trie.putRecursive(rowKey, LivenessInfo.EMPTY, Builder::addIfNotPresent);
+            trie.putSingleton(rowKey, LivenessInfo.EMPTY, Builder::addIfNotPresent);
 
         return hasLiveness || hasCells;
     }
@@ -251,7 +251,7 @@ public class TrieBackedRow extends AbstractRow
         if (rowDeletion.deletes(cell) || complexDeletion.deletes(cell))
             return false;
 
-        trie.putRecursive(concat(rowKey, cellKey), cell, TrieBackedRow::reconcileCells);
+        trie.putSingleton(concat(rowKey, cellKey), cell, TrieBackedRow::reconcileCells);
         return true;
     }
 
@@ -1687,7 +1687,7 @@ public class TrieBackedRow extends AbstractRow
 
             try
             {
-                data.putRecursive(ByteComparable.EMPTY, (info), (x, y) -> y);
+                data.putSingleton(ByteComparable.EMPTY, (info), (x, y) -> y);
             }
             catch (TrieSpaceExhaustedException e)
             {
@@ -1730,12 +1730,12 @@ public class TrieBackedRow extends AbstractRow
                 if (cellDeletion != null && cellDeletion.deletes(cell))
                     return;
 
-                data.putRecursive(key, cell, (x, y) -> Cells.reconcile((Cell<?>) x, y));
+                data.putSingleton(key, cell, (x, y) -> Cells.reconcile((Cell<?>) x, y));
 
                 if (path != null)
-                    data.putRecursive(columnKey(columnIds, cell.column), COMPLEX_COLUMN_MARKER, Builder::addIfNotPresent);
+                    data.putSingleton(columnKey(columnIds, cell.column), COMPLEX_COLUMN_MARKER, Builder::addIfNotPresent);
 
-                data.putRecursive(ByteComparable.EMPTY, LivenessInfo.EMPTY, Builder::addIfNotPresent);
+                data.putSingleton(ByteComparable.EMPTY, LivenessInfo.EMPTY, Builder::addIfNotPresent);
             }
             catch (TrieSpaceExhaustedException e)
             {

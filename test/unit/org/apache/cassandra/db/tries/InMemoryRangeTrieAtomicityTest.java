@@ -171,7 +171,7 @@ public class InMemoryRangeTrieAtomicityTest
     private static void put(InMemoryRangeTrie<TestRangeState> trie, TestRangeState... markers) throws TrieSpaceExhaustedException
     {
         for (TestRangeState marker : markers)
-            trie.putRecursive(marker.position, marker, marker.appliesAfter, (existing, update) -> update);
+            trie.putSingleton(marker.position, marker, marker.appliesAfter, (existing, update) -> update);
     }
 
     private static TestRangeState from(String key, int value)
