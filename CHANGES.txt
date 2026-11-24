@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Use the current metadata version when every node that has not left has a later one (CASSANDRA-XXXXX)
  * Don't let an Accord node outside of the topology exchange the global durability without a pause (CASSANDRA-XXXXX)
  * Let new Accord replicas get ready if most replicas of a range are new (CASSANDRA-XXXXX)
  * Don't let a node without data replace the metadata of an upgraded cluster before nodetool cms initialize (CASSANDRA-XXXXX)
