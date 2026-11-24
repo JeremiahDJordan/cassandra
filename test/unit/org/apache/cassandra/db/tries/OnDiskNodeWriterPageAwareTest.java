@@ -141,7 +141,7 @@ public class OnDiskNodeWriterPageAwareTest
     {
         try
         {
-            trie.putRecursive(key(key), value, (x, y) -> y);
+            trie.putSingleton(key(key), value, (x, y) -> y);
         }
         catch (TrieSpaceExhaustedException e)
         {
@@ -2334,8 +2334,8 @@ public class OnDiskNodeWriterPageAwareTest
         InMemoryRangeTrie<TestRangeState> branch = InMemoryRangeTrie.shortLived(VERSION);
         try
         {
-            branch.putRecursive(ByteComparable.EMPTY, new TestRangeState(key(repeat('D', pageSize + 3)), false, -1, 1), false, (existing, update) -> update);
-            branch.putRecursive(ByteComparable.EMPTY, new TestRangeState(ByteComparable.EMPTY, true, 1, -1), true, (existing, update) -> update);
+            branch.putSingleton(ByteComparable.EMPTY, new TestRangeState(key(repeat('D', pageSize + 3)), false, -1, 1), false, (existing, update) -> update);
+            branch.putSingleton(ByteComparable.EMPTY, new TestRangeState(ByteComparable.EMPTY, true, 1, -1), true, (existing, update) -> update);
         }
         catch (TrieSpaceExhaustedException e)
         {

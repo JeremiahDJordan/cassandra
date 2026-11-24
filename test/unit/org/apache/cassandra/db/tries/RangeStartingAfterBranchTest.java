@@ -48,7 +48,7 @@ public class RangeStartingAfterBranchTest
     {
         InMemoryTrie<String> trie = InMemoryTrie.shortLived(VERSION);
         for (String key : KEYS)
-            trie.putRecursive(hex(key), key, (existing, update) -> update);
+            trie.putSingleton(hex(key), key, (existing, update) -> update);
         return trie;
     }
 
