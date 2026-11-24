@@ -18,7 +18,9 @@
 package org.apache.cassandra.io.sstable;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
+import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
@@ -27,7 +29,12 @@ import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
 {
@@ -48,6 +55,32 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
         CassandraRelevantProperties.FORCE_LOAD_LOCAL_KEYSPACES.setBoolean(true);
         oldPartitioner = DatabaseDescriptor.setPartitionerUnsafe(ByteOrderedPartitioner.instance);
         Keyspace.setInitialized();
+    }
+
+    /**
+     * A client without cassandra.client.storage_compatibility_mode writes bti "da", as in NONE.
+     */
+    @Test
+    public void testBtiVersionWithoutConfiguredMode() throws Exception
+    {
+        Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
+        assertEquals(StorageCompatibilityMode.NONE, StorageCompatibilityMode.onDisk());
+
+        File dir = new File(dataDir, BtiFormat.NAME);
+        assertTrue(dir.tryCreateDirectories());
+        try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                       .inDirectory(dir)
+                                                       .forTable("CREATE TABLE client_versions." + table + " (k int PRIMARY KEY, v int)")
+                                                       .withFormat(BtiFormat.getInstance())
+                                                       .using("INSERT INTO client_versions." + table + " (k, v) VALUES (?, ?)")
+                                                       .build())
+        {
+            writer.addRow(1, 1);
+        }
+        File[] dataFiles = dir.tryList(file -> file.name().endsWith("Data.db"));
+        assertTrue(dataFiles.length > 0);
+        for (File dataFile : dataFiles)
+            assertEquals(dataFile.toString(), "da", Descriptor.fromFile(dataFile).version.version);
     }
 
     @After

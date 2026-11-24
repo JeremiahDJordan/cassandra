@@ -92,7 +92,7 @@ public final class DseCompatibilityConfig
     /**
      * In the DSE modes, checks (and for the sstable settings forces) what DSE needs to read this node's output after a
      * rollback; for a client in {@code CASSANDRA_4}, selects the big format, the only one the node writes. Must run
-     * before {@code BtiFormat} and {@code BigFormat} initialise: they read their version once. Tools and clients
+     * before the sstable formats are created: each reads its version once. Tools and clients
      * inherit the on-disk half from their configured mode: a tool from its {@code cassandra.yaml}, or the mode of a
      * node without the key there; a client, which reads no {@code cassandra.yaml}, from
      * {@code cassandra.client.storage_compatibility_mode}, in any mode.
@@ -393,8 +393,7 @@ public final class DseCompatibilityConfig
 
     /**
      * Whether the version of a tool or client is checked: a tool always has a mode ({@link #apply(Config)}). A client
-     * without {@code cassandra.client.storage_compatibility_mode} writes as in {@code NONE} and keeps writing what it
-     * wrote before the modes applied to clients, unchecked.
+     * without {@code cassandra.client.storage_compatibility_mode} writes as in {@code NONE}, unchecked.
      */
     private static boolean checksTheVersion()
     {
@@ -447,8 +446,8 @@ public final class DseCompatibilityConfig
     }
 
     /**
-     * Runs once the sstable formats are loaded: {@code BtiFormat} and {@code BigFormat} fix their version when their
-     * class initialises, so if that happened before {@link #apply(Config)}, the node would write a version DSE cannot
+     * Runs once the sstable formats are loaded: each format fixes its version when it is created, so if that happened
+     * before {@link #apply(Config)}, the node would write a version DSE cannot
      * read. Refuse rather than write it. Once the version is verified, this is also where a DSE mode is
      * announced with a WARN. Tools and clients make the check when they write ({@link #checkToolSSTableOutput()}).
      */
@@ -467,7 +466,7 @@ public final class DseCompatibilityConfig
 
     /**
      * The version {@code format} writes must be the one of the mode: a format initialised too early is not. Only the
-     * trie version of the DSE 6 modes and the big version depend on the mode.
+     * trie version of the DSE 6 modes and the big version are checked: DSE_5_1 writes no trie sstables.
      */
     private static void checkLatestVersion(StorageCompatibilityMode storageMode, SSTableFormat<?, ?> format)
     {
