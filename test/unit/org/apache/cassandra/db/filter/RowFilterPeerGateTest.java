@@ -309,6 +309,65 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * Nodes before DS 30 can't be sent a restriction on inet values that SAI filters where comparing them in their
+     * 16-byte form, as the SAI filtering of Apache Cassandra nodes and of some DataStax builds does, can select other
+     * rows: a range on inet values, or an equality, an inequality, an IN or a CONTAINS (KEY) with an IPv4 address or
+     * an IPv4-mapped IPv6 address. They can be sent one with other IPv6 addresses, one whose compared values aren't
+     * inet values, a map entry restriction, and any that SAI doesn't filter. Apache Cassandra 6.0 nodes can be sent
+     * the negations, which they evaluate with their row filter.
+     */
+    @Test
+    public void testInetByPeerVersion() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, ip inet, ips set<inet>, " +
+                                                    "ipl list<inet>, ki map<inet, int>, vi map<int, inet>, " +
+                                                    "fs frozen<set<inet>>, tup tuple<inet, int>)");
+        String mapped = "blobAsInet(0x00000000000000000000ffff01020304)";
+        String[] refused = { "ip = '1.2.3.4'", "ip = " + mapped, "ip >= '2001:db8::1'", "ip < '127.0.0.1'",
+                             "ip >= '1.0.0.0' AND ip <= '1.2.3.4'", "ip IN ('2001:db8::1', '1.2.3.4')",
+                             "ips CONTAINS '1.2.3.4'", "ipl CONTAINS " + mapped, "ki CONTAINS KEY '1.2.3.4'",
+                             "vi CONTAINS '1.2.3.4'" };
+        String[] accepted = { "ip = '2001:db8::1'", "ip IN ('2001:db8::1', '::2')",
+                              "ips CONTAINS '2001:db8::1'", "ki CONTAINS 1", "vi CONTAINS KEY 1", "vi[1] = '1.2.3.4'",
+                              "fs = {'1.2.3.4'}", "tup = ('1.2.3.4', 1)" };
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60,
+                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 })
+        {
+            for (String restrictions : refused)
+            {
+                assertFeature(table, restrictions, version, true, RowFilter.SAI_INET_RESTRICTION);
+                assertFeature(table, restrictions, version, false, null);
+            }
+            for (String restrictions : accepted)
+                assertFeature(table, restrictions, version, true, null);
+        }
+        for (String restrictions : refused)
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
+
+        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_DS_21, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ip != '2001:db8::1'", MessagingService.VERSION_DS_21, true, null);
+        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_60, true, null);
+        // nodes on the Apache Cassandra 4.0 and 5.0 versions may be DataStax 5.0 nodes
+        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_40, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_50, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ip != '2001:db8::1'", MessagingService.VERSION_50, true, null);
+        assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_60, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_30, true, null);
+        withThreeValuedNegations(() -> {
+            assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_60, true, null);
+            assertFeature(table, "ki NOT CONTAINS KEY '1.2.3.4'", MessagingService.VERSION_60, true, null);
+            assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_21, true, RowFilter.SAI_INET_RESTRICTION);
+        });
+
+        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_60, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_60, false, null);
+        // an operator that the node doesn't know is what it can't be sent
+        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_50, true, "The BETWEEN operator");
+        assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_50, true, "The NOT CONTAINS operator");
+        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_DS_21, true, "The BETWEEN operator");
+    }
+
+    /**
      * A map entry range with an analyzed CONTAINS KEY on the same map in a disjunction can be sent to nodes on a
      * DataStax 5.0-based version, whose SAI filtering evaluates the analyzed expression in a group of its own, but not
      * with an unanalyzed one, nor in a conjunction.
