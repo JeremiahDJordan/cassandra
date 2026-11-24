@@ -147,6 +147,14 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         return DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : "da";
     }
 
+    /**
+     * @return the newest version that the releases of the given DataStax storage compatibility mode read
+     */
+    public static String storageCompatibilityVersion(StorageCompatibilityMode mode)
+    {
+        return mode == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : BtiVersion.latest_supported_version;
+    }
+
     public static boolean is(SSTableFormat<?, ?> format)
     {
         return format.name().equals(NAME);

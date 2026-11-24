@@ -47,10 +47,15 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BigFormat format = new BigFormat(null);
-                String expected = compatibilityMode.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa";
+                String expected = compatibilityMode.isBefore(6) ? BigFormat.storageCompatibilityVersion(compatibilityMode) : "pa";
                 assertThat(format.getLatestVersion().version).describedAs(compatibilityMode.toString()).isEqualTo(expected);
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("oa").isCompatible()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode != StorageCompatibilityMode.CASSANDRA_4);
+                // as Apache Cassandra 6.0, CASSANDRA_5 refuses "pa", and HCD_2 reads it with a warning
+                assertThat(format.getVersion("pa").isCompatible()).describedAs(compatibilityMode.toString())
+                                                                  .isEqualTo(compatibilityMode != StorageCompatibilityMode.CASSANDRA_4 && compatibilityMode != StorageCompatibilityMode.CASSANDRA_5);
+                assertThat(format.getVersion("pa").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString())
+                                                                                        .isEqualTo(compatibilityMode == StorageCompatibilityMode.HCD_1 || compatibilityMode == StorageCompatibilityMode.HCD_2);
             }
         }
         finally

@@ -915,9 +915,9 @@ public class StartupChecks
                                                          "See NEWS.txt",
                                                          Joiner.on(",").join(refusedByCompatibilityMode),
                                                          DatabaseDescriptor.getStorageCompatibilityMode(),
-                                                         StorageCompatibilityMode.HCD_1,
+                                                         DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? StorageCompatibilityMode.HCD_1 : StorageCompatibilityMode.HCD_2,
                                                          BigFormat.NAME,
-                                                         BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
+                                                         BigFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
                                                          DatabaseDescriptor.getStorageCompatibilityMode()));
 
             if (!newerThanCompatibilityMode.isEmpty())
@@ -926,8 +926,8 @@ public class StartupChecks
                             "NEWS.txt for how to rewrite them",
                             newerThanCompatibilityMode.size(),
                             DatabaseDescriptor.getStorageCompatibilityMode(),
-                            BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
-                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
+                            BigFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
+                            BtiFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
                             newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
 
             Version btiVersion = BtiFormat.getInstance().getLatestVersion();

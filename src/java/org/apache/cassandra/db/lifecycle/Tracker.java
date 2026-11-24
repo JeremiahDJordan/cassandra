@@ -305,7 +305,8 @@ public class Tracker
                              "(big {}, bti {}). A downgrade to such a release isn't possible while they exist; see NEWS.txt for " +
                              "how to rewrite them",
                              newer, cfstore.getKeyspaceName(), cfstore.name, DatabaseDescriptor.getStorageCompatibilityMode(),
-                             BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
+                             BigFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
+                             BtiFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()));
     }
 
     private void addSSTablesInternal(Collection<SSTableReader> sstables,

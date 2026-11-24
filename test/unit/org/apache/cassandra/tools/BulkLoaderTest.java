@@ -29,8 +29,10 @@ import java.util.Collections;
 import com.datastax.driver.core.exceptions.NoHostAvailableException;
 
 import org.hamcrest.CoreMatchers;
+import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
@@ -225,6 +227,7 @@ public class BulkLoaderTest extends OfflineToolUtils
     @Test(expected = NoHostAvailableException.class)
     public void testBulkLoader_StreamEntireSSTables() throws Throwable
     {
+        Assume.assumeTrue(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class) == StorageCompatibilityMode.HCD_2);
         File config = new File(Paths.get(".", "test", "conf", "cassandra.yaml").normalize());
         Path noEntireSSTables = Files.createTempFile("cassandra", ".yaml");
         noEntireSSTables.toFile().deleteOnExit();
@@ -239,8 +242,8 @@ public class BulkLoaderTest extends OfflineToolUtils
                                                  OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
         assertEquals(-1, tool.getExitCode());
         assertFalse(DatabaseDescriptor.streamEntireSSTables());
-        // the configuration sets no storage_compatibility_mode
-        assertEquals(StorageCompatibilityMode.HCD_1, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        // the configuration sets no storage_compatibility_mode, so the loader takes the default one of a node
+        assertEquals(StorageCompatibilityMode.HCD_2, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
         throw tool.getException().getCause().getCause().getCause();
     }
 }

@@ -110,7 +110,7 @@ public abstract class OfflineToolSSTableVersionTest
         file.toFile().deleteOnExit();
         Files.write(file, config);
 
-        // without a mode, a tool runs in the mode of a node without one: HCD_1 outside of tests
+        // without a mode, a tool runs in the mode of a node without one: HCD_2 outside of tests
         configured = mode == null ? CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class) : mode;
         properties = new WithProperties().set(CassandraRelevantProperties.CASSANDRA_CONFIG, file.toUri().toString());
         DatabaseDescriptor.toolInitialization();

@@ -60,7 +60,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.ServerTestUtils;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -970,9 +969,7 @@ public class LegacySSTableTest
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         EndpointMessagingVersions versions = MessagingService.instance().versions;
         // an sstable of a version newer than the one written goes by partitions to every peer
-        boolean entire = sstable.descriptor.version.version.compareTo(BtiFormat.getInstance().getLatestVersion().version) <= 0
-                         || DatabaseDescriptor.getStorageCompatibilityModeForWrites() != StorageCompatibilityMode.HCD_1
-                            && !CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent();
+        boolean entire = sstable.descriptor.version.version.compareTo(BtiFormat.getInstance().getLatestVersion().version) <= 0;
         try
         {
             assertOutgoingStream(cfs, FBUtilities.getBroadcastAddressAndPort(), entire, null);
