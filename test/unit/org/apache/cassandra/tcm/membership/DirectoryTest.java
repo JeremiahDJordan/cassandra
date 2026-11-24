@@ -18,12 +18,15 @@
 
 package org.apache.cassandra.tcm.membership;
 
+import java.io.IOException;
+
 import org.junit.Test;
 
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.tcm.membership.MembershipUtils.endpoint;
+import static org.apache.cassandra.tcm.membership.MembershipUtils.futureVersion;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -177,6 +180,21 @@ public class DirectoryTest
         assertEquals(NodeVersion.CURRENT_METADATA_VERSION, dir.commonSerializationVersion);
     }
 
+    @Test
+    public void commonSerializationVersionFutureNodesTest() throws IOException
+    {
+        Location DC1_R1 = new Location("datacenter1", "rack1");
+        Directory dir = new Directory();
+        NodeAddresses current = addresses(1);
+        dir = dir.with(current, DC1_R1, NodeVersion.CURRENT);
+        dir = dir.with(addresses(2), DC1_R1, futureVersion());
+        assertEquals(NodeVersion.CURRENT_METADATA_VERSION, dir.commonSerializationVersion);
+
+        // the last node at the current version leaves
+        dir = dir.withNodeState(dir.peerId(current.broadcastAddress), NodeState.LEFT);
+        assertEquals(NodeVersion.CURRENT_METADATA_VERSION, dir.commonSerializationVersion);
+        assertEquals(NodeVersion.CURRENT_METADATA_VERSION.asInt() + 1, dir.minSerializationVersion());
+    }
 
     private static NodeAddresses addresses(int i)
     {

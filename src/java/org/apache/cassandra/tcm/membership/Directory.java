@@ -861,8 +861,25 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         if (minVersion == null)
             return new ClusterVersions(CURRENT, CURRENT, CURRENT_METADATA_VERSION);
 
+        // every node may have a later version than this node knows, which reads the newest version it writes
         return new ClusterVersions(minVersion, maxVersion,
-                                   commonVersion == Integer.MAX_VALUE ? NodeVersion.CURRENT_METADATA_VERSION : Version.fromInt(commonVersion));
+                                   commonVersion > CURRENT_METADATA_VERSION.asInt() ? CURRENT_METADATA_VERSION : Version.fromInt(commonVersion));
+    }
+
+    /**
+     * The lowest metadata serialization version of the nodes that haven't left, which may be later than any this node
+     * knows, while {@link #commonSerializationVersion} is the version this node writes.
+     */
+    public int minSerializationVersion()
+    {
+        int minVersion = Integer.MAX_VALUE;
+        for (Map.Entry<NodeId, NodeState> entry : states.entrySet())
+        {
+            NodeVersion version = versions.get(entry.getKey());
+            if (entry.getValue() != NodeState.LEFT && version.serializationVersion > Version.OLD.asInt())
+                minVersion = Math.min(minVersion, version.serializationVersion);
+        }
+        return minVersion == Integer.MAX_VALUE ? CURRENT_METADATA_VERSION.asInt() : minVersion;
     }
 
     @Override

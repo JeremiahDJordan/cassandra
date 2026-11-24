@@ -68,17 +68,16 @@ public class Startup implements Transformation
     {
         // Prevent downgrade to a version that cannot read cluster metadata.
         // This protects against restarting a node with an older binary.
-        Version clusterVersion = prev.directory.commonSerializationVersion;
-        Version newNodeVersion = nodeVersion.serializationVersion();
-        if (newNodeVersion.isBefore(clusterVersion))
+        int clusterVersion = prev.directory.minSerializationVersion();
+        if (nodeVersion.serializationVersion < clusterVersion)
         {
             return new Rejected(INVALID,
-                                String.format("Cannot start node: this node's metadata serialization version %s " +
-                                              "is lower than the cluster's minimum required version %s. " +
+                                String.format("Cannot start node: this node's metadata serialization version V%d " +
+                                              "is lower than the cluster's minimum required version V%d. " +
                                               "Node would not be able to read cluster metadata. " +
                                               "Please upgrade the node to a Cassandra version that supports " +
-                                              "metadata serialization version %s or higher before restarting.",
-                                              newNodeVersion, clusterVersion, clusterVersion));
+                                              "metadata serialization version V%d or higher before restarting.",
+                                              nodeVersion.serializationVersion, clusterVersion, clusterVersion));
         }
 
         ClusterMetadata.Transformer next = prev.transformer();

@@ -78,17 +78,16 @@ public class Register implements Transformation
         // Skip check for empty directory (first node in a new cluster).
         if (!prev.directory.isEmpty())
         {
-            Version clusterVersion = prev.directory.commonSerializationVersion;
-            Version newNodeVersion = version.serializationVersion();
-            if (newNodeVersion.isBefore(clusterVersion))
+            int clusterVersion = prev.directory.minSerializationVersion();
+            if (version.serializationVersion < clusterVersion)
             {
                 return new Rejected(INVALID,
-                                    String.format("Cannot register node: this node's metadata serialization version %s " +
-                                                  "is lower than the cluster's minimum required version %s. " +
+                                    String.format("Cannot register node: this node's metadata serialization version V%d " +
+                                                  "is lower than the cluster's minimum required version V%d. " +
                                                   "Node would not be able to read cluster metadata. " +
                                                   "Please upgrade the node to a Cassandra version that supports " +
-                                                  "metadata serialization version %s or higher before joining the cluster.",
-                                                  newNodeVersion, clusterVersion, clusterVersion));
+                                                  "metadata serialization version V%d or higher before joining the cluster.",
+                                                  version.serializationVersion, clusterVersion, clusterVersion));
             }
         }
 
