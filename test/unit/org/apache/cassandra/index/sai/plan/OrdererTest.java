@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.Operator;
@@ -27,7 +28,6 @@ import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.cql.VectorTester;
-import org.assertj.core.api.Assertions;
 
 public class OrdererTest extends VectorTester
 {

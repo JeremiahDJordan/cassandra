@@ -31,6 +31,8 @@ import java.util.stream.Stream;
 import com.google.common.collect.Ordering;
 import com.google.common.collect.Streams;
 import com.google.common.collect.TreeMultimap;
+
+import org.assertj.core.util.Lists;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQL3Type;
@@ -40,7 +42,6 @@ import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.index.sai.SAITester;
-import org.assertj.core.util.Lists;
 
 /**
  * This test produces a random schema, loads it with random data and then runs a series of

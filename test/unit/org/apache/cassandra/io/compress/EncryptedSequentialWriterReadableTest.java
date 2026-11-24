@@ -34,7 +34,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
 
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertTrue;
 
 public class EncryptedSequentialWriterReadableTest
 {

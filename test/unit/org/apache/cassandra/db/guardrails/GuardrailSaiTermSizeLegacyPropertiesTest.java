@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.google.common.primitives.Floats;
+
 import org.junit.Test;
 
 import org.apache.cassandra.config.DataStorageSpec;

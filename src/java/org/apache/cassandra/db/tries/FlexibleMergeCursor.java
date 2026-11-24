@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.util.function.BiFunction;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;

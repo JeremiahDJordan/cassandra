@@ -41,11 +41,12 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 import org.xerial.snappy.PureJavaCrc32C;
-import software.amazon.awssdk.crt.checksums.CRC64NVME;
 
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.PureJavaCRC64NVME;
+
+import software.amazon.awssdk.crt.checksums.CRC64NVME;
 
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)

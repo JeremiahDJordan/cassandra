@@ -17,12 +17,13 @@
  */
 package org.apache.cassandra.cql3.validation.entities;
 
-import org.junit.BeforeClass;
-import org.junit.Test;
-
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
+
+import org.junit.BeforeClass;
+import org.junit.Test;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 

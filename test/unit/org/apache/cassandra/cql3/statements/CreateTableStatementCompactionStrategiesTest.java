@@ -20,13 +20,14 @@ package org.apache.cassandra.cql3.statements;
 
 import java.util.Set;
 
+import com.datastax.driver.core.ResultSet;
 import com.google.common.collect.ImmutableSet;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import com.datastax.driver.core.ResultSet;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.schema.CompactionParams;

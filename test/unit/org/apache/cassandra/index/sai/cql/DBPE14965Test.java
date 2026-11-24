@@ -16,10 +16,10 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAITester;
-import org.assertj.core.api.Assertions;
 
 public class DBPE14965Test extends SAITester
 {

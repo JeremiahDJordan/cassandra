@@ -16,12 +16,13 @@
 package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
 import javax.annotation.Nullable;
+
+import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -32,7 +33,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.commons.lang3.StringUtils;
+
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * {@code SELECT} query options for ANN search.
@@ -159,7 +161,7 @@ public class ANNOptions
 
     private static boolean parseUsePruning(String value)
     {
-        value = value.toLowerCase(Locale.US);
+        value = toLowerCaseLocalized(value);
         if (!value.equals("true") && !value.equals("false"))
             throw new InvalidRequestException(String.format("Invalid '%s' ANN option. Expected a boolean but found: %s",
                                                             USE_PRUNING_OPTION_NAME, value));

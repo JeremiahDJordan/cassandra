@@ -24,6 +24,7 @@ import java.util.List;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.StubMethod;
+
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;

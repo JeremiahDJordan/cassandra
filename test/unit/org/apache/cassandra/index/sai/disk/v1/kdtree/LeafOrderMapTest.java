@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v1.kdtree;
 
 import java.nio.ByteOrder;
 
+import org.apache.lucene.util.LongValues;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAIUtil;
@@ -26,7 +27,6 @@ import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutpu
 import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 import org.apache.cassandra.index.sai.utils.SeekingRandomAccessInput;
-import org.apache.lucene.util.LongValues;
 
 public class LeafOrderMapTest extends SaiRandomizedTest
 {

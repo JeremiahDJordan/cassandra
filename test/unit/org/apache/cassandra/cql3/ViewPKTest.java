@@ -22,7 +22,6 @@ import java.util.HashSet;
 
 import com.datastax.driver.core.ResultSet;
 
-import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Test;
 

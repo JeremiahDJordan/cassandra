@@ -18,14 +18,16 @@
 
 package org.apache.cassandra.io.sstable.metadata;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.utils.EstimatedHistogram;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.utils.EstimatedHistogram;
+
 import static org.apache.cassandra.io.sstable.metadata.MetadataCollector.defaultPartitionSizeHistogram;
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class MetadataCollectorTest
 {

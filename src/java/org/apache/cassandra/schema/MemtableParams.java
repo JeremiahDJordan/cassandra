@@ -46,6 +46,8 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+
 /**
  * Memtable types and options are specified with these parameters. Memtable classes must either contain a static
  * {@code FACTORY} field (if they take no arguments other than class), or implement a
@@ -424,7 +426,7 @@ public final class MemtableParams
             default:
                 // For unknown types, try the short name as-is
                 logger.warn("Unknown CC4 memtable class '{}', attempting to use as configuration key", shortName);
-                return shortName.toLowerCase();
+                return toLowerCaseLocalized(shortName);
         }
     }
 
@@ -517,7 +519,7 @@ public final class MemtableParams
 
         // Check if this is a CC5-only memtable type
         // ShardedSkipListMemtable and related sharded types don't exist in CC4
-        String lowerKey = configKey.toLowerCase();
+        String lowerKey = toLowerCaseLocalized(configKey);
         if (lowerKey.contains("sharded"))
         {
             throw new ConfigurationException(

@@ -44,9 +44,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.concurrent.Condition;
 
 import static com.google.common.collect.ImmutableList.of;
-
 import static java.util.concurrent.TimeUnit.MINUTES;
-
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;

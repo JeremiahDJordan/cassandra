@@ -26,8 +26,8 @@ import java.util.Map;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.WrappedRunnable;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;

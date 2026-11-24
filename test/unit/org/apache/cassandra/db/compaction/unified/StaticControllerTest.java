@@ -25,10 +25,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
-import org.junit.Test;
 
-import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.junit.Test;
+import org.mockito.Mockito;
+
 import org.apache.cassandra.db.compaction.ArenaSelector;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -36,7 +38,6 @@ import org.apache.cassandra.locator.ReplicationFactor;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.MonotonicClockTranslation;
-import org.mockito.Mockito;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SHARED_STORAGE;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

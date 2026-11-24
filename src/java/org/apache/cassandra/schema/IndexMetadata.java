@@ -23,7 +23,6 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -208,7 +207,7 @@ public final class IndexMetadata
 
     public static String expandAliases(String className)
     {
-        return indexNameAliases.getOrDefault(className.toLowerCase(Locale.US), className);
+        return indexNameAliases.getOrDefault(toLowerCaseLocalized(className), className);
     }
 
     /**
@@ -220,7 +219,7 @@ public final class IndexMetadata
     public static void loadTrustedIndexImplementations(String classNames)
     {
         for (String className : trustedIndexImplementations)
-            indexNameAliases.remove(simpleClassName(className).toLowerCase(Locale.US), className);
+            indexNameAliases.remove(toLowerCaseLocalized(simpleClassName(className)), className);
         trustedIndexImplementations.clear();
 
         if (classNames == null)
@@ -242,7 +241,7 @@ public final class IndexMetadata
             }
 
             trustedIndexImplementations.add(className);
-            indexNameAliases.put(simpleName.toLowerCase(Locale.US), className);
+            indexNameAliases.put(toLowerCaseLocalized(simpleName), className);
             logger.info("Registered a trusted secondary implementation {}", className);
         }
     }

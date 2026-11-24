@@ -18,9 +18,9 @@
 
 package org.apache.cassandra.db.compaction;
 
-import org.apache.cassandra.utils.TimeUUID;
-
 import javax.annotation.Nullable;
+
+import org.apache.cassandra.utils.TimeUUID;
 
 /**
  * An observer of a compaction operation. It is notified when a compaction operation is started.

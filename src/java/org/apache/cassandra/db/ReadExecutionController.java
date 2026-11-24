@@ -22,10 +22,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Snapshot;
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;

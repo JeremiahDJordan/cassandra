@@ -23,14 +23,16 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.function.BiConsumer;
+
 import javax.annotation.Nonnull;
 
 import com.google.common.base.Predicates;
+
+import org.checkerframework.checker.nullness.qual.NonNull;
 import org.junit.Test;
 
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.checkerframework.checker.nullness.qual.NonNull;
 
 import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
 import static org.apache.cassandra.db.tries.TrieUtil.directComparable;

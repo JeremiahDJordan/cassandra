@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -30,7 +31,6 @@ import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.assertj.core.api.Assertions;
 
 @RunWith(Parameterized.class)
 public class SAIUtilTest

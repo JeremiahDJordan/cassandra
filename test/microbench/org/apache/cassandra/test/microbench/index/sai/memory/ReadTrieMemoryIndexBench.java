@@ -21,15 +21,6 @@ package org.apache.cassandra.test.microbench.index.sai.memory;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.db.Clustering;
-import org.apache.cassandra.db.DataRange;
-import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
-import org.apache.cassandra.index.sai.plan.Expression;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -42,6 +33,16 @@ import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
+
+import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
+import org.apache.cassandra.index.sai.plan.Expression;
 
 // 1000000 terms with 1 row per partition need ~1.2GiB of live heap, more than the 1GiB that the jmh ant macro gives
 // the forks by default (see .build/build-bench.xml)

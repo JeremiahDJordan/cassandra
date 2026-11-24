@@ -20,21 +20,23 @@ package org.apache.cassandra.utils;
 import java.io.IOException;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.io.util.DataOutputStreamPlus;
-import org.apache.cassandra.utils.concurrent.Ref;
-import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.io.util.DataOutputStreamPlus;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.MetricNameFactory;
 import org.apache.cassandra.metrics.MicrometerMetrics;
+import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.obs.IBitSet;
 import org.apache.cassandra.utils.obs.MemoryLimiter;
 import org.apache.cassandra.utils.obs.OffHeapBitSet;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tags;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.USE_MICROMETER;
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;

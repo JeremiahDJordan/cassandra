@@ -18,6 +18,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 

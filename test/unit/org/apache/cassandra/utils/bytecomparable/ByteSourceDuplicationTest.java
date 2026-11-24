@@ -23,9 +23,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
+import org.agrona.collections.IntArrayList;
 import org.junit.Test;
 
-import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.utils.ByteBufferUtil;
 

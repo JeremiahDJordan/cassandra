@@ -63,7 +63,11 @@ import io.netty.util.concurrent.Future; // checkstyle: permit this import
 import static java.util.Collections.synchronizedList;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.concurrent.Stage.MUTATION;
-import static org.apache.cassandra.config.CassandraRelevantProperties.*;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_UNUSED_CONNECTION_MONITORING;
+import static org.apache.cassandra.config.CassandraRelevantProperties.NON_GRACEFUL_CLOSE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.NON_GRACEFUL_SHUTDOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.values;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 

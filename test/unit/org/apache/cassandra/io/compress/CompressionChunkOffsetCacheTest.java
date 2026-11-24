@@ -26,12 +26,12 @@ import com.dynatrace.hash4j.hashing.Hashing;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
-import org.junit.Test;
-
 import org.awaitility.Awaitility;
+import org.junit.Test;
 
 import org.apache.cassandra.metrics.MicrometerCompressionChunkOffsetCacheMetrics;
 import org.apache.cassandra.utils.concurrent.Ref;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 

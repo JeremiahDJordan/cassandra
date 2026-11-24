@@ -18,9 +18,6 @@
 
 package org.apache.cassandra.utils;
 
-import org.junit.Before;
-import org.junit.Test;
-
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -30,7 +27,10 @@ import java.util.stream.Collectors;
 
 import com.google.common.base.Predicates;
 
-import static org.junit.Assert.*;
+import org.junit.Before;
+import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
 
 public class TopKSelectorTest
 {

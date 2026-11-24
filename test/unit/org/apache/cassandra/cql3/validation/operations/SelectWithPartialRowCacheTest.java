@@ -19,11 +19,12 @@ package org.apache.cassandra.cql3.validation.operations;
 import java.util.List;
 import java.util.UUID;
 
-import org.junit.Test;
-
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.SimpleStatement;
+
+import org.junit.Test;
+
 import org.apache.cassandra.cql3.CQLTester;
 
 import static org.junit.Assert.assertEquals;

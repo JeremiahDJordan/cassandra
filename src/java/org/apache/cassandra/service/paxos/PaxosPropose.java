@@ -19,9 +19,9 @@
 package org.apache.cassandra.service.paxos;
 
 import java.io.IOException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
-import java.util.Set;
 import java.util.function.Consumer;
 
 import javax.annotation.Nullable;

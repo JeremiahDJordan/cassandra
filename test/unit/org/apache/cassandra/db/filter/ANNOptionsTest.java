@@ -21,10 +21,13 @@ import java.util.Optional;
 
 import javax.annotation.Nullable;
 
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
+import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.quicktheories.QuickTheory;
 
-import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
@@ -50,8 +53,6 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.Pair;
-import org.assertj.core.api.Assertions;
-import org.quicktheories.QuickTheory;
 
 import static org.quicktheories.generators.SourceDSL.integers;
 

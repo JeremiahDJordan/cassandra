@@ -38,8 +38,8 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.Pair;
 
-import static org.apache.cassandra.cql3.CQLTester.row;
 import static org.apache.cassandra.cql3.CQLTester.getRandom;
+import static org.apache.cassandra.cql3.CQLTester.row;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;

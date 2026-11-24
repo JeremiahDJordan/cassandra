@@ -18,14 +18,16 @@
 
 package org.apache.cassandra.index.sai.cql;
 
-import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
+import java.util.Arrays;
+
+import javax.annotation.Nullable;
+
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
-import javax.annotation.Nullable;
-import java.util.Arrays;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
 
 public class AnalyzerTest extends SAITester
 {

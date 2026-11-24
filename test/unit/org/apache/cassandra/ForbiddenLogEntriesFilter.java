@@ -24,17 +24,19 @@ import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.logging.LogbackLoggingSupport;
+import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.filter.Filter;
 import ch.qos.logback.core.spi.FilterReply;
 import io.netty.util.ResourceLeakDetector;
-import org.apache.cassandra.utils.concurrent.Ref;
-import org.apache.cassandra.utils.logging.LogbackLoggingSupport;
-import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 
 public class ForbiddenLogEntriesFilter extends Filter<ILoggingEvent>
 {

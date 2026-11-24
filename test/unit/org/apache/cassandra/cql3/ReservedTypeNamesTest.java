@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3;
 import java.util.Set;
 
 import com.google.common.collect.Sets;
+
 import org.junit.Test;
 
 import org.apache.cassandra.exceptions.SyntaxException;

@@ -25,6 +25,7 @@ import com.esri.core.geometry.GeometryException;
 import com.esri.core.geometry.JsonGeometryException;
 import com.esri.core.geometry.SpatialReference;
 import com.esri.core.geometry.ogc.OGCGeometry;
+
 import org.apache.cassandra.serializers.MarshalException;
 
 public abstract class OgcGeometry

@@ -19,6 +19,8 @@ package org.apache.cassandra.db.compaction;
 
 import org.apache.cassandra.utils.Shared;
 
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+
 @Shared
 public class CompactionInterruptedException extends RuntimeException
 {
@@ -27,7 +29,7 @@ public class CompactionInterruptedException extends RuntimeException
     public CompactionInterruptedException(Object info, TableOperation.StopTrigger trigger)
     {
         super(String.format("Compaction interrupted due to %s: %s",
-                            (trigger == null ? TableOperation.StopTrigger.NONE : trigger).toString().toLowerCase(),
+                            toLowerCaseLocalized((trigger == null ? TableOperation.StopTrigger.NONE : trigger).toString()),
                             info));
     }
 }

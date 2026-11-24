@@ -24,11 +24,10 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
-import org.junit.Assert;
-import org.junit.Test;
-
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
+import org.junit.Assert;
+import org.junit.Test;
 
 /**
  * Tests for classes that implement big-endianness by overriding superclass methods. This is necessary to ensure that

@@ -20,11 +20,11 @@ package org.apache.cassandra.index.sai.disk;
 
 import java.util.Arrays;
 
+import org.apache.lucene.util.Counter;
+import org.apache.lucene.util.FixedBitSet;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
-import org.apache.lucene.util.Counter;
-import org.apache.lucene.util.FixedBitSet;
 
 public class RAMPostingSlicesTest extends SaiRandomizedTest
 {

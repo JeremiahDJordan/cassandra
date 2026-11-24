@@ -23,12 +23,13 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.io.util.File;
+
 import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
-import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.io.util.File;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;

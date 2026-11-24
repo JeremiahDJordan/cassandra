@@ -35,11 +35,9 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.schema.TableMetadata;
 
-
+import static org.apache.cassandra.SchemaLoader.standardCFMD;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES;
 import static org.apache.cassandra.distributed.shared.FutureUtils.waitOn;
-
-import static org.apache.cassandra.SchemaLoader.standardCFMD;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;

@@ -19,6 +19,7 @@
 package org.apache.cassandra.db;
 
 import java.util.Map;
+
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;

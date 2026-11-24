@@ -20,9 +20,10 @@ package org.apache.cassandra.db.marshal.datetime;
 
 import java.nio.ByteBuffer;
 
+import com.datastax.driver.core.ProtocolVersion;
+
 import org.junit.Test;
 
-import com.datastax.driver.core.ProtocolVersion;
 import org.apache.cassandra.db.marshal.datetime.DateRange.DateRangeBound.Precision;
 
 import static org.junit.Assert.assertEquals;

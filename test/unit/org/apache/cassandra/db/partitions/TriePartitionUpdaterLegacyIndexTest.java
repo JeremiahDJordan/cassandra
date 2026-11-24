@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;

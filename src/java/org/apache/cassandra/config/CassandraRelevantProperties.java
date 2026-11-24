@@ -2023,7 +2023,7 @@ public enum CassandraRelevantProperties
             throw new ConfigurationException("Missing property value or default value is not set: " + key);
         if (value == null)
             value = defaultVal;
-        return Enum.valueOf(enumClass, toUppercase ? value.toUpperCase() : value);
+        return Enum.valueOf(enumClass, toUppercase ? toUpperCaseLocalized(value) : value);
     }
 
     /**

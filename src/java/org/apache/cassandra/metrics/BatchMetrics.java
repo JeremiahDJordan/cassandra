@@ -19,6 +19,7 @@ package org.apache.cassandra.metrics;
 
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Histogram;
+
 import org.apache.cassandra.cql3.statements.BatchStatement;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;

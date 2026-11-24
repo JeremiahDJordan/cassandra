@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.disk.format;
 
 import java.util.Optional;
+
 import javax.annotation.Nullable;
 
 import org.junit.BeforeClass;

@@ -17,10 +17,11 @@
  */
 package org.apache.cassandra.db.compaction.validation;
 
+import org.apache.cassandra.metrics.MicrometerMetrics;
+
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
-import org.apache.cassandra.metrics.MicrometerMetrics;
 
 /// Metrics for tracking compaction validation operations and results.
 public class CompactionValidationMetrics extends MicrometerMetrics

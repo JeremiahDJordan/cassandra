@@ -25,6 +25,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.MultiRangeReadCommand;
@@ -61,8 +63,6 @@ import org.apache.cassandra.service.reads.ShortReadProtection;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.transport.Dispatcher;
-
-import javax.annotation.Nullable;
 
 /**
  * Coordinates the process of endpoint grouping queries for given vnode ranges based on concurrency factor:

@@ -20,6 +20,7 @@ package org.apache.cassandra.nodes;
 
 import java.util.Collection;
 import java.util.UUID;
+
 import javax.annotation.Nonnull;
 
 import org.apache.cassandra.dht.Token;

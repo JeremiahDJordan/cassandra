@@ -24,6 +24,7 @@ import java.util.Objects;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.DirectBuffer;
+
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 

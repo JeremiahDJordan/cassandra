@@ -79,8 +79,8 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
-import static org.apache.cassandra.net.Verb.READ_RSP;
 import static org.apache.cassandra.net.Verb.RANGE_RSP;
+import static org.apache.cassandra.net.Verb.READ_RSP;
 
 /**
  * Base class for testing various components which deal with read responses

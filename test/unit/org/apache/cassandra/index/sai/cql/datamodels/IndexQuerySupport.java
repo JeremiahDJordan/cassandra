@@ -26,6 +26,9 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
+import org.assertj.core.api.Assertions;
+import org.hamcrest.Matchers;
+
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
@@ -37,8 +40,6 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.utils.Pair;
-import org.assertj.core.api.Assertions;
-import org.hamcrest.Matchers;
 
 import static org.apache.cassandra.distributed.test.TestBaseImpl.list;
 import static org.apache.cassandra.index.sai.cql.datamodels.DataModel.INET_COLUMN;

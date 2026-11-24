@@ -18,10 +18,11 @@
 
 package org.apache.cassandra.metrics;
 
+import com.codahale.metrics.Gauge;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.codahale.metrics.Gauge;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;

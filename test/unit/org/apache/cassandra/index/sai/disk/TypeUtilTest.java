@@ -27,9 +27,10 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.junit.Test;
 
-import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.FieldIdentifier;

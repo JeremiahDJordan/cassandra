@@ -21,14 +21,14 @@ package org.apache.cassandra.index.sai.cql;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import org.apache.lucene.geo.GeoUtils;
+import org.apache.lucene.util.SloppyMath;
 import org.junit.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.Pair;
-import org.apache.lucene.geo.GeoUtils;
-import org.apache.lucene.util.SloppyMath;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import static org.junit.Assert.assertTrue;
 

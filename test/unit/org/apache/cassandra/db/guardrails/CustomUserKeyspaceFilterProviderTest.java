@@ -19,8 +19,9 @@
 package org.apache.cassandra.db.guardrails;
 
 
-import org.apache.cassandra.service.ClientState;
 import org.junit.Test;
+
+import org.apache.cassandra.service.ClientState;
 
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;

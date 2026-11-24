@@ -20,11 +20,11 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
+import org.quicktheories.core.Gen;
 
 import org.apache.cassandra.utils.AbstractTypeGenerators;
-import org.assertj.core.api.Assertions;
-import org.quicktheories.core.Gen;
 
 import static org.apache.cassandra.utils.AbstractTypeGenerators.getTypeSupport;
 import static org.quicktheories.QuickTheory.qt;

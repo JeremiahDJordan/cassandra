@@ -44,16 +44,19 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.Sets;
-import org.junit.BeforeClass;
-import org.junit.Test;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import net.minidev.json.JSONArray;
 import net.minidev.json.JSONObject;
 import net.minidev.json.parser.JSONParser;
 import net.minidev.json.parser.ParseException;
 import net.openhft.chronicle.core.util.ThrowingFunction;
+
+import org.assertj.core.api.SoftAssertions;
+import org.junit.BeforeClass;
+import org.junit.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.marshal.AbstractTypeTest.CurrentTypesCompatibility;
@@ -62,7 +65,6 @@ import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.asserts.SoftAssertionsWithLimit;
-import org.assertj.core.api.SoftAssertions;
 
 import static org.apache.cassandra.db.marshal.AbstractTypeTest.compatibilityFile;
 import static org.apache.cassandra.db.marshal.AbstractTypeTest.configureTypeGenerators;

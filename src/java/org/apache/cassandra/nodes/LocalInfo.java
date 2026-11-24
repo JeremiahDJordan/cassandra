@@ -21,9 +21,11 @@ import java.net.InetAddress;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.collect.ImmutableMap;
+
 import org.apache.commons.lang3.builder.ToStringBuilder;
 
 import org.apache.cassandra.db.SystemKeyspace.BootstrapState;

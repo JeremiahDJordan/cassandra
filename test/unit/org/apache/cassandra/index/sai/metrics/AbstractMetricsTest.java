@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.metrics;
 
 import java.util.concurrent.TimeUnit;
+
 import javax.management.ObjectName;
 
 import org.junit.After;

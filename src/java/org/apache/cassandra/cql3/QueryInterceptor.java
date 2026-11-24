@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3;
 
 import java.nio.ByteBuffer;
 import java.util.Map;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.statements.BatchStatement;

@@ -21,9 +21,10 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 
+import com.datastax.driver.core.Row;
+
 import org.junit.Test;
 
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.index.sai.SAITester;

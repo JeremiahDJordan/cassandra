@@ -20,12 +20,12 @@ package org.apache.cassandra.index.sai.disk.v1.postings;
 import java.io.IOException;
 import java.util.Arrays;
 
+import org.apache.lucene.util.FixedBitSet;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
-import org.apache.lucene.util.FixedBitSet;
 
 public class FilteringPostingListTest extends SaiRandomizedTest
 {

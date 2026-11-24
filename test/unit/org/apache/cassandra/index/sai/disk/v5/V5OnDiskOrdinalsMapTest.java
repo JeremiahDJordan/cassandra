@@ -28,17 +28,10 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.StreamSupport;
 
+import org.agrona.collections.IntArrayList;
 import org.junit.Before;
 import org.junit.Test;
 
-import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
-import io.github.jbellis.jvector.util.Bits;
-import io.github.jbellis.jvector.util.SparseBits;
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
-import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.cql.VectorTester;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -51,6 +44,14 @@ import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
+
+import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.SparseBits;
+import io.github.jbellis.jvector.vector.ArrayVectorFloat;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
+import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;

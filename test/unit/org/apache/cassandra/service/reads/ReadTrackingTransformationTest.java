@@ -19,14 +19,15 @@
 package org.apache.cassandra.service.reads;
 
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.service.QueryInfoTracker;
-import org.mockito.Mockito;
 
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
 public class ReadTrackingTransformationTest
 {

@@ -24,6 +24,7 @@ import java.util.function.Predicate;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.IntArrayList;
+
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.apache.cassandra.db.tries.InMemoryBaseTrie.REFERENCE_ARRAY_ON_HEAP_SIZE;

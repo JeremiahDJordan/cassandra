@@ -16,6 +16,7 @@
 package org.apache.cassandra.crypto;
 
 import java.nio.ByteBuffer;
+
 import javax.crypto.SecretKey;
 
 /**

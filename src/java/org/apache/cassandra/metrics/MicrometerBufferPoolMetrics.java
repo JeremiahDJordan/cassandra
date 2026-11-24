@@ -19,9 +19,11 @@
 package org.apache.cassandra.metrics;
 
 import com.codahale.metrics.Meter;
+
+import org.apache.cassandra.utils.memory.BufferPool;
+
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
-import org.apache.cassandra.utils.memory.BufferPool;
 
 public class MicrometerBufferPoolMetrics extends MicrometerMetrics implements BufferPoolMetrics
 {

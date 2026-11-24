@@ -26,14 +26,16 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+
 import javax.annotation.Nonnull;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
-import de.huxhorn.sulky.ulid.ULID;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.TimeUUID;
+
+import de.huxhorn.sulky.ulid.ULID;
 
 /**
  * SSTable generation identifiers that can be stored across nodes in one directory/bucket

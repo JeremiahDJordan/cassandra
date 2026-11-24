@@ -19,6 +19,7 @@ package org.apache.cassandra.index;
 import java.util.Arrays;
 import java.util.Collection;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.runner.RunWith;
@@ -30,7 +31,6 @@ import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
-import org.assertj.core.api.Assertions;
 
 /**
  * Verifies that queries specifying one or more full primary keys don't use indexes, unless index hints include them.

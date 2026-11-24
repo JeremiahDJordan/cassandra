@@ -19,6 +19,7 @@
 package org.apache.cassandra.utils;
 
 import com.google.common.collect.ImmutableMap;
+
 import org.junit.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

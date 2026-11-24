@@ -73,6 +73,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_SKIP_AUTOMATIC_UDT_FIX;
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * Validates and fixes type issues in the serialization-header of sstables.
@@ -605,8 +606,8 @@ public abstract class SSTableHeaderFix
             error("sstable %s: contains column '%s' as a %s column, but is of kind %s in the schema",
                   desc,
                   logColumnName(name),
-                  kind.name().toLowerCase(),
-                  cd.kind.name().toLowerCase());
+                  toLowerCaseLocalized(kind.name()),
+                  toLowerCaseLocalized(cd.kind.name()));
         else
             type = fixType(desc, name, type, cd.type, false);
         return type;

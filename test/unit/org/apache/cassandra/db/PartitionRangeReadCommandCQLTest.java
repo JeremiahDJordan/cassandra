@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 import java.util.Collections;
 import java.util.List;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -29,7 +30,6 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
-import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.cql3.Operator.LIKE;
 import static org.apache.cassandra.cql3.Operator.LIKE_CONTAINS;

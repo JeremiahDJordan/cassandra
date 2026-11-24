@@ -22,8 +22,6 @@ package org.apache.cassandra.test.microbench.index.sai.memory;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.cassandra.db.Clustering;
-import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -36,6 +34,9 @@ import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
+
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
 
 @Fork(1)
 @Warmup(iterations = 5, time = 3)

@@ -20,7 +20,6 @@ package org.apache.cassandra.locator;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -28,6 +27,7 @@ import java.util.Random;
 import java.util.Set;
 
 import com.google.common.collect.Sets;
+
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;

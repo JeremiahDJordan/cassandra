@@ -20,27 +20,29 @@ package org.apache.cassandra.index.sai.metrics;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.junit.Test;
+import javax.management.ObjectName;
 
 import com.datastax.driver.core.ResultSet;
+
+import org.assertj.core.api.Assertions;
+import org.junit.Test;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.index.sai.disk.v1.MemtableIndexWriter;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorSourceModel;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.Throwables;
-import org.assertj.core.api.Assertions;
-
-import javax.management.ObjectName;
 
 import static org.apache.cassandra.index.sai.metrics.TableQueryMetrics.AbstractQueryMetrics.makeName;
 import static org.apache.cassandra.index.sai.metrics.TableQueryMetrics.QueryKind;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.Assert.*;
-
-import org.apache.cassandra.inject.Injection;
-import org.apache.cassandra.inject.Injections;
-import org.apache.cassandra.index.sai.disk.v1.MemtableIndexWriter;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class IndexMetricsTest extends AbstractMetricsTest
 {

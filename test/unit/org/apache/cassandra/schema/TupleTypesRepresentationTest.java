@@ -22,6 +22,7 @@ import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import org.assertj.core.api.SoftAssertions;
 import org.junit.Ignore;
 import org.junit.Test;
 
@@ -35,7 +36,6 @@ import org.apache.cassandra.db.marshal.TypeParser;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.assertj.core.api.SoftAssertions;
 
 /**
  * Verifies that the string representations of {@link AbstractType} and {@link CQL3Type} are as expected and compatible.

@@ -25,6 +25,7 @@ import com.datastax.driver.core.DataType;
 import com.datastax.driver.core.ProtocolVersion;
 import com.datastax.driver.core.TypeCodec;
 import com.datastax.driver.core.exceptions.InvalidTypeException;
+
 import org.apache.cassandra.db.marshal.DateRangeType;
 import org.apache.cassandra.serializers.DateRangeSerializer;
 

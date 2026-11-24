@@ -21,6 +21,7 @@ package org.apache.cassandra.db.rows;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.function.Function;
+
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 

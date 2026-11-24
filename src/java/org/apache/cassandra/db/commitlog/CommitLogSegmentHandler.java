@@ -17,10 +17,11 @@
  */
 package org.apache.cassandra.db.commitlog;
 
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 
 /**
  * After recovery of commit logs is performed, this class is responsible for handling the commit log files that were

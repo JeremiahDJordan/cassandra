@@ -22,6 +22,7 @@ import java.util.TreeMap;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -29,7 +30,6 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.plan.Plan;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 

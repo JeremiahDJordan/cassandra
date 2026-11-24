@@ -18,6 +18,7 @@ package org.apache.cassandra.gms;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.IntPredicate;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;

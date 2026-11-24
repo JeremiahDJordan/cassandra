@@ -18,13 +18,14 @@
 package org.apache.cassandra.metrics;
 
 import java.util.concurrent.TimeUnit;
-import javax.annotation.Nonnull;
 
-import com.google.common.annotations.VisibleForTesting;
+import javax.annotation.Nonnull;
 
 import com.codahale.metrics.Timer;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.utils.FBUtilities;
 

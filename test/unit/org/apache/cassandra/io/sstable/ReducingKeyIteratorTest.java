@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;

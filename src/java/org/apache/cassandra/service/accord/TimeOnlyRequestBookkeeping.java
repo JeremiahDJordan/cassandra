@@ -19,6 +19,7 @@
 package org.apache.cassandra.service.accord;
 
 import java.util.function.LongConsumer;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.metrics.LatencyMetrics;

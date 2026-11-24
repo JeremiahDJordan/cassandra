@@ -18,11 +18,10 @@ package org.apache.cassandra.io.compress;
 import java.lang.reflect.Field;
 import java.util.Set;
 
-import org.mockito.Mockito;
-
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;

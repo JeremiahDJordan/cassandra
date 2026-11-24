@@ -18,10 +18,11 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.List;
 
+import com.datastax.driver.core.ResultSet;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;

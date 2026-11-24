@@ -20,13 +20,14 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.Collections;
 
+import com.datastax.driver.core.SimpleStatement;
 import com.google.common.collect.Iterables;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.SimpleStatement;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.sai.SAITester;

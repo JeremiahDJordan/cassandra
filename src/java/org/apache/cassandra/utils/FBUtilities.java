@@ -1266,7 +1266,7 @@ public class FBUtilities
     public static long parseHumanReadableConfig(long maxSizeInBytes, String configString)
     {
         long sizeInBytes;
-        Matcher autoPatternMatcher = Pattern.compile("auto(@(\\d+(\\.\\d*)?))?").matcher(configString.toLowerCase());
+        Matcher autoPatternMatcher = Pattern.compile("auto(@(\\d+(\\.\\d*)?))?").matcher(toLowerCaseLocalized(configString));
         if (autoPatternMatcher.matches())
         {
             sizeInBytes = maxSizeInBytes;

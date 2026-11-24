@@ -53,8 +53,8 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
-import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.OptimizerOptions;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
@@ -76,6 +76,7 @@ import org.apache.cassandra.utils.btree.BTreeSet;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_GENERAL_ORDER_BY;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * The restrictions corresponding to the relations specified on the where-clause of CQL query.
@@ -867,7 +868,7 @@ public class StatementRestrictions
 
                 if (ordering.expression instanceof Ordering.Bm25 && !column.isRegular())
                     throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE,
-                                                                    column.kind.name().toLowerCase().replace("_", " "),
+                                                                    toLowerCaseLocalized(column.kind.name()).replace("_", " "),
                                                                     column.name));
 
                 return receiver.addRestriction(restriction, false);

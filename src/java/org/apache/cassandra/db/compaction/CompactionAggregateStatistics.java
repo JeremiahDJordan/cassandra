@@ -21,9 +21,9 @@ package org.apache.cassandra.db.compaction;
 import java.io.Serializable;
 import java.util.Collection;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;

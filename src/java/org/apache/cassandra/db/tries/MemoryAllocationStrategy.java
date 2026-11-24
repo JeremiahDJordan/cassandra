@@ -23,6 +23,7 @@ import java.util.function.IntConsumer;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.IntArrayList;
+
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 /// Allocation strategy for buffers and arrays for `InMemoryTrie`s. Controls how space is allocated and reused.

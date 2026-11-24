@@ -23,14 +23,16 @@ package org.apache.cassandra.index.sai.functional;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 
+import com.datastax.driver.core.exceptions.ReadFailureException;
 import com.google.common.collect.Iterables;
+
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.exceptions.ReadFailureException;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -45,7 +47,6 @@ import org.apache.cassandra.index.sai.disk.v1.MemtableIndexWriter;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
-import org.awaitility.Awaitility;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_INDEX_BUILD_DECIDER;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;

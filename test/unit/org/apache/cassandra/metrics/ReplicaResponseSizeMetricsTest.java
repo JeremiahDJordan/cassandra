@@ -17,12 +17,13 @@
  */
 package org.apache.cassandra.metrics;
 
+import com.codahale.metrics.Snapshot;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.codahale.metrics.Snapshot;
-
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class ReplicaResponseSizeMetricsTest
 {

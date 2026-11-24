@@ -27,16 +27,18 @@ import javax.management.MBeanServer;
 import javax.management.ObjectName;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.service.SampleNodeToolServerExtension;
 import org.apache.cassandra.tools.SampleNodeToolExtension.Echo;
 import org.apache.cassandra.tools.SampleNodeToolExtension.Ping;
 import org.apache.cassandra.tools.nodetool.AbstractCommand;
-import org.mockito.Mockito;
+
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 

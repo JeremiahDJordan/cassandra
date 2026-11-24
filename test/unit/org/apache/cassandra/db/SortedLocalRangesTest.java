@@ -21,9 +21,13 @@ import java.util.Optional;
 import java.util.Random;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mock;
+import org.mockito.Mockito;
+import org.mockito.MockitoAnnotations;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
@@ -34,9 +38,6 @@ import org.apache.cassandra.dht.SplitterTest;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
-import org.mockito.Mock;
-import org.mockito.Mockito;
-import org.mockito.MockitoAnnotations;
 
 import static org.apache.cassandra.dht.SplitterTest.getSplitter;
 import static org.junit.Assert.assertEquals;

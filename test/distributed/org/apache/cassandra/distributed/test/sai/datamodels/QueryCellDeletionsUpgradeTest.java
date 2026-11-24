@@ -16,8 +16,9 @@
 
 package org.apache.cassandra.distributed.test.sai.datamodels;
 
-import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 import org.junit.Test;
+
+import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 
 public class QueryCellDeletionsUpgradeTest extends MultiNodeQueryTester
 {

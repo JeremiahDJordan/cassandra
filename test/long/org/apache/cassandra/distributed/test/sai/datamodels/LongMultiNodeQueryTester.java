@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.function.Supplier;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.index.sai.cql.datamodels.DataModel;

@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.disk.v9;
 import java.util.Arrays;
 
 import com.google.common.base.Stopwatch;
+
 import org.junit.Test;
 
 import org.apache.cassandra.db.DecoratedKey;

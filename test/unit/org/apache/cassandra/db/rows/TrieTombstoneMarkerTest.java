@@ -24,6 +24,7 @@ import java.util.List;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.quicktheories.core.Gen;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -31,9 +32,14 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.quicktheories.core.Gen;
 
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.quicktheories.QuickTheory.qt;
 import static org.quicktheories.generators.SourceDSL.integers;
 

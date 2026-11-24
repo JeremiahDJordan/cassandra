@@ -29,6 +29,7 @@ import java.util.stream.Collectors;
 
 import com.google.common.base.Predicates;
 import com.google.common.collect.Streams;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -36,7 +37,13 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
-import static org.apache.cassandra.db.tries.MapValuesTest.*;
+import static org.apache.cassandra.db.tries.MapValuesTest.TrieWithContent;
+import static org.apache.cassandra.db.tries.MapValuesTest.VERSION;
+import static org.apache.cassandra.db.tries.MapValuesTest.createIntegerTrie;
+import static org.apache.cassandra.db.tries.MapValuesTest.keyValueListGen;
+import static org.apache.cassandra.db.tries.MapValuesTest.testNullFilteredEntries;
+import static org.apache.cassandra.db.tries.MapValuesTest.testTailTries;
+import static org.apache.cassandra.db.tries.MapValuesTest.verifyMappedValues;
 import static org.junit.Assert.assertEquals;
 import static org.quicktheories.QuickTheory.qt;
 

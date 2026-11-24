@@ -26,8 +26,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import com.google.common.base.Throwables;
-import org.apache.commons.codec.digest.MurmurHash3;
 
+import org.apache.commons.codec.digest.MurmurHash3;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;

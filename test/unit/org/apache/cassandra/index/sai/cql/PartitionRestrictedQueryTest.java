@@ -24,11 +24,12 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Random;
 
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
+
 import org.junit.Before;
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.Pair;
 

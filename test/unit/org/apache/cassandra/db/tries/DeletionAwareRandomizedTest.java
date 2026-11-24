@@ -28,10 +28,10 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
+import org.quicktheories.core.Gen;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.quicktheories.core.Gen;
 
 import static java.util.Arrays.asList;
 import static org.apache.cassandra.db.tries.DataPoint.fromList;

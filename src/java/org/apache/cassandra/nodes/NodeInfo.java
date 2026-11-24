@@ -21,10 +21,12 @@ import java.net.InetAddress;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.UUID;
+
 import javax.annotation.Nonnull;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
+
 import org.apache.commons.lang3.builder.ToStringBuilder;
 
 import org.apache.cassandra.dht.Token;

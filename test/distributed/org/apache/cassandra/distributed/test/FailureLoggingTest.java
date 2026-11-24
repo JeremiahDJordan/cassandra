@@ -39,8 +39,8 @@ import org.apache.cassandra.distributed.api.LogResult;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.service.reads.range.NonGroupingRangeCommandIterator;
+import org.apache.cassandra.transport.Dispatcher;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.junit.Assert.assertEquals;

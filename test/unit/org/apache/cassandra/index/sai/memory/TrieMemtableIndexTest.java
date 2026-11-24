@@ -18,13 +18,13 @@
 
 package org.apache.cassandra.index.sai.memory;
 
+import org.junit.BeforeClass;
+import org.junit.Ignore;
+
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.io.compress.BufferType;
-import org.junit.BeforeClass;
-
-import org.junit.Ignore;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 import static org.junit.Assert.assertEquals;

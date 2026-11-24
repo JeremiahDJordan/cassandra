@@ -31,10 +31,9 @@ import java.util.stream.IntStream;
 
 import com.google.common.collect.Ordering;
 
+import org.agrona.collections.IntArrayList;
 import org.junit.Assert;
 import org.junit.Test;
-
-import org.agrona.collections.IntArrayList;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;

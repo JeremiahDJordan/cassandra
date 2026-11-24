@@ -76,8 +76,8 @@ public final class CQLTypeParser
     {
 
         // fast path for the common case of a primitive type
-        if (PRIMITIVE_TYPES.contains(unparsed.toLowerCase()))
-            return CQL3Type.Native.valueOf(unparsed.toUpperCase()).getType();
+        if (PRIMITIVE_TYPES.contains(toLowerCaseLocalized(unparsed)))
+            return CQL3Type.Native.valueOf(toUpperCaseLocalized(unparsed)).getType();
 
         // We can't have UDT in dropped types...
         CQL3Type.Raw rawType = CQLFragmentParser.parseAny(CqlParser::comparatorTypeWithMultiCellTuple,

@@ -20,18 +20,18 @@ package org.apache.cassandra.db.guardrails;
 
 import java.util.Collections;
 
-import org.apache.cassandra.config.DataStorageSpec;
-import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.service.ClientWarn;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.ProtocolVersion;
 

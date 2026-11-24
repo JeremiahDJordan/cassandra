@@ -24,10 +24,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+
 import javax.crypto.spec.DESKeySpec;
 import javax.crypto.spec.DESedeKeySpec;
 
 import com.google.common.io.Files;
+
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;

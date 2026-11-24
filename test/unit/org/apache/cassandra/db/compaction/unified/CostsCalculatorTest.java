@@ -23,8 +23,12 @@ import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
+
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Mock;
+import org.mockito.Mockito;
+import org.mockito.MockitoAnnotations;
 
 import org.apache.cassandra.db.compaction.BackgroundCompactions;
 import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
@@ -34,9 +38,6 @@ import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FixedMonotonicClock;
 import org.apache.cassandra.utils.MovingAverage;
-import org.mockito.Mock;
-import org.mockito.Mockito;
-import org.mockito.MockitoAnnotations;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;

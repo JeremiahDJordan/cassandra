@@ -23,19 +23,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.exceptions.InvalidPatternException;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+
+import org.apache.cassandra.exceptions.InvalidPatternException;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
  * The CQL {@code LIKE} pattern engine: compiles the patterns of the {@code LIKE} operators into Lucene
