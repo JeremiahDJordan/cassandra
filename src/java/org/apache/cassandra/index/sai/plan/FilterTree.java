@@ -127,6 +127,10 @@ public class FilterTree
                 {
                     result = op.apply(result, false);
                 }
+                else if (filter.unindexedMapEntry != null)
+                {
+                    result = op.apply(result, row != null && filter.unindexedMapEntry.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now));
+                }
                 else if (TypeUtil.isNonFrozenCollection(column.type))
                 {
                     Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
