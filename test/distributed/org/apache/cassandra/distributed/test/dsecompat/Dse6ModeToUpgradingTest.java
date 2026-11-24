@@ -66,7 +66,7 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
             }
 
             rollToUpgradingThenNone(cluster, () -> List.of(DseUpgradeMarker.path().toString()),
-                                    "DSE_6_9", "cc-[0-9]+-bti-Data\\.db");
+                                    "DSE_6_9", "da-[0-9]+-bti-Data\\.db");
         }
     }
 }
