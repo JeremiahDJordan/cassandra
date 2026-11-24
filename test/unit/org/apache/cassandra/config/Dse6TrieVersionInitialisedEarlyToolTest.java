@@ -21,58 +21,61 @@ import org.junit.Test;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.TableMetadata;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_ALLOW_SYSTEM_PROPERTIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A tool reading a cassandra.yaml that says {@code storage_compatibility_mode: DSE_6_8}, whose trie format version was
- * frozen before the mode could set it, initialises but refuses to write a data file. In a class of its own: the check
- * depends on the class initialisation order of a fresh JVM.
+ * A tool reading a cassandra.yaml that says {@code storage_compatibility_mode: DSE_6_8} writes trie version
+ * {@code bb} even when the trie version class was initialised before the mode applied. In a class of its own: the
+ * case depends on the class initialisation order of a fresh JVM.
  */
 public class Dse6TrieVersionInitialisedEarlyToolTest
 {
     @Test
-    public void toolRefusesToWriteATrieVersionFrozenBeforeTheModeApplies() throws Exception
+    public void toolWritesTheTrieVersionOfTheModeAfterAnEarlyClassLoad() throws Exception
     {
         try (WithProperties properties = new WithProperties()
                                          .clear(TRIE_INDEX_FORMAT_VERSION)
                                          .set(CONFIG_ALLOW_SYSTEM_PROPERTIES, true)
                                          .with("cassandra.settings.storage_compatibility_mode", "DSE_6_8"))
         {
-            // freezes the trie version of this JVM at the default, cc
+            // loaded before the mode applies
             Class.forName("org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiVersion", true,
                           getClass().getClassLoader());
 
             DatabaseDescriptor.toolInitialization();
             assertThat(TRIE_INDEX_FORMAT_VERSION.getString()).isEqualTo("bb");
-            assertThat(DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().version).isEqualTo("cc");
+            assertThat(DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().version).isEqualTo("bb");
 
             TableMetadata metadata = TableMetadata.builder("ks", "tbl")
                                                   .addPartitionKeyColumn("k", Int32Type.instance)
                                                   .build();
-            Descriptor descriptor = new Descriptor(new File(FileUtils.getTempDir(), "ks/tbl"), "ks", "tbl",
-                                                   new SequenceBasedSSTableId(1),
+            File dir = new File(FileUtils.getTempDir(), "ks/tbl-" + System.nanoTime());
+            dir.tryCreateDirectories();
+            Descriptor descriptor = new Descriptor(dir, "ks", "tbl", new SequenceBasedSSTableId(1),
                                                    DatabaseDescriptor.getSelectedSSTableFormat());
-            assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata.params.compression,
-                                                               SequentialWriterOption.DEFAULT,
-                                                               new MetadataCollector(metadata.comparator),
-                                                               OperationType.WRITE))
-            .isInstanceOf(ConfigurationException.class)
-            .hasMessage("storage_compatibility_mode DSE_6_8 requires trie index format version bb, but the format " +
-                        "was already initialised with cc; start with " +
-                        "-Dcassandra.trie_index_format_version=bb");
+            try (SequentialWriter writer = DataComponent.buildWriter(descriptor, metadata.params.compression,
+                                                                     SequentialWriterOption.DEFAULT,
+                                                                     new MetadataCollector(metadata.comparator),
+                                                                     OperationType.WRITE))
+            {
+                assertThat(writer).isNotNull();
+            }
+            finally
+            {
+                dir.deleteRecursive();
+            }
         }
     }
 }
