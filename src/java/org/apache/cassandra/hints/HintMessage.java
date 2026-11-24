@@ -29,6 +29,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -178,8 +179,16 @@ public final class HintMessage implements SerializableHintMessage
             }
             catch (UnknownTableException e)
             {
-                in.skipBytes(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+                in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
                 return new HintMessage(hostId, e.id);
+            }
+            catch (CoordinatorBehindException e)
+            {
+                if (!(e.getCause() instanceof UnknownTableException))
+                    throw e;
+
+                in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+                return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id);
             }
         }
     }
