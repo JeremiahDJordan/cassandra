@@ -184,6 +184,8 @@ public final class CassandraGenerators
 
     public static final Gen<TableId> TABLE_ID_GEN = Generate.booleans().flatMap(uuid -> uuid ? Generators.UUID_RANDOM_GEN.map(TableId::fromUUID) : Generate.longRange(Long.MIN_VALUE, Long.MAX_VALUE).map(TableId::fromLong));
     private static final Gen<TableMetadata.Kind> TABLE_KIND_GEN = SourceDSL.arbitrary().pick(TableMetadata.Kind.REGULAR, TableMetadata.Kind.INDEX, TableMetadata.Kind.VIRTUAL);
+    // synthetic columns only appear in query results, never in a table
+    public static final Gen<ColumnMetadata.Kind> COLUMN_KIND_GEN = SourceDSL.arbitrary().pick(ColumnMetadata.Kind.PARTITION_KEY, ColumnMetadata.Kind.CLUSTERING, ColumnMetadata.Kind.REGULAR, ColumnMetadata.Kind.STATIC);
     public static final Gen<TableMetadata> TABLE_METADATA_GEN = gen(rnd -> createTableMetadata(IDENTIFIER_GEN.generate(rnd), rnd)).describedAs(CassandraGenerators::toStringRecursive);
 
     private static final Gen<SinglePartitionReadCommand> SINGLE_PARTITION_READ_COMMAND_GEN = gen(rnd -> {
@@ -1258,7 +1260,7 @@ public final class CassandraGenerators
 
     public static Gen<ColumnMetadata> columnMetadataGen()
     {
-        return columnMetadataGen(SourceDSL.arbitrary().enumValues(ColumnMetadata.Kind.class), AbstractTypeGenerators.typeGen());
+        return columnMetadataGen(COLUMN_KIND_GEN, AbstractTypeGenerators.typeGen());
     }
 
     public static Gen<ColumnMetadata> columnMetadataGen(Gen<ColumnMetadata.Kind> kindGen, Gen<AbstractType<?>> typeGen)

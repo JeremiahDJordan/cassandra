@@ -922,7 +922,7 @@ public class ColumnConditionTest
     {
         if (kind == ColumnCondition.BoundKind.MultiCell || kind == ColumnCondition.BoundKind.ElementOrFieldAccess)
             return SourceDSL.arbitrary().pick(ColumnMetadata.Kind.STATIC, ColumnMetadata.Kind.REGULAR);
-        return SourceDSL.arbitrary().enumValues(ColumnMetadata.Kind.class);
+        return CassandraGenerators.COLUMN_KIND_GEN;
     }
 
     private static Pair<ColumnMetadata, TableMetadata> createColumnMetadata(RandomSource rs, ColumnCondition.BoundKind kind)
