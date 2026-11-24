@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.disk;
 import java.io.IOException;
 
 import com.google.common.collect.Lists;
+
 import org.junit.Test;
 
 import org.apache.cassandra.db.marshal.Int32Type;

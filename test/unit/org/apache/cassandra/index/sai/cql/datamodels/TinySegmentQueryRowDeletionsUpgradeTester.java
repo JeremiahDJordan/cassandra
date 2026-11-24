@@ -15,10 +15,11 @@
  */
 package org.apache.cassandra.index.sai.cql.datamodels;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
 
 /**
  * Same as {@link QueryRowDeletionsUpgradeTester}, but

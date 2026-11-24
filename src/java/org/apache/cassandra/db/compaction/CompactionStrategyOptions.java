@@ -25,6 +25,7 @@ import java.util.Objects;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableMap;
+
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +38,7 @@ import static java.lang.String.format;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_COMPACTION_COSTS_READ_MULTIPLIER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_COMPACTION_LOGS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_COMPACTION_LOG_MINUTES;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * This class contains all compaction options that are shared by all strategies.
@@ -128,7 +130,7 @@ public class CompactionStrategyOptions
                 logType = LogType.NONE;
         }
         else
-            logType = LogType.valueOf(getOption(LOG_TYPE_OPTION, useDefault, DEFAULT_LOG_TYPE_OPTION).toUpperCase());
+            logType = LogType.valueOf(toUpperCaseLocalized(getOption(LOG_TYPE_OPTION, useDefault, DEFAULT_LOG_TYPE_OPTION)));
         logPeriodMinutes = Integer.parseInt(getOption(LOG_PERIOD_MINUTES_OPTION, useDefault, DEFAULT_LOG_PERIOD_MINUTES_OPTION));
         readMultiplier = Double.parseDouble(getOption(READ_MULTIPLIER_OPTION, useDefault, DEFAULT_READ_MULTIPLIER_OPTION));
         writeMultiplier = Double.parseDouble(getOption(WRITE_MULTIPLIER_OPTION, useDefault, DEFAULT_WRITE_MULTIPLIER_OPTION));

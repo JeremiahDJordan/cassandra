@@ -66,7 +66,8 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.MonotonicClock;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.*;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_QUERY_HANDLER_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
 /**

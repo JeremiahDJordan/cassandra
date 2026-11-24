@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3.statements;
 import java.util.Arrays;
 
 import com.google.common.collect.Iterables;
+
 import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;

@@ -17,7 +17,13 @@
  */
 package org.apache.cassandra.cql3;
 
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -27,6 +33,8 @@ import com.google.common.collect.Lists;
 import org.antlr.runtime.RecognitionException;
 
 import org.apache.cassandra.cql3.restrictions.CustomIndexExpression;
+
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * This is a parsed representation of the expression following the WHERE element
@@ -198,7 +206,7 @@ public final class WhereClause
 
         public void setCurrentOperator(String value)
         {
-            Operator operator = Operator.valueOf(value.toUpperCase());
+            Operator operator = Operator.valueOf(toUpperCaseLocalized(value));
             if (parseState.isChangeOfOperator(operator))
             {
                 if (parseState.higherPrecedence(operator))

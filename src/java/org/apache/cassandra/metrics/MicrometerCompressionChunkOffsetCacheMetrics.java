@@ -23,12 +23,16 @@ import java.util.concurrent.TimeUnit;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import com.github.benmanes.caffeine.cache.stats.StatsCounter;
+
+import org.apache.cassandra.io.compress.CompressionChunkOffsetCache;
+import org.apache.cassandra.utils.FBUtilities;
+
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
-import org.apache.cassandra.io.compress.CompressionChunkOffsetCache;
-import org.apache.cassandra.utils.FBUtilities;
+
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * Micrometer implementation for compression chunk offsets cache metrics: the standard cache metrics extended with
@@ -60,7 +64,7 @@ public class MicrometerCompressionChunkOffsetCacheMetrics extends MicrometerCach
 
     private String evictionMeterName(RemovalCause cause)
     {
-        return metricsPrefix + "_evictions_" + cause.toString().toLowerCase();
+        return metricsPrefix + "_evictions_" + toLowerCaseLocalized(cause.toString());
     }
 
     /**

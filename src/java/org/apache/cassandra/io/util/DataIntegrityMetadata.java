@@ -24,6 +24,7 @@ import java.util.zip.CheckedInputStream;
 import java.util.zip.Checksum;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.utils.ChecksumType;
 
 public class DataIntegrityMetadata

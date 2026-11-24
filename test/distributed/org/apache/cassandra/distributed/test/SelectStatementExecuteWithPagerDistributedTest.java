@@ -22,8 +22,8 @@ import java.util.List;
 
 import org.junit.Test;
 
-import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;

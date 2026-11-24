@@ -34,13 +34,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 
-import javax.annotation.Nullable;
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * User-provided directives that override SAI query-optimizer settings for a single {@code SELECT} query.
@@ -74,7 +68,7 @@ public class OptimizerOptions
                 return AUTO;
             try
             {
-                return valueOf(s.toUpperCase());
+                return valueOf(toUpperCaseLocalized(s));
             }
             catch (IllegalArgumentException e)
             {

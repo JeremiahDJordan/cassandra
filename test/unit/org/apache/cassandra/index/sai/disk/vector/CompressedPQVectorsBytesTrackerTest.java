@@ -22,13 +22,14 @@ import java.util.Random;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.CQLTester;
+
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.quantization.MutablePQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
-import org.apache.cassandra.cql3.CQLTester;
 
 import static org.apache.cassandra.index.sai.disk.vector.CompressedPQVectorsBytesTracker.VECTORS_PER_CHUNK;
 import static org.junit.Assert.assertEquals;

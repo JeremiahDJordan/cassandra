@@ -18,10 +18,10 @@ package org.apache.cassandra.index.sai.utils;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
+import org.apache.lucene.util.automaton.Automata;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.LikePatterns;
-import org.apache.lucene.util.automaton.Automata;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertNull;

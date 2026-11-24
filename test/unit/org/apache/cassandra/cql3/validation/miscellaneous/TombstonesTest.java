@@ -39,9 +39,9 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.memtable.TrieMemtableStage3;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
-import static org.junit.Assert.assertFalse;
 
 /**
  * Test that TombstoneOverwhelmingException gets thrown when it should be and doesn't when it shouldn't be.

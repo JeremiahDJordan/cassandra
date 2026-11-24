@@ -18,13 +18,14 @@ package org.apache.cassandra.index.sai.disk.vector;
 
 import java.util.List;
 
-import org.junit.Test;
-
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.core.io.IORuntimeException;
 import net.openhft.chronicle.map.ChronicleMap;
 import net.openhft.chronicle.map.ChronicleMapBuilder;
+
 import org.agrona.collections.Int2IntHashMap;
+import org.junit.Test;
+
 import org.apache.cassandra.index.sai.disk.vector.VectorPostings.CompactionVectorPostings;
 import org.apache.cassandra.index.sai.disk.vector.VectorPostings.Marshaller;
 

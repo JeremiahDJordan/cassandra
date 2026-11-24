@@ -36,7 +36,11 @@ import static org.apache.cassandra.io.compress.EncryptionConfig.IV_LENGTH;
 import static org.apache.cassandra.io.compress.EncryptionConfig.KEY_PROVIDER;
 import static org.apache.cassandra.io.compress.EncryptionConfig.SECRET_KEY_STRENGTH;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 public class EncryptionConfigTest
 {

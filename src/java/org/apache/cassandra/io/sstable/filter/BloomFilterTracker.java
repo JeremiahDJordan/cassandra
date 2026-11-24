@@ -17,13 +17,14 @@
  */
 package org.apache.cassandra.io.sstable.filter;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import com.codahale.metrics.Meter;
+
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.FilterFactory;
-
-import java.util.concurrent.atomic.AtomicLong;
 
 public abstract class BloomFilterTracker
 {

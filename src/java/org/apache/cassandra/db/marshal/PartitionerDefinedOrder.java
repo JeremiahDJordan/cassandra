@@ -19,7 +19,6 @@ package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
 import java.util.Objects;
-import javax.annotation.Nullable;
 
 import javax.annotation.Nullable;
 

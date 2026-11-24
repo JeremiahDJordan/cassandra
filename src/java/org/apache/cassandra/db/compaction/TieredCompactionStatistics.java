@@ -23,7 +23,6 @@ import java.util.Collection;
 import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 

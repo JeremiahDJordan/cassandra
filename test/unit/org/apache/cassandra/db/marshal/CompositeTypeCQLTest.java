@@ -21,6 +21,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
+import org.assertj.core.api.Assertions;
+import org.awaitility.core.ThrowingRunnable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -37,8 +39,6 @@ import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.assertj.core.api.Assertions;
-import org.awaitility.core.ThrowingRunnable;
 
 public class CompositeTypeCQLTest extends CQLTester
 {

@@ -36,6 +36,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_FACTORY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE;
 import static org.apache.cassandra.io.compress.CompressionMetadata.NATIVE_MEMORY_USAGE;
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
  * Factory for {@link CompressionChunkOffsets} implementations.
@@ -72,7 +73,7 @@ public interface CompressionChunkOffsetsFactory
         String value = COMPRESSION_CHUNK_OFFSETS_TYPE.getString();
         try
         {
-            return Type.valueOf(value.trim().toUpperCase(Locale.ROOT));
+            return Type.valueOf(toUpperCaseLocalized(value.trim(), Locale.ROOT));
         }
         catch (IllegalArgumentException e)
         {

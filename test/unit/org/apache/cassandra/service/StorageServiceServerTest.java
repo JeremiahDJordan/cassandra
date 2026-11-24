@@ -71,7 +71,6 @@ import org.apache.cassandra.tcm.transformations.Startup;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 public class StorageServiceServerTest
 {

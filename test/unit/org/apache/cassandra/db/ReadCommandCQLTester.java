@@ -20,10 +20,12 @@ package org.apache.cassandra.db;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
+
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.cql3.CQLTester;
 import org.assertj.core.api.Assertions;
+
+import org.apache.cassandra.cql3.CQLTester;
 
 public abstract class ReadCommandCQLTester<T extends ReadCommand> extends CQLTester
 {

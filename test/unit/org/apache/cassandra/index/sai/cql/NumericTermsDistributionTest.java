@@ -28,7 +28,6 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.Operator;
-
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.index.sai.SAITester;

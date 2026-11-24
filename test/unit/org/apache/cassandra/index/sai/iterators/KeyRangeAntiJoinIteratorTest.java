@@ -23,10 +23,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.checkerframework.checker.nullness.qual.NonNull;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.checkerframework.checker.nullness.qual.NonNull;
 
 public class KeyRangeAntiJoinIteratorTest extends AbstractKeyRangeIteratorTest
 {

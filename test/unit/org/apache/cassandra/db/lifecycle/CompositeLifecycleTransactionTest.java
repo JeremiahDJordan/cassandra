@@ -27,11 +27,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.stream.IntStream;
 
 import com.google.common.util.concurrent.Runnables;
+import com.google.monitoring.runtime.instrumentation.common.collect.Sets;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.google.monitoring.runtime.instrumentation.common.collect.Sets;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.commitlog.CommitLog;

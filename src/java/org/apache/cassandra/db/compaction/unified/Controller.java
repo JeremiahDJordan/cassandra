@@ -67,7 +67,33 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.Overlaps;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.*;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_ADAPTIVE_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_BASE_SHARD_COUNT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_DATASET_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_IS_REPLICA_AWARE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_L0_SHARDS_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_MAX_SPACE_OVERHEAD;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_MAX_SSTABLES_PER_SHARD_FACTOR;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_MIN_SSTABLE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_NUM_SHARDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_OVERLAP_INCLUSION_METHOD;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_PARALLELIZE_OUTPUT_SHARDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_RESERVATIONS_TYPE_OPTION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_RESERVED_THREADS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SCALING_PARAMETER_PERSISTENCE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SHARED_STORAGE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SSTABLE_GROWTH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SURVIVAL_FACTOR;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_TARGET_SSTABLE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_VECTOR_BASE_SHARD_COUNT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_VECTOR_MIN_SSTABLE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_VECTOR_RESERVED_THREADS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_VECTOR_SSTABLE_GROWTH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_VECTOR_TARGET_SSTABLE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.USE_FACTORIZATION_SHARD_COUNT_GROWTH;
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
@@ -317,7 +343,7 @@ public abstract class Controller
      */
     public static final String OVERLAP_INCLUSION_METHOD_OPTION = "overlap_inclusion_method";
     static final Overlaps.InclusionMethod DEFAULT_OVERLAP_INCLUSION_METHOD =
-        Overlaps.InclusionMethod.valueOf(UCS_OVERLAP_INCLUSION_METHOD.getStringWithLegacyFallback(Overlaps.InclusionMethod.TRANSITIVE.toString()).toUpperCase());
+        Overlaps.InclusionMethod.valueOf(toUpperCaseLocalized(UCS_OVERLAP_INCLUSION_METHOD.getStringWithLegacyFallback(Overlaps.InclusionMethod.TRANSITIVE.toString())));
 
     /**
      * Whether to create subtask for the output shards of individual compactions and execute them in parallel.
@@ -1150,7 +1176,7 @@ public abstract class Controller
                                       ? FBUtilities.parseIntAllowingMax(options.get(RESERVED_THREADS_OPTION))
                                       : useVectorOptions ? DEFAULT_VECTOR_RESERVED_THREADS : DEFAULT_RESERVED_THREADS;
         Reservations.Type reservationsType = options.containsKey(RESERVATIONS_TYPE_OPTION)
-                                                  ? Reservations.Type.valueOf(options.get(RESERVATIONS_TYPE_OPTION).toUpperCase())
+                                                  ? Reservations.Type.valueOf(toUpperCaseLocalized(options.get(RESERVATIONS_TYPE_OPTION)))
                                                   : DEFAULT_RESERVED_THREADS_TYPE;
 
         if (options.containsKey(NUM_SHARDS_OPTION) || DEFAULT_NUM_SHARDS.isPresent())
@@ -1463,7 +1489,7 @@ public abstract class Controller
         {
             try
             {
-                Reservations.Type.valueOf(s.toUpperCase());
+                Reservations.Type.valueOf(toUpperCaseLocalized(s));
             }
             catch (IllegalArgumentException e)
             {
@@ -1711,7 +1737,7 @@ public abstract class Controller
     public static int[] parseScalingParameters(String str)
     {
         // Fast path: if no ';' present there are no time-bucket clauses.
-        if (!str.contains(";") && !str.toLowerCase().contains(" until ") && !str.toLowerCase().contains(" every "))
+        if (!str.contains(";") && !toLowerCaseLocalized(str).contains(" until ") && !toLowerCaseLocalized(str).contains(" every "))
         {
             String[] vals = str.split(",");
             int[] ret = new int[vals.length];

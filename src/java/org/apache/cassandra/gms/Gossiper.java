@@ -130,6 +130,7 @@ import static org.apache.cassandra.net.Verb.GOSSIP_DIGEST_SYN;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * This module is responsible for Gossiping information for the local endpoint. This abstraction
@@ -920,7 +921,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         Collection<Token> tokens = getTokensFromEndpointState(epState, DatabaseDescriptor.getPartitioner());
 
         VersionedValue newStatus;
-        switch (status.toLowerCase())
+        switch (toLowerCaseLocalized(status))
         {
             case "hibernate":
                 newStatus = StorageService.instance.valueFactory.hibernate(true);

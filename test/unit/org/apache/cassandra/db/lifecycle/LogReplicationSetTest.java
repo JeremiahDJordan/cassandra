@@ -20,12 +20,12 @@ package org.apache.cassandra.db.lifecycle;
 
 import java.util.ArrayList;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
-import org.assertj.core.api.Assertions;
-import org.mockito.Mockito;
 
 public class LogReplicationSetTest
 {

@@ -20,6 +20,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.Collection;
 import java.util.concurrent.TimeUnit;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.sstable.format.SSTableReader;

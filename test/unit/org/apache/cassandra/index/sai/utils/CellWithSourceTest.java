@@ -18,6 +18,11 @@
 
 package org.apache.cassandra.index.sai.utils;
 
+import java.nio.ByteBuffer;
+
+import org.junit.Before;
+import org.junit.Test;
+
 import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.Digest;
@@ -26,11 +31,6 @@ import org.apache.cassandra.db.rows.ArrayCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.memory.HeapCloner;
-
-import java.nio.ByteBuffer;
-
-import org.junit.Before;
-import org.junit.Test;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;

@@ -19,8 +19,11 @@
 package org.apache.cassandra.utils;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 public class ProductType
 {
@@ -49,7 +52,7 @@ public class ProductType
         String productType = System.getProperty("dse.product_type", defaultType.name());
         try
         {
-            return Product.valueOf(productType.toUpperCase());
+            return Product.valueOf(toUpperCaseLocalized(productType));
         }
         catch (IllegalArgumentException e)
         {

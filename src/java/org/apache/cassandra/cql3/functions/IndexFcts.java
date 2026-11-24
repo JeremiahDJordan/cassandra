@@ -22,13 +22,14 @@ import java.util.List;
 
 import com.google.common.base.Charsets;
 
+import org.apache.lucene.analysis.Analyzer;
+
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.JSONAnalyzerParser;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.lucene.analysis.Analyzer;
 
 public abstract class IndexFcts
 {

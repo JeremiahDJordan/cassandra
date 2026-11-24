@@ -21,6 +21,7 @@ package org.apache.cassandra.db.marshal;
 import java.nio.ByteBuffer;
 
 import com.esri.core.geometry.ogc.OGCLineString;
+
 import org.apache.cassandra.db.marshal.geometry.GeometricType;
 import org.apache.cassandra.db.marshal.geometry.LineString;
 

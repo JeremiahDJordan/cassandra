@@ -18,11 +18,11 @@
 
 package org.apache.cassandra.db.guardrails;
 
-import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.db.ConsistencyLevel.ALL;

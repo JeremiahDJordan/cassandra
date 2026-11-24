@@ -21,6 +21,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import com.google.common.collect.Iterators;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;

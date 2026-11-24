@@ -36,6 +36,7 @@ public interface GossiperMBean
      * even if it does not know about it. Sets gossip status to {@code left}.
      *
      * @param address endpoint to assassinate
+     * @deprecated See CEP-21
      */
     @Deprecated(since = "CEP-21")
     public void assassinateEndpoint(String address) throws UnknownHostException;

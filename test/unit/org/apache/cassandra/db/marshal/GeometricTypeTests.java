@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import com.esri.core.geometry.Polyline;
 import com.esri.core.geometry.ogc.OGCLineString;
 import com.esri.core.geometry.ogc.OGCPolygon;
+
 import org.apache.cassandra.db.marshal.geometry.LineString;
 import org.apache.cassandra.db.marshal.geometry.OgcGeometry;
 import org.apache.cassandra.db.marshal.geometry.Point;

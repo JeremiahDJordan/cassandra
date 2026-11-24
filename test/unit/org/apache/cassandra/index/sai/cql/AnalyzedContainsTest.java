@@ -24,7 +24,6 @@ import java.util.function.Function;
 
 import org.junit.Test;
 
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.sai.SAITester;
 

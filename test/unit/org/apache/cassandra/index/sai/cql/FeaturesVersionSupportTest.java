@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -37,9 +38,16 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.plan.QueryController;
-import org.assertj.core.api.Assertions;
 
-import static org.apache.cassandra.index.sai.cql.BM25Test.*;
+import static org.apache.cassandra.index.sai.cql.BM25Test.DATASET;
+import static org.apache.cassandra.index.sai.cql.BM25Test.DATASET_BODY_COLUMN;
+import static org.apache.cassandra.index.sai.cql.BM25Test.KEYSPACE;
+import static org.apache.cassandra.index.sai.cql.BM25Test.PATTERN;
+import static org.apache.cassandra.index.sai.cql.BM25Test.assertRows;
+import static org.apache.cassandra.index.sai.cql.BM25Test.assertRowsIgnoringOrder;
+import static org.apache.cassandra.index.sai.cql.BM25Test.insertCollectionData;
+import static org.apache.cassandra.index.sai.cql.BM25Test.requireNetwork;
+import static org.apache.cassandra.index.sai.cql.BM25Test.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 

@@ -21,10 +21,11 @@ package org.apache.cassandra.metrics;
 import java.net.UnknownHostException;
 import java.util.concurrent.TimeUnit;
 
+import com.codahale.metrics.Histogram;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.codahale.metrics.Histogram;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.InetAddressAndPort;

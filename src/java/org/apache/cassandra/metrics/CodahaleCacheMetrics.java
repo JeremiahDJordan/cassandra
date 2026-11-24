@@ -21,11 +21,11 @@ package org.apache.cassandra.metrics;
 
 import java.util.function.DoubleSupplier;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Meter;
 import com.codahale.metrics.Timer;
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.cache.CacheSize;
 
 import static java.lang.Double.isInfinite;

@@ -26,9 +26,9 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Nemesis;
-import org.apache.cassandra.schema.TableMetadata;
 
 /**
  * ProposeCallback has two modes of operation, controlled by the failFast parameter.

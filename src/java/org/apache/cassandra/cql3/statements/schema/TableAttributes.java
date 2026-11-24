@@ -61,7 +61,6 @@ import static org.apache.cassandra.schema.TableParams.Option.BLOOM_FILTER_FP_CHA
 import static org.apache.cassandra.schema.TableParams.Option.CACHING;
 import static org.apache.cassandra.schema.TableParams.Option.CDC;
 import static org.apache.cassandra.schema.TableParams.Option.COMMENT;
-import static org.apache.cassandra.schema.TableParams.Option.COMPACTION;
 import static org.apache.cassandra.schema.TableParams.Option.COMPRESSION;
 import static org.apache.cassandra.schema.TableParams.Option.CRC_CHECK_CHANCE;
 import static org.apache.cassandra.schema.TableParams.Option.DEFAULT_TIME_TO_LIVE;

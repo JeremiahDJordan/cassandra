@@ -23,14 +23,17 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.annotations.VisibleForTesting;
-import org.apache.cassandra.io.util.FileUtils;
+
+import net.nicoulaj.compilecommand.annotations.Inline;
+
+import org.jctools.util.UnsafeAccess;
+import org.jctools.util.UnsafeRefArrayAccess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.io.util.FileUtils;
+
 import io.netty.util.concurrent.FastThreadLocalThread;
-import net.nicoulaj.compilecommand.annotations.Inline;
-import org.jctools.util.UnsafeAccess;
-import org.jctools.util.UnsafeRefArrayAccess;
 
 /**
  * An intermediate class for forcing the position and ordering of reference fields which we intend to use as the backing

@@ -44,7 +44,7 @@ import org.apache.cassandra.transport.Dispatcher;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MAX_CONCURRENT_RANGE_REQUESTS;
 import static org.apache.cassandra.db.ConsistencyLevel.ONE;
-import static org.apache.cassandra.service.QueryInfoTracker.*;
+import static org.apache.cassandra.service.QueryInfoTracker.ReadTracker;
 import static org.junit.Assert.assertEquals;
 
 /**

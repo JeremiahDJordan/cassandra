@@ -22,14 +22,14 @@ import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
 
 import com.codahale.metrics.Timer;
-
 import com.google.common.annotations.VisibleForTesting;
+
+import org.github.jamm.Unmetered;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
-import org.github.jamm.Unmetered;
 
 public abstract class MemtableAllocator
 {

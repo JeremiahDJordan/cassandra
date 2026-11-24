@@ -17,11 +17,11 @@
  */
 package org.apache.cassandra.index.sai.metrics;
 
+import java.lang.reflect.Field;
+
 import org.junit.BeforeClass;
 import org.junit.experimental.runners.Enclosed;
 import org.junit.runner.RunWith;
-
-import java.lang.reflect.Field;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DataStorageSpec;

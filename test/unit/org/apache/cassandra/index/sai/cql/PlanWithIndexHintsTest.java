@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.Arrays;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -36,7 +37,6 @@ import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.assertj.core.api.Assertions;
 
 import static java.lang.String.format;
 

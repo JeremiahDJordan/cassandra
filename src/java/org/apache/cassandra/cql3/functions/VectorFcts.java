@@ -22,10 +22,6 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Random;
 
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
-import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.FunctionContext;
@@ -36,7 +32,10 @@ import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 
+import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.index.sai.disk.vector.VectorValidation.isEffectivelyZero;

@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;

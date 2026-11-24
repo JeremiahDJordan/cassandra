@@ -23,15 +23,16 @@ package org.apache.cassandra.db.marshal;
 import java.io.IOException;
 import java.util.List;
 
+import com.datastax.driver.core.CodecRegistry;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
+
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.CodecRegistry;
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.marshal.geometry.LineString;
 import org.apache.cassandra.db.marshal.geometry.OgcGeometry;

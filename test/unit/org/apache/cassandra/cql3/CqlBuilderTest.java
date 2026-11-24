@@ -17,9 +17,9 @@
  */
 package org.apache.cassandra.cql3;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Collections;
 
 import org.junit.Test;
 

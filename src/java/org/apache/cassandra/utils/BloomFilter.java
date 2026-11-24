@@ -30,9 +30,9 @@ import org.apache.cassandra.utils.concurrent.WrappedSharedCloseable;
 import org.apache.cassandra.utils.obs.IBitSet;
 import org.apache.cassandra.utils.obs.MemoryLimiter;
 
-import static org.apache.cassandra.metrics.RestorableMeter.AVAILABLE_WINDOWS;
-
 import io.netty.util.concurrent.FastThreadLocal;
+
+import static org.apache.cassandra.metrics.RestorableMeter.AVAILABLE_WINDOWS;
 
 public class BloomFilter extends WrappedSharedCloseable implements IFilter
 {

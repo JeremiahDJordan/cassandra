@@ -19,6 +19,7 @@
 package org.apache.cassandra.service;
 
 import java.util.Collection;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.ConsistencyLevel;

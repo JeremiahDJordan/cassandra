@@ -41,9 +41,7 @@ import org.apache.cassandra.service.DiskErrorsHandlerService;
 import org.apache.cassandra.service.StorageService;
 
 import static java.util.Arrays.asList;
-
 import static org.apache.cassandra.utils.JVMStabilityInspector.getGlobalErrorHandler;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;

@@ -27,6 +27,7 @@ import java.util.function.Predicate;
 import com.google.common.base.Predicates;
 
 import org.agrona.DirectBuffer;
+
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Base trie interface, providing various transformations of the trie, conversion

@@ -21,13 +21,15 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+
 import javax.annotation.Nullable;
+
+import com.datastax.driver.core.Row;
 
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.terms.Constants;

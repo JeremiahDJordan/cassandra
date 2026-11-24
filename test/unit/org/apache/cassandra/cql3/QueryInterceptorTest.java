@@ -23,15 +23,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+
 import javax.annotation.Nullable;
+
+import com.datastax.driver.core.BatchStatement;
+import com.datastax.driver.core.Row;
+import com.datastax.driver.core.SimpleStatement;
 
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.BatchStatement;
-import com.datastax.driver.core.Row;
-import com.datastax.driver.core.SimpleStatement;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.marshal.Int32Type;

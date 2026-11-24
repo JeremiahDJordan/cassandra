@@ -26,6 +26,7 @@ import com.esri.core.geometry.OperatorExportToGeoJson;
 import com.esri.core.geometry.OperatorFactoryLocal;
 import com.esri.core.geometry.ogc.OGCGeometry;
 import com.esri.core.geometry.ogc.OGCPoint;
+
 import org.apache.cassandra.serializers.MarshalException;
 
 public class Point extends OgcGeometry

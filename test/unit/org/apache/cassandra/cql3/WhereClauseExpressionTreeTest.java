@@ -18,9 +18,10 @@
 
 package org.apache.cassandra.cql3;
 
+import com.bpodgursky.jbool_expressions.parsers.ExprParser;
+
 import org.junit.Test;
 
-import com.bpodgursky.jbool_expressions.parsers.ExprParser;
 import org.apache.cassandra.exceptions.SyntaxException;
 
 import static org.junit.Assert.assertEquals;

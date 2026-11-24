@@ -17,12 +17,12 @@
  */
 package org.apache.cassandra.index.sai.disk.v1.kdtree;
 
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.NumericUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
-import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.NumericUtils;
 import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointsReaderUtils;
 
 public class BKDTreeRamBufferTest

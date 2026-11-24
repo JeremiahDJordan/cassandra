@@ -19,6 +19,7 @@
 package org.apache.cassandra.schema;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;

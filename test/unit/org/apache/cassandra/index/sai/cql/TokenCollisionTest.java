@@ -21,10 +21,11 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.datastax.driver.core.Row;
+
 import org.junit.Before;
 import org.junit.Test;
 
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.ByteBufferUtil;

@@ -22,10 +22,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import com.datastax.driver.core.ResultSet;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;

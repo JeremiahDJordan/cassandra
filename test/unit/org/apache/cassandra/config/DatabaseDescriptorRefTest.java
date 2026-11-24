@@ -35,9 +35,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import org.junit.Test;
-
 import org.assertj.core.api.SoftAssertions;
+import org.junit.Test;
 
 /**
  * Verifies that {@link DatabaseDescriptor#clientInitialization()} and a couple of <i>apply</i> methods

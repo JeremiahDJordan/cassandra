@@ -20,10 +20,9 @@ package org.apache.cassandra.index.sai.disk.io;
 import java.nio.ByteBuffer;
 import java.util.Random;
 
-import org.junit.Test;
-
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
+import org.junit.Test;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;

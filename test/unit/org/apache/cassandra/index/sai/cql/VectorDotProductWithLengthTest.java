@@ -27,10 +27,11 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
+
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 @RunWith(Parameterized.class)
 public class VectorDotProductWithLengthTest extends VectorTester

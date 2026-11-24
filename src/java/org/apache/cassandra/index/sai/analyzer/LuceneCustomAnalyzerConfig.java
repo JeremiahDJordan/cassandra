@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.analyzer;
 import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+
 import org.apache.lucene.analysis.ngram.NGramFilterFactory;
 import org.apache.lucene.analysis.ngram.NGramTokenizerFactory;
 

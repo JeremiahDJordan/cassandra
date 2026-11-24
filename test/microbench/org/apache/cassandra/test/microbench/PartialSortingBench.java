@@ -34,8 +34,6 @@ import com.google.common.collect.Iterators;
 import com.google.common.collect.MinMaxPriorityQueue;
 import com.google.common.collect.Ordering;
 
-import org.apache.cassandra.utils.SortingIterator;
-import org.apache.cassandra.utils.TopKSelector;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -49,6 +47,9 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.infra.Blackhole;
+
+import org.apache.cassandra.utils.SortingIterator;
+import org.apache.cassandra.utils.TopKSelector;
 
 @Fork(1)
 @Warmup(iterations = 5, time = 3)

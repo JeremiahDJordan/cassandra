@@ -18,8 +18,8 @@ package org.apache.cassandra.distributed.test;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -27,12 +27,12 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.batchlog.BatchlogManager;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
-import org.apache.cassandra.batchlog.BatchlogManager;
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.paxos.Paxos;
 

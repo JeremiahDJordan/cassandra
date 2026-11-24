@@ -21,8 +21,8 @@ import java.util.concurrent.Future;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.service.ActiveRepairService;
-import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.TimeUUID;
 
 public interface ParentRepairSessionListener
 {

@@ -27,12 +27,14 @@ import java.util.concurrent.locks.LockSupport;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
+
+import org.jctools.queues.MpscUnboundedArrayQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.ThreadsFactory;
-import org.jctools.queues.MpscUnboundedArrayQueue;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.THREAD_MONITOR_AUTO_CALIBRATE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.THREAD_MONITOR_ENABLED;

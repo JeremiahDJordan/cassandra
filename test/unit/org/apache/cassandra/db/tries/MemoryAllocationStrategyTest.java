@@ -21,9 +21,9 @@ import java.util.HashSet;
 import java.util.Random;
 import java.util.Set;
 
+import org.agrona.collections.IntArrayList;
 import org.junit.Test;
 
-import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.db.tries.MemoryAllocationStrategy.IndexBlockList;
 import org.apache.cassandra.db.tries.MemoryAllocationStrategy.OpOrderReuseStrategy;
 import org.apache.cassandra.db.tries.MemoryAllocationStrategy.OpOrderReuseWithClearingStrategy;

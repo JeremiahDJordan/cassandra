@@ -21,18 +21,22 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import javax.annotation.Nonnull;
 
-import com.google.common.annotations.VisibleForTesting;
+import javax.annotation.Nonnull;
 
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import com.google.common.annotations.VisibleForTesting;
+
+import org.apache.cassandra.cache.CacheSize;
+import org.apache.cassandra.utils.FBUtilities;
+
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
-import org.apache.cassandra.cache.CacheSize;
-import org.apache.cassandra.utils.FBUtilities;
+
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * Micrometer implementation for the chunk cache metrics.
@@ -65,7 +69,7 @@ public class MicrometerChunkCacheMetrics extends MicrometerMetrics implements Ch
 
         for (RemovalCause cause : RemovalCause.values())
         {
-            evitictionByRemovalCause.put(cause, counter(metricsPrefix + "_evictions_" + cause.toString().toLowerCase()));
+            evitictionByRemovalCause.put(cause, counter(metricsPrefix + "_evictions_" + toLowerCaseLocalized(cause.toString())));
         }
     }
 

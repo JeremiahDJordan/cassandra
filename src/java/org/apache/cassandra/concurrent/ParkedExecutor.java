@@ -29,13 +29,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
+import org.jctools.queues.MpmcArrayQueue;
+import org.jctools.queues.MpscUnboundedArrayQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.utils.Flags;
 import org.apache.cassandra.utils.JVMStabilityInspector;
-import org.jctools.queues.MpmcArrayQueue;
-import org.jctools.queues.MpscUnboundedArrayQueue;
 
 /**
  * An executor which relies on the {@link ParkedThreadsMonitor} to unpark it's threads which are waiting on lock-less

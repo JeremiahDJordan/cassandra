@@ -21,15 +21,16 @@ package org.apache.cassandra.service;
 import java.util.Arrays;
 import java.util.Collection;
 
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
+import com.datastax.driver.core.Session;
+
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameters;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.Row;
-import com.datastax.driver.core.Session;
 import org.apache.cassandra.cql3.CQLTester;
 
 import static java.lang.String.format;

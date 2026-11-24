@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.disk.format;
 
 import com.google.common.collect.ImmutableMap;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 

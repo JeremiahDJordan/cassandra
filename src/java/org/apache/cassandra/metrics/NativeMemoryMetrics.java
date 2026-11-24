@@ -21,11 +21,12 @@ package org.apache.cassandra.metrics;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 
-import io.netty.util.internal.PlatformDependent;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.memory.MemoryUtil;
+
+import io.netty.util.internal.PlatformDependent;
 
 public interface NativeMemoryMetrics
 {

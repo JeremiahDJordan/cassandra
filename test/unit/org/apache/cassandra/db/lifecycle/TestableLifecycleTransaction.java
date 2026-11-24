@@ -20,11 +20,11 @@ package org.apache.cassandra.db.lifecycle;
 
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.TimeUUID;
 
 import static java.util.Collections.emptySet;
 import static org.apache.cassandra.db.lifecycle.View.permitCompacting;
 import static org.apache.cassandra.db.lifecycle.View.updateCompacting;
-import org.apache.cassandra.utils.TimeUUID;
 
 /**
  * A {@link LifecycleTransaction} subclass that exposes the package-private constructor

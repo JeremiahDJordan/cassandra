@@ -38,7 +38,6 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable.Version;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
-import static com.google.common.collect.Iterables.any;
 import static org.apache.cassandra.utils.bytecomparable.ByteSource.END_OF_STREAM;
 
 /*

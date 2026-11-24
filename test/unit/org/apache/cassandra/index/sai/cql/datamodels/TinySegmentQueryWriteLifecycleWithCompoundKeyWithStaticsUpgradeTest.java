@@ -15,9 +15,9 @@
  */
 package org.apache.cassandra.index.sai.cql.datamodels;
 
-import org.junit.runners.Parameterized;
-
 import java.util.List;
+
+import org.junit.runners.Parameterized;
 
 public class TinySegmentQueryWriteLifecycleWithCompoundKeyWithStaticsUpgradeTest extends TinySegmentQueryWriteLifecycleUpgradeTester
 {

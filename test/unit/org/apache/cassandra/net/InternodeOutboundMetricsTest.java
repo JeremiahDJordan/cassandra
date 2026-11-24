@@ -17,6 +17,7 @@
 package org.apache.cassandra.net;
 
 import com.google.common.net.InetAddresses;
+
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;

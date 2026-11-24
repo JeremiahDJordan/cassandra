@@ -18,10 +18,11 @@
 
 package org.apache.cassandra.service;
 
+import com.carrotsearch.randomizedtesting.annotations.Timeout;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.carrotsearch.randomizedtesting.annotations.Timeout;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.metrics.CASClientRequestMetrics;
 import org.apache.cassandra.service.paxos.PaxosUtils;

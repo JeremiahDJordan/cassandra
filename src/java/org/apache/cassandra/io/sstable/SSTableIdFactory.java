@@ -28,13 +28,15 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+
 public class SSTableIdFactory
 {
     public static final SSTableIdFactory instance = new SSTableIdFactory();
 
     private static boolean isULIDImpl()
     {
-        String impl = CassandraRelevantProperties.SSTABLE_UUID_IMPL.getString().toLowerCase();
+        String impl = toLowerCaseLocalized(CassandraRelevantProperties.SSTABLE_UUID_IMPL.getString());
         if ("uuid".equals(impl))
             return false;
         else if ("ulid".equals(impl))

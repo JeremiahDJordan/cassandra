@@ -16,13 +16,13 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.assertj.core.api.Assertions;
 
 public class LargePartitionsTest extends SAITester.Versioned
 {

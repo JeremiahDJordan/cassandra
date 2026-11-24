@@ -47,7 +47,7 @@ import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
 
-import static org.apache.cassandra.service.QueryInfoTracker.*;
+import static org.apache.cassandra.service.QueryInfoTracker.ReadTracker;
 import static org.junit.Assert.assertEquals;
 
 public class RangeCommandIteratorTest

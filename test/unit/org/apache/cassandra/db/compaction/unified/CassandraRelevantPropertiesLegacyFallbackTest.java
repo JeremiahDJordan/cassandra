@@ -30,7 +30,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.LEGACY_PRE
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_ADAPTIVE_MIN_COST;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_MIN_SSTABLE_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_SHARED_STORAGE;
-import static org.apache.cassandra.db.compaction.unified.Controller.*;
+import static org.apache.cassandra.db.compaction.unified.Controller.DEFAULT_MIN_SSTABLE_SIZE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;

@@ -18,9 +18,8 @@ package org.apache.cassandra.sensors;
 import java.nio.ByteBuffer;
 import java.util.Map;
 
-import org.apache.cassandra.utils.ByteBufferUtil;
-
 import com.google.common.collect.ImmutableList;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -34,6 +33,7 @@ import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.db.virtual.VirtualKeyspace;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

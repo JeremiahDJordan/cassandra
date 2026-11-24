@@ -18,11 +18,12 @@ package org.apache.cassandra.index;
 
 import java.util.List;
 
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.sai.disk.format.Version;

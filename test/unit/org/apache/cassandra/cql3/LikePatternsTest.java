@@ -18,11 +18,11 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.junit.Test;
 
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidPatternException;
-import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;

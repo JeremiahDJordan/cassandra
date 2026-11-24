@@ -21,9 +21,9 @@ package org.apache.cassandra.service.paxos;
 import java.io.IOException;
 import java.util.Set;
 
-import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;

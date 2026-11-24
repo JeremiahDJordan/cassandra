@@ -22,12 +22,12 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.FreeRunningClock;
 import org.apache.cassandra.utils.MonotonicClock;
-import org.mockito.Mockito;
 
 public class CommitLogAwaitAsyncAtTest
 {

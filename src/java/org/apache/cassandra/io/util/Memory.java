@@ -21,6 +21,7 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 
 import net.nicoulaj.compilecommand.annotations.Inline;
+
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.LittleEndianMemoryUtil;

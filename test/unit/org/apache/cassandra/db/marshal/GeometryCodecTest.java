@@ -20,10 +20,11 @@ package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
 
+import com.datastax.driver.core.ProtocolVersion;
+
 import org.junit.Assert;
 import org.junit.Test;
 
-import com.datastax.driver.core.ProtocolVersion;
 import org.apache.cassandra.db.marshal.geometry.OgcGeometry;
 import org.apache.cassandra.db.marshal.geometry.Point;
 

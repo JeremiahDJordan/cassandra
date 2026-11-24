@@ -33,6 +33,9 @@ import java.util.concurrent.TimeUnit;
 
 import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
+
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -72,13 +75,10 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Throwables;
-import org.jboss.byteman.contrib.bmunit.BMRule;
-import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.io.compress.EncryptionConfig.CIPHER_ALGORITHM;
 import static org.apache.cassandra.io.compress.EncryptionConfig.KEY_PROVIDER;
 import static org.apache.cassandra.io.compress.EncryptionConfig.SECRET_KEY_STRENGTH;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;

@@ -35,6 +35,8 @@ import java.util.stream.IntStream;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
+
+import org.assertj.core.api.Assertions;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Ignore;
@@ -69,14 +71,17 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
-import org.assertj.core.api.Assertions;
 
-import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.*;
+import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.DATA;
+import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.FILTER;
+import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.PRIMARY_INDEX;
+import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.STATS;
+import static org.apache.cassandra.io.sstable.format.big.BigFormat.Components.TOC;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;

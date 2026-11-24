@@ -135,16 +135,15 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getRepairCommandPoo
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairCommandPoolSize;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairPrepareMessageTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairRetrySpec;
-import static org.apache.cassandra.config.DatabaseDescriptor.getRepairRpcTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairStateExpires;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairStateSize;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRpcTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.paxosRepairEnabled;
 import static org.apache.cassandra.net.Verb.PREPARE_MSG;
-import static org.apache.cassandra.repair.messages.RepairMessage.notDone;
-import static org.apache.cassandra.utils.Simulate.With.MONITORS;
 import static org.apache.cassandra.net.Verb.SYNC_RSP;
 import static org.apache.cassandra.net.Verb.VALIDATION_RSP;
+import static org.apache.cassandra.repair.messages.RepairMessage.notDone;
+import static org.apache.cassandra.utils.Simulate.With.MONITORS;
 
 /**
  * ActiveRepairService is the starting point for manual "active" repairs.

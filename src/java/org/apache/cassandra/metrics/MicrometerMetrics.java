@@ -21,12 +21,13 @@ import java.util.function.ToDoubleFunction;
 
 import com.google.common.base.Preconditions;
 
+import org.apache.cassandra.utils.Pair;
+
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.apache.cassandra.utils.Pair;
 
 public abstract class MicrometerMetrics
 {
