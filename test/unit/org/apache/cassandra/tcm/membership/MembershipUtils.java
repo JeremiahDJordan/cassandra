@@ -18,11 +18,15 @@
 
 package org.apache.cassandra.tcm.membership;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Collectors;
 
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 
 public class MembershipUtils
@@ -67,5 +71,28 @@ public class MembershipUtils
     public static NodeId node(Random r)
     {
         return new NodeId(r.nextInt(1000));
+    }
+
+    /**
+     * A node version with a metadata serialization version later than the current one.
+     */
+    public static NodeVersion futureVersion() throws IOException
+    {
+        return futureVersion(1);
+    }
+
+    public static NodeVersion futureVersion(int versionsAhead) throws IOException
+    {
+        ByteBuffer bb;
+        try (DataOutputBuffer dob = new DataOutputBuffer())
+        {
+            NodeVersion.Serializer.serializeHelper(dob, "8.0.0", NodeVersion.CURRENT.serializationVersion + versionsAhead);
+            bb = dob.asNewBuffer();
+        }
+
+        try (DataInputBuffer in = new DataInputBuffer(bb, false))
+        {
+            return NodeVersion.serializer.deserialize(in, NodeVersion.CURRENT.serializationVersion());
+        }
     }
 }
