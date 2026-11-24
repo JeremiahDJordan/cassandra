@@ -22,6 +22,7 @@ import java.net.InetSocketAddress;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -249,5 +250,15 @@ public class SAIUtil
                 }
             }
         };
+    }
+
+    public static Set<String> endpoints(Cluster cluster, String keyspace, String table, int key)
+    {
+        Set<String> endpoints = new TreeSet<>();
+        String[] lines = cluster.get(1).nodetoolResult("getendpoints", keyspace, table, String.valueOf(key))
+                                .getStdout().trim().split("\\s+");
+        for (String endpoint : lines)
+            endpoints.add(endpoint.replaceFirst("^/", "").replaceFirst(":\\d+$", ""));
+        return endpoints;
     }
 }
