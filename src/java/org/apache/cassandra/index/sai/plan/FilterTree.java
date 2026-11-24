@@ -127,9 +127,9 @@ public class FilterTree
                 {
                     result = op.apply(result, false);
                 }
-                else if (filter.unindexedMapEntry != null)
+                else if (filter.unindexed != null)
                 {
-                    result = op.apply(result, row != null && filter.unindexedMapEntry.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now));
+                    result = op.apply(result, row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now));
                 }
                 else if (TypeUtil.isNonFrozenCollection(column.type))
                 {
