@@ -36,6 +36,8 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -68,15 +70,21 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
 
         // If we see an unknown table id, either the table, or one of the tables in the mutation, had been dropped, or
-        // this node hadn't caught up with its creation yet. The sender knew the table when it stored the hint, so if
-        // this node has the schema version the sender gossips and still doesn't know the table, the table is taken as
-        // dropped, and there is nothing we can really do, or should do, other than log it and go on. Otherwise the hint
-        // fails, so that the sender can send it again later. The version goes first, as a schema change makes its
-        // tables visible before its version.
+        // this node hadn't caught up with its creation yet. A hint is written for a table its writer knows, so a table
+        // still unknown at the epoch of the sender was dropped, and there is nothing we can really do, or should do,
+        // other than log it and go on. Otherwise the hint fails, and the sender sends it again later. For a sender
+        // without an epoch (before 6.0, or before CMS initialization), the table is taken as dropped if this node has
+        // the schema version the sender gossips and still doesn't know the table. The version goes first, as a schema
+        // change makes its tables visible before its version. Endpoint states report the schema version of this node's
+        // cluster metadata, and this node doesn't take the schema of such a sender, so the versions only differ when
+        // the sender has no endpoint state; otherwise the check is whether the table is known now.
         if (hint == null)
         {
-            if (!HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
-                || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null)
+            boolean behind = message.epoch().isBefore(Epoch.FIRST)
+                             ? !HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
+                               || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null
+                             : message.payload.unknownTableEpoch.isBefore(message.epoch());
+            if (behind)
             {
                 NoSpamLogger.log(logger,
                                  NoSpamLogger.Level.INFO,
@@ -86,10 +94,11 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                                  message.from(),
                                  message.payload.unknownTableID,
                                  Schema.instance.getVersion());
-                MessagingService.instance().send(message.failureResponse(INCOMPATIBLE_SCHEMA), message.from());
+                if (!message.epoch().isBefore(Epoch.FIRST))
+                    ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
+                MessagingService.instance().respondWithFailure(INCOMPATIBLE_SCHEMA, message);
                 return;
             }
-
             if (logger.isTraceEnabled())
                 logger.trace("Failed to decode and apply a hint for {}: {} - table with id {} is unknown",
                              address,

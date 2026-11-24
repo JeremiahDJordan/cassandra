@@ -38,6 +38,8 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 /**
@@ -64,19 +66,24 @@ public final class HintMessage implements SerializableHintMessage
     @Nullable // will usually be null, unless a hint deserialization fails due to an unknown table id
     final TableId unknownTableID;
 
+    @Nullable // the epoch of this node before it failed to find the table, set with unknownTableID
+    final Epoch unknownTableEpoch;
+
     HintMessage(UUID hostId, Hint hint)
     {
         assert hint != null;
         this.hostId = hostId;
         this.hint = hint;
         this.unknownTableID = null;
+        this.unknownTableEpoch = null;
     }
 
-    HintMessage(UUID hostId, TableId unknownTableID)
+    HintMessage(UUID hostId, TableId unknownTableID, Epoch unknownTableEpoch)
     {
         this.hostId = hostId;
         this.hint = null;
         this.unknownTableID = unknownTableID;
+        this.unknownTableEpoch = unknownTableEpoch;
     }
 
     public UUID hostId()
@@ -197,6 +204,7 @@ public final class HintMessage implements SerializableHintMessage
 
             long hintSize = in.readUnsignedVInt();
             TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
+            Epoch epoch = ClusterMetadata.current().epoch;
             try
             {
                 return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
@@ -204,7 +212,7 @@ public final class HintMessage implements SerializableHintMessage
             catch (UnknownTableException e)
             {
                 in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, e.id);
+                return new HintMessage(hostId, e.id, epoch);
             }
             catch (CoordinatorBehindException e)
             {
@@ -212,7 +220,7 @@ public final class HintMessage implements SerializableHintMessage
                     throw e;
 
                 in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id);
+                return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch);
             }
         }
     }
