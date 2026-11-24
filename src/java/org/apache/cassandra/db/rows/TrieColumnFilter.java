@@ -99,14 +99,12 @@ public class TrieColumnFilter
             applyColumnFilter(filter, isStatic, rowLivenessTimestamp);
 
             // Add row-level before and after markers to preserve row-level liveness and deletion.
-            trie.putRecursive(ByteComparable.EMPTY, MARKER, false, TrieColumnFilter::addNew);
-            trie.putRecursive(ByteComparable.EMPTY, MARKER, true, TrieColumnFilter::addNew);
+            trie.putRecursive(ByteComparable.EMPTY, MARKER, MARKER, TrieColumnFilter::addNew);
         }
         else
         {
             // Include the whole source trie.
-            trie.putRecursive(ByteComparable.EMPTY, INCLUDED_START, false, TrieColumnFilter::addNew);
-            trie.putRecursive(ByteComparable.EMPTY, INCLUDED_END, true, TrieColumnFilter::addNew);
+            trie.putRecursive(ByteComparable.EMPTY, INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
         }
     }
 
@@ -124,13 +122,11 @@ public class TrieColumnFilter
                 continue;
             ByteComparable columnKey = TrieBackedRow.encodeUnsignedInt(id);
 
-            trie.putRecursive(columnKey, INCLUDED_START, false, TrieColumnFilter::addNew);
-            trie.putRecursive(columnKey, INCLUDED_END, true, TrieColumnFilter::addNew);
+            trie.putRecursive(columnKey, INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
         }
 
         // Add row-level before and after markers to preserve row-level deletion and row markers.
-        trie.putRecursive(ByteComparable.EMPTY, MARKER, false, TrieColumnFilter::addNew);
-        trie.putRecursive(ByteComparable.EMPTY, MARKER, true, TrieColumnFilter::addNew);
+        trie.putRecursive(ByteComparable.EMPTY, MARKER, MARKER, TrieColumnFilter::addNew);
     }
 
     private void applyColumnFilter(ColumnFilter filter, boolean isStatic, long rowLivenessTimestamp) throws TrieSpaceExhaustedException
@@ -184,36 +180,37 @@ public class TrieColumnFilter
                         includeCells(id, column, start, end);
 
                     // preserve column marker and deletion
-                    trie.putRecursive(columnKey, MARKER, false, TrieColumnFilter::addNew);
-                    trie.putRecursive(columnKey, MARKER, true, TrieColumnFilter::addNew);
+                    trie.putRecursive(columnKey, MARKER, MARKER, TrieColumnFilter::addNew);
                 }
                 else
                 {
                     // include the column with all cells and complex deletion
-                    trie.putRecursive(columnKey, INCLUDED_START, false, TrieColumnFilter::addNew);
-                    trie.putRecursive(columnKey, INCLUDED_END, true, TrieColumnFilter::addNew);
+                    trie.putRecursive(columnKey, INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
                 }
             }
             else if (column.isComplex() && keepsOlderComplexCells)
             {
                 // cover the column with all cells and complex deletion, and drop the cell values
-                trie.putRecursive(columnKey, DROPPED_VALUE_START, false, TrieColumnFilter::addNew);
-                trie.putRecursive(columnKey, DROPPED_VALUE_END, true, TrieColumnFilter::addNew);
+                trie.putRecursive(columnKey, DROPPED_VALUE_START, DROPPED_VALUE_END, TrieColumnFilter::addNew);
             }
             else
             {
                 // cover the column with all cells and complex deletion, but skip the cells older than the row's
                 // liveness and drop the cell values of the others
-                trie.putRecursive(columnKey, dropValueStart, false, TrieColumnFilter::addNew);
-                trie.putRecursive(columnKey, dropValueEnd, true, TrieColumnFilter::addNew);
+                trie.putRecursive(columnKey, dropValueStart, dropValueEnd, TrieColumnFilter::addNew);
             }
         }
     }
 
     private void includeCells(int id, ColumnMetadata column, CellPath start, CellPath end) throws TrieSpaceExhaustedException
     {
-        trie.putRecursive(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, false, TrieColumnFilter::addNew);
-        trie.putRecursive(TrieBackedRow.cellKey(id, column, end), INCLUDED_END, true, TrieColumnFilter::addNew);
+        if (start != end)
+        {
+            trie.putRecursive(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, false, TrieColumnFilter::addNew);
+            trie.putRecursive(TrieBackedRow.cellKey(id, column, end), INCLUDED_END, true, TrieColumnFilter::addNew);
+        }
+        else
+            trie.putRecursive(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
     }
 
     /// Apply dropping columns by applying a deletion over them with the drop time. Everything of the column at or below
