@@ -63,6 +63,10 @@ public class BetweenTest extends SAITester
 
     // filtered in a read that the index on n serves
     private static final String[] FILTERED_RESTRICTIONS = { "n >= 0 AND t BETWEEN 't2' AND 't5'",
+                                                            "n >= 0 AND t BETWEEN 't2' AND 't5' AND t != 't3'",
+                                                            "n >= 0 AND t >= 't2' AND t <= 't5' AND t != 't3'",
+                                                            "n >= 0 AND t BETWEEN 't2' AND 't5' AND t NOT IN ('t3', 't4')",
+                                                            "n >= 0 AND u BETWEEN 'u2' AND 'u5' AND u != 'u3'",
                                                             "n >= 0 AND u BETWEEN 'u5' AND 'u2'",
                                                             "n >= 0 AND (u BETWEEN 'u2' AND 'u3' OR u = 'u7')" };
 
