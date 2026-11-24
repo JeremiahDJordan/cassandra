@@ -1767,7 +1767,11 @@ public class DatabaseDescriptor
         selectedSSTableFormat = getAndValidateWriteFormat(sstableFormats, sstableFormatsConfig.selected_format);
 
         sstableFormats.values().forEach(SSTableFormat::allComponents); // make sure to reach all supported components for a type so that we know all of them are registered
-        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream().map(f -> f.name() + " -> " + f.getClass().getName() + " with singleton components: " + f.allComponents()).collect(Collectors.joining(", ")));
+        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream()
+                                                                    .map(f -> f.name() + " -> " + f.getClass().getName() +
+                                                                              " writing version " + f.getLatestVersion() +
+                                                                              " with singleton components: " + f.allComponents())
+                                                                    .collect(Collectors.joining(", ")));
     }
 
     /**

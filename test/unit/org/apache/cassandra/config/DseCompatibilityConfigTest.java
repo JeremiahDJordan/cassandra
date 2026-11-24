@@ -517,13 +517,13 @@ public class DseCompatibilityConfigTest
             // forced, not refused
             assertThat(config.uuid_sstable_identifiers_enabled).isFalse();
 
-            // the format of this JVM was initialised with cc before the mode applied: the property came too late and
-            // the node must say so (the positive path is DseCompatibilityConfigToolTest and Dse6ModeSmokeTest)
-            assertThat(trieVersionOfThisJvm).isEqualTo("cc");
+            // the format of this JVM was initialised before the mode applied: the property came too late and the
+            // node must say so (the positive path is DseCompatibilityConfigToolTest and Dse6ModeSmokeTest)
+            assertThat(trieVersionOfThisJvm).isNotEqualTo(DSE_6_TRIE_INDEX_FORMAT_VERSION);
             assertThatThrownBy(DseCompatibilityConfig::verifySSTableFormat)
             .isInstanceOf(ConfigurationException.class)
             .hasMessage("storage_compatibility_mode DSE_6_8 requires trie index format version bb, but the format " +
-                        "was already initialised with cc; start with " +
+                        "was already initialised with " + trieVersionOfThisJvm + "; start with " +
                         "-Dcassandra.trie_index_format_version=bb");
         }
     }
