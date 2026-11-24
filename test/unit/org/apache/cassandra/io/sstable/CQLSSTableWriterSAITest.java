@@ -193,6 +193,6 @@ public abstract class CQLSSTableWriterSAITest
                                 ColumnMetadata.regularColumn("sai", "internal", config.name, validator, ColumnMetadata.NO_UNIQUE_ID),
                                 IndexTarget.Type.SIMPLE,
                                 config,
-                                MockSchema.newCFS(keyspace));
+                                MockSchema.newCFS());
     }
 }
