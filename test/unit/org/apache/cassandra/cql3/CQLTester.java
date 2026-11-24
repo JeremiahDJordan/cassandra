@@ -176,6 +176,10 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.filesystem.ListenableFileSystem;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.util.File;
@@ -219,6 +223,7 @@ import org.apache.cassandra.utils.JMXServerUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.LazyToString;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -3312,6 +3317,29 @@ public abstract class CQLTester
     public interface CheckedSupplier
     {
         ResultMessage get() throws Throwable;
+    }
+
+    /**
+     * Runs the given function with negations that follow three-valued logic, as they would in a mode shared with Apache
+     * Cassandra 6.0 nodes (see {@link StorageCompatibilityMode#threeValuedNegations()}).
+     */
+    public static void withThreeValuedNegations(CheckedFunction function) throws Throwable
+    {
+        Injection threeValuedNegations = Injections.newCustom("three_valued_negations")
+                                                   .add(InvokePointBuilder.newInvokePoint()
+                                                                          .onClass(StorageCompatibilityMode.class)
+                                                                          .onMethod("threeValuedNegations"))
+                                                   .add(ActionBuilder.newActionBuilder().actions().doReturn(true))
+                                                   .build();
+        Injections.inject(threeValuedNegations);
+        try
+        {
+            function.apply();
+        }
+        finally
+        {
+            threeValuedNegations.disable();
+        }
     }
 
     /**

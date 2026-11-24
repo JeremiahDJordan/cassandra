@@ -1685,7 +1685,9 @@ public class SelectTest extends CQLTester
                        row(1, 2, list(1, 6), set(2, 12), map(1, 6)));
 
             assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
-                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
+                       row(1, 3, list(3, 2), set(6, 4), map(3, 2)),
+                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
+                       row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
 
             assertRows(execute("SELECT * FROM %s WHERE e CONTAINS KEY 1 AND e CONTAINS 2 ALLOW FILTERING"),
                        row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
@@ -1720,17 +1722,17 @@ public class SelectTest extends CQLTester
         assertInvalidMessage("Invalid null value for e[1]",
                              "SELECT * FROM %s WHERE e[1] = null ALLOW FILTERING");
 
-        assertInvalidMessage("Unsupported null value for column c",
+        assertInvalidMessage("Invalid null value for column c",
                              "SELECT * FROM %s WHERE c NOT CONTAINS null ALLOW FILTERING");
-        assertInvalidMessage("Unsupported null value for column d",
+        assertInvalidMessage("Invalid null value for column d",
                              "SELECT * FROM %s WHERE d NOT CONTAINS null ALLOW FILTERING");
-        assertInvalidMessage("Unsupported null value for column e",
+        assertInvalidMessage("Invalid null value for column e",
                              "SELECT * FROM %s WHERE e NOT CONTAINS null ALLOW FILTERING");
-        assertInvalidMessage("Unsupported null value for column e",
+        assertInvalidMessage("Invalid null value for column e",
                              "SELECT * FROM %s WHERE e NOT CONTAINS KEY null ALLOW FILTERING");
-        assertInvalidMessage("Map-entry equality predicates on frozen map column e are not supported",
+        assertInvalidMessage("Invalid null map key for column e",
                              "SELECT * FROM %s WHERE e[null] != 2 ALLOW FILTERING");
-        assertInvalidMessage("Map-entry equality predicates on frozen map column e are not supported",
+        assertInvalidMessage("Invalid null value for e[1]",
                              "SELECT * FROM %s WHERE e[1] != null ALLOW FILTERING");
 
         // Checks filtering with unset
@@ -1761,27 +1763,82 @@ public class SelectTest extends CQLTester
         assertInvalidMessage("Invalid unset value for e[1]",
                              "SELECT * FROM %s WHERE e[1] = ? ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Unsupported unset value for column c",
+        assertInvalidMessage("Invalid unset value for column c",
                              "SELECT * FROM %s WHERE c NOT CONTAINS ? ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Unsupported unset value for column d",
+        assertInvalidMessage("Invalid unset value for column d",
                              "SELECT * FROM %s WHERE d NOT CONTAINS ? ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Unsupported unset value for column e",
+        assertInvalidMessage("Invalid unset value for column e",
                              "SELECT * FROM %s WHERE e NOT CONTAINS ? ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Unsupported unset value for column e",
+        assertInvalidMessage("Invalid unset value for column e",
                              "SELECT * FROM %s WHERE e NOT CONTAINS KEY ? ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Map-entry equality predicates on frozen map column e are not supported",
+        assertInvalidMessage("Invalid unset map key for column e",
                              "SELECT * FROM %s WHERE e[?] != 2 ALLOW FILTERING",
                              unset());
-        assertInvalidMessage("Map-entry equality predicates on frozen map column e are not supported",
+        assertInvalidMessage("Invalid unset value for e[1]",
                              "SELECT * FROM %s WHERE e[1] != ? ALLOW FILTERING",
                              unset());
 
     }
 
+
+    @Test
+    public void testNegationsOnMissingCollections() throws Throwable
+    {
+        createTableWithMissingCollections();
+
+        beforeAndAfterFlush(() -> {
+            for (String column : new String[]{ "l", "s", "m", "fl", "fs", "fm" })
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS 1 ALLOW FILTERING"),
+                                        row(2), row(3), row(4));
+
+            for (String column : new String[]{ "m", "fm" })
+            {
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS KEY 1 ALLOW FILTERING"),
+                                        row(2), row(3), row(4));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + "[1] != 2 ALLOW FILTERING"),
+                                        row(1), row(2), row(3), row(4));
+            }
+        });
+    }
+
+    @Test
+    public void testThreeValuedNegationsOnMissingCollections() throws Throwable
+    {
+        createTableWithMissingCollections();
+
+        // an empty frozen collection is a value, row 4 has no non-frozen collection
+        withThreeValuedNegations(() -> beforeAndAfterFlush(() -> {
+            for (String column : new String[]{ "l", "s", "m" })
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS 1 ALLOW FILTERING"), row(2));
+            for (String column : new String[]{ "fl", "fs", "fm" })
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS 1 ALLOW FILTERING"), row(2), row(4));
+
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE m NOT CONTAINS KEY 1 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE fm NOT CONTAINS KEY 1 ALLOW FILTERING"), row(2), row(4));
+            for (String column : new String[]{ "m", "fm" })
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + "[1] != 2 ALLOW FILTERING"), row(1));
+        }));
+    }
+
+    /**
+     * Rows 1 and 2 hold 1 and 2 in every collection, row 3 has no collection, and row 4 has empty frozen collections
+     * and non-frozen collections whose only elements are deleted.
+     */
+    private void createTableWithMissingCollections()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l list<int>, s set<int>, m map<int, int>, " +
+                    "fl frozen<list<int>>, fs frozen<set<int>>, fm frozen<map<int, int>>)");
+        execute("INSERT INTO %s (k, l, s, m, fl, fs, fm) VALUES (1, [1], {1}, {1: 1}, [1], {1}, {1: 1})");
+        execute("INSERT INTO %s (k, l, s, m, fl, fs, fm) VALUES (2, [2], {2}, {2: 2}, [2], {2}, {2: 2})");
+        execute("INSERT INTO %s (k) VALUES (3)");
+        execute("INSERT INTO %s (k, l, s, m, fl, fs, fm) VALUES (4, [1], {1}, {1: 1}, [], {}, {})");
+        execute("UPDATE %s SET l = l - [1], s = s - {1} WHERE k = 4");
+        execute("DELETE m[1] FROM %s WHERE k = 4");
+    }
 
     @Test
     public void testIndexQueryWithValueOver64K() throws Throwable

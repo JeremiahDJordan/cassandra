@@ -111,6 +111,16 @@ public enum StorageCompatibilityMode
         return this.major < major;
     }
 
+    /**
+     * Whether {@code !=} on a map entry, and {@code NOT CONTAINS} and {@code NOT CONTAINS KEY}, are not satisfied by a
+     * row without the entry or the collection, as in Apache 6.0 (CASSANDRA-18584). Otherwise such a row satisfies
+     * them, as in DataStax 5.0. Replicas filter with their own mode, so the nodes of a cluster must agree on it.
+     */
+    public boolean threeValuedNegations()
+    {
+        return false;
+    }
+
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
         if (selectedFormat.name().equals(BtiFormat.NAME) && this == CASSANDRA_4)

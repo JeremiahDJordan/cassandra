@@ -37,6 +37,7 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.ColumnMetadata.Kind;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.index.sai.plan.Operation.OperationType;
 
@@ -278,13 +279,21 @@ public class FilterTree
         {
             return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
-        else if (TypeUtil.isNonFrozenCollection(column.type))
+
+        // with three-valued negations, a row without the collection or the map entry satisfies no negation of it
+        boolean negationNeedsElement = filter.getOp().isNonEquality()
+                                       && StorageCompatibilityMode.current().threeValuedNegations();
+        if (TypeUtil.isNonFrozenCollection(column.type))
         {
+            if (negationNeedsElement && !filter.context.hasNegatedElement(key, row, filter, now))
+                return false;
             Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
             return filter.isSatisfiedBy(valueIterator);
         }
         else if (filter.context.isFrozenCollectionElements())
         {
+            if (negationNeedsElement && !filter.context.hasNegatedElement(key, row, filter, now))
+                return false;
             return filter.isSatisfiedBy(filter.context.getFrozenCollectionElementsOf(key, row, now));
         }
         else

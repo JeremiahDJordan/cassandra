@@ -73,6 +73,7 @@ import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -1397,6 +1398,37 @@ public class IndexContext
             default:
                 return null;
         }
+    }
+
+    /**
+     * Whether the row has what a negation on this collection is about: the collection, with a live element if it isn't
+     * frozen, or for {@code m[k] != v} on an entries index, a live entry of key {@code k}.
+     */
+    public boolean hasNegatedElement(DecoratedKey key, @Nullable Row row, Expression negation, long nowInSecs)
+    {
+        if (row == null || (column.isStatic() && !row.isStatic()))
+            return false;
+
+        if (TypeUtil.isFrozenCollection(column.type))
+            return getValueOf(key, row, nowInSecs) != null;
+
+        if (indexType == IndexTarget.Type.KEYS_AND_VALUES && negation.getOp() == Expression.Op.NOT_EQ)
+        {
+            ByteBuffer mapKey = CompositeType.extractComponent(negation.lower.value.raw, 0);
+            Cell<?> cell = row.getCell(column, CellPath.create(mapKey));
+            return cell != null && cell.isLive(nowInSecs);
+        }
+
+        ComplexColumnData data = row.getComplexColumnData(column);
+        if (data != null)
+        {
+            for (Cell<?> cell : data)
+            {
+                if (cell.isLive(nowInSecs))
+                    return true;
+            }
+        }
+        return false;
     }
 
     @Override
