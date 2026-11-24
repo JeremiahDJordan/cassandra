@@ -2247,17 +2247,6 @@ public abstract class ReadCommand extends AbstractReadQuery
                    + command.selectionSerializedSize(version)
                    + command.indexSerializedSize(version);
         }
-
-        public long serializedSizeForAccord(ReadCommand command, TableMetadatas tables, int version)
-        {
-            return 2 // kind + flags
-                   + tables.serializedSize(command.metadata())
-                   + ColumnFilter.serializer.serializedSize(command.columnFilter(), version)
-                   + RowFilter.serializer.serializedSize(command.rowFilter(), version)
-                   + DataLimits.serializer.serializedSize(command.limits(), version, command.metadata().comparator)
-                   + command.selectionSerializedSize(version)
-                   + command.indexSerializedSize(version);
-        }
     }
 
     @Nullable
