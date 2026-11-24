@@ -189,7 +189,8 @@ public class RepairMessageVerbHandlerDse51Test
         long before = refusals();
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (mode == StorageCompatibilityMode.DSE_5_1)
+            // CASSANDRA_5 refuses a repair from a coordinator of unknown messaging version, as the one here is
+            if (mode == StorageCompatibilityMode.DSE_5_1 || mode == StorageCompatibilityMode.CASSANDRA_5)
                 continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertPrepared(true, PreviewKind.NONE);

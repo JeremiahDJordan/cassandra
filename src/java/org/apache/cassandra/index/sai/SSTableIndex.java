@@ -372,9 +372,9 @@ public class SSTableIndex implements Comparable<SSTableIndex>
             if (indexWasDropped.get())
             {
                 // Apache Cassandra's components are streamable: delete their files under the stream/rebuild
-                // reservation of the SSTable. We never write files of those names, so a late deletion is safe.
+                // reservation of the SSTable, unless an index of the same name has been created since
                 if (perIndexComponents.version().isApache())
-                    StorageAttachedIndexGroup.deleteFilesWhenNotStreamed(sstable, perIndexComponents.allAsCustomComponents());
+                    StorageAttachedIndexGroup.deleteFilesWhenNotStreamed(sstable, indexContext.getIndexName(), perIndexComponents.allAsCustomComponents());
                 else
                     SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
             }
