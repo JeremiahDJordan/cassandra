@@ -312,6 +312,7 @@ public class Operation
 
             case GTE:
             case GT:
+            case BETWEEN:
                 return 4;
 
             case LTE:
