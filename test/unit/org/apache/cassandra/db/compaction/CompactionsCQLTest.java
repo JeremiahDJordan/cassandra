@@ -20,6 +20,7 @@ package org.apache.cassandra.db.compaction;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
@@ -865,5 +866,39 @@ public class CompactionsCQLTest extends CQLTester
         CompactionManager.periodicReports();
         assertTrue(cs.periodicReportsCalled > prCount);
 
+    }
+
+    @Test
+    public void testSnapshotBeforeParallelMajorCompaction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '8', 'min_sstable_size': '0B'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        boolean snapshotBeforeCompaction = DatabaseDescriptor.getRawConfig().snapshot_before_compaction;
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                for (int k = 0; k < 2000; k++)
+                    execute("INSERT INTO %s (k, v) VALUES (?, ?)", i * 2000 + k, i);
+                flush();
+            }
+            Set<SSTableReader> before = cfs.getLiveSSTables();
+
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = true;
+            cfs.forceMajorCompaction(true, 8);
+
+            assertTrue(Collections.disjoint(before, cfs.getLiveSSTables()));
+            // one snapshot per task
+            Set<String> snapshots = cfs.getSnapshotDetails().keySet();
+            assertTrue(snapshots.size() > 1);
+            assertTrue(snapshots.toString(), snapshots.stream().allMatch(tag -> tag.matches("\\d+-compact-[0-9a-f-]{36}")));
+            assertEquals(8000, execute("SELECT * FROM %s").size());
+        }
+        finally
+        {
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
+            cfs.clearSnapshot("");
+        }
     }
 }

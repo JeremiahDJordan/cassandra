@@ -359,6 +359,8 @@ Upgrading
       indexes stopped working after the change. Drop the indexes, alter the type and create them again.
     - TRUNCATE and other operations that pause a table's compactions interrupt an upgradesstables, scrub, cleanup or
       other operation that runs one task per sstable of the table, instead of waiting for it to finish.
+    - With snapshot_before_compaction, the snapshot of each compaction task is named <millis>-compact-<compaction id>,
+      so the tasks of a parallel compaction take one each. Before, it was named <millis>-compact-<table>.
 
 4.0.20
 ======
