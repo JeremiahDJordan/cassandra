@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -33,7 +34,7 @@ import org.junit.Test;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
-import net.bytebuddy.implementation.FixedValue;
+import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.StubMethod;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -445,9 +446,9 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         String tableId = UUID.nameUUIDFromBytes((KEYSPACE + ".groups").getBytes(StandardCharsets.UTF_8)).toString();
         for (int node = 1; node <= cluster.size(); node++)
         {
-            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE TABLE %s.groups (k int, c int, n int, a text, PRIMARY KEY (k, c)) WITH ID = " + tableId));
-            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX n_idx ON %s.groups(n) USING 'StorageAttachedIndex'"));
-            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX a_idx ON %s.groups(a) USING 'StorageAttachedIndex' " +
+            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE TABLE IF NOT EXISTS %s.groups (k int, c int, n int, a text, PRIMARY KEY (k, c)) WITH ID = " + tableId));
+            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX IF NOT EXISTS n_idx ON %s.groups(n) USING 'StorageAttachedIndex'"));
+            cluster.get(node).schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX IF NOT EXISTS a_idx ON %s.groups(a) USING 'StorageAttachedIndex' " +
                                                                 "WITH OPTIONS = { 'case_sensitive': 'false' }"));
         }
         for (int node = 1; node <= cluster.size(); node++)
@@ -674,7 +675,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             {
                 new ByteBuddy().rebase(RowFilter.class)
                                .method(named("computePeerVersions"))
-                               .intercept(FixedValue.value(Collections.emptySet()))
+                               .intercept(MethodDelegation.to(BB.class))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }
@@ -690,10 +691,16 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             {
                 new ByteBuddy().rebase(RowFilter.class)
                                .method(named("computePeerVersions"))
-                               .intercept(FixedValue.value(Collections.emptySet()))
+                               .intercept(MethodDelegation.to(BB.class))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }
+        }
+
+        @SuppressWarnings("unused")
+        public static Set<Integer> computePeerVersions(String keyspace, String datacenter)
+        {
+            return Collections.emptySet();
         }
     }
 }

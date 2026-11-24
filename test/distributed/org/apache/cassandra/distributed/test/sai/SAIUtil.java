@@ -338,12 +338,16 @@ public class SAIUtil
      */
     public static BiConsumer<ClassLoader, Integer> pinMessagingVersion(int version, int... nodes)
     {
+        MessagingService.Version pinned = Arrays.stream(MessagingService.Version.values())
+                                                .filter(v -> v.value == version)
+                                                .findFirst()
+                                                .orElseThrow(() -> new IllegalArgumentException("Unknown messaging version " + version));
         return (classLoader, node) -> {
             if (Arrays.stream(nodes).anyMatch(n -> n == node))
             {
                 new ByteBuddy().rebase(MessagingService.class)
                                .method(named("currentVersion"))
-                               .intercept(FixedValue.value(version))
+                               .intercept(FixedValue.value(pinned))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }
