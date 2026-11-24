@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
@@ -1016,18 +1017,43 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
-            if (connection != null)
-            {
-                Integer announced = versions.getRawIfKnown(node);
-                int version = connection.isConnected() || announced == null
-                              ? connection.messagingVersion()
-                              : Math.min(announced, current_version);
-                if (!accepted.test(version))
-                    return true;
-            }
+            if (connection != null && !accepted.test(connectionVersion(node, connection)))
+                return true;
         }
 
         return false;
+    }
+
+    /**
+     * Gives the given consumer the messaging version of each of our messaging connections to the given node (see
+     * {@link #hasConnectionWithVersionNotMatching}).
+     *
+     * @param node a node
+     * @param consumer the consumer of the versions
+     */
+    public void forEachConnectionVersion(InetAddressAndPort node, IntConsumer consumer)
+    {
+        OutboundConnections connections = getOutbound(node, false);
+
+        if (connections == null)
+            return;
+
+        for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
+        {
+            OutboundConnection connection = connections.connectionFor(type);
+            if (connection != null)
+                consumer.accept(connectionVersion(node, connection));
+        }
+    }
+
+    /**
+     * The version a connection to the given node counts with: the one it negotiated if it is connected, else the one
+     * the node announced, if we know it, capped to ours, which it negotiates when it connects again.
+     */
+    private int connectionVersion(InetAddressAndPort node, OutboundConnection connection)
+    {
+        Integer announced = versions.getRawIfKnown(node);
+        return connection.isConnected() || announced == null ? connection.messagingVersion() : Math.min(announced, current_version);
     }
 
     private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)

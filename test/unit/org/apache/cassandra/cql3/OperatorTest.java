@@ -31,6 +31,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.net.MessagingService;
 import org.assertj.core.api.Assertions;
 
 public class OperatorTest
@@ -130,23 +131,34 @@ public class OperatorTest
     }
 
     /**
-     * {@link Operator#isDataStaxOnly()} must be false exactly for the operators of Apache Cassandra 5.0, which have the
-     * same binary representation (0 to 15) there.
+     * {@link Operator#isSerializableFor} must be true exactly for the operators that nodes on each messaging version
+     * know with the same binary representation: those of Apache Cassandra 5.0 (0 to 15) below
+     * {@link MessagingService#VERSION_60}, those of Apache Cassandra 6.0 (0 to 19) on it, and all but BETWEEN on a
+     * DataStax 5.0-based version.
      */
     @Test
-    public void testDataStaxOnlyOperators()
+    public void testSerializableFor()
     {
         Set<Operator> apache50Operators = EnumSet.of(Operator.EQ, Operator.GTE, Operator.GT, Operator.LTE, Operator.LT,
                                                      Operator.CONTAINS, Operator.CONTAINS_KEY, Operator.IN, Operator.NEQ,
                                                      Operator.IS_NOT, Operator.LIKE_PREFIX, Operator.LIKE_SUFFIX,
                                                      Operator.LIKE_CONTAINS, Operator.LIKE_MATCHES, Operator.LIKE,
                                                      Operator.ANN);
+        Set<Operator> apache60Operators = EnumSet.copyOf(apache50Operators);
+        apache60Operators.addAll(EnumSet.of(Operator.NOT_IN, Operator.NOT_CONTAINS, Operator.NOT_CONTAINS_KEY,
+                                            Operator.BETWEEN));
         for (Operator operator : Operator.values())
         {
-            boolean apache = apache50Operators.contains(operator);
-            Assertions.assertThat(operator.isDataStaxOnly()).as(operator.name()).isEqualTo(!apache);
-            if (apache)
+            Assertions.assertThat(operator.isSerializableFor(MessagingService.VERSION_50)).as(operator.name())
+                      .isEqualTo(apache50Operators.contains(operator));
+            Assertions.assertThat(operator.isSerializableFor(MessagingService.VERSION_60)).as(operator.name())
+                      .isEqualTo(apache60Operators.contains(operator));
+            Assertions.assertThat(operator.isSerializableFor(MessagingService.VERSION_DS_21)).as(operator.name())
+                      .isEqualTo(operator != Operator.BETWEEN);
+            if (apache50Operators.contains(operator))
                 Assertions.assertThat(operator.getValue()).as(operator.name()).isBetween(0, 15);
+            if (apache60Operators.contains(operator))
+                Assertions.assertThat(operator.getValue()).as(operator.name()).isBetween(0, 19);
         }
     }
 }

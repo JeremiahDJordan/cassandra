@@ -82,6 +82,7 @@ public class RowFilterPeerGateTest extends CQLTester
 {
     private static final String TABLE = "CREATE TABLE %s (k int PRIMARY KEY, a int, b int)";
     private static final String OR = "SELECT k FROM %s WHERE a = 1 OR b = 2 ALLOW FILTERING";
+    private static final String BETWEEN = "SELECT k FROM %s WHERE a BETWEEN 0 AND 2 ALLOW FILTERING";
 
     private String replicatedTable;
     private boolean previousNonStrict;
@@ -133,6 +134,34 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * A node on Apache Cassandra 6.0's messaging version can be sent the operators that Apache Cassandra 6.0 knows, such
+     * as BETWEEN, but no OR; a node on a DataStax 5.0-based version can be sent an OR, but no BETWEEN.
+     */
+    @Test
+    public void testOperatorsKnownByPeerVersion() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_60);
+            assertEquals(1, execute(BETWEEN).size());
+            assertRejected();
+
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            assertAccepted();
+            assertThatThrownBy(() -> execute(BETWEEN))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, "The BETWEEN operator"));
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
      * A node below DS 10 that refuses a filter while the coordinator checks the nodes a query can contact counts,
      * although the check, which started before, doesn't see it.
      */
@@ -143,7 +172,7 @@ public class RowFilterPeerGateTest extends CQLTester
         Injections.Barrier holdCheck = Injections.newBarrier("hold_peer_check", 2, false)
                                                  .add(InvokePointBuilder.newInvokePoint()
                                                                         .onClass(RowFilter.class)
-                                                                        .onMethod("computeMayHavePeersBelowDS10")
+                                                                        .onMethod("computePeerVersions")
                                                                         .atExit())
                                                  .build();
         try
@@ -447,7 +476,7 @@ public class RowFilterPeerGateTest extends CQLTester
         Injections.Barrier holdCheck = Injections.newBarrierAwait("hold_concurrent_peer_check", 1, false)
                                                  .add(InvokePointBuilder.newInvokePoint()
                                                                         .onClass(RowFilter.class)
-                                                                        .onMethod("computeMayHavePeersBelowDS10"))
+                                                                        .onMethod("computePeerVersions"))
                                                  .build();
         List<Thread> queries = new ArrayList<>();
         List<Boolean> accepted = new CopyOnWriteArrayList<>();
@@ -491,7 +520,7 @@ public class RowFilterPeerGateTest extends CQLTester
         Injection changeDuringCheck = Injections.newCustom("change_during_queued_peer_check")
                                                 .add(InvokePointBuilder.newInvokePoint()
                                                                        .onClass(RowFilter.class)
-                                                                       .onMethod("computeMayHavePeersBelowDS10"))
+                                                                       .onMethod("computePeerVersions"))
                                                 .add(ActionBuilder.newActionBuilder().actions()
                                                                   .doAction(Expression.expr(PeerCheckCache.class.getName())
                                                                                       .method("peersChanged").args()))
@@ -499,7 +528,7 @@ public class RowFilterPeerGateTest extends CQLTester
         Injections.Barrier holdCheck = Injections.newBarrier("hold_first_queued_peer_check", 2, false)
                                                  .add(InvokePointBuilder.newInvokePoint()
                                                                         .onClass(RowFilter.class)
-                                                                        .onMethod("computeMayHavePeersBelowDS10")
+                                                                        .onMethod("computePeerVersions")
                                                                         .atExit())
                                                  .build();
         List<Thread> waiting = new ArrayList<>();
@@ -544,7 +573,7 @@ public class RowFilterPeerGateTest extends CQLTester
         Injection changeDuringCheck = Injections.newCustom("change_during_peer_check")
                                                 .add(InvokePointBuilder.newInvokePoint()
                                                                        .onClass(RowFilter.class)
-                                                                       .onMethod("computeMayHavePeersBelowDS10"))
+                                                                       .onMethod("computePeerVersions"))
                                                 .add(ActionBuilder.newActionBuilder().actions()
                                                                   .doAction(Expression.expr(PeerCheckCache.class.getName())
                                                                                       .method("peersChanged").args()))
@@ -636,7 +665,7 @@ public class RowFilterPeerGateTest extends CQLTester
         return Injections.newCounter("peer_checks")
                          .add(InvokePointBuilder.newInvokePoint()
                                                 .onClass(RowFilter.class)
-                                                .onMethod("computeMayHavePeersBelowDS10"))
+                                                .onMethod("computePeerVersions"))
                          .build();
     }
 

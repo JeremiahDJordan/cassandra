@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import org.junit.Test;
 
@@ -49,7 +50,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests which row filters can be sent to nodes on a messaging version below DS 10, such as Apache Cassandra 5.0 nodes
- * (see {@link RowFilter#dataStaxOnlyFeature()} and {@link RowFilter#validateForPeers}): those that only use
+ * (see {@link RowFilter#unsupportedFeature(int)} and {@link RowFilter#validateForPeers}): those that only use
  * expression kinds and operators that Apache Cassandra 5.0 reads and evaluates the same way are serialized with only
  * those, and the others are refused.
  */
@@ -108,6 +109,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE b != 'x' ALLOW FILTERING", "A != or NOT IN on an analyzed index");
         queries.put("SELECT * FROM %s WHERE u != 'X' ALLOW FILTERING", null); // compares raw values
         queries.put("SELECT * FROM %s WHERE s NOT CONTAINS 1", "The NOT CONTAINS operator");
+        queries.put("SELECT * FROM %s WHERE n BETWEEN 1 AND 5", "The BETWEEN operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR n = 2", "The OR operator");
         queries.put("SELECT * FROM %s ORDER BY n LIMIT 1", "ORDER BY on a non-clustering column");
         queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE");
@@ -125,12 +127,12 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                 String feature = entry.getValue();
                 if (feature == null)
                 {
-                    assertThat(filter.dataStaxOnlyFeature()).as(query).isNull();
+                    assertThat(filter.unsupportedFeature(APACHE_50)).as(query).isNull();
                     assertSerializedForApache(query, filter);
                 }
                 else
                 {
-                    assertThat(filter.dataStaxOnlyFeature()).as(query).contains(feature);
+                    assertThat(filter.unsupportedFeature(APACHE_50)).as(query).contains(feature);
                     // even if the coordinator doesn't know that a node is below DS 10, the filter is not sent to it;
                     // computing its size doesn't fail though, as messaging does that when a serialization fails
                     RowFilter.serializer.serializedSize(filter, APACHE_50);
@@ -224,8 +226,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                 try
                 {
                     ReadCommand command = readCommand(formatQuery(keyspace, (String) query[0]), (ConsistencyLevel) query[1]);
-                    assertThat(command.rowFilter().dataStaxOnlyFeature()).as(what).isNull();
-                    assertThat(command.rowFilter().dataStaxOnlyFeature(command.isFilteredBySAI())).as(what).isEqualTo(feature);
+                    assertThat(command.rowFilter().unsupportedFeature(APACHE_50)).as(what).isNull();
+                    assertThat(command.rowFilter().unsupportedFeature(APACHE_50, command.isFilteredBySAI())).as(what).isEqualTo(feature);
                     serialize(command, MessagingService.VERSION_DS_20);
                     if (feature == null)
                     {
@@ -249,6 +251,79 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(nonStrict);
         }
         assertThat(failures).isEmpty();
+    }
+
+    /**
+     * Apache Cassandra 6.0 nodes get the operators they share with us, but none of the other DataStax-only features,
+     * and nodes on a DataStax 5.0-based version get everything but BETWEEN, which they don't know.
+     */
+    @Test
+    public void testFiltersForApache60AndDataStax50() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, n int, m map<text, int>, s set<int>, vec vector<float, 2>, " +
+                    "PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(entries(m)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+
+        String between = "SELECT * FROM %s WHERE n BETWEEN 1 AND 5";
+        String nestedBetween = "SELECT * FROM %s WHERE n = 1 OR (s CONTAINS 2 AND n BETWEEN 2 AND 3)";
+        String notContains = "SELECT * FROM %s WHERE s NOT CONTAINS 1 ALLOW FILTERING";
+        String notContainsKey = "SELECT * FROM %s WHERE m NOT CONTAINS KEY 'a' ALLOW FILTERING";
+        String or = "SELECT * FROM %s WHERE n = 1 OR n = 2";
+        String orderBy = "SELECT * FROM %s ORDER BY n LIMIT 1";
+        String geoDistance = "SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000";
+
+        for (String query : new String[]{ between, notContains, notContainsKey })
+        {
+            RowFilter filter = rowFilter(query);
+            assertThat(filter.unsupportedFeature(MessagingService.VERSION_60)).as(query).isNull();
+            byte[] bytes = serialize(filter, MessagingService.VERSION_60);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter deserialized = RowFilter.serializer.deserialize(in, MessagingService.VERSION_60,
+                                                                          currentTableMetadata(), filter.needsReconciliation());
+                assertThat(operators(deserialized)).as(query).isEqualTo(operators(filter));
+            }
+        }
+
+        Map<String, String> apache60Features = new LinkedHashMap<>();
+        apache60Features.put(or, "The OR operator");
+        apache60Features.put(nestedBetween, "The OR operator");
+        apache60Features.put(orderBy, "ORDER BY on a non-clustering column");
+        apache60Features.put(geoDistance, "GEO_DISTANCE");
+        apache60Features.put("SELECT * FROM %s WHERE m['a'] > 1", "The > operator on a map entry");
+        for (Map.Entry<String, String> entry : apache60Features.entrySet())
+        {
+            RowFilter filter = rowFilter(entry.getKey());
+            assertThat(filter.unsupportedFeature(MessagingService.VERSION_60)).as(entry.getKey()).isEqualTo(entry.getValue());
+            assertThatThrownBy(() -> serialize(filter, MessagingService.VERSION_60))
+                .as(entry.getKey())
+                .isInstanceOf(IncompatibleMessagingVersionException.class)
+                .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, entry.getValue()));
+        }
+
+        for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        {
+            for (String query : new String[]{ notContains, notContainsKey, or, orderBy, geoDistance })
+            {
+                RowFilter filter = rowFilter(query);
+                assertThat(filter.unsupportedFeature(version)).as(query).isNull();
+                serialize(filter, version);
+            }
+
+            for (String query : new String[]{ between, nestedBetween })
+            {
+                RowFilter filter = rowFilter(query);
+                assertThat(filter.unsupportedFeature(version)).as(query).isEqualTo("The BETWEEN operator");
+                RowFilter.serializer.serializedSize(filter, version);
+                assertThatThrownBy(() -> serialize(filter, version))
+                    .as(query)
+                    .isInstanceOf(IncompatibleMessagingVersionException.class)
+                    .hasMessageContaining(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, "The BETWEEN operator"));
+            }
+        }
     }
 
     /**
@@ -384,6 +459,11 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             ReadCommand.serializer.serializedSize(command, version);
             ReadCommand.serializer.serialize(command, out, version);
         }
+    }
+
+    private static List<Operator> operators(RowFilter filter)
+    {
+        return filter.expressions().stream().map(RowFilter.Expression::operator).collect(Collectors.toList());
     }
 
     private RowFilter rowFilter(String query)

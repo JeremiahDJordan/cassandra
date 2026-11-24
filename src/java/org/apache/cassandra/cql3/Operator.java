@@ -1023,6 +1023,9 @@ public enum Operator
     private static final List<Operator> DS_50_NOT_LIKE_OPERATORS = List.of(NOT_LIKE_PREFIX, NOT_LIKE_SUFFIX, NOT_LIKE_CONTAINS, NOT_LIKE_MATCHES, NOT_LIKE);
     private static final int DS_50_NOT_LIKE_FIRST_ID = 19;
 
+    /** The first id of the operators that only exist in DataStax's Cassandra. */
+    private static final int DATASTAX_ONLY_FIRST_ID = 100;
+
     static
     {
         Operator[] operators = values();
@@ -1113,10 +1116,19 @@ public enum Operator
     }
 
     /**
-     * Whether nodes on the specified messaging version know this operator.
+     * Whether nodes on the specified messaging version know this operator: nodes below
+     * {@link MessagingService#VERSION_60}, such as Apache Cassandra 5.0 nodes, know the operators up to {@link #ANN},
+     * Apache Cassandra 6.0 nodes those with an id below {@link #DATASTAX_ONLY_FIRST_ID}, and nodes on a DataStax
+     * 5.0-based version all but the operators that Apache Cassandra 6.0 gave the ids of their NOT LIKE operators.
      */
     public boolean isSerializableFor(int version)
     {
+        if (version < MessagingService.VERSION_60)
+            return b <= ANN.b;
+
+        if (version < MessagingService.VERSION_DS_10)
+            return b < DATASTAX_ONLY_FIRST_ID;
+
         return !usesDataStax50Ids(version)
                || DS_50_NOT_LIKE_OPERATORS.contains(this)
                || b < DS_50_NOT_LIKE_FIRST_ID
@@ -1126,18 +1138,6 @@ public enum Operator
     private static boolean usesDataStax50Ids(int version)
     {
         return version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21;
-    }
-
-    /**
-     * Whether this operator only exists in DataStax's Cassandra, so that only nodes on a DataStax messaging version
-     * ({@code MessagingService.VERSION_DS_10} or later) can deserialize it. Apache Cassandra 5.0 nodes only know
-     * the operators up to {@link #ANN}, and fail to deserialize a read command carrying any other one.
-     *
-     * @return {@code true} if this operator can't be sent to nodes on a messaging version below DS 10
-     */
-    public boolean isDataStaxOnly()
-    {
-        return b > ANN.b;
     }
 
     /**

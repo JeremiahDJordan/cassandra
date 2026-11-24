@@ -57,7 +57,7 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * Tests that queries using parts of {@link RowFilter} that only exist in DataStax's Cassandra (see
- * {@link RowFilter#dataStaxOnlyFeature()}) are rejected while the query can contact nodes on a messaging version below
+ * {@link RowFilter#unsupportedFeature(int)}) are rejected while the query can contact nodes on a messaging version below
  * DS 10, such as Apache Cassandra 5.0 nodes, which would fail to deserialize them or drop them, and that the queries
  * Apache Cassandra supports still work.
  */
@@ -670,8 +670,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             if (node == 2)
             {
                 new ByteBuddy().rebase(RowFilter.class)
-                               .method(named("computeMayHavePeersBelowDS10"))
-                               .intercept(FixedValue.value(false))
+                               .method(named("computePeerVersions"))
+                               .intercept(FixedValue.value(Collections.emptySet()))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }
@@ -686,8 +686,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             if (node == 1)
             {
                 new ByteBuddy().rebase(RowFilter.class)
-                               .method(named("computeMayHavePeersBelowDS10"))
-                               .intercept(FixedValue.value(false))
+                               .method(named("computePeerVersions"))
+                               .intercept(FixedValue.value(Collections.emptySet()))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }

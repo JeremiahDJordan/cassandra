@@ -26,6 +26,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -134,8 +135,8 @@ public class RowFilter
     public static final Serializer serializer = new Serializer();
     public static final RowFilter NONE = new RowFilter(FilterElement.NONE, false, IndexHints.NONE, OptimizerOptions.NONE);
 
-    /** The results of {@link #computeMayHavePeersBelowDS10} per keyspace and scope. */
-    private static final PeerCheckCache<Boolean> peerChecks = new PeerCheckCache<>(RowFilter::computeMayHavePeersBelowDS10);
+    /** The results of {@link #computePeerVersions} per keyspace and scope. */
+    private static final PeerCheckCache<Set<Integer>> peerChecks = new PeerCheckCache<>(RowFilter::computePeerVersions);
 
     /** How long a node below DS 10 that refused a filter counts for its keyspace (see {@link #markPeersBelowDS10}). */
     private static final long PEER_MARK_VALIDITY_NANOS = TimeUnit.SECONDS.toNanos(1);
@@ -152,6 +153,10 @@ public class RowFilter
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
     public static final String FROZEN_COLLECTION_ELEMENT_RESTRICTION =
     "A CONTAINS or CONTAINS KEY on a frozen collection that SAI filters";
+
+    public static final String DATASTAX_50_UNSUPPORTED_FEATURE_ERROR =
+    "%s is not supported while the query can contact nodes on a messaging version from DS 10 to DS 21, such as " +
+    "DataStax 5.0 nodes";
 
     public final FilterElement root;
     public final IndexHints indexHints;
@@ -206,14 +211,13 @@ public class RowFilter
     }
 
     /**
-     * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
-     * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
-     * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are rejected
-     * too.
+     * Rejects this filter if a node that the read can contact is, or may be, on a messaging version whose nodes can't
+     * read a part of it the same way (see {@link #unsupportedFeature(int)} and {@link #peerVersions}). LIKE has its
+     * own gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are
+     * rejected too.
      *
-     * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
-     * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
+     * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #unsupportedFeature(int, boolean)})
+     * @throws InvalidRequestException if this filter has such a part and such a node may be contacted
      */
     public void validateForPeers(String keyspace, ConsistencyLevel consistency, boolean filteredBySAI)
     {
@@ -221,25 +225,66 @@ public class RowFilter
             return;
 
         // checking the peers is usually cheaper than going through the filter
-        if (!mayHavePeersBelowDS10(keyspace, consistency))
-            return;
+        for (int version : peerVersions(keyspace, consistency))
+        {
+            String feature = unsupportedFeature(version, false, filteredBySAI);
+            if (feature != null)
+                throw new InvalidRequestException(String.format(unsupportedFeatureError(version), feature));
+        }
+    }
 
-        String feature = dataStaxOnlyFeature(false, filteredBySAI);
-        if (feature != null)
-            throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+    private static String unsupportedFeatureError(int version)
+    {
+        return version < MessagingService.VERSION_DS_10 ? DATASTAX_ONLY_FEATURE_ERROR
+                                                        : DATASTAX_50_UNSUPPORTED_FEATURE_ERROR;
     }
 
     /**
-     * Whether this node, or a node of the given keyspace that a read at the given consistency level can contact (those
-     * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be below
-     * DS 10. The endpoints are checked again after a change of the nodes (see {@link PeerCheckCache}).
+     * Whether nodes on the given messaging version can't read some of the row filters that this node reads: those below
+     * DS 10, and those on a DataStax 5.0-based version, which don't know {@link Operator#BETWEEN}.
+     */
+    private static boolean readsFewerFilters(int version)
+    {
+        return version < MessagingService.VERSION_DS_10 || !Operator.BETWEEN.isSerializableFor(version);
+    }
+
+    /**
+     * The messaging versions on which nodes read fewer row filters (see {@link #readsFewerFilters}) that this node, or
+     * a node of the given keyspace that a read at the given consistency level can contact (those of this node's
+     * datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on, in ascending
+     * order. A live node with an unknown version, and a node below DS 10 that refused a filter in the last second (see
+     * {@link #markPeersBelowDS10}), count as nodes on {@link MessagingService#minimum_version}. The endpoints are
+     * checked again after a change of the nodes (see {@link PeerCheckCache}).
+     */
+    private static Set<Integer> peerVersions(String keyspace, ConsistencyLevel consistency)
+    {
+        Set<Integer> versions = peerChecks.get(keyspace, consistency);
+        boolean local = readsFewerFilters(MessagingService.current_version)
+                        && !versions.contains(MessagingService.current_version);
+        boolean marked = isMarkedBelowDS10(keyspace);
+        if (!local && !marked)
+            return versions;
+
+        Set<Integer> all = new TreeSet<>(versions);
+        if (local)
+            all.add(MessagingService.current_version);
+        if (marked)
+            all.add(MessagingService.minimum_version);
+        return all;
+    }
+
+    /**
+     * Whether this node, or a node of the given keyspace that a read at the given consistency level can contact, is
+     * or may be below DS 10 (see {@link #peerVersions}).
      */
     private static boolean mayHavePeersBelowDS10(String keyspace, ConsistencyLevel consistency)
     {
-        if (MessagingService.current_version < MessagingService.VERSION_DS_10)
-            return true;
-
-        return peerChecks.get(keyspace, consistency) || isMarkedBelowDS10(keyspace);
+        for (int version : peerVersions(keyspace, consistency))
+        {
+            if (version < MessagingService.VERSION_DS_10)
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -275,8 +320,9 @@ public class RowFilter
         return peer != null && !peer.isRemoved() && IFailureDetector.instance.isAlive(endpoint);
     }
 
-    private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
+    private static Set<Integer> computePeerVersions(String keyspace, @Nullable String datacenter)
     {
+        Set<Integer> versions = new TreeSet<>();
         MessagingService messaging = MessagingService.instance();
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         Locator locator = DatabaseDescriptor.getLocator();
@@ -285,33 +331,34 @@ public class RowFilter
             if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(locator.location(endpoint).datacenter)))
                 continue;
 
-            if (messaging.hasConnectionWithVersionNotMatching(endpoint,
-                                                              version -> version >= MessagingService.VERSION_DS_10))
-                return true;
+            messaging.forEachConnectionVersion(endpoint, version -> {
+                if (readsFewerFilters(version))
+                    versions.add(version);
+            });
 
             Integer version = messaging.versions.getRawIfKnown(endpoint);
             if (version != null)
             {
-                if (version < MessagingService.VERSION_DS_10)
-                    return true;
+                if (readsFewerFilters(version))
+                    versions.add(version);
             }
             else if (isAlive(endpoint))
             {
-                // A live node of unknown version may be an Apache node: count it as one, which is the safe side for
-                // this check (there's no opt-out); a down one can't be sent a read anyway.
-                return true;
+                // A live node of unknown version may be an Apache node: count it as one on the lowest version, which is
+                // the safe side for this check (there's no opt-out); a down one can't be sent a read anyway.
+                versions.add(MessagingService.minimum_version);
             }
         }
-        return false;
+        return Collections.unmodifiableSet(versions);
     }
 
     /**
-     * The exception a serializer throws when the filter has the given DataStax-only feature, which a node on the given
-     * messaging version can't read (see {@link #validateForPeers}).
+     * The exception a serializer throws when the filter has the given feature, which a node on the given messaging
+     * version can't read (see {@link #validateForPeers}).
      */
     private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
     {
-        return serializationRefused(version, String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+        return serializationRefused(version, String.format(unsupportedFeatureError(version), feature));
     }
 
     private static IncompatibleMessagingVersionException serializationRefused(int version, String reason)
@@ -321,40 +368,40 @@ public class RowFilter
     }
 
     /**
-     * Returns a description of the first part of this filter that nodes on a messaging version below
-     * {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra 5.0 nodes, can't deserialize or evaluate the
-     * same way, or {@code null} if there is none: see {@link Expression#dataStaxOnlyFeature(Expression)}, plus
-     * disjunctions (OR) and nested restrictions, which aren't serialized for those nodes.
+     * Returns a description of the first part of this filter that nodes on the given messaging version can't
+     * deserialize or evaluate the same way, or {@code null} if there is none: see
+     * {@link Expression#unsupportedFeature}, plus, below {@link MessagingService#VERSION_DS_10}, disjunctions (OR) and
+     * nested restrictions, which aren't serialized for those nodes.
      */
     @Nullable
-    public String dataStaxOnlyFeature()
+    public String unsupportedFeature(int version)
     {
-        return dataStaxOnlyFeature(false);
+        return unsupportedFeature(version, false);
     }
 
     /**
-     * Same as {@link #dataStaxOnlyFeature()}, plus, for a read that SAI filters, the restrictions that the SAI of
-     * Apache Cassandra 5.0 nodes drops or refuses: a != (which NOT IN is sent as) with a restriction that selects one of
-     * their indexes (see {@link #selectsIndexBelowDS10}), as their index query plan ignores it, an IN in a filter that
-     * they relax (see {@link #isRelaxedBelowDS10()}), and a CONTAINS or CONTAINS KEY on a frozen collection, which
-     * their SAI compares with the whole collection, or refuses. Without a restriction that selects one of their
-     * indexes, they apply the filter without SAI, strictly, so a filter with a != is refused too if it needs
-     * reconciliation and intersects mutable columns, as they would miss the rows whose columns only match once
-     * reconciled, and a frozen collection CONTAINS is refused although they would apply it.
+     * Same as {@link #unsupportedFeature(int)}, plus, below {@link MessagingService#VERSION_DS_10}, for a read that SAI
+     * filters, the restrictions that the SAI of Apache Cassandra 5.0 nodes drops or refuses: a != (which NOT IN is sent
+     * as) with a restriction that selects one of their indexes (see {@link #selectsIndexBelowDS10}), as their index
+     * query plan ignores it, an IN in a filter that they relax (see {@link #isRelaxedBelowDS10()}), and a CONTAINS or
+     * CONTAINS KEY on a frozen collection, which their SAI compares with the whole collection, or refuses. Without a
+     * restriction that selects one of their indexes, they apply the filter without SAI, strictly, so a filter with a !=
+     * is refused too if it needs reconciliation and intersects mutable columns, as they would miss the rows whose
+     * columns only match once reconciled, and a frozen collection CONTAINS is refused although they would apply it.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI
      */
     @Nullable
-    public String dataStaxOnlyFeature(boolean filteredBySAI)
+    public String unsupportedFeature(int version, boolean filteredBySAI)
     {
-        return dataStaxOnlyFeature(true, filteredBySAI);
+        return unsupportedFeature(version, true, filteredBySAI);
     }
 
     @Nullable
-    private String dataStaxOnlyFeature(boolean includeLike, boolean filteredBySAI)
+    private String unsupportedFeature(int version, boolean includeLike, boolean filteredBySAI)
     {
-        String feature = root.dataStaxOnlyFeature(includeLike);
-        if (feature != null || !filteredBySAI)
+        String feature = root.unsupportedFeature(version, includeLike);
+        if (feature != null || !filteredBySAI || version >= MessagingService.VERSION_DS_10)
             return feature;
 
         boolean hasNotEquals = false;
@@ -1412,15 +1459,22 @@ public class RowFilter
         }
 
         @Nullable
-        private String dataStaxOnlyFeature(boolean includeLike)
+        private String unsupportedFeature(int version, boolean includeLike)
         {
             // nodes below DS 10 don't know about disjunctions, nor nested elements, which are not serialized for them
-            if (isDisjunction || !children.isEmpty())
+            if (version < MessagingService.VERSION_DS_10 && (isDisjunction || !children.isEmpty()))
                 return "The OR operator";
 
             for (Expression expression : expressions)
             {
-                String feature = Expression.dataStaxOnlyFeature(expression, includeLike);
+                String feature = Expression.unsupportedFeature(expression, version, includeLike);
+                if (feature != null)
+                    return feature;
+            }
+
+            for (FilterElement child : children)
+            {
+                String feature = child.unsupportedFeature(version, includeLike);
                 if (feature != null)
                     return feature;
             }
@@ -1862,17 +1916,21 @@ public class RowFilter
         protected abstract Kind kind();
 
         /**
-         * Returns a description of the given expression if nodes on a messaging version below
-         * {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra 5.0 nodes, can't deserialize it or would
-         * evaluate it differently, or {@code null} if they can use it. LIKE counts only if {@code includeLike}.
+         * Returns a description of the given expression if nodes on the given messaging version can't deserialize it
+         * or would evaluate it differently, or {@code null} if they can use it: an operator they don't know (see
+         * {@link Operator#isSerializableFor}), and below {@link MessagingService#VERSION_DS_10}, such as Apache
+         * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}.
          */
         @Nullable
-        public static String dataStaxOnlyFeature(Expression expression, boolean includeLike)
+        public static String unsupportedFeature(Expression expression, int version, boolean includeLike)
         {
-            if (expression.kind() == Kind.VECTOR_RADIUS || expression.operator() == Operator.BOUNDED_ANN)
+            Operator operator = expression.operator();
+            if (version >= MessagingService.VERSION_DS_10)
+                return operator == null || operator.isSerializableFor(version) ? null : String.format("The %s operator", operator);
+
+            if (expression.kind() == Kind.VECTOR_RADIUS || operator == Operator.BOUNDED_ANN)
                 return "GEO_DISTANCE";
 
-            Operator operator = expression.operator();
             if (operator == null)
                 return null;
 
@@ -1889,7 +1947,7 @@ public class RowFilter
             if (operator == Operator.NEQ && expression.analyzer() != null)
                 return "A != or NOT IN on an analyzed index";
 
-            if (!operator.isDataStaxOnly())
+            if (operator.isSerializableFor(version))
                 return null;
 
             switch (operator)
@@ -2229,31 +2287,25 @@ public class RowFilter
         public static class Serializer
         {
             /**
-             * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 21, which may evaluate it with other semantics. The coordinator normally rejects such
-             * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
-             * The read then fails for that replica, right away.
+             * Refuses to serialize the parts of a filter that nodes on the given version would fail to deserialize or
+             * read as something else (see {@link #unsupportedFeature}), and LIKE for nodes below DS 21, which may
+             * evaluate it with other semantics. The coordinator normally rejects such queries first (see
+             * {@link RowFilter#validateForPeers}), but it may not know the version of a node yet. The read then fails
+             * for that replica, right away.
              * <p>
              * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
              * handles a failed serialization by computing the size of the message again, which must not fail too.
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                if (version < MessagingService.VERSION_DS_10)
-                {
-                    String feature = dataStaxOnlyFeature(expression, true);
-                    if (feature != null)
-                        throw incompatibleVersion(version, feature);
-                }
-                else if (!expression.operator.isSerializableFor(version))
-                {
-                    throw serializationRefused(version, String.format("the %s operator needs DataStax 6.0", expression.operator));
-                }
-                else if (expression.operator.isLike()
-                         && !MessagingService.isDataStax21OrLater(version)
-                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
-                            != Config.NewFeaturePeerVersionCheck.none)
+                String feature = unsupportedFeature(expression, version, true);
+                if (feature != null)
+                    throw incompatibleVersion(version, feature);
+
+                if (version >= MessagingService.VERSION_DS_10
+                    && expression.operator.isLike()
+                    && !MessagingService.isDataStax21OrLater(version)
+                    && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none)
                 {
                     // the coordinator rejects LIKE while the query can contact such a node (see
                     // DataStaxFeatureSupport#nodesNotSupportingRead), but it may not know the node's version yet, or
@@ -3228,13 +3280,13 @@ public class RowFilter
 
         /**
          * @param filteredBySAI whether the replicas filter the read with SAI, which nodes below DS 10 get wrong for
-         *                      some filters (see {@link RowFilter#dataStaxOnlyFeature(boolean)})
+         *                      some filters (see {@link RowFilter#unsupportedFeature(int, boolean)})
          */
         public void serialize(RowFilter filter, DataOutputPlus out, int version, boolean filteredBySAI) throws IOException
         {
             if (filteredBySAI && version < MessagingService.VERSION_DS_10)
             {
-                String feature = filter.dataStaxOnlyFeature(true);
+                String feature = filter.unsupportedFeature(version, true);
                 if (feature != null)
                     throw incompatibleVersion(version, feature);
             }
