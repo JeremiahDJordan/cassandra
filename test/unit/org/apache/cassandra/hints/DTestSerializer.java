@@ -32,6 +32,8 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 // Fake serializer for dtests. Located in hints package to avoid publishing package-private fields.
@@ -66,18 +68,26 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
 
         long hintSize = in.readUnsignedVInt();
         TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
+        Epoch epoch = ClusterMetadata.current().epoch;
         if (hintSize == 0)
-            return new HintMessage(hostId, TableId.deserialize(countingIn));
+            return new HintMessage(hostId, TableId.deserialize(countingIn), epoch);
 
         try
         {
             return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
         }
-        catch (UnknownTableException | CoordinatorBehindException e)
+        catch (UnknownTableException e)
         {
-            in.skipBytes(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-            TableId tableId = ((UnknownTableException) (e instanceof CoordinatorBehindException ? e.getCause() : e)).id;
-            return new HintMessage(hostId, tableId);
+            in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+            return new HintMessage(hostId, e.id, epoch);
+        }
+        catch (CoordinatorBehindException e)
+        {
+            if (!(e.getCause() instanceof UnknownTableException))
+                throw e;
+
+            in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+            return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch);
         }
     }
 
