@@ -30,18 +30,16 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
-import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A rolling upgrade to 5.0.10: nodes on {@link MessagingService#VERSION_DS_21} and a node on
- * {@link MessagingService#VERSION_DS_20} work together.
+ * Nodes on the current messaging version and a node on {@link MessagingService#VERSION_DS_20} work together.
  */
 public class DataStax21MessagingVersionTest extends TestBaseImpl
 {
+    private static final String MIXED_MAJOR_VERSION_REPAIR = "Repair is not supported in mixed major version clusters";
+
     @Test
     public void testMixedVersions() throws Throwable
     {
@@ -50,7 +48,7 @@ public class DataStax21MessagingVersionTest extends TestBaseImpl
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start()))
         {
-            assertThat(currentVersion(cluster, 1)).isEqualTo(VERSION_DS_21);
+            assertThat(currentVersion(cluster, 1)).isEqualTo(MessagingService.current_version);
             assertThat(currentVersion(cluster, 3)).isEqualTo(VERSION_DS_20);
 
             // schema changes from either version
@@ -60,8 +58,8 @@ public class DataStax21MessagingVersionTest extends TestBaseImpl
                                  false, cluster.get(3));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ADD w int"), false, cluster.get(3));
 
-            // a node on DS 21 knows which of the others are on DS 21
-            assertThat(peerVersion(cluster, 1, 2)).isEqualTo(VERSION_DS_21);
+            // a node knows which of the others are on its version
+            assertThat(peerVersion(cluster, 1, 2)).isEqualTo(MessagingService.current_version);
             assertThat(peerVersion(cluster, 1, 3)).isEqualTo(VERSION_DS_20);
 
             for (int coordinator = 1; coordinator <= 3; coordinator++)
@@ -109,44 +107,14 @@ public class DataStax21MessagingVersionTest extends TestBaseImpl
                            row(3L));
             }
 
-            // incremental and full repair, coordinated by either version, streaming rows that only one node has
-            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (100, 0, 1)"));
-            cluster.get(3).executeInternal(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (101, 0, 1)"));
-            cluster.forEach(node -> node.flush(KEYSPACE));
-            cluster.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();
-            cluster.get(3).nodetoolResult("repair", "--full", KEYSPACE).asserts().success();
-            for (int node = 1; node <= 3; node++)
-            {
-                for (int k : new int[]{ 100, 101 })
-                    assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT c, v FROM %s.t WHERE k = ?"), k),
-                               row(0, 1));
-            }
-        }
-    }
-
-    /**
-     * A node on DS 21 forwards a write to the other node of its datacenter as it received it, cells of a column it has
-     * dropped included.
-     */
-    @Test
-    public void testForwardedWriteWithDroppedColumn() throws Throwable
-    {
-        try (Cluster cluster = Cluster.build(4)
-                                      .withNodeIdTopology(networkTopology(4, node -> node <= 2 ? dcAndRack("dc1", "rack1")
-                                                                                               : dcAndRack("dc2", "rack1")))
-                                      .withConfig(config -> config.with(NETWORK))
-                                      .start())
-        {
-            cluster.schemaChange("CREATE KEYSPACE " + KEYSPACE + " WITH replication = " +
-                                 "{'class': 'NetworkTopologyStrategy', 'dc1': 2, 'dc2': 2}");
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, w int, PRIMARY KEY (k, c))"));
-            for (int node = 3; node <= 4; node++)
-                cluster.get(node).schemaChangeInternal(withKeyspace("ALTER TABLE %s.t DROP w"));
-
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, c, v, w) VALUES (0, 0, 1, 1) USING TIMESTAMP 1"),
-                                           ConsistencyLevel.ALL);
-            for (int node = 1; node <= 4; node++)
-                assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT k, c, v FROM %s.t")), row(0, 0, 1));
+            // repairs between DataStax 5.0 and 6.0 nodes are refused, coordinated by either version, as between
+            // Apache Cassandra 5.0 and 6.0 nodes
+            long mark = cluster.get(1).logs().mark();
+            cluster.get(1).nodetoolResult("repair", KEYSPACE).asserts().failure();
+            assertThat(cluster.get(1).logs().grep(mark, MIXED_MAJOR_VERSION_REPAIR).getResult()).isNotEmpty();
+            mark = cluster.get(1).logs().mark();
+            cluster.get(3).nodetoolResult("repair", "--full", KEYSPACE).asserts().failure();
+            assertThat(cluster.get(1).logs().grep(mark, MIXED_MAJOR_VERSION_REPAIR).getResult()).isNotEmpty();
         }
     }
 

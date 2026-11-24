@@ -180,8 +180,9 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
                 return Nodes.getReleaseVersion(node, null) + " " + Gossiper.instance.getReleaseVersion(node) + ' ' +
                        MessagingService.instance().versions.knows(node) + ' ' + IFailureDetector.instance.isAlive(node);
             });
-            // gossip itself has an empty state for the saved endpoint
-            assertThat(state).isEqualTo(new CassandraVersion(FBUtilities.getReleaseVersionString()) + " null false false");
+            // gossip has the saved endpoint's release version from the cluster metadata
+            CassandraVersion releaseVersion = new CassandraVersion(FBUtilities.getReleaseVersionString());
+            assertThat(state).isEqualTo(releaseVersion + " " + releaseVersion + " false false");
 
             // wait for the indexes with a query that isn't a LIKE
             ICoordinator coordinator = cluster.coordinator(1);
