@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -37,13 +39,17 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.assertj.core.api.Assertions;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Tests that queries using parts of {@link RowFilter} that only exist in DataStax's Cassandra (see
@@ -98,6 +104,9 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE m['a'] = 1", 3);
         APACHE_QUERIES.put("SELECT k FROM %s.t ORDER BY vec ANN OF [1, 1] LIMIT 1", 1);
     }
+
+    private static final String OR_QUERY = "SELECT k FROM %s.t WHERE n = 1 OR n = 2";
+    private static final String OPTIMIZER_OPTIONS_QUERY = "SELECT k FROM %s.t WHERE n = 1 WITH optimizer_options = {'intersection_clause_limit': '3'}";
 
     @After
     public void resetMessagingVersion()
@@ -175,6 +184,115 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             Assertions.assertThat(cluster.get(2).logs().grep("Cannot serialize a row filter for messaging version " +
                                                              MessagingService.VERSION_50).getResult()).isNotEmpty();
         }
+    }
+
+    /**
+     * After a rolling upgrade from the Apache Cassandra 5.0 messaging version, every coordinator accepts OR without
+     * waiting for its connections to the other nodes to connect again on the new version.
+     */
+    @Test
+    public void testRollingUpgradeFromApache50Messaging() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(NUM_REPLICAS)
+                                      .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                          if (generation == 0)
+                                              SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1, 2).accept(classLoader, node);
+                                      })
+                                      .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                      .start())
+        {
+            createSchema(cluster);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.large (k int PRIMARY KEY, b blob)"));
+            String orQuery = "SELECT k FROM %s.t WHERE n = 1 OR n = 2";
+
+            restart(cluster, 1);
+            // a write large enough for the large message connection, which connects on the Apache Cassandra version
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.large (k, b) VALUES (0, ?)"),
+                                           ConsistencyLevel.ALL, ByteBuffer.allocate(100_000));
+            assertRejected(cluster, Collections.singletonList(new String[]{ orQuery, "The OR operator" }));
+
+            restart(cluster, 2);
+            assertAccepted(cluster, orQuery);
+        }
+    }
+
+    /**
+     * With new_feature_peer_version_check: none, nodes pinned to an older messaging version refuse the features it
+     * doesn't support, and accept them once they are restarted without the pin.
+     */
+    @Test
+    public void testPinnedToApache50WithoutPeerVersionCheck() throws Throwable
+    {
+        testPinnedWithoutPeerVersionCheck(MessagingService.VERSION_50, OR_QUERY, OPTIMIZER_OPTIONS_QUERY);
+    }
+
+    private static void testPinnedWithoutPeerVersionCheck(int version, String... refused) throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(NUM_REPLICAS)
+                                      .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                          if (generation == 0)
+                                              SAIUtil.pinMessagingVersion(version, 1, 2).accept(classLoader, node);
+                                      })
+                                      .withConfig(config -> config.with(GOSSIP).with(NETWORK)
+                                                                  .set("new_feature_peer_version_check", "none"))
+                                      .start())
+        {
+            createSchema(cluster);
+
+            for (String query : new String[]{ OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
+            {
+                if (!Arrays.asList(refused).contains(query))
+                {
+                    assertAccepted(cluster, query);
+                    continue;
+                }
+                for (int i = 1; i <= cluster.size(); i++)
+                {
+                    ICoordinator coordinator = cluster.coordinator(i);
+                    Assertions.assertThatThrownBy(() -> coordinator.execute(withKeyspace(query), ConsistencyLevel.ALL))
+                              .as(query)
+                              .hasMessageMatching("(?s).*(The OR operator|clusters below DS 20).*");
+                }
+            }
+
+            restart(cluster, 1);
+            restart(cluster, 2);
+            for (String query : new String[]{ OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
+                assertAccepted(cluster, query);
+        }
+    }
+
+    /**
+     * Restarts the given node, without its pinned messaging version, and waits until it and the other nodes see each
+     * other alive with their versions, and its indexes are queryable.
+     */
+    private static void restart(Cluster cluster, int node) throws Exception
+    {
+        cluster.get(node).shutdown().get();
+        cluster.get(node).startup();
+        for (IInvokableInstance other : cluster)
+        {
+            if (other.config().num() != node)
+            {
+                awaitKnown(other, cluster.get(node));
+                awaitKnown(cluster.get(node), other);
+            }
+        }
+        for (String index : Arrays.asList("n_idx", "v_idx", "a_idx", "u_idx", "m_idx", "vec_idx"))
+            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, index, node);
+    }
+
+    /** Waits until the given observer sees the given node alive, with its messaging version capped to the observer's. */
+    private static void awaitKnown(IInvokableInstance observer, IInvokableInstance node)
+    {
+        InetSocketAddress address = node.broadcastAddress();
+        int version = node.callOnInstance(() -> MessagingService.current_version);
+        await().atMost(1, TimeUnit.MINUTES).until(() -> observer.callOnInstance(() -> {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByAddress(address);
+            Integer known = MessagingService.instance().versions.getRawIfKnown(endpoint);
+            int current = MessagingService.current_version;
+            return known != null && Math.min(known, current) == Math.min(version, current) && FailureDetector.instance.isAlive(endpoint);
+        }));
     }
 
     /**
