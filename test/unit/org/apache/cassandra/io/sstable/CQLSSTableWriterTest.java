@@ -83,8 +83,10 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -110,6 +112,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaDriverUtils;
 import org.apache.cassandra.utils.OutputHandler;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_INDEX_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.db.compression.CompressionDictionary.Kind.ZSTD;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -1671,6 +1674,27 @@ public abstract class CQLSSTableWriterTest
 
         if (PathUtils.isDirectory(dataDir.toPath()))
             PathUtils.forEach(dataDir.toPath(), PathUtils::deleteRecursive);
+    }
+
+    @Test
+    public void testDefaultIndexClass() throws Exception
+    {
+        String schema = "CREATE TABLE " + qualifiedTable + " (k int PRIMARY KEY, v1 text)";
+        String index = "CREATE INDEX idx1 ON " + qualifiedTable + " (v1)";
+        String insert = "INSERT INTO " + qualifiedTable + " (k, v1) VALUES (?, ?)";
+
+        try (WithProperties properties = new WithProperties().set(DEFAULT_INDEX_CLASS, StorageAttachedIndex.class.getName()))
+        {
+            CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                      .inDirectory(dataDir)
+                                                      .forTable(schema)
+                                                      .using(insert)
+                                                      .withIndexes(index)
+                                                      .withPartitioner(Murmur3Partitioner.instance)
+                                                      .build();
+            assertEquals(StorageAttachedIndex.class.getName(), writer.getMetadata().get().indexes.get("idx1").orElseThrow().getIndexClassName());
+            writer.close();
+        }
     }
 
     @Test
