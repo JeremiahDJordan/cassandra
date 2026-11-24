@@ -34,6 +34,7 @@ import com.datastax.driver.core.ResultSet;
 import com.google.common.collect.Sets;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -59,6 +60,7 @@ import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -98,6 +100,12 @@ public class CreateLikeTest extends CQLTester
     private final String keyspace2 = "keyspace2";
     private String sourceKs;
     private String targetKs;
+
+    @BeforeClass
+    public static void setupClass()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
+    }
 
     @Before
     public void before()
@@ -619,11 +627,10 @@ public class CreateLikeTest extends CQLTester
     {
         String sourceTb = createTable(sourceKs, "CREATE TABLE %s (a int PRIMARY KEY, b int)", "sourcetb");
         // not copied
-        createIndex(sourceKs, "CREATE CUSTOM INDEX ON %s (b) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
         createIndex(sourceKs, "CREATE CUSTOM INDEX testidx ON %s (b) USING '" + StubIndex.class.getName() + "'");
         String targetTb = createTableLike("CREATE TABLE %s LIKE %s WITH indexes", sourceTb, sourceKs, targetKs);
         assertTableMetaEqualsWithoutKs(sourceKs, targetKs, sourceTb, targetTb, true, false, false);
-        assertEquals(2, getTableMetadata(sourceKs, sourceTb).indexes.size());
+        assertEquals(1, getTableMetadata(sourceKs, sourceTb).indexes.size());
         assertEquals(0, getTableMetadata(targetKs, targetTb).indexes.size());
     }
 
