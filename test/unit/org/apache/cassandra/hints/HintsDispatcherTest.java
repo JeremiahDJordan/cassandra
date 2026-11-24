@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.hints;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.UUID;
@@ -31,6 +32,8 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
@@ -38,16 +41,27 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.net.RequestCallbacks;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.accord.IAccordService.IAccordResult;
+import org.apache.cassandra.service.accord.txn.TxnResult;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.hints.HintsDispatcher.Callback.Outcome.FAILURE;
+import static org.apache.cassandra.hints.HintsDispatcher.Callback.Outcome.RETRY_DIFFERENT_SYSTEM;
+import static org.apache.cassandra.hints.HintsDispatcher.Callback.Outcome.SUCCESS;
+import static org.apache.cassandra.hints.HintsDispatcher.Callback.Outcome.TIMEOUT;
+import static org.apache.cassandra.hints.HintsTestUtil.assertHintsEqual;
 import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -56,6 +70,7 @@ public class HintsDispatcherTest
     private static final String KEYSPACE = "hints_dispatcher_test";
     private static final String MATCHING_VERSION_TABLE = "matching_version";
     private static final String DIFFERENT_VERSION_TABLE = "different_version";
+    private static final String STORED_VERSION_TABLE = "stored_version";
     private static final String LIVE_TABLE = "live_table";
     private static final UUID HOST_ID = UUID.randomUUID();
     private static InetAddressAndPort address;
@@ -69,6 +84,7 @@ public class HintsDispatcherTest
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE, MATCHING_VERSION_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, DIFFERENT_VERSION_TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, STORED_VERSION_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, LIVE_TABLE));
     }
 
@@ -173,7 +189,7 @@ public class HintsDispatcherTest
     }
 
     @Test
-    public void dispatchesDecodedHintStoredBelowTheCurrentVersion() throws Exception
+    public void dispatchesEncodedHintStoredBelowTheCurrentVersion() throws Exception
     {
         File directory = new File(Files.createTempDirectory(null));
         try
@@ -181,7 +197,58 @@ public class HintsDispatcherTest
             File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_20);
             MockMessagingSpy spy = respondingSpy();
 
-            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.current_version))
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_30))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+            TableId tableId = Schema.instance.getTableMetadata(KEYSPACE, LIVE_TABLE).id;
+            assertEquals(tableId, received(message, MessagingService.VERSION_DS_30).hint().mutation().getTableIds().iterator().next());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesEncodedHintForDroppedTableStoredBelowTheCurrentVersion() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            File file = writeHint(directory, STORED_VERSION_TABLE, HintsDescriptor.VERSION_DS_20);
+            TableId tableId = Schema.instance.getTableMetadata(KEYSPACE, STORED_VERSION_TABLE).id;
+            SchemaTestUtil.announceTableDrop(KEYSPACE, STORED_VERSION_TABLE);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_30))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+            assertEquals(tableId, received(message, MessagingService.VERSION_DS_30).unknownTableID());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesDecodedHintToApachePeer() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_30);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_60))
             {
                 assertTrue(dispatcher.dispatch());
             }
@@ -193,6 +260,119 @@ public class HintsDispatcherTest
         finally
         {
             directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesEncodedHintForTableThisNodeDoesNotKnow() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "unknown_to_sender").build();
+            long now = System.currentTimeMillis();
+            Hint hint = Hint.create(new RowUpdateBuilder(table, TimeUnit.MILLISECONDS.toMicros(now), bytes("key"))
+                                    .clustering("column")
+                                    .add("val", "value")
+                                    .build(), now);
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_20, hint);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_30))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+            // the receiver knows the table
+            SchemaTestUtil.announceNewTable(table);
+            assertHintsEqual(hint, received(message, MessagingService.VERSION_DS_30).hint());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesDecodedHintStoredAtVersionDS30ToDataStax50Peer() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_30, hint(LIVE_TABLE, "a", now, 3600));
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_21))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage);
+            assertEquals("a", keyOf(received(message, MessagingService.VERSION_DS_21)));
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesThePageAgainAtTheNewVersionOfThePeer() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_20, hint(LIVE_TABLE, "a", now, 3600));
+            // the peer was at VERSION_DS_30 when the dispatch started, the connection is at VERSION_60 now
+            MockMessagingSpy spy = MockMessagingService.when(verb(HINT_REQ)).respond((message, to) -> {
+                try
+                {
+                    HintMessage.serializer.serialize((SerializableHintMessage) message.payload, new DataOutputBuffer(), MessagingService.VERSION_60);
+                    return Message.internalResponse(HINT_RSP, NoPayload.noPayload);
+                }
+                catch (IllegalArgumentException | IOException e)
+                {
+                    MessagingService.instance().callbacks.remove(message.id(), to).callback.onFailure(to, RequestFailure.forReason(RequestFailureReason.UNKNOWN));
+                    return null;
+                }
+            });
+
+            InputPosition position;
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_30))
+            {
+                assertFalse(dispatcher.dispatch());
+                position = dispatcher.dispatchPosition();
+            }
+            assertEquals(0, position.subtract(firstPagePosition(file)));
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_60))
+            {
+                dispatcher.seek(position);
+                assertTrue(dispatcher.dispatch());
+            }
+
+            List<Message<?>> messages = spy.captureMessageOut(2).get(1, TimeUnit.SECONDS);
+            assertTrue(messages.get(0).payload instanceof HintMessage.Encoded);
+            assertTrue(messages.get(1).payload instanceof HintMessage);
+            assertEquals("a", keyOf(received(messages.get(1), MessagingService.VERSION_60)));
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    private static HintMessage received(Message<?> message, int version) throws Exception
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            HintMessage.serializer.serialize((SerializableHintMessage) message.payload, out, version);
+            return HintMessage.serializer.deserialize(new DataInputBuffer(out.buffer(), false), version);
         }
     }
 

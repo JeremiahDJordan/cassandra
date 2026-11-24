@@ -29,6 +29,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -670,11 +671,43 @@ public class ConnectionTest
         });
     }
 
+    /** On {@link MessagingService#VERSION_DS_30} an encoded hint is sent at the version it was encoded at. */
+    @Test
+    public void testEncodedHintAtStoredVersion() throws Throwable
+    {
+        doTest(Settings.SMALL, (inbound, outbound, endpoint) -> {
+            TableMetadata table = hintTable();
+            int[] versions = { VERSION_40, VERSION_DS_20, current_version };
+            CountDownLatch received = new CountDownLatch(versions.length);
+            List<HintMessage> hints = new CopyOnWriteArrayList<>();
+            unsafeSetHandler(Verb.HINT_REQ, () -> msg -> {
+                hints.add((HintMessage) msg.payload);
+                received.countDown();
+            });
+            for (int version : versions)
+                outbound.enqueue(Message.out(Verb.HINT_REQ, encodedHint(table, version)));
+            Assert.assertTrue(received.await(10, SECONDS));
+            Assert.assertEquals(current_version, outbound.messagingVersion());
+            // the table isn't in the schema, so the receiver reads up to its id, which it finds only at the right version
+            for (HintMessage hint : hints)
+                Assert.assertEquals(table.id, hint.unknownTableID());
+        });
+    }
+
     private static SerializableHintMessage encodedHint(int version) throws IOException
     {
-        TableMetadata table = TableMetadata.builder("ks", "tbl").addPartitionKeyColumn("pk", Int32Type.instance).build();
+        return encodedHint(hintTable(), version);
+    }
+
+    private static SerializableHintMessage encodedHint(TableMetadata table, int version) throws IOException
+    {
         Mutation mutation = new Mutation(PartitionUpdate.emptyUpdate(table, table.partitioner.decorateKey(Int32Type.instance.decompose(0))));
         return HintMessage.encoded(UUID.randomUUID(), Hint.create(mutation, FBUtilities.timestampMicros() / 1000), version);
+    }
+
+    private static TableMetadata hintTable()
+    {
+        return TableMetadata.builder("ks", "tbl").addPartitionKeyColumn("pk", Int32Type.instance).build();
     }
 
     @Test

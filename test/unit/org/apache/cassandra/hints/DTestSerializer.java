@@ -30,6 +30,7 @@ import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.UUIDSerializer;
 
@@ -46,6 +47,8 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         }
 
         UUIDSerializer.serializer.serialize(message.hostId, out, version);
+        if (MessagingService.supportsHintVersion(version))
+            out.writeUnsignedVInt32(version);
         out.writeUnsignedVInt32(0);
         message.unknownTableID.serialize(out);
     }
@@ -53,6 +56,13 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
     public HintMessage deserialize(DataInputPlus in, int version) throws IOException
     {
         UUID hostId = UUIDSerializer.serializer.deserialize(in, version);
+        int hintVersion = version;
+        if (MessagingService.supportsHintVersion(version))
+        {
+            hintVersion = in.readUnsignedVInt32();
+            if (!HintMessage.canSendAtStoredVersion(hintVersion, MessagingService.current_version))
+                throw new IOException("Unsupported hint messaging version " + hintVersion);
+        }
 
         long hintSize = in.readUnsignedVInt();
         TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
@@ -61,7 +71,7 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
 
         try
         {
-            return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version));
+            return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
         }
         catch (UnknownTableException | CoordinatorBehindException e)
         {
@@ -78,6 +88,8 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
             return HintMessage.serializer.serializedSize(obj, version);
 
         long size = UUIDSerializer.serializer.serializedSize(message.hostId, version);
+        if (MessagingService.supportsHintVersion(version))
+            size += TypeSizes.sizeofUnsignedVInt(version);
         size += TypeSizes.sizeofUnsignedVInt(0);
         size += UUIDSerializer.serializer.serializedSize(message.unknownTableID.asUUID(), version);
         return size;

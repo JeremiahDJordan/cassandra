@@ -391,6 +391,24 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return version == VERSION_60 || (version >= VERSION_DS_12 && isDataStax(version));
     }
 
+    /**
+     * Whether {@link Verb#HINT_REQ} carries the messaging version its hint is serialized at on the given messaging
+     * version, so that hints stored at another version are sent as stored: the DataStax versions from
+     * {@link #VERSION_DS_30}. On other versions the hint is serialized at the version of the connection.
+     */
+    public static boolean supportsHintVersion(int version)
+    {
+        return version >= VERSION_DS_30 && isDataStax(version);
+    }
+
+    /**
+     * Whether the given number is one of the messaging versions of {@link Version}.
+     */
+    public static boolean isKnownVersion(int version)
+    {
+        return versionOrdinalMap.containsKey(version);
+    }
+
     private static boolean isDataStax(int version)
     {
         return version >= VERSION_DS_10 && version != VERSION_DSE_68;
