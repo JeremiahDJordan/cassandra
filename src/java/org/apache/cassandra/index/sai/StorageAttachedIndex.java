@@ -1588,6 +1588,25 @@ public class StorageAttachedIndex implements Index
         return dependsOn(column) && indexContext.supports(operator);
     }
 
+    /**
+     * An index of a frozen map doesn't serve its map entries, which are filtered (see
+     * {@link #supportsFilteringOnMapElementExpression()}).
+     */
+    @Override
+    public boolean supportsExpression(RowFilter.Expression expression)
+    {
+        if (expression instanceof RowFilter.MapComparisonExpression
+            && TypeUtil.isFrozenCollection(expression.column().type))
+            return false;
+        return supportsExpression(expression.column(), expression.operator());
+    }
+
+    @Override
+    public boolean supportsFilteringOnMapElementExpression()
+    {
+        return TypeUtil.isFrozenCollection(indexContext.getDefinition().type);
+    }
+
     @Override
     public boolean filtersMultipleContains()
     {

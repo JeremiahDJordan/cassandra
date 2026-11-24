@@ -3712,11 +3712,17 @@ public class SelectTest extends CQLTester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<int, int>, fm frozen<map<int, int>>)");
         execute("INSERT INTO %s (k, m, fm) VALUES (0, {1: 1}, {1: 1})");
 
-        assertRows(execute("SELECT k FROM %s WHERE m[1] > 0 ALLOW FILTERING"), row(0));
-        assertRows(execute("SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING"), row(0));
-        for (String operator : new String[]{ "<", "<=", ">", ">=" })
-            assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "fm"),
-                                 "SELECT * FROM %s WHERE fm[1] " + operator + " 0 ALLOW FILTERING");
+        execute("INSERT INTO %s (k, m, fm) VALUES (1, {1: 2}, {1: 2})");
+        execute("INSERT INTO %s (k, m, fm) VALUES (2, {2: 1}, {2: 1})");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING"), row(0));
+            assertRows(execute("SELECT k FROM %s WHERE fm[1] < 2 ALLOW FILTERING"), row(0));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE fm[1] <= 2 ALLOW FILTERING"), row(0), row(1));
+            assertRows(execute("SELECT k FROM %s WHERE fm[1] > 1 ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE fm[1] >= 1 ALLOW FILTERING"), row(0), row(1));
+            assertRows(execute("SELECT k FROM %s WHERE fm[1] > 1 AND fm[1] < 3 ALLOW FILTERING"), row(1));
+        });
 
         // a partition key, also read through an index on another column
         createTable("CREATE TABLE %s (fm frozen<map<int, int>> PRIMARY KEY, v int)");
@@ -3724,12 +3730,11 @@ public class SelectTest extends CQLTester
         execute("INSERT INTO %s (fm, v) VALUES ({1: 1}, 0)");
         execute("INSERT INTO %s (fm, v) VALUES ({1: 2}, 0)");
         execute("INSERT INTO %s (fm, v) VALUES ({2: 2}, 1)");
-        assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "fm"),
-                             "SELECT * FROM %s WHERE fm[1] > 0 ALLOW FILTERING");
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT fm FROM %s WHERE fm[1] = 2 ALLOW FILTERING"), row(map(1, 2)));
             assertRowsIgnoringOrder(execute("SELECT fm FROM %s WHERE fm[1] != 2 ALLOW FILTERING"),
                                     row(map(1, 1)), row(map(2, 2)));
+            assertRows(execute("SELECT fm FROM %s WHERE fm[1] > 1 ALLOW FILTERING"), row(map(1, 2)));
             assertRows(execute("SELECT fm FROM %s WHERE v = 0 AND fm[1] = 1 ALLOW FILTERING"), row(map(1, 1)));
             assertRows(execute("SELECT fm FROM %s WHERE v = 0 AND fm[1] != 1 ALLOW FILTERING"), row(map(1, 2)));
         });

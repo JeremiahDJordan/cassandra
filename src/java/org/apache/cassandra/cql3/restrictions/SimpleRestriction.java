@@ -233,14 +233,6 @@ public final class SimpleRestriction implements SingleRestriction
         return columnsExpression.isMapElementExpression();
     }
 
-    /**
-     * Returns the bound key of the map entry that this restriction applies to (see {@link #isMapElementExpression()}).
-     */
-    ByteBuffer mapElementKey(QueryOptions options)
-    {
-        return columnsExpression.element(options);
-    }
-
     @Override
     public boolean isAnalyzerMatches()
     {
@@ -323,6 +315,9 @@ public final class SimpleRestriction implements SingleRestriction
 
         for (Index index : indexes)
         {
+            // an index filtering map entries doesn't serve them (see #isSupportedBy(Index))
+            if (columnsExpression.isMapElementExpression() && index.supportsFilteringOnMapElementExpression())
+                continue;
             if (index.supportsExpression(column, indexedOperator()))
                 return true;
         }

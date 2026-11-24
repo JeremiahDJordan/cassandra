@@ -139,6 +139,15 @@ public class Operation
                         // (e.g. multiple NEQ expressions)
                         isMultiExpression = isMultiExpression || perColumn.isEmpty();
                         break;
+                    case LT:
+                    case LTE:
+                    case GT:
+                    case GTE:
+                        // a range on a map entry is an expression of its own with both bounds (see below), whatever
+                        // the other expressions on the map
+                        if (e instanceof RowFilter.MapComparisonExpression)
+                            isMultiExpression = false;
+                        break;
                 }
                 columnIsMultiExpression.put(e.column(), isMultiExpression);
 

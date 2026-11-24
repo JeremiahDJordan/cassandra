@@ -30,11 +30,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
-import org.apache.cassandra.exceptions.InvalidRequestException;
-
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 public class SecondaryIndexOnMapEntriesTest extends CQLTester
 {
@@ -240,22 +237,17 @@ public class SecondaryIndexOnMapEntriesTest extends CQLTester
     }
 
     @Test
-    public void testShouldTreatQueriesAgainstFrozenMapIndexesAsInvalid() throws Throwable
+    public void testFilteringMapEntriesWithFrozenMapIndexes() throws Throwable
     {
         createTable("CREATE TABLE %s (k TEXT PRIMARY KEY, v FROZEN<MAP<TEXT, TEXT>>)");
         createIndex("CREATE INDEX ON %s(FULL(V))");
+        execute("INSERT INTO %s (k, v) VALUES ('a', {'somekey': 'somevalue'})");
+        execute("INSERT INTO %s (k, v) VALUES ('b', {'somekey': 'othervalue'})");
 
-        try
-        {
-            execute("SELECT * FROM %s WHERE v['somekey'] = 'somevalue'");
-            fail("Expected index query to fail");
-        }
-        catch (InvalidRequestException e)
-        {
-            String expectedMessage = String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "v");
-            assertTrue("Expected error message to contain '" + expectedMessage + "' but got '" +
-                       e.getMessage() + "'", e.getMessage().contains(expectedMessage));
-        }
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, "v"),
+                             "SELECT * FROM %s WHERE v['somekey'] = 'somevalue'");
+        assertRows(execute("SELECT k FROM %s WHERE v['somekey'] = 'somevalue' ALLOW FILTERING"), row("a"));
+        assertRows(execute("SELECT k FROM %s WHERE v['somekey'] < 'somevalue' ALLOW FILTERING"), row("b"));
     }
 
     private void assertIndexInvalidForColumn(String colname) throws Throwable

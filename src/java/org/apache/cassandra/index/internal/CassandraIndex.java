@@ -293,6 +293,24 @@ public abstract class CassandraIndex implements Index
         return indexedColumn.name.equals(column.name) && supportsOperator(indexedColumn, operator);
     }
 
+    /**
+     * An index of a frozen map doesn't serve its map entries, which are filtered (see
+     * {@link #supportsFilteringOnMapElementExpression()}).
+     */
+    @Override
+    public boolean supportsExpression(RowFilter.Expression expression)
+    {
+        if (expression instanceof RowFilter.MapComparisonExpression && expression.column().type.isFrozenCollection())
+            return false;
+        return supportsExpression(expression.column(), expression.operator());
+    }
+
+    @Override
+    public boolean supportsFilteringOnMapElementExpression()
+    {
+        return indexedColumn.type.isFrozenCollection();
+    }
+
     public AbstractType<?> customExpressionValueType()
     {
         return null;
