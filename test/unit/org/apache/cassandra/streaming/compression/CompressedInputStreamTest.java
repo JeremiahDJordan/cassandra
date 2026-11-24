@@ -143,7 +143,7 @@ public class CompressedInputStreamTest
             writer.finish();
         }
 
-        CompressionMetadata comp = CompressionInfoComponent.load(desc, null);
+        CompressionMetadata comp = CompressionInfoComponent.load(desc);
         List<SSTableReader.PartitionPositionBounds> sections = new ArrayList<>();
         for (long l : valuesToCheck)
         {
