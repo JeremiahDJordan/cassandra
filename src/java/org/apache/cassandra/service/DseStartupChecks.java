@@ -206,7 +206,8 @@ public final class DseStartupChecks
         {
             release = Dse6UpgradeNodesPersistence.releaseVersionInNodesDirectory();
             dseMode = DseCompat.dse6Mode(release);
-            imported = dseMode != null && !mode.isBefore(CassandraVersion.CASSANDRA_5_0.major) &&
+            imported = dseMode != null &&
+                       (mode == StorageCompatibilityMode.UPGRADING || mode == StorageCompatibilityMode.NONE) &&
                        Dse6UpgradeNodesPersistence.isImported();
         }
         catch (RuntimeException e)

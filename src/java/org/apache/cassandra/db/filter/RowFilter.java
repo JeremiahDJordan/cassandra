@@ -228,7 +228,7 @@ public class RowFilter
         if (root.isAlwaysSatisfied()
             || root.isUnsatisfiable()
             || (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none
-                && MessagingService.current_version >= MessagingService.VERSION_DS_10))
+                && MessagingService.featureVersion() >= MessagingService.VERSION_DS_10))
             return;
 
         // going through the filter is cheaper than checking the peers
@@ -243,7 +243,7 @@ public class RowFilter
      */
     private static boolean mayHavePeersBelowDS10(String keyspace, ConsistencyLevel consistency)
     {
-        return MessagingService.current_version < MessagingService.VERSION_DS_10
+        return MessagingService.featureVersion() < MessagingService.VERSION_DS_10
                || !DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, version -> version >= MessagingService.VERSION_DS_10).isEmpty();
     }
 

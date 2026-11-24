@@ -118,7 +118,7 @@ controller:
                   parameters {
                     stringParam('repository', 'https://github.com/apache/cassandra', 'Cassandra Repository')
                     stringParam('branch', scmBranch, 'Branch')
-                    choiceParam('profile', ['skinny', 'packaging', 'pre-commit', 'pre-commit w/ upgrades', 'post-commit', 'performance', 'custom'], 'Pick a pipeline profile.')
+                    choiceParam('profile', ['skinny', 'packaging', 'pre-commit', 'pre-commit w/ upgrades', 'post-commit', 'release', 'performance', 'custom'], 'Pick a pipeline profile.')
                     stringParam('profile_custom_regexp', '', 'Regexp for stages when using custom profile. See testSteps in Jenkinsfile.')
                     choiceParam('architecture', ['amd64', 'arm64', 'all'], 'Pick architecture.')
                     stringParam('jdk', '', 'Restrict JDK versions.')

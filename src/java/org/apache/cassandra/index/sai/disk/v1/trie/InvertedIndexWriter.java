@@ -34,6 +34,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.postings.PostingsWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
@@ -55,8 +56,18 @@ public class InvertedIndexWriter implements Closeable
     public InvertedIndexWriter(IndexComponents.ForWrite components, boolean writeFrequencies) throws IOException
     {
         this.termsDictionaryWriter = new TrieTermsDictionaryWriter(components);
-        this.postingsWriter = new PostingsWriter(components, writeFrequencies);
-        this.docLengthsWriter = components.version().onOrAfter(Version.BM25_EARLIEST) ? new DocLengthsWriter(components) : null;
+        PostingsWriter postingsWriter = null;
+        try
+        {
+            postingsWriter = new PostingsWriter(components, writeFrequencies);
+            this.docLengthsWriter = components.version().onOrAfter(Version.BM25_EARLIEST) ? new DocLengthsWriter(components) : null;
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, postingsWriter, termsDictionaryWriter);
+            throw t;
+        }
+        this.postingsWriter = postingsWriter;
     }
 
     /**
@@ -115,10 +126,7 @@ public class InvertedIndexWriter implements Closeable
     @Override
     public void close() throws IOException
     {
-        postingsWriter.close();
-        termsDictionaryWriter.close();
-        if (docLengthsWriter != null)
-            docLengthsWriter.close();
+        Throwables.maybeFail(Throwables.close(null, postingsWriter, termsDictionaryWriter, docLengthsWriter), IOException.class);
     }
 
     /**
