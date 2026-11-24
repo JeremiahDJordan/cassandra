@@ -556,6 +556,9 @@ public class DatabaseDescriptor
         applySslContext();
 
         applyStartupChecks();
+
+        if (daemonInitialized && storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateConfiguration(conf);
     }
 
     private static void applySimpleConfig()
@@ -1735,6 +1738,9 @@ public class DatabaseDescriptor
             storageCompatibilityMode = conf.storage_compatibility_mode;
 
         DseCompatibilityConfig.apply(conf);
+
+        if (getOnDiskStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateMode(daemonInitialized);
     }
 
     private static void applySSTableFormats()
