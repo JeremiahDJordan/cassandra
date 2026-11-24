@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
 import org.apache.commons.lang3.ArrayUtils;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -880,6 +881,9 @@ public class DescribeStatementTest extends CQLTester
     @Test
     public void testDescribeCreateLikeTable() throws Throwable
     {
+        Assume.assumeFalse("column masks are refused where the rollback targets have none",
+                           DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4
+                           || DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1);
         requireNetwork();
         DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
         String sourceTable = createTable(KEYSPACE_PER_TEST,
@@ -941,6 +945,9 @@ public class DescribeStatementTest extends CQLTester
     @Test
     public void testDescribeTableWithColumnMasks() throws Throwable
     {
+        Assume.assumeFalse("column masks are refused where the rollback targets have none",
+                           DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4
+                           || DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1);
         requireNetwork();
         DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
 

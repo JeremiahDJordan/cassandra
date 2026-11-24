@@ -359,11 +359,10 @@ public class Flushing
                                             false,
                                             new IntervalSet<>(flushSet.commitLogLowerBound(),
                                                               flushSet.commitLogUpperBound()),
-                                            new SerializationHeader(true,
-                                                                    flushSet.metadata(),
-                                                                    flushSet.columns(),
-                                                                    flushSet.encodingStats(),
-                                                                    columnsMayChanged),
+                                            SerializationHeader.make(flushSet.metadata(),
+                                                                     flushSet.columns(),
+                                                                     flushSet.encodingStats(),
+                                                                     columnsMayChanged),
                                             txn);
     }
 }

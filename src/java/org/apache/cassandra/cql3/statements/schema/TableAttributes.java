@@ -52,6 +52,7 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.TableParams.Option.ADDITIONAL_WRITE_POLICY;
@@ -114,10 +115,21 @@ public final class TableAttributes extends PropertyDefinitions
      */
     public void validateStorageCompatibility()
     {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         if (hasOption(Option.AUTO_REPAIR) && !SchemaKeyspace.hasAutoRepairColumn())
             throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
-                                             + DatabaseDescriptor.getStorageCompatibilityMode()
-                                             + "; set storage_compatibility_mode to UPGRADING or NONE");
+                                             + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
+
+        // the schema tables of Cassandra 4.1 and CC4, which these modes roll back to, have no column for them
+        if (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.HCD_1)
+        {
+            for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
+            {
+                if (hasOption(option) && !getBoolean(option.toString(), true))
+                    throw new ConfigurationException(option + " = false is not supported while storage_compatibility_mode is "
+                                                     + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
+            }
+        }
     }
 
     public void addDroppedColumnRecord(ColumnIdentifier name, CQL3Type.Raw type, boolean isStatic, long timestamp)

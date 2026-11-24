@@ -626,5 +626,4 @@ public class MemtableParamsTest
     {
         MemtableParams.DEFAULT.asSchemaValueText(StorageCompatibilityMode.HCD_1);
     }
-
 }

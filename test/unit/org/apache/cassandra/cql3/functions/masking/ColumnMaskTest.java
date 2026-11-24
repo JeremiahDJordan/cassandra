@@ -40,6 +40,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.util.Collections.emptyList;
@@ -562,6 +563,40 @@ public class ColumnMaskTest extends ColumnMaskTester
         alterTable("ALTER TABLE %s ALTER r DROP MASKED");
         DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
         assertRowsNet(executeNet("SELECT * FROM %s"), row(1, 2, 3, 4));
+    }
+
+    @Test
+    public void testFourZeroCompatibilityModes() throws Throwable
+    {
+        // the versions CASSANDRA_4 and HCD_1 roll back to have no column masks
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode fourZero : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, w text MASKED WITH DEFAULT)");
+                DatabaseDescriptor.setStorageCompatibilityMode(fourZero);
+                String message = "Column masks are not supported while storage_compatibility_mode is " + fourZero +
+                                 "; set storage_compatibility_mode to UPGRADING or NONE";
+                assertInvalidThrowMessage(message, InvalidRequestException.class, format("CREATE TABLE %s.t (k int PRIMARY KEY, v text MASKED WITH DEFAULT)", KEYSPACE));
+                assertInvalidThrowMessage(message, InvalidRequestException.class, "ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+                assertInvalidThrowMessage(message, InvalidRequestException.class, "ALTER TABLE %s ADD u text MASKED WITH DEFAULT");
+                // copying a masked column
+                assertInvalidThrowMessage(message, InvalidRequestException.class, format("CREATE TABLE %s.copy LIKE %s.%s", KEYSPACE, KEYSPACE, currentTable()));
+                String existing = "existing_" + fourZero.toString().toLowerCase();
+                schemaChange(format("CREATE TABLE %s.%s (k int PRIMARY KEY)", KEYSPACE, existing));
+                schemaChange(format("CREATE TABLE IF NOT EXISTS %s.%s LIKE %s.%s", KEYSPACE, existing, KEYSPACE, currentTable()));
+                assertInvalidThrowMessage(message, InvalidRequestException.class, format("CREATE MATERIALIZED VIEW %s.mv AS SELECT k, w FROM %s.%s WHERE k IS NOT NULL PRIMARY KEY (k)", KEYSPACE, KEYSPACE, currentTable()));
+                schemaChange(format("CREATE MATERIALIZED VIEW %s.%s AS SELECT k, v FROM %s.%s WHERE k IS NOT NULL PRIMARY KEY (k)", KEYSPACE, createViewName(), KEYSPACE, currentTable()));
+                alterTable("ALTER TABLE %s ALTER w DROP MASKED");
+                alterTable("ALTER TABLE %s ADD u text");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     private void assertRowsWithPaging(String query, Object[]... rows)

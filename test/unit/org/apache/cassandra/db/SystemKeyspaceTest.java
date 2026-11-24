@@ -31,6 +31,7 @@ import java.util.stream.Collectors;
 
 import com.google.common.collect.Sets;
 
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -177,6 +178,8 @@ public class SystemKeyspaceTest
     @Test
     public void testCompactionHistory()
     {
+        // the layout of the modes before 5.0 has no compaction_properties
+        Assume.assumeFalse(DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
         String ks = "test_ks";
         String cf = "test_cf";
         long now = System.currentTimeMillis();

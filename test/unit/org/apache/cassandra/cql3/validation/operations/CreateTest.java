@@ -856,6 +856,31 @@ public class CreateTest extends CQLTester
         }
     }
 
+    @Test
+    public void testOptionsFourZeroCannotStore() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode fourZero : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(fourZero);
+                for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })
+                {
+                    String message = option + " = false is not supported while storage_compatibility_mode is " + fourZero +
+                                     "; set storage_compatibility_mode to UPGRADING or NONE";
+                    assertThrowsConfigurationException(message, "CREATE TABLE %s (k int PRIMARY KEY) WITH " + option + " = false");
+                    createTable("CREATE TABLE %s (k int PRIMARY KEY) WITH " + option + " = true");
+                    assertInvalidThrowMessage(message, ConfigurationException.class, "ALTER TABLE %s WITH " + option + " = false");
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
     private TableParams appliedParams(AlterSchemaStatement statement, String table)
     {
         return statement.apply(ClusterMetadata.current()).getNullable(keyspace()).getTableNullable(table).params;
