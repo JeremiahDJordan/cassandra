@@ -68,7 +68,7 @@ public class ClientStorageCompatibilityModeCassandra4Test extends StorageCompati
     @Override
     protected String schemaMemtableType()
     {
-        return "frozen<map<text, text>>";
+        return "text";
     }
 
     @Override
