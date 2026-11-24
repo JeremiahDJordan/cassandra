@@ -17,23 +17,27 @@
  */
 package org.apache.cassandra.hints;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 
 import org.slf4j.Logger;
@@ -43,10 +47,14 @@ import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.UnknownTableException;
+import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -196,9 +204,14 @@ final class HintsDispatcher implements AutoCloseable
         }
     }
 
-    private Action doSendHintsAndAwait(HintsReader.Page page, @Nullable BitSet hintsFilter)
+    /**
+     * @param retriedHints the positions of the hints of the page to send again, or null to send the whole page
+     */
+    private Action doSendHintsAndAwait(HintsReader.Page page, @Nullable Set<Long> retriedHints)
     {
         List<Callback> callbacks = new ArrayList<>();
+        // the position of the hint each callback is for
+        List<Long> positions = new ArrayList<>();
 
         /*
          * If hints file messaging version matches the version of the target host, or the connection to the target host
@@ -217,18 +230,28 @@ final class HintsDispatcher implements AutoCloseable
          */
         boolean isBatchLogHints = hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID);
         int fileVersion = reader.descriptor().messagingVersion();
-        boolean sendEncodedHints = canSendEncoded(fileVersion) && !isBatchLogHints && hintsFilter == null;
-        // If the hints filter is set then splitting the hints is needed and encoded hints can't do that
-        checkState(!sendEncodedHints || hintsFilter == null, "Should not send encoded hints if hints filter is set");
-        // Peek at the buffer to get the keyspace without deserializing the hint.
-        Action action = sendEncodedHints
-                      ? sendHints(page.buffersIterator(), null, callbacks, this::sendEncodedHint, buffer -> Hint.serializer.getKeyspaceFromBuffer(buffer, fileVersion))
-                      : sendHints(page.hintsIterator(), hintsFilter, callbacks, this::sendHint, hint -> hint.mutation().getKeyspaceName());
+        boolean sendEncodedHints = canSendEncoded(fileVersion) && !isBatchLogHints && retriedHints == null;
+        Action action;
+        if (retriedHints != null)
+        {
+            action = sendRetriedHints(page, retriedHints, callbacks, positions);
+        }
+        else if (sendEncodedHints)
+        {
+            // Peek at the buffer to get the keyspace without deserializing the hint.
+            HintsReader.BuffersIterator buffers = page.buffersIterator();
+            action = sendHints(buffers, buffers::recordPosition, callbacks, positions, this::sendEncodedHint, buffer -> Hint.serializer.getKeyspaceFromBuffer(buffer, fileVersion));
+        }
+        else
+        {
+            HintsReader.HintsIterator hints = page.hintsIterator();
+            action = sendHints(hints, hints::recordPosition, callbacks, positions, this::sendHint, hint -> hint.mutation().getKeyspaceName());
+        }
 
         if (action == Action.ABORT)
             return action;
 
-        BitSet retryDifferentSystemHints = new BitSet(callbacks.size());
+        Set<Long> retryDifferentSystemHints = new HashSet<>();
         long success = 0, failures = 0, timeouts = 0, retryDifferentSystem = 0;
         for (int i = 0; i < callbacks.size(); i++)
         {
@@ -239,7 +262,7 @@ final class HintsDispatcher implements AutoCloseable
             else if (outcome == Callback.Outcome.TIMEOUT) timeouts++;
             else if (outcome == RETRY_DIFFERENT_SYSTEM)
             {
-                retryDifferentSystemHints.set(i);
+                retryDifferentSystemHints.add(positions.get(i));
                 retryDifferentSystem++;
             }
             else throw new IllegalStateException("Unhandled outcome: " + outcome);
@@ -252,7 +275,7 @@ final class HintsDispatcher implements AutoCloseable
         // Hints for the batch log can hit RETRY_DIFFERENT_SYSTEM but don't need to be retried here and it could result
         // in the same hint ending up in hintsNeedingRehinting twice
         boolean failedRetryDifferentSystem = false;
-        if (retryDifferentSystem > 0 && failures < 1 && timeouts < 1 && hintsFilter == null && !isBatchLogHints)
+        if (retryDifferentSystem > 0 && failures < 1 && timeouts < 1 && retriedHints == null && !isBatchLogHints)
         {
             reader.seek(currentPagePosition);
             Action retryResult = doSendHintsAndAwait(page, retryDifferentSystemHints);
@@ -261,8 +284,9 @@ final class HintsDispatcher implements AutoCloseable
         }
 
         // The batchlog Accord hints need to return abort if any hint needs to be retried and retry the whole page
-        // since we don't want hints to ping pong back and forth via hintsNeedingRehinting
-        if (failures > 0 || timeouts > 0 || failedRetryDifferentSystem || (isBatchLogHints && retryDifferentSystem > 0))
+        // since we don't want hints to ping pong back and forth via hintsNeedingRehinting. A hint rejected again when
+        // retried isn't delivered either.
+        if (failures > 0 || timeouts > 0 || failedRetryDifferentSystem || ((isBatchLogHints || retriedHints != null) && retryDifferentSystem > 0))
         {
             HintDiagnostics.pageFailureResult(this, success, failures, timeouts, retryDifferentSystem);
             return Action.ABORT;
@@ -343,15 +367,18 @@ final class HintsDispatcher implements AutoCloseable
 
     /*
      * Sending hints in compatibility mode.
+     *
+     * position gives the position of the hint the iterator returned last; it is added to positions for each callback.
      */
     private <T> Action sendHints(Iterator<T> hints,
-                                 @Nullable BitSet hintsFilter,
+                                 LongSupplier position,
                                  Collection<Callback> callbacks,
+                                 List<Long> positions,
                                  Function<T, Callback> sendFunction,
                                  Function<T, String> keyspaceFunction)
     {
         List<T> hintsToSend = new ArrayList<>();
-        int hintIndex = -1;
+        List<Long> hintPositions = new ArrayList<>();
         while (hints.hasNext())
         {
             if (abortRequested.getAsBoolean())
@@ -361,9 +388,6 @@ final class HintsDispatcher implements AutoCloseable
             }
 
             T hint = hints.next();
-            hintIndex++;
-            if (hintsFilter != null && !hintsFilter.get(hintIndex))
-                continue;
 
             // Hints from the batch log have no destination to check the write affinity of.
             String keyspace = keyspaceFunction.apply(hint);
@@ -371,9 +395,10 @@ final class HintsDispatcher implements AutoCloseable
                 return Action.ABORT;
 
             hintsToSend.add(hint);
+            hintPositions.add(position.getAsLong());
         }
 
-        for (T hint : hintsToSend)
+        for (int i = 0; i < hintsToSend.size(); i++)
         {
             if (abortRequested.getAsBoolean())
             {
@@ -381,9 +406,54 @@ final class HintsDispatcher implements AutoCloseable
                 return Action.ABORT;
             }
 
-            callbacks.add(sendFunction.apply(hint));
+            callbacks.add(sendFunction.apply(hintsToSend.get(i)));
+            positions.add(hintPositions.get(i));
         }
         return Action.CONTINUE;
+    }
+
+    /*
+     * Sending the hints of the page at the given positions again, decoded, so that they are routed again.
+     *
+     * The hints are matched by position, as the hints that were sent may have been read by another iterator, which
+     * skips different hints (expired since, or for a table this node doesn't know).
+     */
+    private Action sendRetriedHints(HintsReader.Page page, Set<Long> retriedHints, Collection<Callback> callbacks, List<Long> positions)
+    {
+        int fileVersion = reader.descriptor().messagingVersion();
+        List<Hint> hints = new ArrayList<>();
+        List<Long> hintPositions = new ArrayList<>();
+        HintsReader.BuffersIterator buffers = page.buffersIterator();
+        while (buffers.hasNext())
+        {
+            ByteBuffer buffer = buffers.next();
+            if (!retriedHints.contains(buffers.recordPosition()))
+                continue;
+
+            try (DataInputBuffer in = new DataInputBuffer(buffer, false))
+            {
+                hints.add(Hint.serializer.deserialize(in, fileVersion));
+                hintPositions.add(buffers.recordPosition());
+            }
+            catch (CoordinatorBehindException e)
+            {
+                if (!(e.getCause() instanceof UnknownTableException))
+                    throw e;
+                // the table was dropped
+            }
+            catch (UnknownTableException e)
+            {
+                // the hint can't be routed by this node, and the page is kept so that it isn't lost
+                return Action.ABORT;
+            }
+            catch (IOException e)
+            {
+                throw new FSReadError(e, reader.descriptor().fileName());
+            }
+        }
+
+        Iterator<Long> hintPosition = hintPositions.iterator();
+        return sendHints(hints.iterator(), hintPosition::next, callbacks, positions, this::sendHint, hint -> hint.mutation().getKeyspaceName());
     }
 
     private boolean isWritable(String keyspace)
@@ -498,7 +568,8 @@ final class HintsDispatcher implements AutoCloseable
             this(to, hintCreationTimeMillisSinceEpoch, null);
         }
 
-        private Callback(@Nullable InetAddressAndPort to, long hintCreationTimeMillisSinceEpoch, @Nullable IAccordResult<TxnResult> accordTxnResult)
+        @VisibleForTesting
+        Callback(@Nullable InetAddressAndPort to, long hintCreationTimeMillisSinceEpoch, @Nullable IAccordResult<TxnResult> accordTxnResult)
         {
             this.to = to != null ? to : ACCORD_HINT_ENDPOINT;
             this.hintCreationNanoTime = approxTime.translate().fromMillisSinceEpoch(hintCreationTimeMillisSinceEpoch);
@@ -528,12 +599,12 @@ final class HintsDispatcher implements AutoCloseable
         private Outcome outcome()
         {
             checkState((normalOutcome != null && accordOutcome != null) || (normalOutcome != SUCCESS || accordOutcome != SUCCESS), "Outcome for both normal and accord hint delivery should be known");
-            if (normalOutcome == RETRY_DIFFERENT_SYSTEM || accordOutcome == RETRY_DIFFERENT_SYSTEM)
-                return RETRY_DIFFERENT_SYSTEM;
             if (normalOutcome == TIMEOUT || accordOutcome == TIMEOUT)
                 return TIMEOUT;
             if (normalOutcome == FAILURE || accordOutcome == FAILURE)
                 return FAILURE;
+            if (normalOutcome == RETRY_DIFFERENT_SYSTEM || accordOutcome == RETRY_DIFFERENT_SYSTEM)
+                return RETRY_DIFFERENT_SYSTEM;
             checkState(normalOutcome == SUCCESS && accordOutcome == SUCCESS, "Hint delivery should have been successful");
             return SUCCESS;
         }
