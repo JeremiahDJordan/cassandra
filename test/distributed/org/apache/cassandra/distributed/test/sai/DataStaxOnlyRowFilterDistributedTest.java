@@ -78,6 +78,9 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         new String[]{ "SELECT k FROM %s.t WHERE v IN ('apple', 'pear')", "The OR operator" },
         new String[]{ "SELECT k FROM %s.t WHERE a IN ('APPLE', 'pear')", "The OR operator" },
         new String[]{ "SELECT k FROM %s.t WHERE m['a'] > 0", "The > operator on a map entry" },
+        // the SAI filtering of Apache Cassandra 5.0 nodes ignores != with a restriction that it serves
+        new String[]{ "SELECT k FROM %s.t WHERE n > 0 AND n != 2 ALLOW FILTERING", RowFilter.SAI_EXCLUSION },
+        new String[]{ "SELECT k FROM %s.t WHERE n > 0 AND n NOT IN (1, 2) ALLOW FILTERING", RowFilter.SAI_EXCLUSION },
         new String[]{ "SELECT k FROM %s.t WHERE n = 1 OR n = 2", "The OR operator" },
         new String[]{ "SELECT k FROM %s.t WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE" },
         new String[]{ "SELECT k FROM %s.t ORDER BY n ASC LIMIT 3", "ORDER BY on a non-clustering column" },
@@ -96,7 +99,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
     static
     {
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n = 1", 1);
-        // NOT IN is sent as != expressions
+        // NOT IN is sent as != expressions, which Apache Cassandra 5.0 nodes filter without SAI
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n NOT IN (1, 2) ALLOW FILTERING", 1);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n > 0 AND n < 2", 1);
         APACHE_QUERIES.put("SELECT k FROM %s.t WHERE n != 2 ALLOW FILTERING", 2);

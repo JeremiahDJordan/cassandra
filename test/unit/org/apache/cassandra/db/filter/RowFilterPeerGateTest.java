@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.filter;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -41,6 +42,7 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
@@ -67,11 +69,13 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.transformations.AlterTopology;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
 import org.slf4j.LoggerFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests which nodes that a query can contact make {@link RowFilter#validateForPeers} reject a DataStax-only query (an
@@ -158,6 +162,426 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             removeFromRing(peer);
             MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * The nodes that evaluate them differently, from the coordinator and when serialized, can't be sent a map entry
+     * restriction on a frozen map partition key, nor on any frozen map when SAI filters the read, nor a negation of a
+     * collection element or a map entry whose semantics differ from this node's. Nodes on a DataStax 5.0-based version
+     * can't be sent a map entry range with an equality or a CONTAINS on the same map when SAI filters the read. A live
+     * node of unknown version counts as one on the minimum version (see #testPeers).
+     */
+    @Test
+    public void testMapEntryRestrictionsAndNegationsByPeerVersion() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, s set<int>, m map<int, int>, " +
+                                                    "fm frozen<map<int, int>>)");
+        String keyTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (fm frozen<map<int, int>> PRIMARY KEY, v int)");
+        int[] versions = { MessagingService.minimum_version, MessagingService.VERSION_50, MessagingService.VERSION_60,
+                           MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 };
+
+        for (int version : versions)
+        {
+            assertFeature(table, "fm[1] = 1", version, false, null);
+            assertFeature(table, "fm[1] = 1", version, true, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+            assertFeature(keyTable, "fm[1] = 1", version, false, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+        }
+        assertFeature(table, "fm[1] = 1", MessagingService.VERSION_DS_30, true, null);
+        assertFeature(keyTable, "fm[1] = 1", MessagingService.VERSION_DS_30, false, null);
+
+        for (String restrictions : new String[]{ "m[1] > 0 AND m CONTAINS KEY 2", "m[2] = 1 AND m[1] > 0",
+                                                 "m CONTAINS 3 OR m[1] > 3", "m[1] < 3 OR m CONTAINS KEY 2",
+                                                 "s CONTAINS 1 AND m[1] > 0 AND m[2] < 5 AND m[3] >= 1 AND m CONTAINS 4" })
+        {
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, false, null);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
+        }
+        for (String restrictions : new String[]{ "m[1] > 0 AND m[1] != 2", "m[1] > 0 AND m NOT CONTAINS 3",
+                                                 "m[1] > 0 AND m[2] > 0", "m[1] > 0 OR m NOT CONTAINS KEY 2",
+                                                 "m[1] > 0 AND m[2] < 5 AND m[3] >= 1 AND s CONTAINS 1",
+                                                 "m[1] > 0 AND s CONTAINS 1" })
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, null);
+
+        String notContains = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator");
+        String notContainsKey = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator");
+        String mapEntryNotEqual = String.format(RowFilter.NEGATION_SEMANTICS, "The != operator on a map entry");
+        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_60, false, notContains);
+        assertFeature(table, "m NOT CONTAINS KEY 1", MessagingService.VERSION_60, false, notContainsKey);
+        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_21, false, null);
+        assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_21, false, null);
+        withThreeValuedNegations(() -> {
+            assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_60, false, null);
+            assertFeature(table, "m NOT CONTAINS KEY 1", MessagingService.VERSION_60, false, null);
+            assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_21, false, notContains);
+            assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_21, false, mapEntryNotEqual);
+            assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_30, false, null);
+        });
+    }
+
+    /**
+     * A node on a DataStax 5.0-based version makes the coordinator refuse the map entry restrictions that its SAI
+     * filtering gets wrong only for a read that SAI filters.
+     */
+    @Test
+    public void testMapEntryRestrictionsFilteredBySAI() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m map<int, int>, fm frozen<map<int, int>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, v, m, fm) VALUES (1, 0, {1: 1, 2: 2}, {1: 1})");
+        String frozenEntry = "SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING";
+        String rangeWithContains = "SELECT k FROM %s WHERE m[1] > 0 AND m CONTAINS KEY 2 ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            assertEquals(1, execute(frozenEntry).size());
+            assertEquals(1, execute(rangeWithContains).size());
+            assertThatThrownBy(() -> execute(frozenEntry.replace("WHERE", "WHERE v = 0 AND")))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION));
+            assertThatThrownBy(() -> execute(rangeWithContains.replace("WHERE", "WHERE v = 0 AND")))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY));
+
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_30);
+            assertEquals(1, execute(frozenEntry.replace("WHERE", "WHERE v = 0 AND")).size());
+            assertEquals(1, execute(rangeWithContains.replace("WHERE", "WHERE v = 0 AND")).size());
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * Apache Cassandra 6.0 nodes can't be sent an analyzed NOT CONTAINS or NOT CONTAINS KEY, which they evaluate on the
+     * raw elements, whatever the semantics of negations, but they can be sent, unless SAI filters the read, a negation
+     * that both semantics evaluate the same: on a primary key collection, which every row has, and with three-valued
+     * negations, a map entry !=.
+     */
+    @Test
+    public void testNegationsForApache60() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, s set<text>, mk map<text, int>, " +
+                                                    "m map<int, int>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(mk)) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        String keyTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (fm frozen<map<int, int>> PRIMARY KEY, v int)");
+        int version = MessagingService.VERSION_60;
+
+        String analyzedNotContains = String.format(RowFilter.ANALYZED_NEGATION, "The NOT CONTAINS operator");
+        String analyzedNotContainsKey = String.format(RowFilter.ANALYZED_NEGATION, "The NOT CONTAINS KEY operator");
+        String mapEntryNotEqual = "The != operator on a map entry";
+        assertFeature(table, "s NOT CONTAINS 'foo'", version, false, analyzedNotContains);
+        assertFeature(table, "mk NOT CONTAINS KEY 'foo'", version, false, analyzedNotContainsKey);
+        assertFeature(keyTable, "fm NOT CONTAINS KEY 1", version, false, null);
+        assertFeature(keyTable, "fm NOT CONTAINS KEY 1", version, true,
+                      String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
+        assertFeature(table, "m[1] != 1", version, false, mapEntryNotEqual);
+        withThreeValuedNegations(() -> {
+            assertFeature(table, "s NOT CONTAINS 'foo'", version, false, analyzedNotContains);
+            assertFeature(table, "mk NOT CONTAINS KEY 'foo'", version, false, analyzedNotContainsKey);
+            assertFeature(table, "m[1] != 1", version, false, null);
+            assertFeature(table, "m[1] != 1", version, true, mapEntryNotEqual);
+            assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_21, false,
+                          String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator"));
+        });
+        assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_21, false, null);
+    }
+
+    /**
+     * A map entry range with an analyzed CONTAINS KEY on the same map in a disjunction can be sent to nodes on a
+     * DataStax 5.0-based version, whose SAI filtering evaluates the analyzed expression in a group of its own, but not
+     * with an unanalyzed one, nor in a conjunction.
+     */
+    @Test
+    public void testMapEntryRangeWithAnalyzedExpressionForDataStax50() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, int>, u map<text, int>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(m)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(u)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(u)) USING 'StorageAttachedIndex'");
+        int version = MessagingService.VERSION_DS_21;
+
+        assertFeature(table, "m CONTAINS KEY 'z' OR m['a'] > 3", version, true, null);
+        assertFeature(table, "m CONTAINS KEY 'z' AND m['a'] > 3", version, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+        assertFeature(table, "u CONTAINS KEY 'z' OR u['a'] > 3", version, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+    }
+
+    /**
+     * Nodes on a DataStax 5.0-based version can't be sent a range with != or NOT IN on the same text column when SAI
+     * filters the read, which their SAI filtering evaluates as excluding every row in the range. They can be sent the
+     * range alone, the same restrictions on a numeric column, in a disjunction, or when SAI doesn't filter the read.
+     * Nodes on the Apache Cassandra 4.0 and 5.0 versions, which may be DataStax 5.0 nodes, can't be sent it either.
+     */
+    @Test
+    public void testLiteralRangeWithExclusionForDataStax50() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, t text)");
+        int version = MessagingService.VERSION_DS_21;
+        for (String restrictions : new String[]{ "t >= 'a' AND t <= 'e' AND t != 'c'", "t > 'a' AND t NOT IN ('c', 'd')",
+                                                 "n != 3 AND t >= 'a' AND t <= 'e' AND t != 'c'" })
+        {
+            assertFeature(table, restrictions, version, true, RowFilter.LITERAL_RANGE_WITH_EXCLUSION);
+            assertFeature(table, restrictions, version, false, null);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
+            assertFeature(table, restrictions, MessagingService.VERSION_40, true, RowFilter.LITERAL_RANGE_WITH_EXCLUSION);
+            assertFeature(table, restrictions, MessagingService.VERSION_50, true, RowFilter.LITERAL_RANGE_WITH_EXCLUSION);
+            assertFeature(table, restrictions, MessagingService.VERSION_60, true, null);
+        }
+        for (String restrictions : new String[]{ "t >= 'a' AND t <= 'e'", "n >= 1 AND n <= 5 AND n != 3",
+                                                 "t >= 'a' OR t != 'c'", "t >= 'a' AND t <= 'e' AND n != 3",
+                                                 "t > 'a' AND n != 3" })
+            assertFeature(table, restrictions, version, true, null);
+        // an operator that the node doesn't know is what it can't be sent
+        assertFeature(table, "t BETWEEN 'a' AND 'e' AND t != 'c'", version, true, "The BETWEEN operator");
+    }
+
+    /**
+     * Nodes on the Apache Cassandra 4.0 and 5.0 versions can't be sent a != or a NOT IN that SAI filters with a
+     * restriction that their SAI serves, which then ignores the !=. They can be sent one without such a restriction,
+     * which they filter without SAI. Apache Cassandra 6.0 nodes and nodes on a DataStax version can be sent both.
+     */
+    @Test
+    public void testExclusionsByPeerVersion() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, v int, u int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        String counterTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, c counter)");
+        String[] refused = { "v = 0 AND n != 1", "v = 0 AND n NOT IN (1, 2)", "v > 0 AND n != 1" };
+        String[] alone = { "n != 1", "n NOT IN (1, 2)", "n != 1 AND v != 2", "n != 1 AND u = 0" };
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50 })
+        {
+            for (String restrictions : refused)
+            {
+                assertFeature(table, restrictions, version, true, RowFilter.SAI_EXCLUSION);
+                assertFeature(table, restrictions, version, false, null);
+            }
+            for (String restrictions : alone)
+                assertFeature(table, restrictions, version, true, null);
+            // an operator that the node doesn't know is what it can't be sent
+            assertFeature(counterTable, "c NOT IN (1, 2)", version, true, "The NOT IN operator");
+            assertFeature(table, "v = 0", version, true, null);
+        }
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_10,
+                                      MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30 })
+        {
+            for (String restrictions : refused)
+                assertFeature(table, restrictions, version, true, null);
+        }
+    }
+
+    /**
+     * Nodes on the Apache Cassandra 4.0 and 5.0 versions can't be sent a != with an analyzed equality that SAI filters,
+     * which they are sent as the = that their SAI serves.
+     */
+    @Test
+    public void testExclusionWithAnalyzedEqualityByPeerVersion() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, t text, n int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50 })
+        {
+            assertFeature(table, "t = 'a'", version, true, null);
+            assertFeature(table, "t : 'a' AND n != 1", version, true, RowFilter.SAI_EXCLUSION);
+            assertFeature(table, "t = 'a' AND n != 1", version, true, RowFilter.SAI_EXCLUSION);
+        }
+    }
+
+    /**
+     * Apache Cassandra 6.0 nodes can't be sent a !=, a NOT IN, a NOT CONTAINS or a NOT CONTAINS KEY that SAI filters in
+     * a filter that they relax, for a read that needs reconciliation and intersects mutable columns or restricts the
+     * same multi-cell column twice, as their SAI refuses them. The rules for Apache Cassandra 5.0 nodes are tested by
+     * {@link RowFilterPeerCompatibilityTest#testSAIFiltering}.
+     */
+    @Test
+    public void testNonStrictFiltersByPeerVersion() throws Throwable
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+        String table = keyspace + '.' + createTable(keyspace, "CREATE TABLE %s (k int, c int, n int, v int, s set<int>, " +
+                                                              "m map<int, int>, PRIMARY KEY (k, c))");
+        int version = MessagingService.VERSION_60;
+        String notEqual = String.format(RowFilter.SAI_NON_STRICT_OPERATOR, "!=");
+        for (String restrictions : new String[]{ "n = 0 AND v != 1", "n = 0 AND v NOT IN (1, 2)" })
+        {
+            assertFeature(table, restrictions, version, true, ConsistencyLevel.ALL, notEqual);
+            assertFeature(table, restrictions, version, true, ConsistencyLevel.ONE, null);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, ConsistencyLevel.ALL, null);
+        }
+        for (String restrictions : new String[]{ "n = 0 AND c != 1", "n > 0 AND n != 1" })
+            assertFeature(table, restrictions, version, true, ConsistencyLevel.ALL, null);
+
+        withThreeValuedNegations(() -> {
+            String notContains = String.format(RowFilter.SAI_NON_STRICT_OPERATOR, "NOT CONTAINS");
+            assertFeature(table, "n = 0 AND s NOT CONTAINS 1", version, true, ConsistencyLevel.ALL, notContains);
+            assertFeature(table, "s CONTAINS 1 AND s NOT CONTAINS 2", version, true, ConsistencyLevel.ALL, notContains);
+            // two restrictions on the same multi-cell column are a mutable intersection, which the coordinator makes
+            // strict, so the filter isn't serialized for those nodes (see below)
+            assertThat(rowFilter(table, "s CONTAINS 1 AND s NOT CONTAINS 2", ConsistencyLevel.ALL).unsupportedFeature(version, false)).isNull();
+            assertFeature(table, "m CONTAINS KEY 1 AND m NOT CONTAINS KEY 2", version, true, ConsistencyLevel.ALL,
+                          String.format(RowFilter.SAI_NON_STRICT_OPERATOR, "NOT CONTAINS KEY"));
+            assertFeature(table, "s NOT CONTAINS 2", version, true, ConsistencyLevel.ALL, null);
+            assertFeature(table, "n = 0 AND s NOT CONTAINS 1", version, true, ConsistencyLevel.ONE, null);
+        });
+
+        // nodes below DS 10 can't be sent a filter that this node's coordinator made strict, whatever its operators
+        assertThat(rowFilter(table, "n = 0 AND v IN (1, 2)", ConsistencyLevel.ALL).unsupportedFeature(version, true)).isNull();
+        assertFeature(table, "n = 0 AND v IN (1, 2)", MessagingService.VERSION_DS_21, true, ConsistencyLevel.ALL, null);
+    }
+
+    /**
+     * Nodes on the Apache Cassandra 4.0 and 5.0 versions and on a DataStax 5.0-based version can't be sent a CONTAINS,
+     * NOT CONTAINS, CONTAINS KEY or NOT CONTAINS KEY on a frozen collection that SAI filters, which their SAI filtering
+     * compares with the whole collection. Apache Cassandra 6.0 nodes and nodes on DS 30 can.
+     */
+    @Test
+    public void testFrozenCollectionElementsByPeerVersion() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, fs frozen<set<int>>, " +
+                                                    "fl frozen<list<int>>, fm frozen<map<int, int>>, fi frozen<set<inet>>)");
+        String[] restrictions = { "fs CONTAINS 1", "fl CONTAINS 1", "fm CONTAINS 1", "fm CONTAINS KEY 1",
+                                  "fi CONTAINS '2001:db8::1'" };
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50,
+                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 })
+        {
+            for (String restriction : restrictions)
+            {
+                assertFeature(table, restriction, version, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+                assertFeature(table, restriction, version, false, null);
+            }
+            assertFeature(table, "fs = {1}", version, true, null);
+        }
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_30 })
+        {
+            for (String restriction : restrictions)
+                assertFeature(table, restriction, version, true, null);
+        }
+        assertFeature(table, "fs NOT CONTAINS 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(table, "fm NOT CONTAINS KEY 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(table, "fs NOT CONTAINS 1", MessagingService.VERSION_50, true, "The NOT CONTAINS operator");
+
+        String descTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int, fs frozen<set<int>>, PRIMARY KEY (k, fs)) " +
+                                                        "WITH CLUSTERING ORDER BY (fs DESC)");
+        assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_50, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_60, true, null);
+    }
+
+    /**
+     * The read commands that SAI filters aren't serialized for the nodes that evaluate their filter differently: a map
+     * entry range with a CONTAINS on the same map in a disjunction for nodes on a DataStax 5.0-based version, and a
+     * map entry equality on a frozen map for those and nodes below DS 10.
+     */
+    @Test
+    public void testReadCommandSerialization() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m map<int, int>, fm frozen<map<int, int>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        ReadCommand rangeWithContains = readCommand("SELECT k FROM %s WHERE v = 0 AND (m CONTAINS 3 OR m[1] > 3) ALLOW FILTERING");
+        ReadCommand frozenEntry = readCommand("SELECT k FROM %s WHERE v = 0 AND fm[1] = 1 ALLOW FILTERING");
+        assertTrue(rangeWithContains.isFilteredBySAI());
+        assertTrue(frozenEntry.isFilteredBySAI());
+
+        assertNotSerialized(rangeWithContains, MessagingService.VERSION_DS_21, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60,
+                                      MessagingService.VERSION_DS_21 })
+            assertNotSerialized(frozenEntry, version, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+
+        for (ReadCommand command : new ReadCommand[]{ rangeWithContains, frozenEntry })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_30);
+            }
+        }
+    }
+
+    /**
+     * A live node of unknown version makes the coordinator refuse a map entry equality on a frozen map that SAI
+     * filters, but not one that it doesn't.
+     */
+    @Test
+    public void testFrozenMapEntryWithPeerOfUnknownVersion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, fm frozen<map<int, int>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, v, fm) VALUES (1, 0, {1: 1})");
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.14");
+        Gossiper.instance.start(1);
+        try
+        {
+            UUID hostId = addToRing(peer);
+            Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
+            Gossiper.instance.initializeNodeUnsafe(peer, hostId, 1);
+
+            assertEquals(1, execute("SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING").size());
+            assertThatThrownBy(() -> execute("SELECT k FROM %s WHERE v = 0 AND fm[1] = 1 ALLOW FILTERING"))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION));
+        }
+        finally
+        {
+            Gossiper.instance.stop();
+            removePeer(peer);
+            removeFromRing(peer);
+        }
+    }
+
+    private ReadCommand readCommand(String query)
+    {
+        SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(formatQuery(query), ClientState.forInternalCalls());
+        return (ReadCommand) select.getQuery(QueryOptions.DEFAULT, FBUtilities.nowInSeconds());
+    }
+
+    private static void assertNotSerialized(ReadCommand command, int version, String feature)
+    {
+        assertThatThrownBy(() -> ReadCommand.serializer.serialize(command, new DataOutputBuffer(), version))
+            .as(command + " for " + version)
+            .isInstanceOf(IncompatibleMessagingVersionException.class)
+            .hasMessageContaining(feature);
+    }
+
+    /**
+     * Asserts the part of the filter of the given restrictions that nodes on the given version can't be sent, if any,
+     * and that serializing it for them fails if there is one.
+     */
+    private static RowFilter rowFilter(String table, String restrictions, ConsistencyLevel consistency)
+    {
+        String query = "SELECT * FROM " + table + " WHERE " + restrictions + " ALLOW FILTERING";
+        SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(query, ClientState.forInternalCalls());
+        return select.getRowFilter(QueryOptions.forInternalCalls(consistency, Collections.emptyList()),
+                                   ClientState.forInternalCalls());
+    }
+
+    private static void assertFeature(String table, String restrictions, int version, boolean filteredBySAI, String feature) throws IOException
+    {
+        assertFeature(table, restrictions, version, filteredBySAI, ConsistencyLevel.ONE, feature);
+    }
+
+    private static void assertFeature(String table, String restrictions, int version, boolean filteredBySAI,
+                                      ConsistencyLevel consistency, String feature) throws IOException
+    {
+        RowFilter filter = rowFilter(table, restrictions, consistency);
+        assertThat(filter.unsupportedFeature(version, filteredBySAI)).as(restrictions + " for " + version).isEqualTo(feature);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            if (feature == null)
+            {
+                RowFilter.serializer.serialize(filter, out, version, filteredBySAI);
+            }
+            else
+            {
+                assertThatThrownBy(() -> RowFilter.serializer.serialize(filter, out, version, filteredBySAI))
+                    .as(restrictions + " for " + version)
+                    .isInstanceOf(IncompatibleMessagingVersionException.class)
+                    .hasMessageContaining(feature);
+            }
         }
     }
 

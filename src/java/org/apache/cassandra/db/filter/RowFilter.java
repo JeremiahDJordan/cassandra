@@ -149,11 +149,18 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String FROZEN_MAP_ENTRY_RESTRICTION = "A map entry restriction on a frozen map";
+    public static final String FROZEN_COLLECTION_ELEMENT_RESTRICTION =
+    "A CONTAINS, NOT CONTAINS, CONTAINS KEY or NOT CONTAINS KEY on a frozen collection that SAI filters";
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
-    public static final String FROZEN_COLLECTION_ELEMENT_RESTRICTION =
-    "A CONTAINS or CONTAINS KEY on a frozen collection that SAI filters";
+    public static final String LITERAL_RANGE_WITH_EXCLUSION =
+    "A range on a text, blob, boolean or frozen value with != or NOT IN on the same column";
+    public static final String MAP_ENTRY_RANGE_WITH_EQUALITY =
+    "A map entry range with a map entry equality, CONTAINS or CONTAINS KEY on the same map";
+    public static final String NEGATION_SEMANTICS = "%s with this node's semantics for rows without the collection or entry";
+    public static final String ANALYZED_NEGATION = "%s with an analyzer";
 
     public static final String DATASTAX_50_UNSUPPORTED_FEATURE_ERROR =
     "%s is not supported while the query can contact nodes on a messaging version from DS 10 to DS 21, such as " +
@@ -213,11 +220,11 @@ public class RowFilter
 
     /**
      * Rejects this filter if a node that the read can contact is, or may be, on a messaging version whose nodes can't
-     * read a part of it the same way (see {@link #unsupportedFeature(int)} and {@link #peerVersions}). LIKE has its
-     * own gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are
+     * read a part of it the same way (see {@link #unsupportedFeature(int, boolean)} and {@link #peerVersions}). LIKE has
+     * its own gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are
      * rejected too.
      *
-     * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #unsupportedFeature(int, boolean)})
+     * @param filteredBySAI whether the replicas filter the read with SAI
      * @throws InvalidRequestException if this filter has such a part and such a node may be contacted
      */
     public void validateForPeers(String keyspace, ConsistencyLevel consistency, boolean filteredBySAI)
@@ -241,8 +248,10 @@ public class RowFilter
     }
 
     /**
-     * Whether nodes on the given messaging version can't read some of the row filters that this node reads: those below
-     * DS 10, and those on a DataStax 5.0-based version, which don't know {@link Operator#BETWEEN}.
+     * Whether nodes on the given messaging version can't read some of the row filters that this node reads, or evaluate
+     * them differently: those below DS 10, and those on a DataStax 5.0-based version, which don't know
+     * {@link Operator#BETWEEN} and evaluate some map entry restrictions and negations differently (see
+     * {@link Expression#unsupportedFeature}).
      */
     private static boolean readsFewerFilters(int version)
     {
@@ -369,10 +378,9 @@ public class RowFilter
     }
 
     /**
-     * Returns a description of the first part of this filter that nodes on the given messaging version can't
-     * deserialize or evaluate the same way, or {@code null} if there is none: see
-     * {@link Expression#unsupportedFeature}, plus, below {@link MessagingService#VERSION_DS_10}, disjunctions (OR) and
-     * nested restrictions, which aren't serialized for those nodes.
+     * Returns a description of the first part of this filter, for a read that SAI doesn't filter, that nodes on the
+     * given messaging version can't deserialize or evaluate the same way, or {@code null} if there is none (see
+     * {@link #unsupportedFeature(int, boolean)}).
      */
     @Nullable
     public String unsupportedFeature(int version)
@@ -381,14 +389,13 @@ public class RowFilter
     }
 
     /**
-     * Same as {@link #unsupportedFeature(int)}, plus, below {@link MessagingService#VERSION_DS_10}, for a read that SAI
-     * filters, the restrictions that the SAI of Apache Cassandra 5.0 nodes drops or refuses: a != (which NOT IN is sent
-     * as) with a restriction that selects one of their indexes (see {@link #selectsIndexBelowDS10}), as their index
-     * query plan ignores it, an IN in a filter that they relax (see {@link #isRelaxedBelowDS10()}), and a CONTAINS or
-     * CONTAINS KEY on a frozen collection, which their SAI compares with the whole collection, or refuses. Without a
-     * restriction that selects one of their indexes, they apply the filter without SAI, strictly, so a filter with a !=
-     * is refused too if it needs reconciliation and intersects mutable columns, as they would miss the rows whose
-     * columns only match once reconciled, and a frozen collection CONTAINS is refused although they would apply it.
+     * Returns a description of the first part of this filter that nodes on the given messaging version can't
+     * deserialize or evaluate the same way, or {@code null} if there is none: see
+     * {@link Expression#unsupportedFeature}, plus, below {@link MessagingService#VERSION_DS_10}, disjunctions (OR) and
+     * nested restrictions, which aren't serialized for those nodes, and on a DataStax 5.0-based version, a map entry
+     * range with an equality or a CONTAINS on the same map, which their SAI filtering gets wrong. Below DS 10, when SAI
+     * filters the read, the restrictions that the SAI of Apache Cassandra 5.0 nodes (see {@link #apache50Feature()}),
+     * or of Apache Cassandra 6.0 nodes in a filter they relax, drops or refuses.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI
      */
@@ -401,20 +408,44 @@ public class RowFilter
     @Nullable
     private String unsupportedFeature(int version, boolean includeLike, boolean filteredBySAI)
     {
-        String feature = root.unsupportedFeature(version, includeLike);
+        String feature = root.unsupportedFeature(version, includeLike, filteredBySAI);
         if (feature != null || !filteredBySAI || version >= MessagingService.VERSION_DS_10)
             return feature;
 
+        // nodes on the Apache Cassandra 4.0 and 5.0 versions may be Apache Cassandra 5.0 nodes
+        if (!MessagingService.isVersion60OrLater(version))
+            return apache50Feature();
+
+        // in a filter that Apache Cassandra 6.0 nodes relax, before they look for an index, their SAI refuses the
+        // operators that it leaves to their row filter
+        if (isRelaxedByApache())
+        {
+            for (Expression expression : expressions())
+            {
+                if (isPostFilteredByApache60(expression.operator()))
+                    return String.format(SAI_NON_STRICT_OPERATOR, expression.operator());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * For a read that SAI filters, the restrictions that the SAI of Apache Cassandra 5.0 nodes drops or refuses: a !=
+     * with a restriction that selects one of their indexes (see {@link #selectsIndexBelowDS10}), as their index query
+     * plan ignores it, and an IN in a filter that they relax (see {@link #isRelaxedBelowDS10()}). Without a restriction
+     * that selects one of their indexes, they apply the filter without SAI, strictly, so a filter with a != is refused
+     * too if it needs reconciliation and intersects mutable columns, as they would miss the rows whose columns only
+     * match once reconciled. A CONTAINS or CONTAINS KEY on a frozen collection, which their SAI compares with the whole
+     * collection, is refused by {@link Expression#unsupportedFeature}.
+     */
+    @Nullable
+    private String apache50Feature()
+    {
         boolean hasNotEquals = false;
         boolean selectsIndex = false;
         for (Expression expression : expressions())
         {
-            Operator operator = expression.operator();
-            if ((operator == Operator.CONTAINS || operator == Operator.CONTAINS_KEY)
-                && TypeUtil.isFrozenCollection(expression.column.type))
-                return FROZEN_COLLECTION_ELEMENT_RESTRICTION;
-
-            if (operator == Operator.NEQ)
+            if (expression.operator() == Operator.NEQ)
                 hasNotEquals = true;
             else if (!selectsIndex)
                 selectsIndex = selectsIndexBelowDS10(expression);
@@ -431,6 +462,27 @@ public class RowFilter
             }
         }
         return null;
+    }
+
+    /**
+     * Whether Apache Cassandra 6.0 nodes relax this filter, whatever the coordinator says: for a read that needs
+     * reconciliation, if it intersects mutable columns (see {@link #isMutableIntersection()}) or has several
+     * restrictions on the same multi-cell column.
+     */
+    private boolean isRelaxedByApache()
+    {
+        if (!needsReconciliation)
+            return false;
+        if (isMutableIntersection())
+            return true;
+
+        Set<ColumnMetadata> columns = new HashSet<>();
+        for (Expression expression : expressions())
+        {
+            if (!expression.column.isPrimaryKeyColumn() && !columns.add(expression.column) && expression.column.type.isMultiCell())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -494,6 +546,17 @@ public class RowFilter
                 return true;
         }
         return false;
+    }
+
+    /**
+     * Whether the SAI of Apache Cassandra 6.0 nodes leaves the expressions with the given operator to their row filter.
+     */
+    private static boolean isPostFilteredByApache60(Operator operator)
+    {
+        return operator == Operator.NEQ
+               || operator == Operator.NOT_IN
+               || operator == Operator.NOT_CONTAINS
+               || operator == Operator.NOT_CONTAINS_KEY;
     }
 
     /**
@@ -1460,27 +1523,168 @@ public class RowFilter
         }
 
         @Nullable
-        private String unsupportedFeature(int version, boolean includeLike)
+        private String unsupportedFeature(int version, boolean includeLike, boolean filteredBySAI)
         {
             // nodes below DS 10 don't know about disjunctions, nor nested elements, which are not serialized for them
             if (version < MessagingService.VERSION_DS_10 && (isDisjunction || !children.isEmpty()))
                 return "The OR operator";
 
+            // an operator that the nodes don't know is what they can't be sent
             for (Expression expression : expressions)
             {
-                String feature = Expression.unsupportedFeature(expression, version, includeLike);
+                String feature = Expression.unsupportedFeature(expression, version, includeLike, filteredBySAI);
                 if (feature != null)
                     return feature;
             }
 
+            if (filteredBySAI
+                && version >= MessagingService.VERSION_DS_10
+                && version < MessagingService.VERSION_DS_30
+                && hasMapEntryRangeWithEquality())
+                return MAP_ENTRY_RANGE_WITH_EQUALITY;
+
+            // nodes on the Apache Cassandra 4.0 and 5.0 versions may be DataStax 5.0 nodes
+            if (filteredBySAI
+                && version < MessagingService.VERSION_DS_30
+                && !MessagingService.isVersion60OrLater(version)
+                && hasLiteralRangeWithExclusion())
+                return LITERAL_RANGE_WITH_EXCLUSION;
+
             for (FilterElement child : children)
             {
-                String feature = child.unsupportedFeature(version, includeLike);
+                String feature = child.unsupportedFeature(version, includeLike, filteredBySAI);
                 if (feature != null)
                     return feature;
             }
 
             return null;
+        }
+
+        /**
+         * Whether this conjunction has a range and a != on the same column of a type that SAI compares as a literal,
+         * which the SAI filtering of nodes on a DataStax 5.0-based version merges into one expression that checks
+         * each excluded value with the range again, excluding every row in the range (see
+         * {@link #unsupportedFeature(int, boolean, boolean)}).
+         */
+        private boolean hasLiteralRangeWithExclusion()
+        {
+            if (isDisjunction)
+                return false;
+
+            int ranges = 0;
+            ColumnMetadata rangeColumn = null;
+            boolean hasExclusion = false;
+            for (Expression expression : expressions)
+            {
+                if (expression.operator() == Operator.NEQ)
+                {
+                    hasExclusion = true;
+                }
+                else if (isLiteralRange(expression))
+                {
+                    ranges++;
+                    rangeColumn = expression.column();
+                }
+            }
+            if (ranges == 0 || !hasExclusion)
+                return false;
+
+            if (ranges == 1)
+            {
+                for (Expression expression : expressions)
+                {
+                    if (expression.operator() == Operator.NEQ && expression.column().equals(rangeColumn))
+                        return true;
+                }
+                return false;
+            }
+
+            Set<ColumnMetadata> excluded = new HashSet<>();
+            for (Expression expression : expressions)
+            {
+                if (expression.operator() == Operator.NEQ)
+                    excluded.add(expression.column());
+            }
+            for (Expression range : expressions)
+            {
+                if (isLiteralRange(range) && excluded.contains(range.column()))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isLiteralRange(Expression expression)
+        {
+            return expression.kind() == Expression.Kind.SIMPLE
+                   && expression.operator().isSlice()
+                   && expression.operator() != Operator.NEQ
+                   && TypeUtil.isLiteral(expression.column().type);
+        }
+
+        /**
+         * Whether this element has a range on a map entry and an equality on a map entry, a CONTAINS or a CONTAINS KEY on
+         * the same map, which the SAI filtering of nodes on a DataStax 5.0-based version evaluates first, building the
+         * range with one of its bounds only (see {@link #unsupportedFeature(int, boolean, boolean)}).
+         */
+        private boolean hasMapEntryRangeWithEquality()
+        {
+            int ranges = 0;
+            ColumnMetadata rangeColumn = null;
+            boolean hasEquality = false;
+            for (Expression expression : expressions)
+            {
+                if (isMapEntryRange(expression))
+                {
+                    ranges++;
+                    rangeColumn = expression.column();
+                }
+                else if (isMapEquality(expression))
+                {
+                    hasEquality = true;
+                }
+            }
+            if (ranges == 0 || !hasEquality)
+                return false;
+
+            if (ranges == 1)
+            {
+                for (Expression expression : expressions)
+                {
+                    if (isMapEquality(expression) && expression.column().equals(rangeColumn))
+                        return true;
+                }
+                return false;
+            }
+
+            Set<ColumnMetadata> maps = new HashSet<>();
+            for (Expression expression : expressions)
+            {
+                if (isMapEquality(expression))
+                    maps.add(expression.column());
+            }
+            for (Expression range : expressions)
+            {
+                if (isMapEntryRange(range) && maps.contains(range.column()))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isMapEntryRange(Expression expression)
+        {
+            return expression.kind() == Expression.Kind.MAP_COMPARISON
+                   && expression.operator().isSlice()
+                   && expression.operator() != Operator.NEQ;
+        }
+
+        private boolean isMapEquality(Expression expression)
+        {
+            // in a disjunction, those nodes evaluate an analyzed expression in a group of its own
+            if (isDisjunction && expression.analyzer() != null)
+                return false;
+            return (expression.kind() == Expression.Kind.MAP_COMPARISON && expression.operator() == Operator.EQ)
+                   || expression.operator() == Operator.CONTAINS
+                   || expression.operator() == Operator.CONTAINS_KEY;
         }
 
         private boolean requiresIndex(boolean ignoreAnalyzers)
@@ -1920,14 +2124,44 @@ public class RowFilter
          * Returns a description of the given expression if nodes on the given messaging version can't deserialize it
          * or would evaluate it differently, or {@code null} if they can use it: an operator they don't know (see
          * {@link Operator#isSerializableFor}), and below {@link MessagingService#VERSION_DS_10}, such as Apache
-         * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}.
+         * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}. Below
+         * {@link MessagingService#VERSION_DS_30}, nodes compare the whole frozen map with the entry of a map entry
+         * restriction on a frozen partition key, or on any frozen map when SAI filters the read, and the negations of
+         * collection elements and map entries that differ from this node's (see
+         * {@link StorageCompatibilityMode#threeValuedNegations()}) count too: Apache Cassandra 6.0 nodes evaluate them
+         * with three-valued logic, DataStax 5.0 nodes don't.
+         *
+         * @param filteredBySAI whether the replicas filter the read with SAI
          */
         @Nullable
-        public static String unsupportedFeature(Expression expression, int version, boolean includeLike)
+        public static String unsupportedFeature(Expression expression, int version, boolean includeLike, boolean filteredBySAI)
         {
             Operator operator = expression.operator();
+            if (version < MessagingService.VERSION_DS_30
+                && expression.kind() == Kind.MAP_COMPARISON
+                && expression.column().type.isFrozenCollection()
+                && (filteredBySAI || expression.column().isPartitionKey()))
+                return FROZEN_MAP_ENTRY_RESTRICTION;
+
+            // the SAI filtering of Apache Cassandra 5.0 nodes, and of DataStax nodes before DS 30, compares the whole
+            // frozen collection with the element
+            if (filteredBySAI
+                && !MessagingService.isVersion60OrLater(version)
+                && expression.kind() == Kind.SIMPLE
+                && TypeUtil.isFrozenCollection(expression.column().type)
+                && isElementOperator(operator)
+                && operator.isSerializableFor(version))
+                return FROZEN_COLLECTION_ELEMENT_RESTRICTION;
+
             if (version >= MessagingService.VERSION_DS_10)
-                return operator == null || operator.isSerializableFor(version) ? null : String.format("The %s operator", operator);
+            {
+                if (operator != null && !operator.isSerializableFor(version))
+                    return String.format("The %s operator", operator);
+                // nodes on a DataStax 5.0-based version don't evaluate negations with three-valued logic
+                return version < MessagingService.VERSION_DS_30 && hasOtherNegationSemantics(expression, false, filteredBySAI)
+                       ? negationSemantics(expression)
+                       : null;
+            }
 
             if (expression.kind() == Kind.VECTOR_RADIUS || operator == Operator.BOUNDED_ANN)
                 return "GEO_DISTANCE";
@@ -1935,7 +2169,14 @@ public class RowFilter
             if (operator == null)
                 return null;
 
-            if (expression.kind() == Kind.MAP_COMPARISON && operator != Operator.EQ)
+            // Apache Cassandra 6.0 nodes evaluate != on a map entry as this node does with three-valued negations, but
+            // not with their SAI filtering
+            if (expression.kind() == Kind.MAP_COMPARISON
+                && operator != Operator.EQ
+                && !(operator == Operator.NEQ
+                     && MessagingService.isVersion60OrLater(version)
+                     && !filteredBySAI
+                     && StorageCompatibilityMode.current().threeValuedNegations()))
                 return String.format("The %s operator on a map entry", operator);
 
             if (operator.isLike())
@@ -1943,6 +2184,16 @@ public class RowFilter
 
             if (operator == Operator.ANALYZER_MATCHES)
                 return isAnalyzedEquality(expression.column()) ? null : "The : operator (and = on an analyzed index)";
+
+            if (MessagingService.isVersion60OrLater(version))
+            {
+                // Apache Cassandra 6.0 nodes evaluate negations with three-valued logic, and without the analyzers of
+                // indexes
+                if (isNegation(expression) && expression.analyzer() != null)
+                    return String.format(ANALYZED_NEGATION, operatorName(expression));
+                if (hasOtherNegationSemantics(expression, true, filteredBySAI))
+                    return negationSemantics(expression);
+            }
 
             // nodes below DS 10 compare the raw values of !=
             if (operator == Operator.NEQ && expression.analyzer() != null)
@@ -1961,6 +2212,45 @@ public class RowFilter
                 default:
                     return String.format("The %s operator", operator);
             }
+        }
+
+        private static boolean isElementOperator(Operator operator)
+        {
+            return operator == Operator.CONTAINS
+                   || operator == Operator.NOT_CONTAINS
+                   || operator == Operator.CONTAINS_KEY
+                   || operator == Operator.NOT_CONTAINS_KEY;
+        }
+
+        private static boolean isNegation(Expression expression)
+        {
+            return expression.operator() == Operator.NOT_CONTAINS
+                   || expression.operator() == Operator.NOT_CONTAINS_KEY
+                   || (expression.kind() == Kind.MAP_COMPARISON && expression.operator() == Operator.NEQ);
+        }
+
+        /**
+         * Whether the given expression is a negation of a collection element or a map entry, which nodes evaluating
+         * negations with or without three-valued logic, as given, evaluate differently from this node. They agree on
+         * the collection of a primary key column, which no row lacks, unless SAI filters the read.
+         */
+        private static boolean hasOtherNegationSemantics(Expression expression, boolean threeValued, boolean filteredBySAI)
+        {
+            return isNegation(expression)
+                   && threeValued != StorageCompatibilityMode.current().threeValuedNegations()
+                   && (filteredBySAI || !expression.column().isPrimaryKeyColumn());
+        }
+
+        private static String operatorName(Expression expression)
+        {
+            return expression.kind() == Kind.MAP_COMPARISON && expression.operator() == Operator.NEQ
+                   ? "The != operator on a map entry"
+                   : String.format("The %s operator", expression.operator());
+        }
+
+        private static String negationSemantics(Expression expression)
+        {
+            return String.format(NEGATION_SEMANTICS, operatorName(expression));
         }
 
         /**
@@ -2299,7 +2589,7 @@ public class RowFilter
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                String feature = unsupportedFeature(expression, version, true);
+                String feature = unsupportedFeature(expression, version, true, false);
                 if (feature != null)
                     throw incompatibleVersion(version, feature);
 
@@ -2894,12 +3184,14 @@ public class RowFilter
         @Nullable
         private ByteBuffer getEntryValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            if (column.isComplex())
-            {
-                Cell<?> cell = row.getCell(column, CellPath.create(key));
-                return cell == null || !cell.isLive(nowInSec) ? null : cell.buffer();
-            }
-            return entryValue(getValue(metadata, partitionKey, row, nowInSec));
+            return column.isComplex() ? cellValue(row, nowInSec) : entryValue(getValue(metadata, partitionKey, row, nowInSec));
+        }
+
+        @Nullable
+        private ByteBuffer cellValue(@Nullable Row row, long nowInSec)
+        {
+            Cell<?> cell = row == null ? null : row.getCell(column, CellPath.create(key));
+            return cell == null || !cell.isLive(nowInSec) ? null : cell.buffer();
         }
 
         @Nullable
@@ -3320,12 +3612,12 @@ public class RowFilter
         }
 
         /**
-         * @param filteredBySAI whether the replicas filter the read with SAI, which nodes below DS 10 get wrong for
-         *                      some filters (see {@link RowFilter#unsupportedFeature(int, boolean)})
+         * @param filteredBySAI whether the replicas filter the read with SAI, which nodes on some versions get wrong
+         *                      for some filters (see {@link RowFilter#unsupportedFeature(int, boolean)})
          */
         public void serialize(RowFilter filter, DataOutputPlus out, int version, boolean filteredBySAI) throws IOException
         {
-            if (filteredBySAI && version < MessagingService.VERSION_DS_10)
+            if (filteredBySAI && version < MessagingService.VERSION_DS_30)
             {
                 String feature = filter.unsupportedFeature(version, true);
                 if (feature != null)

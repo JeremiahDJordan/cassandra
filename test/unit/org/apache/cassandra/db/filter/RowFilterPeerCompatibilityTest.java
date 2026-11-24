@@ -228,7 +228,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                     ReadCommand command = readCommand(formatQuery(keyspace, (String) query[0]), (ConsistencyLevel) query[1]);
                     assertThat(command.rowFilter().unsupportedFeature(APACHE_50)).as(what).isNull();
                     assertThat(command.rowFilter().unsupportedFeature(APACHE_50, command.isFilteredBySAI())).as(what).isEqualTo(feature);
-                    serialize(command, MessagingService.VERSION_DS_20);
+                    serialize(command, MessagingService.VERSION_DS_30);
                     if (feature == null)
                     {
                         serialize(command, APACHE_50);
@@ -255,7 +255,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
 
     /**
      * Apache Cassandra 6.0 nodes get the operators they share with us, but none of the other DataStax-only features,
-     * and nodes on a DataStax 5.0-based version get everything but BETWEEN, which they don't know.
+     * nor the negations they evaluate with three-valued logic, and nodes on a DataStax 5.0-based version get everything
+     * but BETWEEN, which they don't know.
      */
     @Test
     public void testFiltersForApache60AndDataStax50() throws Throwable
@@ -275,7 +276,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         String orderBy = "SELECT * FROM %s ORDER BY n LIMIT 1";
         String geoDistance = "SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000";
 
-        for (String query : new String[]{ between, notContains, notContainsKey })
+        for (String query : new String[]{ between })
         {
             RowFilter filter = rowFilter(query);
             assertThat(filter.unsupportedFeature(MessagingService.VERSION_60)).as(query).isNull();
@@ -294,6 +295,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         apache60Features.put(orderBy, "ORDER BY on a non-clustering column");
         apache60Features.put(geoDistance, "GEO_DISTANCE");
         apache60Features.put("SELECT * FROM %s WHERE m['a'] > 1", "The > operator on a map entry");
+        // Apache Cassandra 6.0 nodes evaluate negations with three-valued logic
+        apache60Features.put(notContains, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator"));
+        apache60Features.put(notContainsKey, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
         for (Map.Entry<String, String> entry : apache60Features.entrySet())
         {
             RowFilter filter = rowFilter(entry.getKey());
