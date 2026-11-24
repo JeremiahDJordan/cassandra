@@ -23,6 +23,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.Maps;
+
+import org.json.simple.JSONValue;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -38,7 +40,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
-import org.json.simple.JSONValue;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;

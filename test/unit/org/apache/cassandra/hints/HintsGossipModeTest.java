@@ -18,6 +18,7 @@ package org.apache.cassandra.hints;
 import java.util.UUID;
 
 import com.google.common.collect.ImmutableMap;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 

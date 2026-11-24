@@ -19,6 +19,7 @@
 package org.apache.cassandra.schema;
 
 import com.google.common.collect.ImmutableMap;
+
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;

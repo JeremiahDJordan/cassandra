@@ -21,9 +21,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
+import com.datastax.driver.core.exceptions.NoHostAvailableException;
+
 import org.junit.Test;
 
-import com.datastax.driver.core.exceptions.NoHostAvailableException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
