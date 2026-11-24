@@ -76,6 +76,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
@@ -260,6 +261,14 @@ public class StorageAttachedIndex implements Index
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
 
+    /**
+     * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
+     * of the files of a dropped index under its stream/rebuild reservation
+     * ({@link StorageAttachedIndexGroup#deleteFilesWhenNotStreamed}): both go by file names, which an index created
+     * again with the same name reuses in storage_compatibility_mode CASSANDRA_5.
+     */
+    public static final Object SAME_NAME_FILES_LOCK = new Object();
+
     private static final Set<String> VALID_OPTIONS = ImmutableSet.of(NonTokenizingOptions.CASE_SENSITIVE,
                                                                      NonTokenizingOptions.NORMALIZE,
                                                                      NonTokenizingOptions.ASCII,
@@ -432,8 +441,8 @@ public class StorageAttachedIndex implements Index
                 StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
                 if (indexGroup != null)
                 {
-                    Version version = indexGroup.getMinVersion();
-                    if (!version.onOrAfter(Version.JVECTOR_EARLIEST))
+                    Version version = indexGroup.versionWithoutJVector();
+                    if (version != null)
                         throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(version));
                 }
             }
@@ -494,6 +503,31 @@ public class StorageAttachedIndex implements Index
         return false;
     }
 
+    private static boolean isStorageAttachedIndexClass(String className)
+    {
+        // Subclasses run StorageAttachedIndex#onAddedToExistingTable too. Not finding the class only means deleting
+        // the files of the dropped index.
+        try
+        {
+            FBUtilities.classForNameWithoutInitialization(className, "Index", StorageAttachedIndex.class);
+            return true;
+        }
+        catch (ConfigurationException | LinkageError e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Whether the table has a storage-attached index of the provided name.
+     */
+    static boolean hasStorageAttachedIndexNamed(TableMetadata metadata, String name)
+    {
+        return metadata.indexes.get(name)
+                               .map(index -> isStorageAttachedIndexClass(index.getIndexClassName()))
+                               .orElse(false);
+    }
+
     /**
      * Discards the components Apache Cassandra wrote for an index of this name on the table's SSTables: nothing says
      * they were written for this index (e.g. they were left by a dropped index of the same name), so it must be built
@@ -502,12 +536,19 @@ public class StorageAttachedIndex implements Index
     @Override
     public void onAddedToExistingTable()
     {
-        indexContext.setUsesApacheComponents(false);
-        // The live SSTables, and the sources a running compaction has written out of the live set: it restores them if
-        // it is stopped.
-        Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
-        sstables.addAll(baseCfs.getLiveSSTables());
-        StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables);
+        synchronized (SAME_NAME_FILES_LOCK)
+        {
+            indexContext.setUsesApacheComponents(false);
+            // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
+            // if it is stopped.
+            Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
+            sstables.addAll(baseCfs.getLiveSSTables());
+            boolean discarded = StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables);
+            // Those of an index of the same name are gone: the components in Apache Cassandra's format that flushes and
+            // builds write from now on in storage_compatibility_mode CASSANDRA_5 are this index's
+            if (discarded && Version.forNewComponents(baseCfs.keyspace.getName()).isApache())
+                indexContext.setUsesApacheComponents(true);
+        }
     }
 
     @Override
@@ -572,10 +613,10 @@ public class StorageAttachedIndex implements Index
             }
 
             // Also, any pre-existing indexes must be in a version compatible with vectors
-            Version minVersion = indexGroup.getMinVersion();
-            if (minVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
+            Version withoutJVector = indexGroup.versionWithoutJVector();
+            if (withoutJVector != null)
             {
-                throw new FeatureNeedsIndexRebuildException(vectorUnsupportedByExistingVersionError(minVersion));
+                throw new FeatureNeedsIndexRebuildException(vectorUnsupportedByExistingVersionError(withoutJVector));
             }
         }
 
