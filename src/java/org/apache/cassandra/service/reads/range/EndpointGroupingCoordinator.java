@@ -84,6 +84,15 @@ import javax.annotation.Nullable;
  */
 public class EndpointGroupingCoordinator
 {
+    /**
+     * Returns the response of a vnode range, given its response to the multi-range reads, and reads the range again with
+     * single-range requests when its multi-range read fails because it was routed with outdated cluster metadata.
+     */
+    public interface SingleRangeQuery
+    {
+        PartitionIterator query(ReplicaPlan.ForRangeRead replicaPlan, boolean isFirst, PartitionIterator groupedResponse);
+    }
+
     private final PartitionRangeReadCommand command;
     private final ReadCoordinator readCoordinator;
     private final DataLimits.Counter counter;
@@ -105,6 +114,7 @@ public class EndpointGroupingCoordinator
      * @param concurrencyFactor number of vnode ranges to query at once
      * @param requestTime the start time of the query
      * @param readTracker
+     * @param singleRangeQuery returns the response of each vnode range, given its multi-range read response
      */
     public EndpointGroupingCoordinator(PartitionRangeReadCommand command,
                                        ReadCoordinator readCoordinator,
@@ -112,7 +122,8 @@ public class EndpointGroupingCoordinator
                                        Iterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                        int concurrencyFactor,
                                        Dispatcher.RequestTime requestTime,
-                                       QueryInfoTracker.ReadTracker readTracker)
+                                       QueryInfoTracker.ReadTracker readTracker,
+                                       SingleRangeQuery singleRangeQuery)
     {
         this.command = command;
         this.readCoordinator = readCoordinator;
@@ -134,7 +145,7 @@ public class EndpointGroupingCoordinator
 
             boolean isFirst = vnodeRanges == 0;
             vnodeRanges += replicaPlan.vnodeCount();
-            concurrentQueries.add(createResponse(replicaPlan, isFirst));
+            concurrentQueries.add(singleRangeQuery.query(replicaPlan, isFirst, createResponse(replicaPlan, isFirst)));
         }
         this.vnodeRanges = vnodeRanges;
 

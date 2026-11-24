@@ -403,7 +403,8 @@ public class ReplicaSensorsTrackingTest
                 new EndpointGroupingCoordinator(command, ReadCoordinator.DEFAULT, outerCounter, replicaPlans,
                                                 2 /* concurrencyFactor */,
                                                 Dispatcher.RequestTime.forImmediateExecution(),
-                                                QueryInfoTracker.ReadTracker.NOOP);
+                                                QueryInfoTracker.ReadTracker.NOOP,
+                                                (replicaPlan, isFirst, groupedResponse) -> groupedResponse);
 
         MessagingService.instance().outboundSink.add((msg, to, type) -> {
             if (msg.verb() == Verb.MULTI_RANGE_REQ)
