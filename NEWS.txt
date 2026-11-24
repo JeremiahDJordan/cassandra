@@ -490,6 +490,10 @@ Upgrading
       reads with paxos_variant v2 are unchanged. With repaired_data_tracking_for_range_reads_enabled, these queries
       can report repaired data mismatches between replicas of this release and of earlier releases during an
       upgrade.
+    - != and NOT IN on a regular or static column with an analyzed storage-attached index (SAI) that = uses as a match
+      (equals_behaviour_when_analyzed: match, the default) compare analyzed values, as = does. They compared raw
+      values. With a case-insensitive index, v != 'quick fox' no longer returns a row with 'Quick fox'. Until every
+      node runs this release, nodes of an earlier release still compare raw values.
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left

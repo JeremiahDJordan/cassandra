@@ -775,7 +775,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * terms (see {@link Expression#searchedRanges()}). A map entry inequality is planned as an index scan of
      * all the keys, like NOT CONTAINS. An inequality on a frozen value searched
      * in an index before {@link Version#DB} is planned as a full index scan too
-     * (see {@link #searchesByteOrderedTermsBeforeDB}).
+     * (see {@link #searchesByteOrderedTermsBeforeDB}). So is an analyzed inequality, which an index without
+     * analyzer can't search.
      * @param predicate Inequality expression with indexContext
      * @return A plan on the index, which can also result false positives.
      */
@@ -793,7 +794,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return planFactory.indexScan(predicate, matchingRowCount);
         }
 
-        if (TypeUtil.supportsRounding(predicate.validator)
+        if (predicate.unindexed != null
+            || TypeUtil.supportsRounding(predicate.validator)
             || TypeUtil.isInetAddress(predicate.validator)
             || searchesByteOrderedTermsBeforeDB(predicate))
             return planFactory.fullIndexScan(predicate.context);

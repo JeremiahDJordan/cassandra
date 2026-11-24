@@ -99,6 +99,10 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE b : 'x'", "The : operator (and = on an analyzed index)");
         // an index with equals_behaviour_when_analyzed: unsupported can't serve = in place of :
         queries.put("SELECT * FROM %s WHERE u : 'x'", "The : operator (and = on an analyzed index)");
+        queries.put("SELECT * FROM %s WHERE a != 'X' ALLOW FILTERING", "A != or NOT IN on an analyzed index");
+        queries.put("SELECT * FROM %s WHERE a NOT IN ('X', 'Y') ALLOW FILTERING", "A != or NOT IN on an analyzed index");
+        queries.put("SELECT * FROM %s WHERE b != 'x' ALLOW FILTERING", "A != or NOT IN on an analyzed index");
+        queries.put("SELECT * FROM %s WHERE u != 'X' ALLOW FILTERING", null); // compares raw values
         queries.put("SELECT * FROM %s WHERE s NOT CONTAINS 1", "The NOT CONTAINS operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR n = 2", "The OR operator");
         queries.put("SELECT * FROM %s ORDER BY n LIMIT 1", "ORDER BY on a non-clustering column");
