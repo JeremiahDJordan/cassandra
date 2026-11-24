@@ -65,7 +65,6 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -240,11 +239,9 @@ public class ReplicaPlans
 
         EndpointsForToken allReplicas = metadata.placement(keyspace.getMetadata().params.replication).reads.forToken(key.getToken()).get();
 
-        // CASSANDRA-13043: filter out those endpoints not accepting clients yet, maybe because still bootstrapping
-        EndpointsForToken replicas = allReplicas.filter(replica -> StorageService.instance.isRpcReady(replica.endpoint()));
-
-        // CASSANDRA-17411: filter out endpoints that are not alive
-        replicas = replicas.filter(replica -> FailureDetector.instance.isAlive(replica.endpoint()));
+        // CASSANDRA-17411: filter out endpoints that are not alive; a replica needn't serve clients to lead (the read
+        // placements leave out bootstrapping nodes)
+        EndpointsForToken replicas = allReplicas.filter(replica -> FailureDetector.instance.isAlive(replica.endpoint()));
 
         // We have a keyspace, so filter by affinity too
         replicas = replicas.filter(proximity.filterByAffinityForReads(keyspaceName));
