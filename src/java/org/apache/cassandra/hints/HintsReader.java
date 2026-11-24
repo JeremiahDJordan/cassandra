@@ -140,12 +140,12 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
             this.position = inputPosition;
         }
 
-        Iterator<Hint> hintsIterator()
+        HintsIterator hintsIterator()
         {
             return new HintsIterator(position);
         }
 
-        Iterator<ByteBuffer> buffersIterator()
+        BuffersIterator buffersIterator()
         {
             return new BuffersIterator(position);
         }
@@ -171,11 +171,20 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
     {
         private final InputPosition offset;
         private final long now = currentTimeMillis();
+        private long recordPosition;
 
         HintsIterator(InputPosition offset)
         {
             super();
             this.offset = offset;
+        }
+
+        /**
+         * @return the position in the file of the hint last returned, which is the same for every iterator over the page
+         */
+        long recordPosition()
+        {
+            return recordPosition;
         }
 
         protected Hint computeNext()
@@ -213,6 +222,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
 
         private Hint computeNextInternal() throws IOException
         {
+            recordPosition = input.getPosition();
             input.resetCrc();
             input.resetLimit();
 
@@ -277,11 +287,20 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
     {
         private final InputPosition offset;
         private final long now = currentTimeMillis();
+        private long recordPosition;
 
         BuffersIterator(InputPosition offset)
         {
             super();
             this.offset = offset;
+        }
+
+        /**
+         * @return the position in the file of the hint last returned, which is the same for every iterator over the page
+         */
+        long recordPosition()
+        {
+            return recordPosition;
         }
 
         protected ByteBuffer computeNext()
@@ -319,6 +338,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
 
         private ByteBuffer computeNextInternal() throws IOException
         {
+            recordPosition = input.getPosition();
             input.resetCrc();
             input.resetLimit();
 
