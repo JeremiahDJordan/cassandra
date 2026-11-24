@@ -79,6 +79,9 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
             assertRowsNet(rangeRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
+
+            ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
+            assertRowsNet(betweenRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
         });
     }
 
@@ -98,6 +101,9 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
             assertRowsNet(rangeRowsNet, row (0, 3L, "MA"), row (0, 2L, "MA"));
+
+            ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
+            assertRowsNet(betweenRowsNet, row (0, 3L, "MA"), row (0, 2L, "MA"));
         });
     }
 
@@ -117,6 +123,9 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
             assertRowsNet(rangeRowsNet, row (0, new BigInteger("3"), "MA"), row (0, new BigInteger("2"), "MA"));
+
+            ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
+            assertRowsNet(betweenRowsNet, row (0, new BigInteger("3"), "MA"), row (0, new BigInteger("2"), "MA"));
         });
     }
 
@@ -165,6 +174,9 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= '127.0.0.2' AND c <= '127.0.0.3' AND abbreviation = 'MA'");
             assertRowsNet(rangeRowsNet, row (0, InetAddress.getByName("127.0.0.3"), "MA"), row (0, InetAddress.getByName("127.0.0.2"), "MA"));
+
+            ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN '127.0.0.2' AND '127.0.0.3' AND abbreviation = 'MA'");
+            assertRowsNet(betweenRowsNet, row (0, InetAddress.getByName("127.0.0.3"), "MA"), row (0, InetAddress.getByName("127.0.0.2"), "MA"));
         });
     }
 
@@ -184,6 +196,9 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
             assertRowsNet(rangeRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
+
+            ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
+            assertRowsNet(betweenRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
         });
     }
 

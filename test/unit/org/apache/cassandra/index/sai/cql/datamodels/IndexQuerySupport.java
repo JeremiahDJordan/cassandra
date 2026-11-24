@@ -456,6 +456,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.STATIC_INT_COLUMN, Operator.GT, 1910);
 
             rangeQuery(tester, model, DataModel.STATIC_INT_COLUMN, 1845, 1909);
+            betweenQuery(tester, model, DataModel.STATIC_INT_COLUMN, 1845, 1909);
 
             andQuery(tester, model,
                      DataModel.STATIC_INT_COLUMN, Operator.EQ, 1845,
@@ -591,6 +592,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.BIGINT_COLUMN, Operator.NOT_IN, list(22L, 3000000000L, 5000000000L));
 
             rangeQuery(tester, model, DataModel.BIGINT_COLUMN, 3000000000L, 7000000000L);
+            betweenQuery(tester, model, DataModel.BIGINT_COLUMN, 3000000000L, 7000000000L);
 
             query(tester, model, DataModel.DATE_COLUMN, Operator.EQ, SimpleDateType.instance.fromString("2013-06-10"));
             query(tester, model, DataModel.DATE_COLUMN, Operator.EQ, SimpleDateType.instance.fromString("2013-06-17"));
@@ -616,6 +618,7 @@ public class IndexQuerySupport
             ));
 
             rangeQuery(tester, model, DataModel.DATE_COLUMN, SimpleDateType.instance.fromString("2013-06-17"), SimpleDateType.instance.fromString("2018-06-19"));
+            betweenQuery(tester, model, DataModel.DATE_COLUMN, SimpleDateType.instance.fromString("2013-06-17"), SimpleDateType.instance.fromString("2018-06-19"));
 
             query(tester, model, DataModel.DECIMAL_COLUMN, Operator.EQ, DecimalType.instance.fromString("300.27"));
             query(tester, model, DataModel.DECIMAL_COLUMN, Operator.EQ, DecimalType.instance.fromString("-23.09"));
@@ -641,6 +644,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.DOUBLE_COLUMN, Operator.NOT_IN, list(43203.90, 7800.06, 82169.62));
 
             rangeQuery(tester, model, DataModel.DOUBLE_COLUMN, 56538.90, 113594.08);
+            betweenQuery(tester, model, DataModel.DOUBLE_COLUMN, 56538.90, 113594.08);
 
             query(tester, model, DataModel.FLOAT_COLUMN, Operator.EQ, 10.2f);
             query(tester, model, DataModel.FLOAT_COLUMN, Operator.EQ, 1.9f);
@@ -657,6 +661,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.FLOAT_COLUMN, Operator.NOT_IN, list(7.7f, 1.8f, 3.5f));
 
             rangeQuery(tester, model, DataModel.FLOAT_COLUMN, 4.6f, 6.7f);
+            betweenQuery(tester, model, DataModel.FLOAT_COLUMN, 4.6f, 6.7f);
 
             query(tester, model, INET_COLUMN, Operator.EQ, InetAddressType.instance.fromString("170.63.206.57"));
             query(tester, model, INET_COLUMN, Operator.EQ, InetAddressType.instance.fromString("170.63.206.56"));
@@ -665,6 +670,7 @@ public class IndexQuerySupport
             query(tester, model, INET_COLUMN, Operator.EQ, InetAddressType.instance.fromString("204.196.242.71"));
 
             rangeQuery(tester, model, DataModel.INT_COLUMN, 2977853, 6784240);
+            betweenQuery(tester, model, DataModel.INT_COLUMN, 2977853, 6784240);
 
             query(tester, model, DataModel.SMALLINT_COLUMN, Operator.EQ, (short) 164);
             query(tester, model, DataModel.SMALLINT_COLUMN, Operator.NEQ, (short) 164);
@@ -680,6 +686,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.SMALLINT_COLUMN, Operator.NOT_IN, list((short) 1861, (short) 164, (short) 30));
 
             rangeQuery(tester, model, DataModel.SMALLINT_COLUMN, (short) 126, (short) 383);
+            betweenQuery(tester, model, DataModel.SMALLINT_COLUMN, (short) 126, (short) 383);
 
             query(tester, model, DataModel.TINYINT_COLUMN, Operator.EQ, (byte) 16);
             query(tester, model, DataModel.TINYINT_COLUMN, Operator.NEQ, (byte) 16);
@@ -695,6 +702,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.TINYINT_COLUMN, Operator.NOT_IN, list((byte) 16, (byte) 1));
 
             rangeQuery(tester, model, DataModel.TINYINT_COLUMN, (byte) 12, (byte) 47);
+            betweenQuery(tester, model, DataModel.TINYINT_COLUMN, (byte) 12, (byte) 47);
 
             query(tester, model, DataModel.TEXT_COLUMN, Operator.EQ, "Alaska");
             query(tester, model, DataModel.TEXT_COLUMN, Operator.EQ, "Wyoming");
@@ -718,6 +726,7 @@ public class IndexQuerySupport
             query(tester, model, DataModel.TIME_COLUMN, Operator.NOT_IN, list(TimeType.instance.fromString("00:43:07"), TimeType.instance.fromString("00:15:57")));
 
             rangeQuery(tester, model, DataModel.TIME_COLUMN, TimeType.instance.fromString("00:38:13"), TimeType.instance.fromString("00:56:07"));
+            betweenQuery(tester, model, DataModel.TIME_COLUMN, TimeType.instance.fromString("00:38:13"), TimeType.instance.fromString("00:56:07"));
 
             query(tester, model, DataModel.TIMESTAMP_COLUMN, Operator.EQ, TimestampType.instance.fromString("2013-06-17T00:00:00"));
             query(tester, model, DataModel.TIMESTAMP_COLUMN, Operator.NEQ, TimestampType.instance.fromString("2013-06-17T00:00:00"));
@@ -740,6 +749,9 @@ public class IndexQuerySupport
             rangeQuery(tester, model, DataModel.TIMESTAMP_COLUMN,
                        TimestampType.instance.fromString("2013-6-17T00:00:00"),
                        TimestampType.instance.fromString("2018-6-19T00:00:00"));
+            betweenQuery(tester, model, DataModel.TIMESTAMP_COLUMN,
+                         TimestampType.instance.fromString("2013-6-17T00:00:00"),
+                         TimestampType.instance.fromString("2018-6-19T00:00:00"));
 
             query(tester, model, DataModel.UUID_COLUMN, Operator.EQ, UUIDType.instance.fromString("e37394dc-d17b-11e8-a8d5-f2801f1b9fd1"));
             query(tester, model, DataModel.UUID_COLUMN, Operator.EQ, UUIDType.instance.fromString("752355f8-405b-4d94-88f3-9992cda30f1e"));
@@ -915,6 +927,16 @@ public class IndexQuerySupport
 
             String query = String.format(template, DataModel.ASCII_COLUMN, column, column);
             String queryValidator = String.format(templateWithFiltering, DataModel.ASCII_COLUMN, column, column);
+            validate(tester, model, query, queryValidator, value1, value2, limit);
+        }
+
+        void betweenQuery(DataModel.Executor tester, DataModel model, String column, Object value1, Object value2) throws Throwable
+        {
+            String template = "SELECT %s FROM %%s WHERE %s BETWEEN ? AND ? LIMIT ?";
+            String templateWithFiltering = "SELECT %s FROM %%s WHERE %s BETWEEN ? AND ? LIMIT ? ALLOW FILTERING";
+
+            String query = String.format(template, DataModel.ASCII_COLUMN, column);
+            String queryValidator = String.format(templateWithFiltering, DataModel.ASCII_COLUMN, column);
             validate(tester, model, query, queryValidator, value1, value2, limit);
         }
 

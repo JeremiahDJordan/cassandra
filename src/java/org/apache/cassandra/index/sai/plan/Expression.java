@@ -46,6 +46,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
@@ -98,6 +99,7 @@ public class Expression
                 case GT:
                 case LTE:
                 case GTE:
+                case BETWEEN:
                     return RANGE;
 
                 case LIKE_PREFIX:
@@ -328,6 +330,13 @@ public class Expression
                     upper = new Bound(value, validator,  upperInclusive);
                 else
                     lower = new Bound(value, validator, lowerInclusive);
+                break;
+            case BETWEEN:
+                // the bounds as given, as the row filter evaluates them: there is no row between a larger first bound
+                // and a smaller second one
+                List<ByteBuffer> bounds = ListType.getInstance(context.getDefinition().type, false).unpack(value);
+                add(Operator.GTE, bounds.get(0));
+                add(Operator.LTE, bounds.get(1));
                 break;
             case BOUNDED_ANN:
                 operation = Op.BOUNDED_ANN;

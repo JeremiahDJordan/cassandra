@@ -89,6 +89,7 @@ public abstract class QuerySet extends CQLTester
             assertRows(tester.execute("SELECT * FROM %s WHERE value IN ()"));
             assertRowsIgnoringOrder(tester.execute("SELECT * FROM %s WHERE value NOT IN ()"), allRows);
             assertRowsIgnoringOrder(tester.execute("SELECT * FROM %s WHERE (value IN ()) OR (value >= ? AND value <= ?)", allRows[0][2], allRows[NUMBER_OF_VALUES - 1][2]), allRows);
+            assertRowsIgnoringOrder(tester.execute("SELECT * FROM %s WHERE value BETWEEN ? AND ?", allRows[0][2], allRows[NUMBER_OF_VALUES - 1][2]), allRows);
 
             // Query random ranges. This selects a series of random ranges and tests the different possible inclusivity
             // on them. This loops a reasonable number of times to cover as many ranges as possible without taking too long
@@ -133,6 +134,10 @@ public abstract class QuerySet extends CQLTester
 
                 // lower inclusive -> upper inclusive
                 assertRowsIgnoringOrder(tester.execute("SELECT * FROM %s WHERE value >= ? AND value <= ?", allRows[min][2], allRows[max][2]),
+                        Arrays.copyOfRange(allRows, min, max + 1));
+
+                // between
+                assertRowsIgnoringOrder(tester.execute("SELECT * FROM %s WHERE value BETWEEN ? AND ?", allRows[min][2], allRows[max][2]),
                         Arrays.copyOfRange(allRows, min, max + 1));
             }
 

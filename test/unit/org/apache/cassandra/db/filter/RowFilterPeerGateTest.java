@@ -294,6 +294,21 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * Apache Cassandra nodes can be sent a BETWEEN that their SAI filtering evaluates as this node does, with its bounds
+     * in order or not. Nodes on a DataStax 5.0-based version can't be sent any.
+     */
+    @Test
+    public void testBetweenForApache60() throws Throwable
+    {
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, n int)");
+        int version = MessagingService.VERSION_60;
+        assertFeature(table, "n BETWEEN 1 AND 5", version, true, null);
+        assertFeature(table, "n BETWEEN 5 AND 1", version, true, null);
+        assertFeature(table, "n BETWEEN 5 AND 1", version, false, null);
+        assertFeature(table, "n BETWEEN 1 AND 5", MessagingService.VERSION_DS_21, true, "The BETWEEN operator");
+    }
+
+    /**
      * A map entry range with an analyzed CONTAINS KEY on the same map in a disjunction can be sent to nodes on a
      * DataStax 5.0-based version, whose SAI filtering evaluates the analyzed expression in a group of its own, but not
      * with an unanalyzed one, nor in a conjunction.
