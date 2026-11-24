@@ -25,7 +25,6 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableMetadataRef;
-import org.apache.cassandra.service.StorageService;
 
 /**
  * The default storage handler, used when sstables are stored on the local file system.
@@ -37,10 +36,14 @@ public class DefaultStorageHandler extends StorageHandler
         super(owner, metadata, directories, dataTracker);
     }
 
+    /**
+     * Local sstables are always ready: the cluster metadata only makes a node a read replica of the ranges it has
+     * finished bootstrapping.
+     */
     @Override
     public boolean isReady()
     {
-        return !StorageService.instance.isBootstrapMode();
+        return true;
     }
 
     @Override
