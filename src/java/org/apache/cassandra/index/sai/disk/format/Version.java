@@ -90,7 +90,8 @@ public class Version implements Comparable<Version>
     public static final Version GA = new Version("ga", V9OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ga"));
 
     /**
-     * The format Apache Cassandra 5.0 writes, read-only. Not in {@link #ALL} ("aa" parses as DSE 6.8's {@link #AA}),
+     * The format Apache Cassandra 5.0 writes, which new components take in storage_compatibility_mode CASSANDRA_5 (see
+     * {@link #forNewComponents(String)}). Not in {@link #ALL} ("aa" parses as DSE 6.8's {@link #AA}),
      * and ordered before every DataStax version, so a DataStax build of a group of components is always preferred.
      */
     public static final Version APACHE_AA = new Version("aa", ApacheOnDiskFormat.instance, ApacheOnDiskFormat::fileNameFormat, true);
@@ -150,8 +151,20 @@ public class Version implements Comparable<Version>
         assert keyspace != null : "Keyspace name must not be null";
         Version version = SELECTOR.select(keyspace);
         if (version.isApache())
-            throw new IllegalStateException("The SAI version selector selected " + version + " for keyspace " + keyspace + ", which is read-only");
+            throw new IllegalStateException("The SAI version selector selected " + version + " for keyspace " + keyspace + ", which isn't selected for new components");
         return version;
+    }
+
+    /**
+     * @param keyspace the keyspace of the sstables, assumed to belong to an existing keyspace.
+     * @return the version to write new SSTables' components in: Apache Cassandra's in storage_compatibility_mode
+     * CASSANDRA_5, otherwise the current version of the keyspace.
+     */
+    public static Version forNewComponents(String keyspace)
+    {
+        return StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.CASSANDRA_5
+               ? APACHE_AA
+               : current(keyspace);
     }
 
     /**
@@ -245,7 +258,7 @@ public class Version implements Comparable<Version>
         return compareTo(other) >= 0;
     }
 
-    /** @return whether this is {@link #APACHE_AA}, which is never used to write components */
+    /** @return whether this is {@link #APACHE_AA} */
     public boolean isApache()
     {
         return apache;
