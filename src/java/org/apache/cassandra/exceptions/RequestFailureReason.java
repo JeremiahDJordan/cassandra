@@ -33,6 +33,7 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 
 public enum RequestFailureReason
 {
@@ -145,7 +146,7 @@ public enum RequestFailureReason
             if (pre40)
                 out.writeShort(pre40Code(reason));
             else
-                out.writeUnsignedVInt32(reason.code);
+                out.writeUnsignedVInt32(codeFor(reason, version));
         }
 
         @Override
@@ -161,7 +162,18 @@ public enum RequestFailureReason
         {
             boolean pre40 = DseCompat.isPre40Layout(version);
             assert pre40 || version >= VERSION_40;
-            return pre40 ? 2 : VIntCoding.computeUnsignedVIntSize(reason.code);
+            return pre40 ? 2 : VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
+        }
+
+        /**
+         * Apache Cassandra nodes (messaging versions below {@code VERSION_DS_10}) don't know
+         * {@link #UNKNOWN_COLUMN} and {@link #UNKNOWN_TABLE}, and report their exceptions as {@link #INCOMPATIBLE_SCHEMA}.
+         */
+        private static int codeFor(RequestFailureReason reason, int version)
+        {
+            if (version < VERSION_DS_10 && (reason == UNKNOWN_COLUMN || reason == UNKNOWN_TABLE))
+                return INCOMPATIBLE_SCHEMA.code;
+            return reason.code;
         }
     }
 }
