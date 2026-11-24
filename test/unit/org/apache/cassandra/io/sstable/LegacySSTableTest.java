@@ -770,6 +770,8 @@ public class LegacySSTableTest
             if (Schema.instance.getTableMetadata(LEGACY_TABLES_KEYSPACE, table) != null)
                 Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(table).truncateBlocking();
         }
+        // loading from the data directory must not list the truncated sstables while they are deleted
+        LifecycleTransaction.waitForDeletions();
         CacheService.instance.invalidateKeyCache();
     }
 
@@ -1512,6 +1514,7 @@ public class LegacySSTableTest
         Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(String.format("legacy_%s_clust_counter", legacyVersion)).truncateBlocking();
         Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(String.format("legacy_%s_tuple", legacyVersion)).truncateBlocking();
         Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(String.format("legacy_%s_clust_be_index_summary", legacyVersion)).truncateBlocking();
+        LifecycleTransaction.waitForDeletions();
         CacheService.instance.invalidateCounterCache();
         CacheService.instance.invalidateKeyCache();
     }
