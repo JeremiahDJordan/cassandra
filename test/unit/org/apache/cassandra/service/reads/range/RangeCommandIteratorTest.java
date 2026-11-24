@@ -162,7 +162,7 @@ public class RangeCommandIteratorTest
 
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) Util.cmd(cfs).withLimit(40).build();
         CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans = replicaPlanIterator(command.dataRange().keyRange(), keyspace, false);
-        RangeCommandIterator data = RangeCommandIterator.create(replicaPlans, command, 1, 1000, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), ReadTracker.NOOP);
+        RangeCommandIterator data = RangeCommandIterator.create(replicaPlans, command, ReadCoordinator.DEFAULT, 1, 1000, vnodeCount, Dispatcher.RequestTime.forImmediateExecution(), ReadTracker.NOOP);
         PartitionIterator limited = command.limits().filter(data, command.nowInSec(), command.selectsFullPartition(), command.metadata().enforceStrictLiveness());
 
         assertEquals(40, Util.size(limited));

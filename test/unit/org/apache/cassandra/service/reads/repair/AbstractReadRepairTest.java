@@ -62,7 +62,7 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.EndpointsForToken;
@@ -387,7 +387,7 @@ public abstract  class AbstractReadRepairTest
         InstrumentedReadRepair repair = createInstrumentedReadRepair(ReplicaPlan.shared(replicaPlan(replicas, EndpointsForRange.of(replica1, replica2))));
         repair.startRepair(mock(DigestResolver.class), new ResultConsumer());
 
-        repair.getReadCallback().onFailure(target1, RequestFailureReason.UNKNOWN);
+        repair.getReadCallback().onFailure(target1, RequestFailure.UNKNOWN);
         Assert.assertTrue(repair.getReadCallback().await(0, TimeUnit.MILLISECONDS));
     }
 
@@ -401,7 +401,7 @@ public abstract  class AbstractReadRepairTest
         InstrumentedReadRepair repair = createInstrumentedReadRepair(ReplicaPlan.shared(replicaPlan(replicas, EndpointsForRange.of(replica1, replica2))));
         repair.startRepair(mock(DigestResolver.class), new ResultConsumer());
 
-        repair.getReadCallback().onFailure(target1, RequestFailureReason.UNKNOWN);
+        repair.getReadCallback().onFailure(target1, RequestFailure.UNKNOWN);
         Assert.assertFalse(repair.getReadCallback().await(0, TimeUnit.MILLISECONDS));
         // the speculation threshold of the table changes after the read repair started
         cfs.sampleReadLatencyMicros = TimeUnit.DAYS.toMicros(1);

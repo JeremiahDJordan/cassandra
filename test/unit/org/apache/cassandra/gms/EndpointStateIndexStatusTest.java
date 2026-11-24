@@ -28,6 +28,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusFormat;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -35,7 +36,6 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
 import org.json.simple.JSONValue;
@@ -61,6 +61,7 @@ public class EndpointStateIndexStatusTest
     {
         DatabaseDescriptor.daemonInitialization();
         CommitLog.instance.start();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     @Test
@@ -114,8 +115,6 @@ public class EndpointStateIndexStatusTest
 
             // a peer whose release version isn't known yet, as during an upgrade
             Gossiper.instance.endpointStateMap.put(peer, new EndpointState(new HeartBeatState(1, 2)));
-            Gossiper.instance.clusterVersionProvider.reset();
-            assertEquals(CassandraVersion.NULL_VERSION, Gossiper.instance.getMinVersion());
 
             IndexStatusManager.instance.propagateLocalIndexStatus("a_rather_long_keyspace_name", "idx0", Index.Status.BUILD_SUCCEEDED);
             await().atMost(10, TimeUnit.SECONDS).until(() -> {
@@ -137,7 +136,6 @@ public class EndpointStateIndexStatusTest
         {
             Gossiper.instance.stop();
             Gossiper.instance.endpointStateMap.remove(peer);
-            Gossiper.instance.clusterVersionProvider.reset();
             setLocalIndexStatus(Maps.transformValues(statuses, s -> Index.Status.DROPPED));
         }
     }
