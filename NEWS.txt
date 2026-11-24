@@ -135,6 +135,8 @@ Behaviour that differs from HCD 1.2:
       doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
       encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
       `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+    - With `snapshot_before_compaction`, the snapshot of each compaction task is named `<millis>-compact-<compaction
+      id>`, so the tasks of a parallel compaction take one each. HCD 1.2 named it `<millis>-compact-<table>`.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
