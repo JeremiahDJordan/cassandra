@@ -105,11 +105,10 @@ public abstract class StorageHandler
     }
 
     /**
-     * @return true if the node is ready to serve data for this table. This means that the
-     *         node is not bootstrapping and that no data may be missing, e.g. if sstables are
-     *         being downloaded from remote storage or streamed from other nodes then isReady()
-     *         would return false. Generally, user read queries should not succeed if this method
-     *         returns false.
+     * @return true if the node is ready to serve data for this table. This means that no data
+     *         may be missing, e.g. if sstables are being downloaded from remote storage or
+     *         streamed from other nodes then isReady() would return false. Generally, user read
+     *         queries should not succeed if this method returns false.
      */
     public abstract boolean isReady();
 
