@@ -44,6 +44,7 @@ import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.TableParams.Option;
@@ -52,7 +53,6 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
-import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.TableParams.Option.ADDITIONAL_WRITE_POLICY;
@@ -106,13 +106,19 @@ public final class TableAttributes extends PropertyDefinitions
     public void validate(String keyspace)
     {
         validate(validKeywords, obsoleteKeywords);
+        build(TableParams.builder(keyspace)).validate();
+    }
 
-        if (hasOption(Option.AUTO_REPAIR) && DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+    /**
+     * Checks the options against this node's storage compatibility mode. Only done where the statement is submitted: a
+     * node replaying a committed statement from the metadata log must not refuse it.
+     */
+    public void validateStorageCompatibility()
+    {
+        if (hasOption(Option.AUTO_REPAIR) && !SchemaKeyspace.hasAutoRepairColumn())
             throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
                                              + DatabaseDescriptor.getStorageCompatibilityMode()
                                              + "; set storage_compatibility_mode to UPGRADING or NONE");
-
-        build(TableParams.builder(keyspace)).validate();
     }
 
     public void addDroppedColumnRecord(ColumnIdentifier name, CQL3Type.Raw type, boolean isStatic, long timestamp)

@@ -78,6 +78,7 @@ public final class AlterViewStatement extends AlterSchemaStatement
     public void validate(ClientState state)
     {
         super.validate(state);
+        attrs.validateStorageCompatibility();
 
         // save the query state to use it for guardrails validation in #apply
         this.state = state;

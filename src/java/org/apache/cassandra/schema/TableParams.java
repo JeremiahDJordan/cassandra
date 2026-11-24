@@ -462,7 +462,9 @@ public final class TableParams
         }
 
         builder.append("AND speculative_retry = ").appendWithSingleQuotes(speculativeRetry.toString());
+        // The 5.0 schema tables have an auto_repair column only with AUTOREPAIR_ENABLE, and the pre-5.0 ones never
         if (!usePre50Schema
+            && (!compatibilityMode.isBefore(6) || CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
             && DatabaseDescriptor.getRawConfig() != null
             && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
         {

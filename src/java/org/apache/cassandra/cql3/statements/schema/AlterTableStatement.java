@@ -677,6 +677,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             // back to the default configuration if they don't have it
             if (attrs.hasOption(TableParams.Option.MEMTABLE))
                 MemtableParams.get(attrs.memtableConfigurationKey());
+            attrs.validateStorageCompatibility();
             Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 
             TableParams paramsForValidation = attrs.asNewTableParams(keyspaceName);

@@ -62,6 +62,9 @@ public enum StorageCompatibilityMode
      * {@link #HCD_1} does with the DataStax 4.0 line:
      * <ul>
      *   <li>Commit log, hints and batchlog: written at the DataStax 5.0 messaging version.</li>
+     *   <li>Schema storage: system_schema tables have the DataStax 5.0 columns, without fast_path and with
+     *       auto_repair only if {@link org.apache.cassandra.config.CassandraRelevantProperties#AUTOREPAIR_ENABLE} is
+     *       set; without it the auto_repair table option is refused.</li>
      *   <li>SSTable format: Allows BTI format in {@link #validateSstableFormat}.</li>
      * </ul>
      */

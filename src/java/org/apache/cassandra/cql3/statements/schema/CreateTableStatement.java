@@ -233,6 +233,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
         // back to the default configuration if they don't have it
         if (attrs.hasOption(TableParams.Option.MEMTABLE))
             MemtableParams.get(attrs.memtableConfigurationKey());
+        attrs.validateStorageCompatibility();
         if (!state.isInternal && tableName.length() > SchemaConstants.NAME_LENGTH - keyspaceName.length())
             throw ire("Table name is too long, it needs to fit %s characters (got table name of %s chars for %s.%s)",
                       SchemaConstants.NAME_LENGTH - keyspaceName.length(), tableName.length(), keyspaceName, tableName);

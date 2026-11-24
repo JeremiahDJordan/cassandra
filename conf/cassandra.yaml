@@ -2939,6 +2939,10 @@ max_security_label_length: 48
 #                all new features, formats, versions, etc. are enabled safely.
 # ** NONE:        Start with all the new features and formats enabled.
 #
+# In CASSANDRA_5 and HCD_2, the system_schema tables have the auto_repair column only if the node is started with
+# -Dcassandra.autorepair.enable=true, as on Apache Cassandra 5.0 and HCD 2; keep that property if the nodes upgraded
+# from had it.
+#
 # A typical upgrade would be:
 #
 # . Do a rolling upgrade, starting all nodes in HCD_1 compatibility mode.
