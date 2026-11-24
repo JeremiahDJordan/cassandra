@@ -304,6 +304,10 @@ Upgrading
       directories. An empty name still clears every snapshot.
     - Commit log replay fails at startup when the compressor or the encryption key provider of the last segment
       can't be loaded, as for the other segments, instead of skipping that segment's mutations.
+    - A node that receives a hint for a table it doesn't know fails it with INCOMPATIBLE_SCHEMA unless it has the
+      sender's schema version, and the sender keeps the hint and sends it again later; it used to be acknowledged and
+      deleted. While the schema versions differ, a hint for a dropped table waits, with the hints after it, until the
+      versions agree or the hints expire, and a decommission whose hint transfer keeps failing fails.
 
 4.0.20
 ======
