@@ -94,6 +94,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Copy the local endpoint state sent with the paxos cleanup prepare request (CASSANDRA-21095)
  * Reject an auto_repair priority outside the int range (CASSANDRA-XXXXX)
  * Count the rows of a range read batch once when sizing the next batch (CASSANDRA-XXXXX)
  * Fix byte-comparable decoding of decimals with a scale of Integer.MAX_VALUE (CASSANDRA-XXXXX)
