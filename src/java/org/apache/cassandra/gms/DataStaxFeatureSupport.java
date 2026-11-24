@@ -79,7 +79,7 @@ public final class DataStaxFeatureSupport
 
         Set<InetAddressAndPort> nodes = new HashSet<>();
         InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
-        if (!supportedVersion.test(MessagingService.current_version))
+        if (!supportedVersion.test(MessagingService.featureVersion()))
             nodes.add(local);
 
         if (consistency == ConsistencyLevel.NODE_LOCAL || !checksPeers())
