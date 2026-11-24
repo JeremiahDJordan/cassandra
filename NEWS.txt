@@ -351,6 +351,9 @@ Upgrading
     - A collection literal in a selection takes the type of its first element when that type can read the values of
       the others, as in Apache Cassandra 5.0: SELECT [vi, i] for a varint vi and an int i returns a list<varint>
       instead of being refused.
+    - DROP TYPE is refused while a vector column uses the type, ALTER TYPE reaches the vector columns of the type, and
+      dropping a vector column of a user type no longer stops the keyspace's schema from loading at the next start.
+      Don't alter such types until every node runs this release: earlier releases refuse the change.
 
 4.0.20
 ======
