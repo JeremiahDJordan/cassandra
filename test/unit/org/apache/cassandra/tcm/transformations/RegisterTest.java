@@ -20,8 +20,10 @@ package org.apache.cassandra.tcm.transformations;
 
 import java.net.UnknownHostException;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ExceptionCode;
@@ -42,6 +44,12 @@ import static org.junit.Assert.assertTrue;
 public class RegisterTest
 {
     private static final Location LOCATION = new Location("dc", "rack");
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
 
     /**
      * Tests that registering a new node with a serialization version lower than the cluster's
