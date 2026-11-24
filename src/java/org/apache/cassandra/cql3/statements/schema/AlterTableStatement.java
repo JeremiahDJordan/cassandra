@@ -643,6 +643,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         private final TableAttributes attrs;
         private final boolean ifTableExists;
         private final boolean hasMemtableMap;
+        private boolean hasIgnoredOptions;
 
         private AlterOptions(String queryString, String keyspaceName, String tableName, TableAttributes attrs, boolean ifTableExists)
         {
@@ -653,13 +654,14 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         }
 
         /**
-         * The statement is replayed from the metadata log as this text, so the map form of the memtable option, which
-         * Cassandra 6.0 nodes can't read, is written in its string form, and with the options the guardrails left.
+         * The statement is replayed from the metadata log as this text, so it is written without the options the
+         * guardrails ignored, and with the map form of the memtable option, which Cassandra 6.0 nodes can't read, in
+         * its string form.
          */
         @Override
         public String cql()
         {
-            String options = hasMemtableMap ? attrs.toCqlWithMemtableKey() : null;
+            String options = hasMemtableMap || hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
             if (options == null || options.isEmpty())
                 return super.cql();
             return format("ALTER TABLE %s%s.%s WITH %s",
@@ -678,7 +680,10 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             if (attrs.hasOption(TableParams.Option.MEMTABLE))
                 MemtableParams.get(attrs.memtableConfigurationKey());
             attrs.validateStorageCompatibility();
-            Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
+            Guardrails.tableProperties.guard(attrs.updatedProperties(), property -> {
+                attrs.removeProperty(property);
+                hasIgnoredOptions = true;
+            }, state);
 
             TableParams paramsForValidation = attrs.asNewTableParams(keyspaceName);
             validateDefaultTimeToLive(paramsForValidation);

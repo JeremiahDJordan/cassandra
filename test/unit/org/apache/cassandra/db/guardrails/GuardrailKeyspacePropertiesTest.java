@@ -32,11 +32,18 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.GuardrailsOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterKeyspaceStatement;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.cql3.statements.schema.KeyspaceAttributes;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.LocalizeString;
 
 import static java.lang.String.format;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests the guardrail for keyspace properties, {@link Guardrails#keyspaceProperties}.
@@ -207,6 +214,26 @@ public class GuardrailKeyspacePropertiesTest extends GuardrailTester
         execute(format(CREATE_KEYSPACE, ks, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}"));
         String statement = format(ALTER_KEYSPACE, ks, DURABLE_WRITES);
         assertWarns(statement, format(WARN_MESSAGE, "durable_writes"));
+    }
+
+    @Test
+    public void testAlterKeyspaceIgnoredNotReplayed() throws Throwable
+    {
+        guardrails().setKeyspacePropertiesIgnored("durable_writes");
+        guardrails().setKeyspacePropertiesWarned(Collections.emptySet());
+        String ks = createKeyspaceName();
+        execute(format(CREATE_KEYSPACE, ks, REPLICATION));
+        String replication = "replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}";
+
+        AlterKeyspaceStatement statement = (AlterKeyspaceStatement) QueryProcessor.getStatement(format(ALTER_KEYSPACE, ks, replication + " AND " + DURABLE_WRITES),
+                                                                                                userClientState);
+        assertWarns(() -> statement.validate(userClientState), format(IGNORE_MESSAGE, "durable_writes"));
+        String logged = statement.cql();
+        assertFalse(logged, logged.contains("durable_writes"));
+
+        AlterSchemaStatement replayed = (AlterSchemaStatement) QueryProcessor.getStatement(logged, ClientState.forInternalCalls());
+        KeyspaceParams params = replayed.apply(ClusterMetadata.current()).getNullable(ks).params;
+        assertTrue(params.durableWrites);
     }
 
     @Test

@@ -34,11 +34,16 @@ import org.junit.Test;
 import org.apache.cassandra.config.GuardrailsOptions;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterTableStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterViewStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateViewStatement;
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
+import org.apache.cassandra.schema.TableParams;
+import org.apache.cassandra.schema.ViewMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertEquals;
@@ -223,6 +228,99 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         createView.validate(userClientState);
         createView.apply(ClusterMetadata.current());
         assertFalse(createView.cql(), createView.cql().contains("memtable = {"));
+    }
+
+    @Test
+    public void testIgnoredOptionsNotReplayed() throws Throwable
+    {
+        String options = "comment = 'my table' AND gc_grace_seconds = 1000";
+        String source = createTableWithProperties("");
+
+        String alter = submitted(format("ALTER TABLE %s.%s WITH %s", keyspace(), source, options), true);
+        assertEquals(format("ALTER TABLE %s.%s WITH gc_grace_seconds = '1000'", keyspace(), source), alter);
+        assertReplayed(alter, source, "", 1000);
+
+        String copy = createTableName();
+        String like = submitted(format("CREATE TABLE %s.%s LIKE %s.%s WITH INDEXES AND %s", keyspace(), copy, keyspace(), source, options), true);
+        assertEquals(format("CREATE TABLE %s.%s LIKE %s.%s WITH INDEXES AND gc_grace_seconds = '1000'", keyspace(), copy, keyspace(), source), like);
+        assertReplayed(like, copy, "", 1000);
+
+        String view = createViewName();
+        String createView = submitted(format(CREATE_VIEW, keyspace(), view, keyspace(), source, "WITH " + options), true);
+        assertReplayed(createView, view, "", 1000);
+
+        schemaChange(format(CREATE_VIEW, keyspace(), view, keyspace(), source, ""));
+        String alterView = submitted(format(ALTER_VIEW, keyspace(), view, options), true);
+        assertEquals(format("ALTER MATERIALIZED VIEW %s.%s WITH gc_grace_seconds = '1000'", keyspace(), view), alterView);
+        assertReplayed(alterView, view, "", 1000);
+    }
+
+    @Test
+    public void testViewWithQuotedLiteral() throws Throwable
+    {
+        String table = createTableName();
+        schemaChange(format("CREATE TABLE %s.%s (pk text, ck int, v int, PRIMARY KEY (pk, ck))", keyspace(), table));
+        String view = createViewName();
+        AlterSchemaStatement statement = prepareForUser(format("CREATE MATERIALIZED VIEW %s.%s AS SELECT * FROM %s.%s WHERE pk = 'O''Brien' AND ck IS NOT NULL PRIMARY KEY (ck, pk)",
+                                                               keyspace(), view, keyspace(), table));
+        statement.validate(userClientState);
+        ViewMetadata submitted = statement.apply(ClusterMetadata.current()).getNullable(keyspace()).views.getNullable(view);
+
+        AlterSchemaStatement replay = (AlterSchemaStatement) QueryProcessor.getStatement(statement.cql(), ClientState.forInternalCalls());
+        ViewMetadata replayed = replay.apply(ClusterMetadata.current()).getNullable(keyspace()).views.getNullable(view);
+        assertEquals(statement.cql(), submitted.whereClause, replayed.whereClause);
+    }
+
+    @Test
+    public void testReplayIgnoresNoOptions() throws Throwable
+    {
+        String options = "comment = 'my table' AND gc_grace_seconds = 1000";
+        String table = createTableWithProperties("");
+        String view = createViewName();
+
+        // submitted where no option is ignored, replayed where comment is
+        guardrails().setTablePropertiesIgnored(Collections.emptySet());
+        String createView = submitted(format(CREATE_VIEW, keyspace(), view, keyspace(), table, "WITH " + options), false);
+        guardrails().setTablePropertiesIgnored("comment");
+        assertReplayed(createView, view, "my table", 1000);
+
+        schemaChange(format(CREATE_VIEW, keyspace(), view, keyspace(), table, ""));
+        guardrails().setTablePropertiesIgnored(Collections.emptySet());
+        String alterView = submitted(format(ALTER_VIEW, keyspace(), view, options), false);
+        guardrails().setTablePropertiesIgnored("comment");
+        assertReplayed(alterView, view, "my table", 1000);
+    }
+
+    @Test
+    public void testOnlyIgnoredOptions() throws Throwable
+    {
+        String table = createTableWithProperties("");
+        Epoch epoch = ClusterMetadata.current().epoch;
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH comment = 'my table'", keyspace(), table)), "[comment]");
+        assertEquals(epoch, ClusterMetadata.current().epoch);
+    }
+
+    /**
+     * Validates and applies the statement as the node it is submitted to does, and returns the text the metadata log
+     * gets.
+     */
+    private String submitted(String query, boolean warns) throws Throwable
+    {
+        AlterSchemaStatement statement = prepareForUser(query);
+        if (warns)
+            assertWarns(() -> statement.validate(userClientState), "[comment]");
+        else
+            assertValid(() -> statement.validate(userClientState));
+        statement.apply(ClusterMetadata.current());
+        return statement.cql();
+    }
+
+    private void assertReplayed(String logged, String table, String comment, int gcGraceSeconds)
+    {
+        AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.getStatement(logged, ClientState.forInternalCalls());
+        TableParams params = statement.apply(ClusterMetadata.current()).getNullable(keyspace()).getTableOrViewNullable(table).params;
+        assertEquals(logged, comment, params.comment);
+        assertEquals(logged, gcGraceSeconds, params.gcGraceSeconds);
     }
 
     @SuppressWarnings("unchecked")

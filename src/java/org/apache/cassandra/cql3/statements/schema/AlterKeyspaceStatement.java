@@ -30,6 +30,7 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -65,6 +66,7 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement implement
 
     private final KeyspaceAttributes attrs;
     private final boolean ifExists;
+    private boolean hasIgnoredOptions;
 
     public AlterKeyspaceStatement(String queryString, String keyspaceName, KeyspaceAttributes attrs, boolean ifExists)
     {
@@ -154,7 +156,26 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement implement
     {
         super.validate(state);
 
-        Guardrails.keyspaceProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
+        Guardrails.keyspaceProperties.guard(attrs.updatedProperties(), property -> {
+            attrs.removeProperty(property);
+            hasIgnoredOptions = true;
+        }, state);
+    }
+
+    /**
+     * The statement is replayed from the metadata log as this text, so it is written without the options the
+     * guardrails ignored.
+     */
+    @Override
+    public String cql()
+    {
+        String options = hasIgnoredOptions ? attrs.toCql() : null;
+        if (options == null || options.isEmpty())
+            return super.cql();
+        return String.format("ALTER KEYSPACE %s%s WITH %s",
+                             ifExists ? "IF EXISTS " : "",
+                             ColumnIdentifier.maybeQuote(keyspaceName),
+                             options);
     }
 
     @Override
