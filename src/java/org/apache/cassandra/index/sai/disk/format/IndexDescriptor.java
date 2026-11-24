@@ -125,7 +125,7 @@ public class IndexDescriptor
     @VisibleForTesting
     public static IndexDescriptor empty(Descriptor descriptor, ClusteringComparator comparator)
     {
-        return empty(descriptor, comparator, Version.current(descriptor.ksname));
+        return empty(descriptor, comparator, Version.current(descriptor.ksname).forNewComponents());
     }
 
     public static IndexDescriptor empty(Descriptor descriptor, ClusteringComparator comparator, Version version)
@@ -139,7 +139,7 @@ public class IndexDescriptor
 
     public static IndexDescriptor load(SSTableReader sstable, Set<IndexContext> indices)
     {
-        return load(sstable, indices, () -> Version.current(sstable.getKeyspaceName()));
+        return load(sstable, indices, () -> Version.current(sstable.getKeyspaceName()).forNewComponents());
     }
 
     /**
@@ -156,7 +156,7 @@ public class IndexDescriptor
                                      ? new IndexDescriptor(sstable.descriptor, sstable.metadata().comparator, perSSTableBuild.version(), perSSTableBuild::version)
                                      : new IndexDescriptor(sstable.descriptor,
                                                            sstable.metadata().comparator,
-                                                           Version.current(sstable.getKeyspaceName()),
+                                                           Version.current(sstable.getKeyspaceName()).forNewComponents(),
                                                            Suppliers.memoize(versionForFirstBuild::get));
         descriptor.initialize(indices, discovered);
         return descriptor;
@@ -341,7 +341,8 @@ public class IndexDescriptor
      * Returns the version that should be used for new components for the sstable of this descriptor.
      * It is the version of the complete per-sstable components if any, otherwise that of the per-sstable components
      * found when this descriptor was loaded, or the version decided for the table, once per descriptor. The components
-     * written by Apache Cassandra, whose format is read-only, don't count.
+     * in Apache Cassandra's format don't count: the version decided for the table is Apache Cassandra's too in
+     * storage_compatibility_mode CASSANDRA_5, and a build replaces them otherwise.
      */
     public Version versionForNewComponents()
     {
@@ -646,6 +647,10 @@ public class IndexDescriptor
         @Override
         public void forceDeleteAllComponents()
         {
+            // the completion marker first: the group is incomplete as soon as any of its files is gone
+            IndexComponentImpl marker = components.remove(completionMarkerComponent());
+            if (marker != null)
+                marker.delete();
             components.values().forEach(IndexComponentImpl::delete);
             components.clear();
         }
@@ -653,7 +658,12 @@ public class IndexDescriptor
         @Override
         public void markComplete() throws IOException
         {
-            addOrGet(completionMarkerComponent()).createEmpty();
+            IndexComponentImpl marker = (IndexComponentImpl) addOrGet(completionMarkerComponent());
+            if (isPerIndexGroup() && buildId.version().isApache())
+                // the marker is the only component of an empty index
+                marker.create(ApacheOnDiskFormat.completionMarkerContent(components.size() == 1));
+            else
+                marker.createEmpty();
             sealed = true;
             // Until this call, the group is not attached to the parent. This create the link.
             updateParentLink(this);
@@ -810,6 +820,17 @@ public class IndexDescriptor
             public void createEmpty() throws IOException
             {
                 com.google.common.io.Files.touch(file().toJavaIOFile());
+            }
+
+            private void create(byte[] content) throws IOException
+            {
+                // a marker left on disk, such as one that discovery found unusable, may be longer
+                file().deleteIfExists();
+                // synced on close, as the other components are
+                try (IndexOutputWriter output = openOutput(false))
+                {
+                    output.writeBytes(content, content.length);
+                }
             }
 
             @Override

@@ -48,9 +48,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 
@@ -308,6 +310,10 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     private static int currentVersion()
     {
+        // per node rather than per JVM, so that in-JVM tests can run nodes in several modes
+        if (DatabaseDescriptor.isDaemonInitialized() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+            return VERSION_50;
+
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())
         {
@@ -315,6 +321,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
                 return version;
         }
         throw new IllegalArgumentException("Unsupported current messaging version: " + version);
+    }
+
+    /**
+     * The messaging version whose features this node uses for its own requests: {@link #VERSION_50} while the Apache
+     * upgrade path is active, as Apache Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
+     */
+    public static int featureVersion()
+    {
+        return ApacheUpgradePath.isActive() ? VERSION_50 : current_version;
     }
 
     /**

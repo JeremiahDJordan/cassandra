@@ -50,6 +50,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -104,7 +105,11 @@ public class CassandraOutgoingFileTest
         {
             assertSame(CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.of(FBUtilities.getBroadcastAddressAndPort()));
             assertNotNull(CassandraOutgoingFile.BtiDaReceiver.of(peer).refusal);
-            for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_22 })
+            versions.set(peer, MessagingService.VERSION_50);
+            CassandraOutgoingFile.BtiDaReceiver apache = CassandraOutgoingFile.BtiDaReceiver.of(peer);
+            assertTrue(apache.entire && apache.apache);
+            assertNull(apache.refusal);
+            for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_22 })
             {
                 versions.set(peer, version);
                 assertSame(String.valueOf(version), CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.of(peer));
