@@ -23,6 +23,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -65,11 +66,15 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
                 InetAddressAndPort oldEndpoint = metadata.directory.endpoint(nodeId);
                 if (Gossiper.instance.compareEndpointStartup(oldEndpoint, endpoint) > 0)
                 {
+                    // the state of an endpoint the node had before, learnt after the one it has now
                     logger.warn("Host ID collision for {} between {} and {}; ignored {}", hostId, oldEndpoint, endpoint, endpoint);
+                    Gossiper.instance.removeEndpoint(endpoint);
+                    SystemKeyspace.removeEndpoint(endpoint);
                     return;
                 }
                 logger.info("Node {} (hostId = {}) changing IP from {} to {}", nodeId, hostId, oldEndpoint, endpoint);
                 Gossiper.instance.removeEndpoint(oldEndpoint);
+                SystemKeyspace.removeEndpoint(oldEndpoint);
             }
             else
             {
