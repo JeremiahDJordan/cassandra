@@ -59,6 +59,7 @@ import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
 import org.apache.cassandra.utils.MBeanWrapper;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_LOADER;
@@ -246,6 +247,18 @@ public class DatabaseDescriptorTest
              */
             assertEquals(DatabaseDescriptor.getRpcAddress(), suitableInterface.getInetAddresses().nextElement());
         }
+    }
+
+    @Test
+    public void testPaxosVariantInHcd1Mode()
+    {
+        assertThatThrownBy(() -> DatabaseDescriptor.validatePaxosVariant(Config.PaxosVariant.v2, StorageCompatibilityMode.HCD_1))
+        .isInstanceOf(ConfigurationException.class)
+        .hasMessage("paxos_variant: v2 is not supported while storage_compatibility_mode is HCD_1; use paxos_variant: v1 or set storage_compatibility_mode to UPGRADING or NONE");
+        assertThatThrownBy(() -> DatabaseDescriptor.validatePaxosVariant(Config.PaxosVariant.v2_without_linearizable_reads, StorageCompatibilityMode.HCD_1))
+        .isInstanceOf(ConfigurationException.class);
+        DatabaseDescriptor.validatePaxosVariant(Config.PaxosVariant.v1, StorageCompatibilityMode.HCD_1);
+        DatabaseDescriptor.validatePaxosVariant(Config.PaxosVariant.v2, StorageCompatibilityMode.HCD_2);
     }
 
     @Test
