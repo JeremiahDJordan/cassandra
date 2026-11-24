@@ -1310,6 +1310,7 @@ public class DatabaseDescriptor
         if (conf.paxos_repair_parallelism <= 0)
             conf.paxos_repair_parallelism = Math.max(1, conf.concurrent_writes / 8);
 
+        validatePaxosVariant(conf.paxos_variant, getStorageCompatibilityMode());
         Paxos.setPaxosVariant(conf.paxos_variant);
         if (conf.paxos_state_purging == null)
             conf.paxos_state_purging = PaxosStatePurging.legacy;
@@ -2095,6 +2096,18 @@ public class DatabaseDescriptor
         getStorageCompatibilityMode().validateSstableFormat(selectedFormat);
 
         return selectedFormat;
+    }
+
+    /**
+     * CC4, which HCD_1 rolls back to, can't read the system.paxos column that Paxos v2 read promises write.
+     */
+    static void validatePaxosVariant(Config.PaxosVariant variant, StorageCompatibilityMode mode)
+    {
+        if (mode == StorageCompatibilityMode.HCD_1
+            && variant != Config.PaxosVariant.v1
+            && variant != Config.PaxosVariant.v1_without_linearizable_reads_or_rejected_writes)
+            throw new ConfigurationException(String.format("paxos_variant: %s is not supported while storage_compatibility_mode is HCD_1; " +
+                                                           "use paxos_variant: v1 or set storage_compatibility_mode to UPGRADING or NONE", variant));
     }
 
     private static void applyCompatibilityMode()

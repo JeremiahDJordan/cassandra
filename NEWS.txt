@@ -304,6 +304,10 @@ Upgrading
       other modes as text, and a node fails at startup if its commit log holds the other form. Run nodetool drain
       before switching a node into or out of HCD_1; after a crash, start the node once in its previous mode and drain
       it before switching. Draining only empties the commit log.
+    - In HCD_1, paxos_variant must be v1: HCD 1 (DataStax 4.0) can't read the Paxos state the v2 variants write,
+      and they are refused at startup. A replica writes the state that the coordinator's variant asks for, so rolling
+      back to HCD 1 also needs every node on v1 (including any change through JMX), and no state written by v2 left
+      in system.paxos, such as from before the switch to HCD_1.
     - In CASSANDRA_4 and HCD_1, new column masks are refused: Cassandra 4.1 and HCD 1 have none. Drop the masks of
       existing tables before rolling back to those versions, which read the masked columns unmasked.
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
