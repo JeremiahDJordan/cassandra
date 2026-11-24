@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Compare !=, IN, NOT IN, NOT CONTAINS and NOT CONTAINS KEY on a column with an analyzed SAI index after analysis, as = and CONTAINS are (CASSANDRA-XXXXX)
  * Fix map entry restrictions on a frozen map partition key (CASSANDRA-XXXXX)
  * Keep the hints rejected for the other transaction system until they are delivered (CASSANDRA-XXXXX)
  * Replay commit log mutations for ranges that have started migrating to Accord since they were written (CASSANDRA-XXXXX)
