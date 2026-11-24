@@ -210,6 +210,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     protected abstract void serializeSelection(DataOutputPlus out, int version) throws IOException;
     protected abstract long selectionSerializedSize(int version);
 
+    /**
+     * Throws if this command can't be sent to nodes on the given messaging version. Checked before the command writes
+     * anything, as a large message may be flushed to the network while it's being serialized.
+     */
+    protected void checkSerializable(int version)
+    {
+    }
+
     public abstract boolean isLimitedToOnePartition();
 
     /**
@@ -1342,6 +1350,8 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         public void serialize(ReadCommand command, DataOutputPlus out, int version) throws IOException
         {
+            command.checkSerializable(version);
+
             out.writeByte(command.kind.ordinal());
             // the pre-4.0 layout has no NEEDS_RECONCILIATION bit (a DSE 6 replica filters strictly, see
             // CASSANDRA-19018: a filtered read above ONE can then miss a row built by partial updates on different
