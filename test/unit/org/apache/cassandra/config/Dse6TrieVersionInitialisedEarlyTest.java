@@ -19,26 +19,24 @@ package org.apache.cassandra.config;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A node in {@code storage_compatibility_mode: DSE_6_8} whose trie format version was frozen before the mode could
- * set it (because {@code BtiFormat} was initialised first) must refuse to start rather than write sstables DSE cannot
- * read. In a class of its own: the check depends on the class initialisation order of a fresh JVM.
+ * A node in {@code storage_compatibility_mode: DSE_6_8} writes trie version {@code bb} even when the trie version class
+ * was initialised before the mode applied: the format takes its version when it is created. In a class of its own:
+ * the case depends on the class initialisation order of a fresh JVM.
  */
 public class Dse6TrieVersionInitialisedEarlyTest
 {
     @Test
-    public void daemonRefusesATrieVersionFrozenBeforeTheModeApplies() throws Exception
+    public void daemonWritesTheTrieVersionOfTheModeAfterAnEarlyClassLoad() throws Exception
     {
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION))
         {
-            // freezes the trie version of this JVM at the default, cc
+            // loaded before the mode applies
             Class.forName("org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiVersion", true, getClass().getClassLoader());
 
             Config config = DatabaseDescriptor.loadConfig();
@@ -46,13 +44,9 @@ public class Dse6TrieVersionInitialisedEarlyTest
             config.paxos_variant = Config.PaxosVariant.v1;
             config.sstable.selected_format = "bti";
 
-            assertThatThrownBy(() -> DatabaseDescriptor.daemonInitialization(() -> config))
-            .isInstanceOf(ConfigurationException.class)
-            .hasMessage("storage_compatibility_mode DSE_6_8 requires trie index format version bb, but the format " +
-                        "was already initialised with cc; start with " +
-                        "-Dcassandra.trie_index_format_version=bb");
-            // the mode had asked for bb, too late
+            DatabaseDescriptor.daemonInitialization(() -> config);
             assertThat(TRIE_INDEX_FORMAT_VERSION.getString()).isEqualTo("bb");
+            assertThat(DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().version).isEqualTo("bb");
         }
     }
 }

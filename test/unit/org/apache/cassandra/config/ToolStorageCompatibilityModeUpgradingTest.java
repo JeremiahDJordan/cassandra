@@ -21,6 +21,8 @@ import org.junit.BeforeClass;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
+
 /**
  * An offline tool reading a cassandra.yaml in {@code UPGRADING} writes what the node writes: the formats of 5.0, with
  * expirations still limited to 2038.
@@ -36,7 +38,7 @@ public class ToolStorageCompatibilityModeUpgradingTest extends StorageCompatibil
     @Override
     protected String sstableVersion()
     {
-        return "bti-cc";
+        return "bti-" + TRIE_INDEX_FORMAT_VERSION.getString("da");
     }
 
     @Override
