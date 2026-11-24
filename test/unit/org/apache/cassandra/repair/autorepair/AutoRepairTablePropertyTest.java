@@ -39,13 +39,14 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
 /**
- * Unit tests that verifies "auto_repair" is not included in Schema mutation
- * {@link org.apache.cassandra.schema.SchemaKeyspace} if AutoRepair is disabled
+ * Unit tests that verify that "auto_repair" is in the schema mutation of
+ * {@link org.apache.cassandra.schema.SchemaKeyspace} only where the schema tables store it: always with the 6.0
+ * layouts, and before them only if AutoRepair scheduling is enabled
  */
 public class AutoRepairTablePropertyTest extends CQLTester
 {
     @Test
-    public void testSchedulerDisabledNoColumnReturned()
+    public void testSchedulerDisabled()
     {
         helperTestTableProperty(false);
     }
@@ -69,8 +70,9 @@ public class AutoRepairTablePropertyTest extends CQLTester
             SchemaKeyspace.addTableParamsToRowBuilder(tables.metadata().params, builder, false);
             Row row = builder.build();
             ColumnMetadata autoRepair = tables.metadata().getColumn(ByteBufferUtil.bytes("auto_repair"));
-            ColumnData data = row.getCell(autoRepair);
-            if (autoRepairOn)
+            // the layouts of storage compatibility modes before 6.0 may have no auto_repair column
+            ColumnData data = autoRepair == null ? null : row.getCell(autoRepair);
+            if (schemaTablesStoreAutoRepair())
             {
                 assertNotNull(data);
             }

@@ -473,12 +473,17 @@ public final class TableParams
         }
 
         builder.append("AND speculative_retry = ").appendWithSingleQuotes(speculativeRetry.toString());
-        // The 5.0 schema tables have an auto_repair column only with AUTOREPAIR_ENABLE, and the pre-5.0 ones never
+        // Where the schema tables store it. The 6.0 ones always do; it is written with scheduling enabled, as Apache
+        // does, and whenever it isn't the default, so that a schema with the default replays on nodes whose tables
+        // have no auto_repair column. The Cassandra 5.0 and CC5 ones have the column only with AUTOREPAIR_ENABLE and
+        // store it only with scheduling enabled, as 5.0 does; the Cassandra 4.1 and CC4 ones never
+        boolean scheduling = DatabaseDescriptor.getRawConfig() != null
+                             && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
         if (allOptions
             || (!usePre50Schema
-                && (!compatibilityMode.isBefore(6) || CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
-                && DatabaseDescriptor.getRawConfig() != null
-                && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled()))
+                && (!compatibilityMode.isBefore(6)
+                    ? scheduling || !autoRepair.equals(AutoRepairParams.DEFAULT)
+                    : CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean() && scheduling)))
         {
             builder.newLine()
                 .append("AND auto_repair = ").append(autoRepair.asMap());

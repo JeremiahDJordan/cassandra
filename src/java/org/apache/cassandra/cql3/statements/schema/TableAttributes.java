@@ -116,7 +116,10 @@ public final class TableAttributes extends PropertyDefinitions
     public void validateStorageCompatibility()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (hasOption(Option.AUTO_REPAIR) && !SchemaKeyspace.hasAutoRepairColumn())
+        // the default, which schema tables without the column stand for, is accepted, as DESCRIBE writes it
+        if (hasOption(Option.AUTO_REPAIR)
+            && !SchemaKeyspace.hasAutoRepairColumn()
+            && !AutoRepairParams.fromMap(getMap(Option.AUTO_REPAIR)).equals(AutoRepairParams.DEFAULT))
             throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
                                              + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
 

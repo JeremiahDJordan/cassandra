@@ -49,12 +49,14 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.schema.AutoRepairParams;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.Tables;
@@ -72,6 +74,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.instanceOf;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThat;
@@ -387,7 +390,8 @@ public class SchemaCQLHelperTest extends CQLTester
         String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
         String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
 
-        assertThat(SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata()),
+        String cql = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
+        assertThat(cql,
                    containsString("AND CLUSTERING ORDER BY (cl1 ASC)\n" +
                             "    AND DROPPED COLUMN RECORD reg1 ascii USING TIMESTAMP " + droppedTimestamp +"\n" +
                             "    AND additional_write_policy = 'ALWAYS'\n" +
@@ -411,8 +415,61 @@ public class SchemaCQLHelperTest extends CQLTester
                             "    AND read_repair = 'BLOCKING'\n" +
                             "    AND transactional_mode = 'off'\n" +
                             "    AND transactional_migration_from = 'none'\n" +
-                            "    AND speculative_retry = 'ALWAYS';"
+                            "    AND speculative_retry = 'ALWAYS'"
                    ));
+        Assert.assertEquals(cql, describesDefaultAutoRepair(), cql.contains("AND auto_repair = "));
+    }
+
+    @Test
+    public void testDefaultAutoRepairDescribedWithSchedulingInHcd2()
+    {
+        // a table described in NONE with scheduling enabled is created again in HCD_2, whose schema tables have no
+        // auto_repair column
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean scheduling = DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(true);
+            String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+            String cql = currentTableMetadata().toCqlString(false, false, false);
+            assertThat(cql, containsString("AND auto_repair = "));
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+            String copy = createTableName();
+            schemaChange(cql.replace(KEYSPACE + '.' + table, KEYSPACE + '.' + copy));
+            assertEquals(AutoRepairParams.DEFAULT, Schema.instance.getTableMetadata(KEYSPACE, copy).params.autoRepair);
+        }
+        finally
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(scheduling);
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void testNonDefaultAutoRepairWithoutScheduling()
+    {
+        // without scheduling, auto_repair is written where it isn't the default
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean scheduling = DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(false);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+            assertThat(SchemaCQLHelper.getTableMetadataAsCQL(currentTableMetadata(), getCurrentColumnFamilyStore().keyspace.getMetadata()),
+                       not(containsString("auto_repair")));
+
+            alterTable("ALTER TABLE %s WITH auto_repair = {'priority': '3'}");
+            assertThat(SchemaCQLHelper.getTableMetadataAsCQL(currentTableMetadata(), getCurrentColumnFamilyStore().keyspace.getMetadata()),
+                       containsString("AND auto_repair = {'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '3'}"));
+        }
+        finally
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(scheduling);
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
