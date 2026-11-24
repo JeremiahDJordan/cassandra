@@ -88,7 +88,7 @@ public final class TableAttributes extends PropertyDefinitions
         {
             if (!CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
                 throw new ConfigurationException("auto_repair option is not supported unless auto-repair is enabled with -Dcassandra.autorepair.enable=true");
-            if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            if (DatabaseDescriptor.getStorageCompatibilityMode().storesMemtableAsMap())
                 throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
                                                  + DatabaseDescriptor.getStorageCompatibilityMode()
                                                  + "; set storage_compatibility_mode to UPGRADING or NONE");

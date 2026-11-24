@@ -498,18 +498,17 @@ public class MemtableParamsTest
     // ========================================================================
 
     /**
-     * Test that asSchemaValueMap() returns a Map in HCD_1 and CASSANDRA_4 compatibility modes.
-     * Both modes should write memtable as {@code frozen<map<text, text>>} for CC4 compatibility.
+     * Test that asSchemaValueMap() returns a Map in HCD_1 compatibility mode.
+     * HCD_1 writes memtable as {@code frozen<map<text, text>>} for CC4 compatibility.
      * This ensures downgrade to CC4 is safe.
      */
     @Test
-    public void testAsSchemaValueMapInCC4CompatibilityModes()
+    public void testAsSchemaValueMapInCC4CompatibilityMode()
     {
-        // Test both HCD_1 and CASSANDRA_4 modes (they should behave identically)
+        // the modes that store the memtable option as a map
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{StorageCompatibilityMode.HCD_1,
                                                                              StorageCompatibilityMode.DSE_6_8,
-                                                                             StorageCompatibilityMode.DSE_6_9,
-                                                                             StorageCompatibilityMode.CASSANDRA_4})
+                                                                             StorageCompatibilityMode.DSE_6_9})
         {
             // Test DEFAULT memtable - CC4 writes empty map {} for "default" configuration
             Map<String, String> defaultMap = MemtableParams.DEFAULT.asSchemaValueMap(mode);
@@ -525,6 +524,15 @@ public class MemtableParamsTest
     public void testAsSchemaValueMapThrowsInCC5Mode()
     {
         MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.NONE);
+    }
+
+    /**
+     * Test that asSchemaValueMap() throws exception when called in CASSANDRA_4 mode, which uses Cassandra's text.
+     */
+    @Test(expected = IllegalStateException.class)
+    public void testAsSchemaValueMapThrowsInCassandra4Mode()
+    {
+        MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.CASSANDRA_4);
     }
 
     /**
@@ -566,7 +574,7 @@ public class MemtableParamsTest
     }
 
     /**
-     * Test that the refusal of a sharded memtable names HCD_1 and CASSANDRA_4 in those modes, and a DSE mode itself.
+     * Test that the refusal of a sharded memtable names the mode.
      */
     @Test
     public void testShardedRefusalNamesTheMode()
@@ -574,8 +582,7 @@ public class MemtableParamsTest
         MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(),
                                                                  "sharded-skiplist");
         Map<StorageCompatibilityMode, String> namedModes =
-            ImmutableMap.of(StorageCompatibilityMode.HCD_1, "HCD_1 or CASSANDRA_4",
-                            StorageCompatibilityMode.CASSANDRA_4, "HCD_1 or CASSANDRA_4",
+            ImmutableMap.of(StorageCompatibilityMode.HCD_1, "HCD_1",
                             StorageCompatibilityMode.DSE_6_8, "DSE_6_8",
                             StorageCompatibilityMode.DSE_6_9, "DSE_6_9");
         for (Map.Entry<StorageCompatibilityMode, String> namedMode : namedModes.entrySet())
@@ -607,6 +614,18 @@ public class MemtableParamsTest
         // Test DEFAULT memtable in CC5 mode
         String defaultValue = MemtableParams.DEFAULT.asSchemaValueText(StorageCompatibilityMode.NONE);
         assertEquals("default", defaultValue);
+    }
+
+    /**
+     * Test that asSchemaValueText() returns a String in CASSANDRA_4 mode, as Cassandra 4.1 and 5.0 do.
+     */
+    @Test
+    public void testAsSchemaValueTextInCassandra4Mode()
+    {
+        assertEquals("default", MemtableParams.DEFAULT.asSchemaValueText(StorageCompatibilityMode.CASSANDRA_4));
+        // the map form has no sharded memtables
+        MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(), "sharded-skiplist");
+        assertEquals("sharded-skiplist", shardedParams.asSchemaValueText(StorageCompatibilityMode.CASSANDRA_4));
     }
 
     /**
