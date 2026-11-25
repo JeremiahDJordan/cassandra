@@ -36,7 +36,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -690,7 +690,7 @@ public class AccordTTLTest extends CQLTester
                    actual <= expected && actual > expected - SLACK_SECONDS);
     }
 
-    private ImmutableBTreePartition readLocal(int k)
+    private Partition readLocal(int k)
     {
         // Accord may respond to the client before the write is applied locally, so first read the partition
         // through Accord, which ensures any earlier transactions have been applied
@@ -700,12 +700,12 @@ public class AccordTTLTest extends CQLTester
         return Util.getOnlyPartitionUnfiltered(command.withTransactionalSettings(false, command.nowInSec()));
     }
 
-    private static List<Row> rows(ImmutableBTreePartition partition)
+    private static List<Row> rows(Partition partition)
     {
         List<Row> rows = new ArrayList<>();
         if (!partition.staticRow().isEmpty())
             rows.add(partition.staticRow());
-        for (Row row : partition)
+        for (Row row : partition.rows())
             rows.add(row);
         return rows;
     }
@@ -725,7 +725,7 @@ public class AccordTTLTest extends CQLTester
     private void assertLocalExpiration(int k, int ttl, long startSeconds)
     {
         long end = FBUtilities.nowInSeconds();
-        ImmutableBTreePartition partition = readLocal(k);
+        Partition partition = readLocal(k);
         int checked = 0;
         for (Row row : rows(partition))
         {
@@ -821,7 +821,7 @@ public class AccordTTLTest extends CQLTester
     private void assertLocalDeletionTimes(int k, long startSeconds)
     {
         long end = FBUtilities.nowInSeconds();
-        ImmutableBTreePartition partition = readLocal(k);
+        Partition partition = readLocal(k);
         int checked = 0;
 
         DeletionTime partitionDeletion = partition.partitionLevelDeletion();

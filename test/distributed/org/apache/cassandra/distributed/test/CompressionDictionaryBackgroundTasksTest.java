@@ -36,6 +36,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
@@ -266,6 +267,8 @@ public class CompressionDictionaryBackgroundTasksTest extends TestBaseImpl
 
     private static void restart(IInvokableInstance node) throws Exception
     {
+        // as a drain does; the stop of an instance runs the tasks queued on this executor before it stops it
+        node.runOnInstance(() -> ScheduledExecutors.nonPeriodicTasks.shutdownNow());
         node.shutdown().get();
         node.startup();
     }

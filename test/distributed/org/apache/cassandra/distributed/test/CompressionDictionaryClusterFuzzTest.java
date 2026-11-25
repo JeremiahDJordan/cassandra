@@ -463,7 +463,9 @@ public class CompressionDictionaryClusterFuzzTest extends TestBaseImpl
             // backups, e.g. in the path of an sstable a warning about compaction names.
             return TEST_NAMES.matcher(line).replaceAll("").contains("ictionar")
                    // a node announced a dictionary of a table which is dropped
-                   && !line.contains("Received dictionary update for unknown table");
+                   && !line.contains("Received dictionary update for unknown table")
+                   // guardrails apply to the anonymous user, see ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER
+                   && !line.contains("Guardrail unset_training_min_frequency_enabled violated");
         return false;
     }
 

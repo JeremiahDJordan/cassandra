@@ -43,10 +43,12 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -118,7 +120,7 @@ public class TxnWriteTimeOffsetTest
         v = column("v");
         w = column("w");
         m = column("m");
-        assertEquals(Cell.MAX_DELETION_TIME, Cell.getVersionedMaxDeletionTime());
+        assertEquals(Cell.MAX_DELETION_TIME, CellData.getVersionedMaxDeletiontionTime());
         assertTrue(TxnWrite.canDecodeNowInSecWithOffset(NOW_IN_SEC));
     }
 
@@ -168,7 +170,7 @@ public class TxnWriteTimeOffsetTest
             r.addCell(BufferCell.expiring(v, 5, 100, 9, i(1)));
             r.addCell(BufferCell.expiring(w, 5, 200, 9, i(1)));
         }));
-        Row row = offset.iterator().next();
+        Row row = offset.rowIterator().next();
         assertEquals(NOW_IN_SEC + 100, row.primaryKeyLivenessInfo().localExpirationTime());
         assertEquals(NOW_IN_SEC + 100, row.getCell(v).localDeletionTime());
         assertEquals(NOW_IN_SEC + 200, row.getCell(w).localDeletionTime());
@@ -200,7 +202,7 @@ public class TxnWriteTimeOffsetTest
         PartitionUpdate normalised = normalisedRow(r -> r.addCell(BufferCell.expiring(v, 5, DELETION_TIME_EPOCH, 9, i(1))));
         assertEquals(DELETION_TIME_EPOCH, normalised.stats().minLocalDeletionTime);
         PartitionUpdate offset = check(normalised);
-        assertEquals(NOW_IN_SEC + DELETION_TIME_EPOCH, offset.iterator().next().getCell(v).localDeletionTime());
+        assertEquals(NOW_IN_SEC + DELETION_TIME_EPOCH, offset.rowIterator().next().getCell(v).localDeletionTime());
     }
 
     @Test
@@ -215,14 +217,14 @@ public class TxnWriteTimeOffsetTest
     @Test
     public void testCanDecodeNowInSecWithOffset()
     {
-        long latest = Cell.getVersionedMaxDeletionTime() - Attributes.MAX_TTL;
+        long latest = CellData.getVersionedMaxDeletiontionTime() - Attributes.MAX_TTL;
         assertTrue(TxnWrite.canDecodeNowInSecWithOffset(latest));
         assertFalse(TxnWrite.canDecodeNowInSecWithOffset(latest + 1));
     }
 
     private static PartitionUpdate.Builder builder()
     {
-        return new PartitionUpdate.Builder(metadata, metadata.partitioner.decorateKey(i(0)), metadata.regularAndStaticColumns(), 1);
+        return new BTreePartitionUpdate.Builder(metadata, metadata.partitioner.decorateKey(i(0)), metadata.regularAndStaticColumns(), 1);
     }
 
     private static PartitionUpdate normalisedRow(Consumer<Row.Builder> contents)
@@ -268,7 +270,7 @@ public class TxnWriteTimeOffsetTest
 
     private static PartitionUpdate rebase(PartitionUpdate update, long timestamp, long nowInSec)
     {
-        return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(timestamp, nowInSec).build();
+        return new BTreePartitionUpdate.Builder(BTreePartitionUpdate.asBTreeUpdate(update), 0).updateTimesForAccord(timestamp, nowInSec).build();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -280,7 +282,7 @@ public class TxnWriteTimeOffsetTest
     {
         qt().withExamples(1000).check(rs -> {
             // any time at which the offset may be applied, and an arbitrary sub-second component
-            long nowInSec = rs.nextLong(DELETION_TIME_EPOCH, Cell.getVersionedMaxDeletionTime() - Attributes.MAX_TTL + 1);
+            long nowInSec = rs.nextLong(DELETION_TIME_EPOCH, CellData.getVersionedMaxDeletiontionTime() - Attributes.MAX_TTL + 1);
             long timestamp = nowInSec * 1_000_000L + rs.nextLong(1_000_000L);
             assertTrue(TxnWrite.canDecodeNowInSecWithOffset(nowInSec));
 
@@ -328,7 +330,7 @@ public class TxnWriteTimeOffsetTest
      */
     private static PartitionUpdate randomUpdate(RandomSource rs, int partition)
     {
-        PartitionUpdate.Builder builder = new PartitionUpdate.Builder(metadata, metadata.partitioner.decorateKey(i(partition)), metadata.regularAndStaticColumns(), 4);
+        PartitionUpdate.Builder builder = new BTreePartitionUpdate.Builder(metadata, metadata.partitioner.decorateKey(i(partition)), metadata.regularAndStaticColumns(), 4);
         if (rs.decide(0.1f))
             builder.addPartitionDeletion(randomDeletionTime(rs));
         if (rs.decide(0.2f))
@@ -408,7 +410,7 @@ public class TxnWriteTimeOffsetTest
 
     private static long randomNowInSec(RandomSource rs)
     {
-        return rs.nextLong(0, Cell.getVersionedMaxDeletionTime() - Attributes.MAX_TTL);
+        return rs.nextLong(0, CellData.getVersionedMaxDeletiontionTime() - Attributes.MAX_TTL);
     }
 
     private static int randomTTL(RandomSource rs)
@@ -455,7 +457,7 @@ public class TxnWriteTimeOffsetTest
         List<Row> rows = new ArrayList<>();
         if (!update.staticRow().isEmpty())
             rows.add(update.staticRow());
-        update.iterator().forEachRemaining(rows::add);
+        update.rowIterator().forEachRemaining(rows::add);
         for (Row row : rows)
         {
             LivenessInfo liveness = row.primaryKeyLivenessInfo();
