@@ -276,6 +276,16 @@ public final class LegacyByteBuffersDataInput extends DataInput implements Accou
         return (((long) readInt()) << 32) | (readInt() & 0xFFFFFFFFL);
     }
 
+    /**
+     * Group varints are written little-endian, which the big-endian {@link #readShort()} would decode wrongly; the
+     * legacy formats read through this class have none.
+     */
+    @Override
+    protected void readGroupVInt(long[] dst, int offset)
+    {
+        throw new UnsupportedOperationException("Group varints are not supported by legacy big-endian inputs");
+    }
+
     @Override
     public void skipBytes(long l) throws IOException
     {
