@@ -23,7 +23,11 @@ import java.util.Optional;
 import java.util.Set;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 
 import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,6 +46,14 @@ public class ActiveRequestSensorsTest
     private RequestSensors context2Sensors;
     private RequestSensors sensors;
     private SensorsRegistry sensorsRegistry;
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        // SensorsRegistry reads the schema when it's initialized
+        DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
+    }
 
     @Before
     public void beforeTest()

@@ -35,6 +35,7 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
@@ -302,7 +303,7 @@ public class RepairJobLoggingTest extends AbstractRepairTest
      * synchronously inside run() with parentSession=, keyspace, CF, and entityTag().
      * The test checks only the synchronous start log — the async completion path
      * (paxos repair completed / failed) depends on the full paxos protocol and is not
-     * driven to completion here.
+     * driven to completion here. Paxos repair runs with Paxos v2 only.
      */
     @Test
     public void run_paxosOnly_logsStartingPaxosRepairWithEntityTag() throws Exception
@@ -315,7 +316,16 @@ public class RepairJobLoggingTest extends AbstractRepairTest
                                                   KEYSPACE, CF, session.ranges()));
 
         // run() returns synchronously; "starting paxos repair" fires before PaxosCleanup.cleanup()
-        job.run();
+        Config.PaxosVariant variant = Paxos.getPaxosVariant();
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+        try
+        {
+            job.run();
+        }
+        finally
+        {
+            Paxos.setPaxosVariant(variant);
+        }
 
         List<String> infos = infoMessages();
         String joined = String.join("\n", infos);
