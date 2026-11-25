@@ -37,6 +37,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 
 import static org.apache.cassandra.db.ConsistencyLevel.ALL;
@@ -79,6 +80,8 @@ public class ClientRequestMetricsLatenciesTest
 
         SchemaLoader.loadSchema();
 
+        // TRUNCATE messages the replicas, this node included
+        MessagingService.instance().waitUntilListeningUnchecked();
         StorageService.instance.initServer();
 
         String cql = String.format("CREATE KEYSPACE IF NOT EXISTS %s " +

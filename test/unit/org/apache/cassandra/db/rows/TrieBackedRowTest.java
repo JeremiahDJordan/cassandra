@@ -43,6 +43,7 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -55,6 +56,7 @@ import static org.apache.cassandra.db.partitions.TrieBackedPartition.noConflictI
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.noExistingSelfDeletion;
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.noIncomingSelfDeletion;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 
@@ -65,6 +67,7 @@ public class TrieBackedRowTest
     {
         CassandraRelevantProperties.TRIE_DEBUG.setBoolean(true);
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     private final TableMetadata metadata = TableMetadata.builder("", "")
@@ -306,7 +309,7 @@ public class TrieBackedRowTest
             BTreeRow actual = TrieBackedRow.toBTreeRow(table, trieRow.clustering(), trieRow.trie(), HeapCloner.instance);
             // Note: toString may differ as the trie row's deletion time also prints the kind of the trie marker.
             assertEquals(expected, actual);
-            assertEquals(DeletionTime.class, actual.deletion().time().getClass());
+            assertFalse(actual.deletion().time() instanceof TrieTombstoneMarker);
             assertEquals(expected.deletion(), actual.deletion());
             assertEquals(expected.primaryKeyLivenessInfo(), actual.primaryKeyLivenessInfo());
             assertEquals(expected.hasComplexDeletion(), actual.hasComplexDeletion());

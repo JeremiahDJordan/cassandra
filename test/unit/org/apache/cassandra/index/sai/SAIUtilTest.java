@@ -23,10 +23,12 @@ import java.util.Map;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -55,6 +57,12 @@ public class SAIUtilTest
             }
         }
         return parameters;
+    }
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
     }
 
     @Before

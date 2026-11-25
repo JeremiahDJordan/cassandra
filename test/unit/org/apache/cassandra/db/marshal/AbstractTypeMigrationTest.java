@@ -467,6 +467,11 @@ public class AbstractTypeMigrationTest
      */
     private static final Set<UpgradeDifference> HCD_1_DOWNGRADE_DIFFERENCES = Sets.immutableEnumSet(UpgradeDifference.UDTS_AND_TUPLES_ARE_INTERCHANGEABLE);
 
+    /**
+     * Types of virtual table columns only, which no table on disk uses.
+     */
+    private static final Set<Class<? extends AbstractType>> VIRTUAL_TABLE_TYPES = Set.of(TokenUtf8Type.class, TimestampUtf8Type.class, TxnIdUtf8Type.class);
+
     @BeforeClass
     public static void beforeClass() throws IOException
     {
@@ -534,20 +539,22 @@ public class AbstractTypeMigrationTest
      * {@code storage_compatibility_mode: HCD_1}, the default, keeps a rollback to the DataStax 4.0 line possible, so it
      * must relate every pair this version relates, except for the {@link #HCD_1_DOWNGRADE_DIFFERENCES}.
      * {@link LegacyTimeUUIDType} is left out: it is not a CQL type, and the DataStax 4.0 line does not have it. As in the
-     * upgrade tests against the DataStax 4.0 files, the serialization relation is not compared.
+     * upgrade tests against the DataStax 4.0 files, the serialization relation is not compared. The
+     * {@link #VIRTUAL_TABLE_TYPES} are left out of both downgrades.
      */
     @Test
     public void testMigrationFromCurrentToCC40()
     {
         cc40TypesCompatibility.assertLoaded();
-        testBackwardCompatibility(cc40TypesCompatibility, currentTypesCompatibility, false, Set.of(LegacyTimeUUIDType.class), HCD_1_DOWNGRADE_DIFFERENCES);
+        testBackwardCompatibility(cc40TypesCompatibility, currentTypesCompatibility, false,
+                                  Sets.union(Set.of(LegacyTimeUUIDType.class), VIRTUAL_TABLE_TYPES), HCD_1_DOWNGRADE_DIFFERENCES);
     }
 
     @Test
     public void testMigrationFromCurrentToCC50()
     {
         cc50TypesCompatibility.assertLoaded();
-        testBackwardCompatibility(cc50TypesCompatibility, currentTypesCompatibility, true);
+        testBackwardCompatibility(cc50TypesCompatibility, currentTypesCompatibility, true, VIRTUAL_TABLE_TYPES, EnumSet.noneOf(UpgradeDifference.class));
     }
 
     private static void testBackwardCompatibility(TypesCompatibility upgradeTo, TypesCompatibility upgradeFrom, boolean serializationCompatibleWithSupported)

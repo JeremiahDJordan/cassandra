@@ -193,10 +193,9 @@ public class SimpleStrategyTest extends CassandraTestBase
     @Test
     public void testSimpleStrategyKeyspacesArePartitioned()
     {
-        //local strategy keyspaces should not be returned here since they are not partitioned
+        //local strategy keyspaces should not be returned here since they are not partitioned, the cluster metadata one is
         Keyspaces partitionedKeyspaces = Schema.instance.getPartitionedKeyspaces();
-        assertEquals(2, partitionedKeyspaces.size());
-        assertEquals(Sets.newHashSet(KEYSPACE1, MULTIDC), Sets.newHashSet(partitionedKeyspaces.names()));
+        assertEquals(Sets.newHashSet(KEYSPACE1, MULTIDC, SchemaConstants.METADATA_KEYSPACE_NAME), Sets.newHashSet(partitionedKeyspaces.names()));
     }
 
     @Test
