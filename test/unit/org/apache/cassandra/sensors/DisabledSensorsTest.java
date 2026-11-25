@@ -90,6 +90,9 @@ public class DisabledSensorsTest
             put(IndexTarget.TARGET_OPTION_NAME, "val");
         }}));
 
+        DatabaseDescriptor.daemonInitialization();
+        // the cluster metadata takes the partitioner it starts with
+        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE1,
                                     KeyspaceParams.simple(1),
@@ -102,7 +105,6 @@ public class DisabledSensorsTest
                                     SchemaLoader.counterCFMD(KEYSPACE1, CF_COUTNER));
 
         CompactionManager.instance.disableAutoCompaction();
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
     }
 
     @After

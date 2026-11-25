@@ -104,6 +104,9 @@ public class ReplicaReadSensorsTest
                                                             IndexMetadata.Kind.COMPOSITES,
                                                             Collections.emptyMap()));
 
+        DatabaseDescriptor.daemonInitialization();
+        // the cluster metadata takes the partitioner it starts with
+        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE1,
                                     KeyspaceParams.simple(1),
@@ -120,7 +123,6 @@ public class ReplicaReadSensorsTest
                                                 .indexes(secondaryIndexes.build()));
 
         CompactionManager.instance.disableAutoCompaction();
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
     }
 
     @Before
@@ -353,7 +355,7 @@ public class ReplicaReadSensorsTest
         SensorsTestUtil.getThreadLocalRequestSensor(context, Type.READ_BYTES).reset();
         capturedOutboundMessages.clear();
 
-        ReadCommand command2 = Util.cmd(store).fromKeyIncl("0").toKeyIncl("9").build();
+        ReadCommand command2 = Util.cmd(store).build();
         handleReadCommand(command2);
 
         Sensor bytes2Sensor = SensorsTestUtil.getThreadLocalRequestSensor(context, Type.READ_BYTES);
@@ -458,7 +460,6 @@ public class ReplicaReadSensorsTest
         }
 
         ReadCommand readCommand = Util.cmd(store)
-                                      .fromKeyIncl("0").toKeyIncl("10")
                                       .columns("val")
                                       .filterOn("val", Operator.EQ, 1L) // only EQ is supported by CassandraIndex
                                       .build();
