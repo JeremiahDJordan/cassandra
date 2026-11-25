@@ -26,6 +26,7 @@ import org.junit.Test;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.NativeClustering;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -35,6 +36,9 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.memory.NativeAllocator;
+import org.apache.cassandra.utils.memory.NativePool;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -109,6 +113,36 @@ public class MemtableKeyRangeIteratorSkipToTest extends SAITester
             iterator.skipTo(first);
             assertEquals(3, clustering(iterator.next()));
             iterator.skipTo(staticKey);
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    /**
+     * A skip to a later row of the current partition by a key with a NativeClustering, as the keys of the indexes of
+     * an off-heap memtable can have.
+     */
+    @Test
+    public void testSkipToNativeClusteringOfCurrentPartition() throws IOException
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        for (int c = 1; c <= 3; c++)
+            execute("INSERT INTO %s (k, c, v) VALUES (0, ?, 0)", c);
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Memtable memtable = cfs.getTracker().getView().getCurrentMemtable();
+        PrimaryKey.Factory factory = PrimaryKey.factory(cfs.metadata().comparator,
+                                                        Version.current(KEYSPACE).onDiskFormat().indexFeatureSet());
+        PartitionPosition min = cfs.getPartitioner().getMinimumToken().minKeyBound();
+        AbstractBounds<PartitionPosition> all = new Range<>(min, min);
+        NativeAllocator allocator = new NativePool(1 << 20, 1 << 20, 1.0f, () -> ImmediateFuture.success(false)).newAllocator(null);
+
+        try (MemtableKeyRangeIterator iterator = new MemtableKeyRangeIterator(memtable, factory, all))
+        {
+            PrimaryKey first = iterator.next();
+            assertEquals(1, clustering(first));
+            Clustering<?> third = new NativeClustering(allocator, null, Clustering.make(Int32Type.instance.decompose(3)));
+            iterator.skipTo(factory.create(first.partitionKey(), third));
+            assertEquals(3, clustering(iterator.next()));
             assertFalse(iterator.hasNext());
         }
     }

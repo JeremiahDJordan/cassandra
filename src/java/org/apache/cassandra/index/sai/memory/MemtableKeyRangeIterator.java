@@ -136,7 +136,8 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
             this.rowIterator = partitionIterator.next();
             if (!staticKeys && nextKey.hasClustering() && rowIterator.partitionKey().equals(nextKey.partitionKey()))
             {
-                Slice slice = Slice.make(nextKey.clustering(), Clustering.EMPTY);
+                // the key may hold a NativeClustering, which can't make slices
+                Slice slice = Slice.make(nextKey.clustering().ensureAccessorFactorySupport(), Clustering.EMPTY);
                 Slices slices = Slices.with(memtable.metadata().comparator, slice);
                 FileUtils.closeQuietly(rowIterator);
                 rowIterator = memtable.getPartition(nextKey.partitionKey()).unfilteredIterator(columns, slices, false);

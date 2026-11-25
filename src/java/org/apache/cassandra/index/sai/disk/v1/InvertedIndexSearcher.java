@@ -207,7 +207,8 @@ public class InvertedIndexSearcher extends IndexSearcher
     private Cell<?> readColumn(SSTableReader sstable, PrimaryKey primaryKey)
     {
         var dk = primaryKey.partitionKey();
-        var slices = Slices.with(indexContext.comparator(), Slice.make(primaryKey.clustering()));
+        // the key may come from a memtable index and hold a NativeClustering, which can't make slices
+        var slices = Slices.with(indexContext.comparator(), Slice.make(primaryKey.clustering().ensureAccessorFactorySupport()));
         try (var rowIterator = sstable.rowIterator(dk, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
         {
             while (rowIterator.hasNext())

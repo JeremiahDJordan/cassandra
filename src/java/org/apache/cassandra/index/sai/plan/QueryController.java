@@ -1201,7 +1201,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 continue;
             if (clusterings == null)
                 clusterings = new TreeSet<>(cfs.metadata().comparator);
-            clusterings.add(key.clustering());
+            clusterings.add(key.clustering().ensureAccessorFactorySupport());
             if (clusterings.size() > MAX_CANDIDATE_CLUSTERINGS)
                 return null;
         }
@@ -1562,7 +1562,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (!indexFeatureSet.isRowAware() || !key.hasClustering())
             return clusteringIndexFilter;
         else
-            return new ClusteringIndexNamesFilter(FBUtilities.singleton(key.clustering(), cfs.metadata().comparator),
+            return new ClusteringIndexNamesFilter(FBUtilities.singleton(key.clustering().ensureAccessorFactorySupport(), cfs.metadata().comparator),
                                                   clusteringIndexFilter.isReversed());
     }
 
@@ -1583,8 +1583,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         else
         {
             nextClusterings.clear();
+            // primary keys provided by SAI may contain NativeClustering, whose accessor can't make the slices the
+            // read of the names needs
             for (PrimaryKey key : keys)
-                nextClusterings.add(key.clustering());
+                nextClusterings.add(key.clustering().ensureAccessorFactorySupport());
             return new ClusteringIndexNamesFilter(nextClusterings, clusteringIndexFilter.isReversed());
         }
     }

@@ -655,7 +655,8 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private ByteBuffer flushedValue(PrimaryKey key)
     {
         ColumnMetadata column = indexContext.getDefinition();
-        Slices slices = column.isStatic() ? Slices.NONE : Slices.with(indexContext.comparator(), Slice.make(key.clustering()));
+        // the key may hold a NativeClustering, which can't make slices
+        Slices slices = column.isStatic() ? Slices.NONE : Slices.with(indexContext.comparator(), Slice.make(key.clustering().ensureAccessorFactorySupport()));
         ColumnFilter columnFilter = ColumnFilter.selection(RegularAndStaticColumns.of(column));
         try (UnfilteredRowIterator partition = memtable.rowIterator(key.partitionKey(), slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
         {
