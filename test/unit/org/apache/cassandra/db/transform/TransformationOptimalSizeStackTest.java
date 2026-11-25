@@ -43,12 +43,15 @@ import static org.junit.Assert.assertThat;
  *
  * Transformations applied unconditionally to a SinglePartitionReadCommand
  * (default config, DataLimits.NONE, empty RowFilter):
- *   1. RTBoundValidator  (Stage.MERGED)
- *   2. QueryCancellationChecker
- *   3. WithoutPurgeableTombstones
- *   4. RTBoundValidator  (Stage.PURGED)
- *   5. MetricRecording
- *   6. RTBoundCloser
+ *   1. TrackingRowIterator
+ *   2. RTBoundValidator  (Stage.MERGED)
+ *   3. QueryCancellationChecker
+ *   4. WithoutPurgeableTombstones
+ *   5. RTBoundValidator  (Stage.PURGED)
+ *   6. MetricRecording
+ *   7. ReadCommandExecutionInfo, counting the fetched rows
+ *   8. RTBoundCloser
+ *   9. ReadCommandExecutionInfo, counting the returned rows
  *
  * Conditional transformations NOT applied in the default case tested here:
  *   - QuerySizeTracking          (requires trackWarnings=true AND a size threshold configured)
