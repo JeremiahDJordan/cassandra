@@ -522,7 +522,8 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
         NavigableSet<ByteBuffer> allowed = Sets.filter(universe.navigableKeySet(),
                                                       b -> {
                                                           String s = symbol.type().getString(b);
-                                                          return !s.contains("%") && !ByteBufferUtil.EMPTY_BYTE_BUFFER.equals(b);
+                                                          // DataStax's LIKE also takes '_' as a wildcard, which the model doesn't
+                                                          return !s.contains("%") && !s.contains("_") && !ByteBufferUtil.EMPTY_BYTE_BUFFER.equals(b);
                                                       });
 
         if (allowed.isEmpty())
