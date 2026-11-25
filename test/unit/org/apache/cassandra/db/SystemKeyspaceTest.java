@@ -60,8 +60,10 @@ import org.apache.cassandra.utils.TimeUUID;
 import static java.lang.String.format;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.SystemKeyspace.LOCAL;
+import static org.apache.cassandra.db.SystemKeyspace.PEERS_V2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -232,6 +234,26 @@ public class SystemKeyspaceTest
         int generation = SystemKeyspace.incrementAndGetGeneration();
         assertThat(generation).isBetween(now, now + 1);
         assertEquals(generation, readGossipGeneration());
+    }
+
+    @Test
+    public void testLoadHostIdsSkipsPeerWithoutHostId() throws UnknownHostException
+    {
+        // a peer row that has some of its columns but no host id yet
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.42");
+        Nodes.getInstance().awaitInflightUpdateCompletion();
+        executeInternal(format("INSERT INTO system.%s (peer, peer_port, data_center) VALUES (?, ?, 'dc1')", PEERS_V2),
+                        peer.getAddress(), peer.getPort());
+        Nodes.getInstance().reload();
+        try
+        {
+            assertNotNull(Nodes.peers().get(peer));
+            assertFalse(SystemKeyspace.loadHostIds().containsKey(peer));
+        }
+        finally
+        {
+            Nodes.peers().remove(peer, true, true);
+        }
     }
 
     private String getOlderVersionString()
