@@ -113,7 +113,7 @@ public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implem
                                                                                 sstable.descriptor.version.correspondingMessagingVersion(),
                                                                                 DeserializationHelper.Flag.LOCAL);
         ClusteringComparator comparator = sstable.metadata().comparator;
-        try (BigTableKeyReader it = (BigTableKeyReader)sstable.keyReader(true))
+        try (BigTableKeyReader it = (BigTableKeyReader) ((BigTableReader) sstable).keyReaderForScan(true))
         {
             if (it.isExhausted())
                 return;
@@ -136,31 +136,33 @@ public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implem
                 if (options.extendedVerification && blockCount > 0)
                 {
                     long expectedNextOffset = 0;
-                    RowIndexEntry.IndexInfoRetriever indexInfoRetriever = rowIndexEntry.openWithIndex(it.indexFile());
-                    for (int blockIndex = 0; blockIndex < blockCount; blockIndex++)
+                    try (RowIndexEntry.IndexInfoRetriever indexInfoRetriever = rowIndexEntry.openWithIndexForScan(it.indexFile()))
                     {
-                        IndexInfo indexInfo = indexInfoRetriever.columnsIndex(blockIndex);
-                        if (outputHandler.isDebugEnabled()) outputHandler.debug("indexInfo %s", indexInfo.toString(sstable.metadata()));
-
-                        long dataFileOffset = partitionBase + indexInfo.offset;
-                        if (expectedNextOffset != 0)
+                        for (int blockIndex = 0; blockIndex < blockCount; blockIndex++)
                         {
-                            if (expectedNextOffset != indexInfo.offset)
-                                throw new CorruptSSTableException(new IOException("Row entry indexInfo offset + width should match next block offset:" + indexInfo.offset + " expected: " + expectedNextOffset), it.toString());
+                            IndexInfo indexInfo = indexInfoRetriever.columnsIndex(blockIndex);
+                            if (outputHandler.isDebugEnabled()) outputHandler.debug("indexInfo %s", indexInfo.toString(sstable.metadata()));
+
+                            long dataFileOffset = partitionBase + indexInfo.offset;
+                            if (expectedNextOffset != 0)
+                            {
+                                if (expectedNextOffset != indexInfo.offset)
+                                    throw new CorruptSSTableException(new IOException("Row entry indexInfo offset + width should match next block offset:" + indexInfo.offset + " expected: " + expectedNextOffset), it.toString());
+                            }
+                            expectedNextOffset = indexInfo.offset + indexInfo.width;
+                            dataFile.seek(dataFileOffset);
+
+                            Unfiltered unfiltered = UnfilteredSerializer.serializer.deserialize(dataFile,
+                                                                                                sstable.header,
+                                                                                                deserializationHelper,
+                                                                                                BTreeRow.sortedBuilder());
+                            if (!Objects.equals(indexInfo.firstName, unfiltered.clustering()))
+                                throw new CorruptSSTableException(new IOException("Unfiltered clustering in index does not match data:{info=" + indexInfo.toString(sstable.metadata()) + ", row:" + unfiltered.clustering().toString(sstable.metadata()) + "}"), it.toString());
+
+                            if (comparator.compare(indexInfo.firstName, indexInfo.lastName) > 0)
+                                throw new CorruptSSTableException(new IOException("First name is > Last name:{info=" + indexInfo.toString(sstable.metadata()) + "}"), it.toString());
+
                         }
-                        expectedNextOffset = indexInfo.offset + indexInfo.width;
-                        dataFile.seek(dataFileOffset);
-
-                        Unfiltered unfiltered = UnfilteredSerializer.serializer.deserialize(dataFile,
-                                                                                            sstable.header,
-                                                                                            deserializationHelper,
-                                                                                            BTreeRow.sortedBuilder());
-                        if (!Objects.equals(indexInfo.firstName, unfiltered.clustering()))
-                            throw new CorruptSSTableException(new IOException("Unfiltered clustering in index does not match data:{info=" + indexInfo.toString(sstable.metadata()) + ", row:" + unfiltered.clustering().toString(sstable.metadata()) + "}"), it.toString());
-
-                        if (comparator.compare(indexInfo.firstName, indexInfo.lastName) > 0)
-                            throw new CorruptSSTableException(new IOException("First name is > Last name:{info=" + indexInfo.toString(sstable.metadata()) + "}"), it.toString());
-
                     }
                 }
             }

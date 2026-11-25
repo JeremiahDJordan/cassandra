@@ -248,6 +248,14 @@ public class RowIndexEntry extends AbstractRowIndexEntry
         return null;
     }
 
+    /**
+     * {@link #openWithIndex} for a scan, which reads the index file without the chunk cache.
+     */
+    public IndexInfoRetriever openWithIndexForScan(FileHandle indexFile)
+    {
+        return openWithIndex(indexFile);
+    }
+
     public interface IndexSerializer
     {
         void serialize(RowIndexEntry rie, DataOutputPlus out, ByteBuffer indexInfo) throws IOException;
@@ -773,6 +781,17 @@ public class RowIndexEntry extends AbstractRowIndexEntry
         @Override
         public IndexInfoRetriever openWithIndex(FileHandle indexFile)
         {
+            return openWithIndex(indexFile.createReader());
+        }
+
+        @Override
+        public IndexInfoRetriever openWithIndexForScan(FileHandle indexFile)
+        {
+            return openWithIndex(indexFile.createReaderForScan());
+        }
+
+        private IndexInfoRetriever openWithIndex(RandomAccessReader indexReader)
+        {
             indexEntrySizeHistogram.update(indexedPartSize + fieldsSerializedSize);
             indexInfoCountHistogram.update(columnsIndexCount);
             return new ShallowInfoRetriever(indexFilePosition +
@@ -780,7 +799,7 @@ public class RowIndexEntry extends AbstractRowIndexEntry
                                             VIntCoding.computeUnsignedVIntSize(indexedPartSize + fieldsSerializedSize) +
                                             fieldsSerializedSize,
                                             offsetsOffset - fieldsSerializedSize,
-                                            indexFile.createReader(), idxInfoSerializer);
+                                            indexReader, idxInfoSerializer);
         }
 
         @Override

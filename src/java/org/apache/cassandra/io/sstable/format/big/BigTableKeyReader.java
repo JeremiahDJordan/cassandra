@@ -92,7 +92,12 @@ public class BigTableKeyReader implements KeyReader
      */
     public static BigTableKeyReader createForScan(FileHandle indexFile, IndexSerializer serializer) throws IOException
     {
-        return create(indexFile, serializer, true, false);
+        return createForScan(indexFile, serializer, false);
+    }
+
+    public static BigTableKeyReader createForScan(FileHandle indexFile, IndexSerializer serializer, boolean detailed) throws IOException
+    {
+        return create(indexFile, serializer, true, detailed);
     }
 
     @SuppressWarnings({ "resource", "RedundantSuppression" }) // iFile and reader are closed in the BigTableKeyReader#close method
