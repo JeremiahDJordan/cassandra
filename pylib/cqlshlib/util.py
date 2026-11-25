@@ -31,6 +31,15 @@ except ImportError:
     HAS_LINE_PROFILER = False
 
 
+def server_error_message(err):
+    """
+    The message of the server in the given CQL error, or the text of the error if it has none, e.g. a driver timeout.
+    """
+    text = str(err.message if hasattr(err, 'message') else err)
+    _, separator, message = text.partition('message=')
+    return message.strip('"') if separator else text
+
+
 def find_common_prefix(strs):
     """
     Given a list (iterable) of strings, return the longest common prefix.
