@@ -26,11 +26,10 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLTester;
 
 
 @RunWith(Enclosed.class)
-public class TinySegmentFlushingFailureTest extends CQLTester
+public class TinySegmentFlushingFailureTest
 {
     /**
      * Set the necessary configuration before any tests run.
@@ -52,8 +51,6 @@ public class TinySegmentFlushingFailureTest extends CQLTester
         {
             throw new RuntimeException("Failed to set configuration segment_write_buffer_size = 0", e);
         }
-        
-        CQLTester.setUpClass();
     }
 
     /**
