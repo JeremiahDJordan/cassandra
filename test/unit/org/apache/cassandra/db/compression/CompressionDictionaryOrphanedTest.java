@@ -172,7 +172,7 @@ public class CompressionDictionaryOrphanedTest extends CQLTester
                                       index, "test data " + index);
             }
 
-            flush();
+            flush(keyspace(), tableName);
         }
 
         batch++;
