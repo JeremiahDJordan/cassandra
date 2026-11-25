@@ -261,6 +261,10 @@ Upgrading
     - CONTAINS, CONTAINS KEY, NOT CONTAINS and NOT CONTAINS KEY on a frozen collection clustering column with
       descending order are accepted (CASSANDRA-21742) instead of being refused with "Cannot use CONTAINS on
       non-collection column" or "Cannot use CONTAINS KEY on non-map column".
+    - Sets and maps returned by Java user-defined functions and aggregates are sorted as their type sorts them, also
+      where a call is used as a primary key, IN or condition value or in a selector. A primary key written before
+      from such a call keeps its unsorted bytes, and lookups and conditions that use the call miss it: write such
+      rows again and delete the old ones.
 
 4.0.20
 ======
