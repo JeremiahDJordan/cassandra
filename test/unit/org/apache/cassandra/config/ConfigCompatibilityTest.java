@@ -184,6 +184,7 @@ public class ConfigCompatibilityTest
     {
         diff(TEST_DIR + "/version=hcd-1.2.yml", ImmutableSet.<String>builder()
                                                          .addAll(REMOVED_IN_50)
+                                                         .addAll(REMOVED_IN_51)
                                                          // HCD 1.2 nested guardrails block, commented out in its
                                                          // cassandra.yaml; 5.0 guardrails are top-level properties
                                                          .add("guardrails")
@@ -197,6 +198,7 @@ public class ConfigCompatibilityTest
                          .add("Property memtable changed to nested type but is missing from SettingsTable.BACKWARDS_COMPATIBLE_NAMES. Add mapping for 'memtable' to its new nested property path.")
                          .add("Property memtable used to be a value-type, but now is nested type class org.apache.cassandra.config.Config$MemtableOptions")
                          .add("memtable types do not match; org.apache.cassandra.config.Config.MemtableOptions != java.util.Map")
+                         .add("require_client_auth types do not match; java.lang.String != java.lang.Boolean")
                          .build());
     }
 

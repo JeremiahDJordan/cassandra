@@ -123,6 +123,7 @@ import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.COUNTER
 import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.DYNAMIC_COMPOSITE;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.PRIMITIVE;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.UDT;
+import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.VECTOR;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeSupport.of;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.UNSUPPORTED;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.allowsEmpty;
@@ -548,8 +549,9 @@ public class AbstractTypeTest
     @SuppressWarnings("rawtypes")
     public void nestedDuration()
     {
+        // the generated vectors only have float elements
         qt().forAll(AbstractTypeGenerators.builder()
-                                          .withoutTypeKinds(COUNTER)
+                                          .withoutTypeKinds(COUNTER, VECTOR)
                                           .withPrimitives(DurationType.instance)
                                           .build())
             .checkAssert(type -> {

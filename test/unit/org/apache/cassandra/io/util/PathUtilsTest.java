@@ -20,6 +20,7 @@ package org.apache.cassandra.io.util;
 
 import java.io.IOException;
 import java.nio.file.FileSystem;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.spi.FileSystemProvider;
@@ -90,7 +91,7 @@ public class PathUtilsTest
 
         Mockito.when(deletedPath.getFileSystem()).thenReturn(fs);
         Mockito.when(fs.provider()).thenReturn(fsp);
-        Mockito.when(fsp.readAttributes(eq(deletedPath), eq(BasicFileAttributes.class), any())).thenReturn(attributes);
+        Mockito.when(fsp.readAttributes(eq(deletedPath), eq(BasicFileAttributes.class), any(LinkOption[].class))).thenReturn(attributes);
         Mockito.when(attributes.isDirectory()).thenReturn(false);
         Mockito.doThrow(new IOException("mock exception")).when(fsp).delete(deletedPath);
 

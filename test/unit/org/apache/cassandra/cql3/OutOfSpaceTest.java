@@ -42,6 +42,8 @@ import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.junit.Assert.fail;
 
 /**
@@ -58,7 +60,9 @@ public class OutOfSpaceTest extends CQLTester
      */
     @BeforeClass
     public static void setUpClass()
-    {   DatabaseDescriptor.daemonInitialization();
+    {
+        JOIN_RING.setBoolean(false); // required to start gossiper without setting tokens
+        DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         ServerTestUtils.prepareServerNoRegister();
         ServerTestUtils.markCMS();
@@ -94,6 +98,7 @@ public class OutOfSpaceTest extends CQLTester
     {
         makeTable();
 
+        Gossiper.instance.start((int) (currentTimeMillis() / 1000));
         DiskFailurePolicy oldPolicy = DatabaseDescriptor.getDiskFailurePolicy();
         try (Closeable c = Util.markDirectoriesUnwriteable(getCurrentColumnFamilyStore()))
         {
@@ -105,6 +110,7 @@ public class OutOfSpaceTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setDiskFailurePolicy(oldPolicy);
+            StorageService.instance.stopGossiping();
         }
     }
 

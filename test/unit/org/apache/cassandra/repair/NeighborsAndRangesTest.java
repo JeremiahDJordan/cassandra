@@ -66,7 +66,7 @@ public class NeighborsAndRangesTest extends AbstractRepairTest
         assertThat(neighborsAndRanges.shouldExcludeDeadParticipants).isFalse();
         assertThat(neighborsAndRanges.participants).hasSize(2); // excluded local host
         assertThat(neighborsAndRanges.commonRanges).hasSize(1); // all in one common range
-        assertThat(neighborsAndRanges.filterCommonRanges("ks", new String[] { "cf"})).isSameAs(neighborsAndRanges.commonRanges);
+        assertThat(neighborsAndRanges.filterCommonRanges("ks", new String[] { "cf"})).isSameAs(neighborsAndRanges);
     }
 
     private static NeighborsAndRanges create(Map<String, String> options)

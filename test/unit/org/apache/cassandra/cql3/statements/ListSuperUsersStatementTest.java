@@ -127,6 +127,6 @@ public class ListSuperUsersStatementTest extends CQLTester
     public void testListSuperUserStatementToString()
     {
         ListSuperUsersStatement listSuperUsersStatement = new ListSuperUsersStatement();
-        assertEquals("ListSuperUsersStatement[bindVariables=<null>]", listSuperUsersStatement.toString());
+        assertEquals("ListSuperUsersStatement[bindVariables=<null>,rawCQLStatement=<null>]", listSuperUsersStatement.toString());
     }
 }

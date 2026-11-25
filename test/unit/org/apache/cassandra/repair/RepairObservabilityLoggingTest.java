@@ -36,6 +36,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.state.SyncState;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamState;
@@ -63,6 +64,7 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     public static void setupClass()
     {
         SchemaLoader.prepareServer();
+        SchemaLoader.createKeyspace("ks1", KeyspaceParams.simple(1), SchemaLoader.standardCFMD("ks1", "tbl1"));
     }
 
     private ListAppender<ILoggingEvent> streamingAppender;

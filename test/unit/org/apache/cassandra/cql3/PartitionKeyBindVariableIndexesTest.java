@@ -56,6 +56,9 @@ public class PartitionKeyBindVariableIndexesTest extends CQLTester
         assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE k > ? ALLOW FILTERING");
         assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE k >= ? ALLOW FILTERING");
         assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE k BETWEEN ? AND ? ALLOW FILTERING");
+
+        // filtering with LIKE needs a string column
+        createTable("CREATE TABLE %s (k text PRIMARY KEY, v int)");
         assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE k LIKE ? ALLOW FILTERING");
     }
 

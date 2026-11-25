@@ -230,7 +230,9 @@ public final class AbstractTypeGenerators
     FloatType.instance,
     Int32Type.instance,
     IntegerType.instance,
-    LongType.instance
+    LongType.instance,
+
+    DateRangeType.instance
     );
 
     public static Iterable<AbstractType<?>> meaninglessEmptyness()
