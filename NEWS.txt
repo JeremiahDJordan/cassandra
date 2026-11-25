@@ -270,6 +270,11 @@ Upgrading
       keeps its unsorted bytes: a lookup, update or delete that binds the same value misses that row, and a write
       that binds it creates a second row. Scans still return such rows; write them again under the sorted key and
       remove the old rows, for example with a range or partition deletion.
+    - In a selection, a descending clustering column has the type of an ascending one, so functions, operations and
+      field, element and slice selections on it, its UDT fields and collection elements are accepted (e.g. sum(u.x),
+      m[1] + 1, similarity_cosine(v, ...)), max and min over list and tuple selections of it are no longer swapped,
+      and a cast of it to its own type is a no-op whose result column is named after the column (ck, not
+      cast(ck as int)).
 
 4.0.20
 ======
