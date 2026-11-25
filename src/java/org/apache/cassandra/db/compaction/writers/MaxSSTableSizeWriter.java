@@ -97,6 +97,7 @@ public class MaxSSTableSizeWriter extends CompactionAwareWriter
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
+                         .setCompressionDictionaryManager(realm.compressionDictionaryManager())
                          .build(txn, realm);
     }
 
