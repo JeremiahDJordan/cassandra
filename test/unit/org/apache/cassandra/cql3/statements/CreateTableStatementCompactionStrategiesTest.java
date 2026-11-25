@@ -29,6 +29,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -58,6 +59,7 @@ public class CreateTableStatementCompactionStrategiesTest extends CQLTester
     public static void setup() throws Exception
     {
         SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1));
+        ServerTestUtils.markCMS();
     }
 
     @Test
