@@ -199,6 +199,15 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
         .setup(cluster -> {})
         .runAfterClusterUpgrade(cluster -> {
             IInvokableInstance node1 = (IInvokableInstance) cluster.get(1);
+            // until cms initialize the scheduler takes the history under the pre-upgrade host ids as the cluster's
+            long start = System.currentTimeMillis();
+            insertHistory(cluster, hostId(node1, 1), start - 300_000, start - 290_000);
+            insertHistory(cluster, hostId(node1, 2), start - 200_000, start - 190_000);
+            insertHistory(cluster, hostId(node1, 3), start - 100_000, start - 90_000);
+            assertEquals("MY_TURN", myTurnToRunRepair(node1));
+            assertEquals("NOT_MY_TURN", myTurnToRunRepair((IInvokableInstance) cluster.get(2)));
+            cluster.coordinator(1).execute("TRUNCATE system_distributed.auto_repair_history", ConsistencyLevel.ALL);
+
             // until cms initialize the nodes keep their pre-upgrade host ids, which the priority is written under
             String preUpgradeHostId3 = hostId(node1, 3);
             node1.runOnInstance(() -> AutoRepairService.instance.setRepairPriorityForHosts(AutoRepairConfig.RepairType.FULL.toString(), "127.0.0.3"));
