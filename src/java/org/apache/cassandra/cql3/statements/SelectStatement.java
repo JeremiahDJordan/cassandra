@@ -522,6 +522,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             throw new InvalidRequestException("Paging in bytes cannot be specified for aggregation queries");
 
+        // once, even if the query is read again
+        if (!skipsPaging(query, pageSize, aggregationSpec))
+            pageSize.guard(table(), state.getClientState());
+
         try
         {
             rows = executeQuery(query, cl, state, options, selectors, pageSize, nowInSec, userLimit, userOffset,
@@ -566,7 +570,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                             Dispatcher.RequestTime requestTime,
                                             boolean unmask)
     {
-        if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
+        if (skipsPaging(query, pageSize, aggregationSpec))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
                            requestTime, unmask);
 
@@ -582,6 +586,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                        aggregationSpec,
                        requestTime,
                        unmask);
+    }
+
+    /**
+     * Whether the given read of a client request is read without a pager.
+     */
+    private boolean skipsPaging(ReadQuery query, PageSize pageSize, @Nullable AggregationSpecification aggregationSpec)
+    {
+        return aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK());
     }
 
     /**
@@ -618,7 +630,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      * Apart from substituting {@code query} for {@link #getQuery(QueryOptions, ClientState, ColumnFilter, long, int, int, int, AggregationSpecification, PotentialTxnConflicts)},
      * this runs the same code as {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} — both
      * delegate to {@link #execute(QueryState, QueryOptions, ReadQuery, Dispatcher.RequestTime)}: consistency
-     * validation, guardrails ({@link #validateQueryOptions}, {@code pageSize.guard}), the per-query validation
+     * validation, guardrails ({@link #validateQueryOptions}, and the page size guardrails when paging), the per-query validation
      * {@code getQuery} applies to the query it builds ({@link ReadQuery#validateSelectOptions(SelectOptions, ClientState)},
      * {@link ReadQuery#maybeValidateIndexes()}), read-threshold tracking
      * ({@link ReadQuery#trackWarnings()}), selection/projection, user {@code LIMIT}/{@code OFFSET}, aggregation,
@@ -911,8 +923,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                        Dispatcher.RequestTime requestTime,
                                        boolean unmask)
     {
-        pageSize.guard(table(), state.getClientState());
-
         if (aggregationSpecFactory != null)
         {
             if (!restrictions.hasPartitionKeyRestrictions())
@@ -1037,6 +1047,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 }
             }
 
+            pageSize.guard(table(), state.getClientState());
             QueryPager pager = getPager(query, options);
 
             return execute(state,

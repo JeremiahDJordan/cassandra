@@ -39,6 +39,10 @@ import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -51,6 +55,13 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.OutboundConnections;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -439,6 +450,54 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                 }
                 Assertions.assertThat(ranges).as(query).isNotEmpty().doesNotHaveDuplicates();
             }
+        }
+    }
+
+    /**
+     * When node 3, below DS 10, refuses a paged read, the client gets the page size warning once.
+     */
+    @Test
+    public void testPageSizeWarningOfRefusedRead() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withInstanceInitializer(BB::installThirdNodeBelowDS10)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK)
+                                                                       .set("read_request_timeout", "60s")
+                                                                       .set("range_request_timeout", "60s")
+                                                                       .set("page_size_warn_threshold", 5))
+                                           .start(), RF))
+        {
+            createGroups(cluster, 30);
+            String query = withKeyspace("SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'");
+            waitForMarkExpiry();
+            long refusals = refusals(cluster, 1, 3);
+            List<String> warnings = cluster.get(1).callOnInstance(() -> executeAsClient(query, 100));
+            Assertions.assertThat(refusals(cluster, 1, 3)).isGreaterThan(refusals);
+            Assertions.assertThat(warnings).filteredOn(warning -> warning.contains("page size")).hasSize(1);
+        }
+    }
+
+    /** Reads the first page of the given query as a client, for the guardrails, and returns the client warnings. */
+    private static List<String> executeAsClient(String query, int pageSize)
+    {
+        ClientState state = ClientState.forExternalCalls(new InetSocketAddress(FBUtilities.getJustLocalAddress(), 9042));
+        CQLStatement statement = QueryProcessor.getStatement(query, state);
+        statement.validate(state);
+        QueryOptions options = QueryOptions.create(org.apache.cassandra.db.ConsistencyLevel.ALL, Collections.emptyList(), false,
+                                                   PageSize.inRows(pageSize), null, null, ProtocolVersion.CURRENT, null);
+        ClientWarn.instance.captureWarnings();
+        CoordinatorWarnings.init();
+        try
+        {
+            statement.execute(new QueryState(state), options, Dispatcher.RequestTime.forImmediateExecution());
+            CoordinatorWarnings.done();
+            List<String> warnings = ClientWarn.instance.getWarnings();
+            return warnings == null ? Collections.emptyList() : new ArrayList<>(warnings);
+        }
+        finally
+        {
+            CoordinatorWarnings.reset();
+            ClientWarn.instance.resetWarnings();
         }
     }
 

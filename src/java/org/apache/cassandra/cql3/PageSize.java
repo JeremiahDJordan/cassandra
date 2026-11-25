@@ -144,7 +144,10 @@ public class PageSize
         if (unit == PageUnit.ROWS)
             Guardrails.pageSize.guard(size, what, false, state);
         else if (unit == PageUnit.BYTES)
+        {
             Guardrails.pageWeight.guard(size, what, false, state);
+            Guardrails.pageSizeInBytes.guard(size, what, false, state);
+        }
     }
 
     @Override
