@@ -265,6 +265,11 @@ Upgrading
       where a call is used as a primary key, IN or condition value or in a selector. A primary key written before
       from such a call keeps its unsorted bytes, and lookups and conditions that use the call miss it: write such
       rows again and delete the old ones.
+    - The sets and maps in bound tuples, UDTs and vectors, and in the bound value of a descending clustering column,
+      are sorted and deduplicated, as in literals. A primary key written before from such an unsorted bound value
+      keeps its unsorted bytes: a lookup, update or delete that binds the same value misses that row, and a write
+      that binds it creates a second row. Scans still return such rows; write them again under the sorted key and
+      remove the old rows, for example with a range or partition deletion.
 
 4.0.20
 ======
