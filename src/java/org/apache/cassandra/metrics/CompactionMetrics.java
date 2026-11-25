@@ -32,6 +32,7 @@ import com.codahale.metrics.DerivativeGauge;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Meter;
 import com.codahale.metrics.Timer;
+import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -41,7 +42,6 @@ import org.apache.cassandra.db.compaction.CompactionAggregateStatistics;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionStrategyStatistics;
 import org.apache.cassandra.db.compaction.TableOperation;
-import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -327,16 +327,11 @@ public class CompactionMetrics
      * If the keyspace does not exist, returns an empty list.
      * This is useful to avoid throwing when a keyspace gets dropped while we are iterating all keyspaces.
      */
-    private static Collection<ColumnFamilyStore> getColumnFamilyStores(String keyspaceName)
+    @VisibleForTesting
+    static Collection<ColumnFamilyStore> getColumnFamilyStores(String keyspaceName)
     {
-        try
-        {
-            return Keyspace.open(keyspaceName).getColumnFamilyStores();
-        }
-        catch (UnknownKeyspaceException e)
-        {
-            return Collections.emptyList();
-        }
+        Keyspace keyspace = Keyspace.openIfExists(keyspaceName);
+        return keyspace == null ? Collections.emptyList() : keyspace.getColumnFamilyStores();
     }
 
     /**
