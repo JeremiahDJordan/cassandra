@@ -74,7 +74,6 @@ public class VectorCompactionBench extends SAITester
     public void setup() throws Throwable
     {
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         beforeTest();
 
         // Load the SIFT dataset

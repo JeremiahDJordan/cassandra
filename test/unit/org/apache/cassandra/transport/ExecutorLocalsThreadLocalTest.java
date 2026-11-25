@@ -58,7 +58,6 @@ public class ExecutorLocalsThreadLocalTest extends CQLTester
     @BeforeClass
     public static void setupDD()
     {
-        prepareServer();
         requireNetwork();
         DatabaseDescriptor.daemonInitialization();
     }

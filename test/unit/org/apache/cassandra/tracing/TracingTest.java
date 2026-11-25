@@ -58,7 +58,6 @@ public final class TracingTest extends CQLTester
     @BeforeClass
     public static void setupDD()
     {
-        prepareServer();
         requireNetwork();
         DatabaseDescriptor.daemonInitialization();
     }

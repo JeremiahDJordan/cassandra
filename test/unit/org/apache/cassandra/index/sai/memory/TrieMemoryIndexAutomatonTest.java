@@ -23,7 +23,7 @@ import java.util.Random;
 import java.util.TreeSet;
 
 import org.apache.lucene.util.automaton.CompiledAutomaton;
-import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
@@ -70,8 +70,8 @@ public class TrieMemoryIndexAutomatonTest
     private TableMetadata table;
     private IndexContext indexContext;
 
-    @Before
-    public void setup()
+    @BeforeClass
+    public static void setUpClass()
     {
         SchemaLoader.prepareServer();
     }
