@@ -698,6 +698,43 @@ public class CQLConnectionTest
     }
 
     @Test
+    public void releasesStartupAllocationWhenStartupFails() throws Exception
+    {
+        // processing the STARTUP records client metrics
+        ClientMetrics.instance.init(Collections.emptyList());
+        // no other test connects from this address
+        InetAddress peer = InetAddress.getByName("127.0.0.3");
+        EmbeddedChannel channel = new EmbeddedChannel()
+        {
+            @Override
+            protected SocketAddress remoteAddress0()
+            {
+                return new InetSocketAddress(peer, 9042);
+            }
+        };
+        channel.pipeline().addLast(new InitialConnectionHandler(new Envelope.Decoder(StartupMessage.maxEncodedSize()),
+                                                                (ch, version) -> new ServerConnection(ch, version, new NoOpTracker()),
+                                                                ServerConfigurator.builder().build()));
+        channel.pipeline().addLast(PreV5Handlers.ExceptionHandler.instance);
+
+        // held across the STARTUP, so a reference the connection kept would keep this instance
+        ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        Map<String, String> options = new HashMap<>();
+        options.put(StartupMessage.CQL_VERSION, QueryProcessor.CQL_VERSION.toString());
+        options.put(StartupMessage.COMPRESSION, "unknown");
+        Envelope startup = new StartupMessage(options).encode(ProtocolVersion.V5, 0);
+        channel.writeInbound(Unpooled.wrappedBuffer(startup.encodeHeader(), startup.body));
+
+        assertEquals(0, allocator.endpointUsing());
+
+        // releasing the last reference removes the allocator, so the next lookup creates a new one
+        allocator.release();
+        ClientResourceLimits.Allocator next = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        next.release();
+        assertNotSame(allocator, next);
+    }
+
+    @Test
     public void releasesStartupAllocationWhenClientResetsConnection() throws Throwable
     {
         int connections = 128;
