@@ -507,14 +507,25 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
             ClientWarn.instance.captureWarnings();
 
-        QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
-
         Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
 
         // Capture ExecutorLocals containing thread-local state (TraceState, ClientWarn, RequestSensors,
         // OperationContext) before async execution and restore in the callback, which may be on a different thread.
         ExecutorLocals executorLocals = ExecutorLocals.current();
-        return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+        Future<Message.Response> response;
+        try
+        {
+            QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
+            response = request.execute(qstate, requestTime);
+        }
+        catch (Throwable t)
+        {
+            // a STARTUP its validation refuses is answered with an error, as processRequest answers other requests
+            JVMStabilityInspector.inspectThrowable(t);
+            ClientWarn.instance.resetWarnings();
+            return ImmediateFuture.success(ErrorMessage.fromExceptionNoStreamId(t));
+        }
+        return response.addCallback((result, ignored) -> {
             try (Closeable close = executorLocals.get())
             {
                 if (result != null)
