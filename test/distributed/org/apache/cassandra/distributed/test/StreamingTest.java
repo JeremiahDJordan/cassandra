@@ -46,6 +46,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.messages.StreamMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRow;
@@ -149,7 +150,10 @@ public class StreamingTest extends TestBaseImpl
         try (Cluster cluster = builder().withNodes(2)
                                        .withDataDirCount(1)
                                        // disable entire sstable streaming so the per-section CassandraStreamReader/Writer path is used
-                                       .withConfig(config -> config.with(NETWORK).set("stream_entire_sstables", !uncompressed))
+                                       // DataStax 4.0 messaging versions read the bti "c" sstables that HCD_1 writes, not "d"
+                                       .withConfig(config -> config.with(NETWORK)
+                                                                   .set("stream_entire_sstables", !uncompressed)
+                                                                   .set("storage_compatibility_mode", StorageCompatibilityMode.HCD_1.toString()))
                                        .withInstanceInitializer((classLoader, node) -> initializeMessagingVersion(classLoader, node == 1 ? sourceVersion : targetVersion))
                                        .start())
         {
