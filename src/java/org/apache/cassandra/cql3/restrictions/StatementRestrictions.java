@@ -556,10 +556,12 @@ public class StatementRestrictions
             {
                 if (element.containsCustomExpressions())
                 {
-                    CustomIndexExpression customExpression = prepareCustomIndexExpression(element.expressions(),
-                                                                                          boundNames,
-                                                                                          indexRegistry);
-                    filterRestrictionsBuilder.add(customExpression);
+                    List<CustomIndexExpression> expressions = element.expressions();
+                    if (expressions.size() > 1 && !indexRegistry.supportsMultipleIndexExpressions())
+                        throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
+
+                    for (CustomIndexExpression expression : expressions)
+                        filterRestrictionsBuilder.add(prepareCustomIndexExpression(expression, boundNames, indexRegistry));
                 }
 
                 hasQueryableClusteringColumnIndex = clusteringColumnsRestrictions.hasSupportingIndex(indexRegistry, indexHints);
@@ -876,15 +878,10 @@ public class StatementRestrictions
             return receiver;
         }
 
-        private CustomIndexExpression prepareCustomIndexExpression(List<CustomIndexExpression> expressions,
+        private CustomIndexExpression prepareCustomIndexExpression(CustomIndexExpression expression,
                                                                    VariableSpecifications boundNames,
                                                                    IndexRegistry indexRegistry)
         {
-            if (expressions.size() > 1)
-                throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
-
-            CustomIndexExpression expression = expressions.get(0);
-
             QualifiedName name = expression.targetIndex;
 
             if (name.hasKeyspace() && !name.getKeyspace().equals(table.keyspace))
