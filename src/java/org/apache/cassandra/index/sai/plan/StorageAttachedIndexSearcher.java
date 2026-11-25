@@ -53,6 +53,7 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
@@ -61,6 +62,7 @@ import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.monitoring.Monitorable;
@@ -71,6 +73,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -1258,6 +1261,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         private final DecoratedKey key;
         private final Row staticRow;
+        private final ColumnFilter allColumns;
+
+        // the deletion of the range tombstone the iteration is in, folded into the matched rows when the markers aren't
+        // returned, so that replica filtering protection shadows the stale rows of other replicas with it
+        private DeletionTime activeDeletion = DeletionTime.LIVE;
 
         public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter, boolean matchTombstones)
         {
@@ -1274,6 +1282,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.matchTombstones = matchTombstones;
             this.key = partition.partitionKey();
             this.staticRow = partition.staticRow();
+            this.allColumns = matchTombstones ? null : ColumnFilter.all(partition.metadata());
         }
 
         public boolean matchesStaticRow()
@@ -1292,11 +1301,23 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 {
                     if (matchTombstones)
                         return row;
+
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
+                    if (marker.isClose(isReverseOrder()))
+                        activeDeletion = DeletionTime.LIVE;
+                    if (marker.isOpen(isReverseOrder()))
+                        activeDeletion = marker.openDeletionTime(isReverseOrder());
                     continue;
                 }
 
                 if (!((Row) row).isStatic() && filter.isSatisfiedBy(key, row, staticRow))
-                    return row;
+                {
+                    if (matchTombstones || activeDeletion.isLive())
+                        return row;
+                    Row withDeletion = ((Row) row).filter(allColumns, activeDeletion, true, metadata());
+                    if (withDeletion != null)
+                        return withDeletion;
+                }
             }
             return endOfData();
         }
