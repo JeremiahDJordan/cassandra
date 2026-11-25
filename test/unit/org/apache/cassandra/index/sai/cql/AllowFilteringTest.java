@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.index.sai.cql;
 
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -1376,5 +1377,177 @@ public class AllowFilteringTest extends SAITester
             assertInvalidMessage("Invalid null or unset value for LIKE on column i",
                                  "SELECT k FROM %s WHERE i LIKE ?", pattern);
         }
+    }
+
+    @Test
+    public void testInOnIndexedFixedLengthColumnIsPostFiltered() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 uuid, v2 int)");
+        createIndex("CREATE INDEX ON %s(v2) USING 'sai'");
+
+        execute("INSERT INTO %s (k, v1, v2) VALUES (1, 00000000-0000-4000-8000-000000000001, 1)");
+        execute("INSERT INTO %s (k, v1, v2) VALUES (2, 00000000-0000-4000-8000-000000000002, 1)");
+        execute("INSERT INTO %s (k, v1, v2) VALUES (3, 00000000-0000-4000-8000-000000000003, 2)");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v1 IN (00000000-0000-4000-8000-000000000001, 00000000-0000-4000-8000-000000000003) AND v2 = 1 ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v1 IN (00000000-0000-4000-8000-000000000001, 00000000-0000-4000-8000-000000000002) AND v2 = 1 ALLOW FILTERING"), row(1), row(2));
+            assertEmpty(execute("SELECT k FROM %s WHERE v1 IN (00000000-0000-4000-8000-000000000003, 00000000-0000-4000-8000-000000000004) AND v2 = 1 ALLOW FILTERING"));
+        });
+    }
+
+    @Test
+    public void testInOnIndexedInetColumnIsPostFiltered() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 inet, v2 int)");
+        createIndex("CREATE INDEX ON %s(v2) USING 'sai'");
+
+        execute("INSERT INTO %s (k, v1, v2) VALUES (1, '127.0.0.1', 1)");
+        execute("INSERT INTO %s (k, v1, v2) VALUES (2, '2001:db8::1', 1)");
+        execute("INSERT INTO %s (k, v1, v2) VALUES (3, '127.0.0.3', 2)");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v1 IN ('127.0.0.1', '127.0.0.3') AND v2 = 1 ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v1 IN ('127.0.0.1', '2001:db8::1') AND v2 = 1 ALLOW FILTERING"), row(1), row(2));
+            assertEmpty(execute("SELECT k FROM %s WHERE v1 IN ('127.0.0.3', '2001:db8::2') AND v2 = 1 ALLOW FILTERING"));
+        });
+    }
+
+    @Test
+    public void testUnindexedFrozenCollectionRegularColumn() throws Throwable
+    {
+        assertUnindexedCollections(true, false);
+    }
+
+    @Test
+    public void testUnindexedFrozenCollectionClusteringColumn() throws Throwable
+    {
+        assertUnindexedCollections(true, true);
+    }
+
+    @Test
+    public void testUnindexedNonFrozenCollectionRegularColumn() throws Throwable
+    {
+        assertUnindexedCollections(false, false);
+    }
+
+    private void assertUnindexedCollections(boolean frozen, boolean clusteringColumn) throws Throwable
+    {
+        String typeFormat = frozen ? "frozen<%s>" : "%s";
+        String primaryKey = clusteringColumn ? "PRIMARY KEY (k, x, m, s, l)" : "PRIMARY KEY (k, x)";
+
+        createTable(String.format("CREATE TABLE %%s (k int, x int, m %s, s %s, l %s, v int, %s)",
+                                  String.format(typeFormat, "map<int, int>"), String.format(typeFormat, "set<int>"), String.format(typeFormat, "list<int>"), primaryKey));
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+
+        execute("INSERT INTO %s (k, x, m, s, l, v) VALUES (0, 0, {1: 10}, {1}, [1], 1)");
+        execute("INSERT INTO %s (k, x, m, s, l, v) VALUES (1, 0, {2: 20}, {2}, [2], 1)");
+
+        beforeAndAfterFlush(() -> {
+            if (frozen)
+            {
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND m = {2: 20} ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND s = {2} ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND l = [2] ALLOW FILTERING"), row(1));
+            }
+            else
+            {
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND m CONTAINS KEY 2 ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND m CONTAINS 20 ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND s CONTAINS 2 ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND l CONTAINS 2 ALLOW FILTERING"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v = 1 AND m[2] = 20 ALLOW FILTERING"), row(1));
+            }
+        });
+    }
+
+    @Test
+    public void testUnindexedFrozenMapRangeRestriction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m frozen<map<int, text>>, v int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+
+        execute("INSERT INTO %s (pk, ck, m, v) VALUES (1, 1, {1: 'a'}, 7)");
+        execute("INSERT INTO %s (pk, ck, m, v) VALUES (1, 2, {5: 'm'}, 7)");
+        execute("INSERT INTO %s (pk, ck, m, v) VALUES (1, 3, {9: 'z'}, 7)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT ck FROM %s WHERE v = 7 AND m >= {5: 'm'} ALLOW FILTERING"), row(2), row(3));
+            assertRows(execute("SELECT ck FROM %s WHERE v = 7 AND m < {5: 'm'} ALLOW FILTERING"), row(1));
+            assertEmpty(execute("SELECT ck FROM %s WHERE v = 7 AND m > {9: 'z'} ALLOW FILTERING"));
+        });
+    }
+
+    @Test
+    public void testUnindexedInetColumnWithEmptyValuePostFiltersCorrectly() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i inet, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+
+        execute("INSERT INTO %s (k, i, v) VALUES (0, blobAsInet(0x), 1)");
+        execute("INSERT INTO %s (k, i, v) VALUES (1, '127.0.0.1', 1)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE v = 1 AND i >= '127.0.0.1' ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v = 1 AND i >= blobAsInet(0x) ALLOW FILTERING"), row(0), row(1));
+        });
+    }
+
+    @Test
+    public void testInOnUnindexedLargeVarint() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, x varint, v int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        BigInteger base = BigInteger.ONE.shiftLeft(160);
+        execute("INSERT INTO %s (k, c, x, v) VALUES (7, 0, ?, 1)", base.add(BigInteger.ONE));
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT k FROM %s WHERE k = 7 AND v = 1 AND x IN (?, ?) ALLOW FILTERING", base, BigInteger.TEN)));
+    }
+
+    @Test
+    public void testMultiValueInOnUnindexedFrozenList() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        execute("INSERT INTO %s (k, l, v) VALUES (1, [1], 1)");
+        execute("INSERT INTO %s (k, l, v) VALUES (2, [2], 1)");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s WHERE v = 1 AND l IN ([1], [3]) ALLOW FILTERING"), row(1)));
+    }
+
+    @Test
+    public void testMultiValueInOnUnindexedFrozenMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<int, int>>, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        execute("INSERT INTO %s (k, m, v) VALUES (1, {1: 1}, 1)");
+        execute("INSERT INTO %s (k, m, v) VALUES (2, {2: 2}, 1)");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s WHERE v = 1 AND m IN ({1: 1}, {3: 3}) ALLOW FILTERING"), row(1)));
+    }
+
+    @Test
+    public void testInvertedBetweenOnUnindexedInet() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, i inet, v int, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, i, v) VALUES (7, 0, '10.0.0.9', 1)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT c FROM %s WHERE k = 7 AND v = 1 AND i >= '10.0.0.5' AND i <= '10.0.0.1' ALLOW FILTERING")));
+    }
+
+    @Test
+    public void testInvertedRangeWithAnalyzedIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, x int, t text, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s(t) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
+        execute("INSERT INTO %s (k, c, x, t) VALUES (7, 0, 7, 'a')");
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT k FROM %s WHERE t = 'A' AND x >= 5 AND x <= 2 ALLOW FILTERING")));
+    }
+
+    @Test
+    public void testUnindexedFrozenListRangeRestriction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        execute("INSERT INTO %s (k, l, v) VALUES (1, [1], 1)");
+        execute("INSERT INTO %s (k, l, v) VALUES (2, [5], 1)");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s WHERE v = 1 AND l >= [0] AND l <= [2] ALLOW FILTERING"), row(1)));
     }
 }

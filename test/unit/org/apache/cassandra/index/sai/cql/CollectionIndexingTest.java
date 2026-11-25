@@ -587,4 +587,39 @@ public class CollectionIndexingTest extends SAITester.Versioned
             assertRows(execute("SELECT k1 FROM %s WHERE v = 1 AND k2 NOT CONTAINS 3 ALLOW FILTERING"), row(1));
         });
     }
+
+    @Test
+    public void testReversedFrozenCollectionClusteringKeysWithFullIndex() throws Throwable
+    {
+        assertFrozenCollectionClusteringKeysWithFullIndex("ck0 DESC, ck1 DESC");
+    }
+
+    @Test
+    public void testReversedIndexedFrozenCollectionClusteringKeyWithFullIndex() throws Throwable
+    {
+        assertFrozenCollectionClusteringKeysWithFullIndex("ck0 DESC, ck1 ASC");
+    }
+
+    @Test
+    public void testReversedUnindexedFrozenCollectionClusteringKeyWithFullIndex() throws Throwable
+    {
+        assertFrozenCollectionClusteringKeysWithFullIndex("ck0 ASC, ck1 DESC");
+    }
+
+    @Test
+    public void testNonReversedFrozenCollectionClusteringKeysWithFullIndex() throws Throwable
+    {
+        assertFrozenCollectionClusteringKeysWithFullIndex("ck0 ASC, ck1 ASC");
+    }
+
+    private void assertFrozenCollectionClusteringKeysWithFullIndex(String clusteringOrder) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck0 frozen<set<float>>, ck1 frozen<list<double>>, v int, PRIMARY KEY (pk, ck0, ck1)) WITH CLUSTERING ORDER BY (" + clusteringOrder + ')');
+        createIndex("CREATE CUSTOM INDEX ON %s(FULL(ck0)) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck0, ck1, v) VALUES (1, {1.5}, [2.5], 100)");
+        execute("INSERT INTO %s (pk, ck0, ck1, v) VALUES (2, {1.5}, [2.5], 200)");
+
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE ck1 = [2.5] AND ck0 = {1.5} ALLOW FILTERING"), row(1), row(2)));
+    }
 }
