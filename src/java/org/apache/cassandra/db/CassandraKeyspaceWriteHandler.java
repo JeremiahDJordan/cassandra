@@ -29,6 +29,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -52,6 +53,9 @@ public class CassandraKeyspaceWriteHandler implements KeyspaceWriteHandler
         try
         {
             group = Keyspace.writeOrder.start();
+
+            // checked before the commit log write, as replay applies every logged mutation
+            ConsensusMigrationMutationHelper.validateSafeToExecuteNonTransactionally(mutation);
 
             // A memtable that predates columns of the write cannot store it; see ColumnFamilyStore#switchMemtableIfOutdatedFor.
             for (int attempt = 0; attempt < MAX_MEMTABLE_SWITCHES_PER_WRITE && switchOutdatedMemtables(mutation, group); attempt++)

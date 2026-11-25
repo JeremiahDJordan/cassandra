@@ -55,6 +55,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -397,8 +398,9 @@ public class CommitLogReplayer implements CommitLogReadHandler
                         // if it is the last known segment, if we are after the commit log segment position
                         if (shouldReplay(update.metadata().id, commitLogReplayer, desc.id, entryLocation))
                         {
+                            // The mutation was accepted when it was logged, even if its range has since started migrating to Accord
                             if (newPUCollector == null)
-                                newPUCollector = new Mutation.PartitionUpdateCollector(mutation.getKeyspaceName(), mutation.key());
+                                newPUCollector = new Mutation.PartitionUpdateCollector(mutation.getKeyspaceName(), mutation.key(), PotentialTxnConflicts.ALLOW);
                             newPUCollector.add(update);
                             replayedCount++;
                             updatesAndPositions.add(Triple.of(update, desc.id, entryLocation));
