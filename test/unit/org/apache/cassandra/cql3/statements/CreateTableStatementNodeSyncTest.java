@@ -29,6 +29,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.schema.KeyspaceParams;
 
@@ -59,6 +60,7 @@ public class CreateTableStatementNodeSyncTest extends CQLTester
     {
         decorateCQLWithTestNames = false;
         SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1));
+        ServerTestUtils.markCMS();
     }
 
     @Test
