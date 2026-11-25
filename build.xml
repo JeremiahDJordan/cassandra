@@ -2568,10 +2568,11 @@
 
   <macrodef name="testlist-simulator">
     <attribute name="test.file.list" />
+    <attribute name="test.name" default="${test.name}"/>
     <sequential>
       <testmacrohelper inputdir="${test.simulator-test.src}" timeout="${test.timeout}"
                        forkmode="perTest" showoutput="true"
-                       exclude="**/*.java" filelist="@{test.file.list}"
+                       exclude="**/*.java" filelist="@{test.file.list}" testname="@{test.name}"
                        maxmemory="8g">
         <jvmarg line="${_simulator.jvmargs_concat}"/>
       </testmacrohelper>
