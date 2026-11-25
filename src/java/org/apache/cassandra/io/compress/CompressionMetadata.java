@@ -303,7 +303,7 @@ public class CompressionMetadata extends WrappedSharedCloseable
 
         CompressionParams parameters;
         long dataLength;
-        CompressionChunkOffsets chunkOffsets;
+        CompressionChunkOffsets chunkOffsets = null;
         long compressedFileLength;
         int chunkLengthBits;
         int startChunkIndex;
@@ -364,13 +364,29 @@ public class CompressionMetadata extends WrappedSharedCloseable
         }
         catch (IOException e)
         {
-            // closing the stream can fail after the dictionary was referenced
-            if (compressionDictionaryRef != null)
-                Throwables.closeNonNullAndAddSuppressed(e, compressionDictionaryRef::release);
+            releaseOnFailedOpen(e, chunkOffsets, compressionDictionaryRef);
             throw new CorruptSSTableException(e, chunksIndexFile);
+        }
+        catch (Throwable t)
+        {
+            releaseOnFailedOpen(t, chunkOffsets, compressionDictionaryRef);
+            throw t;
         }
 
         return new CompressionMetadata(chunksIndexFile, parameters, chunkOffsets, dataLength, compressedFileLength, chunkLengthBits, startChunkIndex, compressionDictionaryRef);
+    }
+
+    /**
+     * Reading the dictionary, which follows the chunk offsets, or closing the stream can fail after the offsets were
+     * opened and the dictionary was referenced.
+     */
+    private static void releaseOnFailedOpen(Throwable failure,
+                                            @Nullable CompressionChunkOffsets chunkOffsets,
+                                            @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef)
+    {
+        if (compressionDictionaryRef != null)
+            Throwables.closeNonNullAndAddSuppressed(failure, compressionDictionaryRef::release);
+        Throwables.closeNonNullAndAddSuppressed(failure, chunkOffsets);
     }
 
     private static FileInputStreamPlus openInputStream(File chunksIndexFile, CompressionMetadataReaderType readerType) throws IOException
