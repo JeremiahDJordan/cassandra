@@ -36,6 +36,7 @@ import org.apache.cassandra.CassandraTestBase;
 import org.apache.cassandra.CassandraTestBase.DDDaemonInitialization;
 import org.apache.cassandra.CassandraTestBase.UseMurmur3Partitioner;
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
@@ -53,6 +54,7 @@ import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
@@ -133,10 +135,14 @@ public class TokenAllocationTest extends CassandraTestBase
         testAllocateTokensNetworkStrategy(1, 3);
     }
 
-    @Test(expected = ConfigurationException.class)
+    @Test
     public void testAllocateTokensNetworkStrategyTwoRacks() throws UnknownHostException
     {
-        testAllocateTokensNetworkStrategy(2, 3);
+        assertThatThrownBy(() -> testAllocateTokensNetworkStrategy(2, 3))
+        .isInstanceOf(ConfigurationException.class)
+        .hasMessageContaining("the number of racks 2 in datacenter 1 is lower than its replication factor 3")
+        .hasMessageContaining(CassandraRelevantProperties.USE_RANDOM_ALLOCATION_IF_NOT_SUPPORTED.getKey())
+        .hasCauseInstanceOf(ConfigurationException.class);
     }
 
     @Test
