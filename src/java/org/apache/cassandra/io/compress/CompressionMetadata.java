@@ -930,7 +930,9 @@ public class CompressionMetadata extends WrappedSharedCloseable
                 compressedLength = tOffsets.getLong(tCount * 8L);
 
             Memory.LongArray memory = new Memory.LongArray(tOffsets, tCount);
-            long offsetsStart = file.length() - (long) this.count * Long.BYTES;
+            // the compression dictionary, if any, follows the chunk offsets
+            long dictionaryLength = compressionDictionary == null ? 0 : compressionDictionary.serializedSize();
+            long offsetsStart = file.length() - (long) this.count * Long.BYTES - dictionaryLength;
             boolean isCompressionInfoWritten = file.length() > 0;
             if (isCompressionInfoWritten)
                 Preconditions.checkArgument(offsetsStart >= 0, "Expected non-negative offsets start but got %s", offsetsStart);
