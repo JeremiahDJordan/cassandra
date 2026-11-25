@@ -740,7 +740,7 @@ public interface PartitionUpdate extends Partition
 
     static Row.Builder rowBuilder(TableMetadata metadata, boolean isStatic, boolean dataIsSorted)
     {
-        return metadata.params.memtable.factory.partitionUpdateFactory().rowBuilder(isStatic ? metadata.staticColumns() : metadata.regularColumns(), dataIsSorted);
+        return metadata.partitionUpdateFactory().rowBuilder(isStatic ? metadata.staticColumns() : metadata.regularColumns(), dataIsSorted);
     }
 
     interface Factory

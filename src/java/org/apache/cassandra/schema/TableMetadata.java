@@ -71,6 +71,7 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -1030,7 +1031,8 @@ public class TableMetadata implements SchemaElement
 
     public PartitionUpdate.Factory partitionUpdateFactory()
     {
-        return params.memtable.factory.partitionUpdateFactory();
+        // virtual tables have no memtable, and their clustering types may not be byte-comparable
+        return isVirtual() ? BTreePartitionUpdate.FACTORY : params.memtable.factory.partitionUpdateFactory();
     }
 
     @Override
