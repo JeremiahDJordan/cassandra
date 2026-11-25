@@ -953,6 +953,8 @@ public class Config
 
     public StorageAttachedIndexOptions sai_options = new StorageAttachedIndexOptions();
 
+    // HCD-632: HCD 1.2 sets the old name
+    @Replaces(oldName = "aggregation_subpage_size_in_kb", converter = Converters.KIBIBYTES_BYTES_DATASTORAGE, deprecated = true)
     public volatile DataStorageSpec.IntBytesBound aggregation_subpage_size = new DataStorageSpec.IntBytesBound(2, DataStorageSpec.DataStorageUnit.MEBIBYTES);
 
     /**
