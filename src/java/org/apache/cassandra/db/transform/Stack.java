@@ -27,7 +27,7 @@ class Stack
     public static final Transformation[] EMPTY_TRANSFORMATIONS = new Transformation[0];
     public static final MoreContentsHolder[] EMPTY_MORE_CONTENTS_HOLDERS = new MoreContentsHolder[0];
 
-    static final int DEFAULT_NOT_EMPTY_SIZE = 6;
+    static final int DEFAULT_NOT_EMPTY_SIZE = 9;
     static final Stack EMPTY = new Stack();
 
     Transformation[] stack;
