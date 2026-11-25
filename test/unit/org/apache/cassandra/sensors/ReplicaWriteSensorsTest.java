@@ -37,6 +37,7 @@ import org.junit.runners.Parameterized.Parameters;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -59,7 +60,6 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.service.paxos.CommitVerbHandler;
 import org.apache.cassandra.service.paxos.PaxosState;
@@ -136,12 +136,10 @@ public class ReplicaWriteSensorsTest
     {
         CassandraRelevantProperties.SENSORS_FACTORY.setString(ActiveSensorsFactory.class.getName());
 
+        DatabaseDescriptor.daemonInitialization();
+        // the cluster metadata takes the partitioner it starts with
+        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         SchemaLoader.prepareServer();
-
-        // Switch to Murmur3 before createKeyspace so that all tables (including SAI/2i) share a single
-        // partitioner. StorageService.setPartitionerUnsafe also replaces TokenMetadata with a fresh instance
-        // whose partitioner field matches Murmur3, which is required by SAI's ShardBoundaries logic.
-        StorageService.instance.setPartitionerUnsafe(Murmur3Partitioner.instance);
 
         // build SAI indexes
         Indexes.Builder saiIndexes = Indexes.builder();
