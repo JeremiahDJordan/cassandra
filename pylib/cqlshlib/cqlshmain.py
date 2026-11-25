@@ -2378,6 +2378,8 @@ def main(cmdline, pkgpath):
     parser.add_argument("-u", "--username", help="Authenticate as user.")
     parser.add_argument("-p", "--password", help="Authenticate using password.")
     parser.add_argument('-k', '--keyspace', help='Authenticate to the given keyspace.')
+    parser.add_argument('-b', '--secure-connect-bundle',
+                        help="Connect using secure connect bundle. If this option is specified host, port settings are ignored.")
     parser.add_argument("-f", "--file", help="Execute commands from FILE, then exit")
     parser.add_argument('--debug', action='store_true',
                         help='Show additional debugging information')
@@ -2399,10 +2401,16 @@ def main(cmdline, pkgpath):
                         help='Specify the connection timeout in seconds (default: %(default)s seconds).')
     parser.add_argument("--request-timeout", default=Shell.DEFAULT_REQUEST_TIMEOUT_SECONDS, dest='request_timeout',
                         help='Specify the default request timeout in seconds (default: %(default)s seconds).')
+    parser.add_argument("--consistency-level", dest='consistency_level',
+                        help='Specify the initial consistency level.')
+    parser.add_argument("--serial-consistency-level", dest='serial_consistency_level',
+                        help='Specify the initial serial consistency level.')
     parser.add_argument("-t", "--tty", action='store_true', dest='tty',
                         help='Force tty mode (command prompt).')
     parser.add_argument('--disable-history', default=False, action='store_true',
                         help='Disable saving of history (existing history will still be loaded)')
+    parser.add_argument("--no-file-io", action='store_true', dest='no_file_io',
+                        help='Disable cqlsh commands that perform file I/O.')
 
     # This is a hidden option to suppress the warning when the -p/--password command line option is used.
     # Power users may use this option if they know no other people has access to the system where cqlsh is run or don't care about security.
