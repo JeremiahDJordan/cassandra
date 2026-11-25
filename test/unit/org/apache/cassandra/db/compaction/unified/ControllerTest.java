@@ -128,7 +128,8 @@ public abstract class ControllerTest
     {
         MockitoAnnotations.initMocks(this);
         metadata = Mockito.mock(TableMetadata.class, new MockSettingsImpl<>()
-                                                     .useConstructor(standardCFMD(keyspaceName, tableName))
+                                                     // built first, since the constructor takes the column unique ids that build() assigns
+                                                     .useConstructor(standardCFMD(keyspaceName, tableName).build().unbuild())
                                                      .defaultAnswer(Answers.RETURNS_SMART_NULLS));
 
         when(strategy.getMetadata()).thenReturn(metadata);
