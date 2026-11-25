@@ -152,7 +152,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
         Row nonNullStaticRow = staticRow == null ? Rows.EMPTY_STATIC_ROW : staticRow;
         EncodingStats stats = EncodingStats.Collector.collect(nonNullStaticRow,
-                                                              row == null ? Collections.emptyIterator() : Iterators.singletonIterator(row),
+                                                              row == null || row.isEmpty() ? Collections.emptyIterator() : Iterators.singletonIterator(row),
                                                               deletionInfo);
         BTreePartitionData holder = new BTreePartitionData(
             new RegularAndStaticColumns(
