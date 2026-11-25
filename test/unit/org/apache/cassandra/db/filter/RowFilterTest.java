@@ -256,7 +256,7 @@ public class RowFilterTest
     {
         Row.Builder builder = BTreeRow.unsortedBuilder();
         builder.newRow(clustering(ck));
-        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(2, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(2));
         builder.addCell(BufferCell.live(column, 2, Int32Type.instance.decompose(value)));
         return builder.build();
     }

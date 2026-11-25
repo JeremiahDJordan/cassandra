@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Assert;
@@ -40,7 +41,6 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -781,7 +781,7 @@ public class FrozenCollectionsTest extends CQLTester
     {
         createTable("CREATE TABLE %s (a int, b frozen<list<int>>, c list<int>, PRIMARY KEY (a, b))");
 
-        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(bytes(1), EMPTY_BYTE_BUFFER, bytes(1)), 3);
+        ByteBuffer list = ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(bytes(1), EMPTY_BYTE_BUFFER, bytes(1)));
         execute("INSERT INTO %s (a, b) VALUES (0, ?)", list);
         assertRows(execute("SELECT b FROM %s WHERE a = 0"), row(list));
         execute("UPDATE %s SET c = ? WHERE a = 0 AND b = ?", list, list);
@@ -801,12 +801,14 @@ public class FrozenCollectionsTest extends CQLTester
     {
         createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c list<frozen<set<int>>>, PRIMARY KEY (a, b))");
 
-        ByteBuffer unsorted = CollectionSerializer.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)), 3);
-        ByteBuffer sorted = CollectionSerializer.pack(Arrays.asList(bytes(1), bytes(2)), 2);
-        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(unsorted), 1);
+        SetType<Integer> setType = SetType.getInstance(Int32Type.instance, false);
+        ByteBuffer unsorted = setType.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)));
+        ByteBuffer sorted = setType.pack(Arrays.asList(bytes(1), bytes(2)));
+        ListType<Set<Integer>> listType = ListType.getInstance(setType.freeze(), false);
+        ByteBuffer list = listType.pack(Arrays.asList(unsorted));
         execute("INSERT INTO %s (a, b, c) VALUES (0, {1, 2}, ?)", list);
 
-        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(CollectionSerializer.pack(Arrays.asList(sorted), 1)));
+        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(listType.pack(Arrays.asList(sorted))));
         assertRows(execute("SELECT a, b FROM %s WHERE a = 0 AND b IN ?", list), row(0, set(1, 2)));
     }
 

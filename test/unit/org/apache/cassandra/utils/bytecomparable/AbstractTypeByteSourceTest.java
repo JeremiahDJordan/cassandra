@@ -84,7 +84,6 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LengthPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TypeSerializer;
@@ -976,18 +975,19 @@ public class AbstractTypeByteSourceTest
         ByteBuffer one = Int32Type.instance.decompose(1);
         ByteBuffer empty = ByteBufferUtil.EMPTY_BYTE_BUFFER;
         TupleType tuple = new TupleType(Arrays.asList(Int32Type.instance, Int32Type.instance, Int32Type.instance));
-        ByteBuffer tupleValue = TupleType.buildValue(one, null, one);
+        ByteBuffer tupleValue = tuple.pack(Arrays.asList(one, null, one));
         assertNullComponentMarker(tuple, tupleValue, tupleValue,
                                   "40800000013e408000000138", "40800000013f4080000001");
         assertNullComponentMarker(ReversedType.getInstance(tuple), tupleValue, tupleValue,
                                   "bf7ffffffec1bf7ffffffec7", "bf7ffffffec0bf7ffffffe");
         ListType<Integer> list = ListType.getInstance(Int32Type.instance, false);
-        ByteBuffer listValue = CollectionSerializer.pack(Arrays.asList(one, empty, one), 3);
-        assertNullComponentMarker(list, listValue, CollectionSerializer.pack(Arrays.asList(one, null, one), 3),
+        ByteBuffer listValue = list.pack(Arrays.asList(one, empty, one));
+        assertNullComponentMarker(list, listValue, list.pack(Arrays.asList(one, null, one)),
                                   "40800000013e408000000138", "40800000013f408000000138");
-        assertNullComponentMarker(MapType.getInstance(Int32Type.instance, Int32Type.instance, false),
-                                  CollectionSerializer.pack(Arrays.asList(zero, one, one, empty), 2),
-                                  CollectionSerializer.pack(Arrays.asList(zero, one, one, null), 2),
+        MapType<Integer, Integer> map = MapType.getInstance(Int32Type.instance, Int32Type.instance, false);
+        assertNullComponentMarker(map,
+                                  map.pack(Arrays.asList(zero, one, one, empty)),
+                                  map.pack(Arrays.asList(zero, one, one, null)),
                                   "4080000000408000000140800000013e38", "4080000000408000000140800000013f38");
         CompositeType composite = CompositeType.getInstance(Int32Type.instance, Int32Type.instance, Int32Type.instance);
         ByteBuffer compositeValue = composite.decompose(1, null, 1);
