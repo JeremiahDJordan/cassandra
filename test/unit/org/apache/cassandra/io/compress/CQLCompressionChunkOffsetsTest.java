@@ -26,9 +26,13 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.CompressionDictionaryHelper;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -79,6 +83,55 @@ public class CQLCompressionChunkOffsetsTest extends CQLTester
 
         for (int i = 0; i < 256; i++)
             assertRows(execute("SELECT v FROM %s WHERE k = ?", i), row(String.format("value_%d_%08000d", i, i)));
+    }
+
+    @Test
+    public void testReadWriteWithDictionaryWithMmap() throws Throwable
+    {
+        testReadWriteWithDictionary("mmap");
+    }
+
+    @Test
+    public void testReadWriteWithDictionaryWithBlockCache() throws Throwable
+    {
+        testReadWriteWithDictionary("block_cache");
+    }
+
+    /**
+     * The chunk offsets of sstables whose compression info ends with a dictionary, flushed and compacted, read from the
+     * compression info file.
+     */
+    private void testReadWriteWithDictionary(String type) throws Throwable
+    {
+        CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.setString(type);
+        Config.FlushCompression flushCompression = DatabaseDescriptor.getFlushCompression();
+        DatabaseDescriptor.setFlushCompression(Config.FlushCompression.table);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text) WITH compression = {'class': 'ZstdDictionaryCompressor', 'chunk_length_in_kb': '1'};");
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            CompressionDictionary dictionary = CompressionDictionaryHelper.INSTANCE.trainDictionary(keyspace(), currentTable());
+            cfs.compressionDictionaryManager().add(dictionary);
+
+            populateAndFlush(0, 128);
+            populateAndFlush(128, 256);
+            assertEquals(2, cfs.getLiveSSTables().size());
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                assertEquals(dictionary.dictId(), sstable.getCompressionMetadata().compressionDictionary().dictId());
+            for (int i = 0; i < 256; i++)
+                assertRows(execute("SELECT v FROM %s WHERE k = ?", i), row(String.format("value_%d_%08000d", i, i)));
+
+            compact();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            SSTableReader compacted = cfs.getLiveSSTables().iterator().next();
+            assertEquals(dictionary.dictId(), compacted.getCompressionMetadata().compressionDictionary().dictId());
+            for (int i = 0; i < 256; i++)
+                assertRows(execute("SELECT v FROM %s WHERE k = ?", i), row(String.format("value_%d_%08000d", i, i)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setFlushCompression(flushCompression);
+        }
     }
 
     @Test
