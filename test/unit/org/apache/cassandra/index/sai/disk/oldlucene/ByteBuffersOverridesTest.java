@@ -39,8 +39,9 @@ public class ByteBuffersOverridesTest
     public void testLegacyByteBuffersDataInputOverrides()
     {
         // manually checked methods that endianness doesn't impact
+        // readGroupVInts is final, and reads through readGroupVInt
         Set<String> ignoredMethods = Set.of("readSetOfStrings", "readVInt", "readZInt", "readVLong", "readZLong",
-                                            "readString", "readBytes", "clone", "readMapOfStrings");
+                                            "readString", "readBytes", "clone", "readMapOfStrings", "readGroupVInts");
         checkOverrides(LegacyByteBuffersDataInput.class, DataInput.class, ignoredMethods);
     }
 
@@ -48,21 +49,21 @@ public class ByteBuffersOverridesTest
     public void testLegacyByteBuffersDataOutputOverrides()
     {
         // manually checked methods that endianness doesn't impact
-        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt");
+        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt", "writeGroupVInts");
         checkOverrides(LegacyByteBuffersDataOutput.class, DataOutput.class, ignoredMethods);
     }
 
     @Test
     public void testLegacyByteBuffersDataOutputAdapterOverrides()
     {
-        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt");
+        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt", "writeGroupVInts");
         checkOverrides(LegacyByteBuffersDataOutputAdapter.class, DataOutput.class, ignoredMethods);
     }
 
     @Test
     public void testModernByteBuffersDataOutputAdapterOverrides()
     {
-        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt");
+        Set<String> ignoredMethods = Set.of("writeZLong", "writeVLong", "writeVInt", "copyBytes", "writeZInt", "writeGroupVInts");
         checkOverrides(ModernByteBuffersDataOutputAdapter.class, DataOutput.class, ignoredMethods);
     }
 
