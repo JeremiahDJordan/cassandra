@@ -25,9 +25,11 @@ import com.google.common.collect.Sets;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.AbstractRepairTest;
@@ -55,6 +57,12 @@ import static org.junit.Assert.assertTrue;
 public class CoordinatorSessionLoggingTest extends AbstractRepairTest
 {
     private ListAppender<ILoggingEvent> appender;
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        ClusterMetadataTestHelper.setInstanceForTest();
+    }
 
     @Before
     public void setUp()

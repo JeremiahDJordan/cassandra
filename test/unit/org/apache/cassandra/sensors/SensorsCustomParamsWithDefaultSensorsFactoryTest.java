@@ -27,10 +27,12 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -50,6 +52,7 @@ public class SensorsCustomParamsWithDefaultSensorsFactoryTest
 
         // enables constructing Messages with custom parameters
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     @Test
@@ -57,7 +60,7 @@ public class SensorsCustomParamsWithDefaultSensorsFactoryTest
     {
         RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of("ks1"));
         UUID tableId = UUID.randomUUID();
-        KeyspaceMetadata ksm = KeyspaceMetadata.create("ks1", null);
+        KeyspaceMetadata ksm = KeyspaceMetadata.create("ks1", KeyspaceParams.simple(1));
         TableMetadata tm = TableMetadata.builder("ks1", "t1", TableId.fromString(tableId.toString()))
                                         .addPartitionKeyColumn("pk", AsciiType.instance)
                                         .build();

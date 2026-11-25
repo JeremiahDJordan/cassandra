@@ -22,8 +22,10 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
@@ -58,6 +60,12 @@ public class BTreeRowHasLiveDataTest
     private static final ByteBuffer KEY2 = ByteBufferUtil.bytes(2);
 
     private static final ByteBuffer VAL = ByteBufferUtil.bytes(10);
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
 
     private static Row.Builder newBuilder()
     {

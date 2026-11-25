@@ -27,6 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -63,6 +64,7 @@ public class PlacementsChangeListenerTest
     @BeforeClass
     public static void setupClass()
     {
+        DatabaseDescriptor.daemonInitialization();
         long seed = System.nanoTime();
         logger.info("Seed: {}", seed);
         random = new Random(seed);

@@ -70,6 +70,7 @@ public class DynamicEndpointSnitchTest
         DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setDynamicBadnessThreshold(0.1);
         DatabaseDescriptor.setDynamicUpdateInterval(1000000);
+        ClusterMetadataService.setInstance(StubClusterMetadataService.forTesting());
         StorageService.instance.unsafeInitialize();
     }
 

@@ -22,6 +22,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 
@@ -34,6 +35,7 @@ public class RequestCallbacksTest
     public static void init()
     {
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     @Test
@@ -52,7 +54,7 @@ public class RequestCallbacksTest
     {
         MessagingService messagingService = mock(MessagingService.class);
         RequestCallbacks requestCallbacks = new RequestCallbacks(messagingService);
-        Message<?> msg = Message.remoteResponse(InetAddressAndPort.getByName("127.0.0.1"), verb, Message.NO_PARAMS,null);
+        Message<?> msg = Message.builder(verb, NoPayload.noPayload).from(InetAddressAndPort.getByName("127.0.0.1")).build();
         requestCallbacks.addWithExpiration(mock(RequestCallback.class), msg, msg.from());
 
         IVersionedAsymmetricSerializer<Object, Object> serializer = verb.serializer();
