@@ -54,7 +54,6 @@ import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ColumnData;
@@ -450,18 +449,17 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     }
 
     /**
-     * Returns the type that compares the bytes of a cell path. A collection and a UDT both give
-     * this type as {@code nameComparator}. Returns null for a type that has no cell paths.
+     * Returns the type that compares the bytes of a cell path. A collection, a UDT and a multi-cell tuple (the type of
+     * a dropped non-frozen UDT column) give this type as {@code nameComparator}. Returns null for a type that has no
+     * cell paths.
      *
      * A UDT path is a 2-byte field index, and ShortType compares it as a signed short. Do not
      * compare such a path as unsigned bytes, because the two orders differ at field index 32768.
      */
     public static AbstractType<?> pathNameComparator(AbstractType<?> type)
     {
-        if (type instanceof CollectionType)
-            return ((CollectionType<?>) type).nameComparator();
-        if (type instanceof UserType)
-            return ((UserType) type).nameComparator();
+        if (type instanceof MultiCellCapableType)
+            return ((MultiCellCapableType<?>) type).nameComparator();
         return null;
     }
 
