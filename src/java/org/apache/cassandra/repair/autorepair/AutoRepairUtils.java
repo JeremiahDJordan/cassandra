@@ -690,18 +690,7 @@ public class AutoRepairUtils
     @Nullable
     private static InetAddressAndPort getBroadcastAddress(UUID hostId)
     {
-        Directory directory = ClusterMetadata.current().directory;
-
-        NodeId nodeId = directory.nodeIdFromHostId(hostId);
-        if (nodeId != null)
-        {
-            NodeAddresses nodeAddresses = directory.getNodeAddresses(nodeId);
-            if (nodeAddresses != null)
-            {
-                return nodeAddresses.broadcastAddress;
-            }
-        }
-        return null;
+        return StorageService.instance.getEndpointForHostId(hostId);
     }
 
     /**
@@ -1265,10 +1254,9 @@ public class AutoRepairUtils
         for (InetAddressAndPort host : hosts)
         {
             //find hostId from IP address
-            NodeId nodeId = ClusterMetadata.current().directory.peerId(host);
-            if (nodeId == null)
+            UUID hostId = StorageService.instance.getHostIdForEndpoint(host);
+            if (hostId == null)
                 throw new IllegalArgumentException("Unknown host " + host);
-            UUID hostId = ClusterMetadata.current().directory.hostId(nodeId);
             hostIds.add(hostId);
         }
         if (!hostIds.isEmpty())
