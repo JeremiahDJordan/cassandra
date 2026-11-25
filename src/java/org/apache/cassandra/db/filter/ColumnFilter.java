@@ -40,11 +40,14 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.btree.BTree;
 
 /**
@@ -81,6 +84,9 @@ public abstract class ColumnFilter
 
     public static final Serializer serializer = new Serializer();
 
+    // TODO remove this with Ordering.Ann.USE_SYNTHETIC_SCORE
+    public abstract boolean fetchesExplicitly(ColumnMetadata column);
+
     /**
      * The fetching strategy for the different queries.
      */
@@ -105,7 +111,8 @@ public abstract class ColumnFilter
             @Override
             RegularAndStaticColumns getFetchedColumns(TableMetadata metadata, RegularAndStaticColumns queried)
             {
-                return metadata.regularAndStaticColumns();
+                var merged = queried.regulars.mergeTo(metadata.regularColumns());
+                return new RegularAndStaticColumns(metadata.staticColumns(), merged);
             }
         },
 
@@ -126,7 +133,8 @@ public abstract class ColumnFilter
             @Override
             RegularAndStaticColumns getFetchedColumns(TableMetadata metadata, RegularAndStaticColumns queried)
             {
-                return new RegularAndStaticColumns(queried.statics, metadata.regularColumns());
+                var merged = queried.regulars.mergeTo(metadata.regularColumns());
+                return new RegularAndStaticColumns(queried.statics, merged);
             }
         },
 
@@ -222,6 +230,22 @@ public abstract class ColumnFilter
     }
 
     /**
+     * Returns {@code true} if there are pre-5.0 nodes in the cluster (or the version of some nodes is not known yet),
+     * {@code false} otherwise.
+     *
+     * <p>Pre-5.0 nodes (e.g. CC4) that still consider the cluster as upgrading from a pre-4.0 version, which they can do
+     * for a while after any node changes its version, turn the filters they receive into wildcard filters that fetch all
+     * static columns, even when the sender only asked for the queried ones. The static row they read then contains
+     * columns that are not part of the fetched columns used to serialize the response header, which fails the read.
+     * To avoid it, the queried statics must not be narrowed while such nodes can be involved, so all the static columns
+     * are fetched instead (the {@link FetchingStrategy#ALL_COLUMNS} strategy).</p>
+     */
+    private static boolean isUpgradingFromVersionLowerThan50()
+    {
+        return Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_5_0);
+    }
+
+    /**
      * A filter that fetches all columns for the provided table, but returns
      * only the queried ones.
      */
@@ -230,21 +254,23 @@ public abstract class ColumnFilter
                                          RegularAndStaticColumns queried,
                                          boolean returnStaticContentOnPartitionWithNoRows)
     {
-        if (!returnStaticContentOnPartitionWithNoRows)
+        if (!returnStaticContentOnPartitionWithNoRows && !isUpgradingFromVersionLowerThan50())
             return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, metadata, queried, null);
 
         return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_COLUMNS, metadata, queried, null);
     }
 
     /**
-     * The columns that needs to be fetched internally for this filter.
+     * The columns that needs to be fetched internally.  See FetchingStrategy for why this is
+     * always a superset of the queried columns.
      *
      * @return the columns to fetch for this filter.
      */
     public abstract RegularAndStaticColumns fetchedColumns();
 
     /**
-     * The columns actually queried by the user.
+     * The columns needed to process the query, including selected columns, ordering columns,
+     * restriction (predicate) columns, and synthetic columns.
      * <p>
      * Note that this is in general not all the columns that are fetched internally (see {@link #fetchedColumns}).
      */
@@ -308,6 +334,34 @@ public abstract class ColumnFilter
     public abstract Tester newTester(ColumnMetadata column);
 
     /**
+     * Whether a source read with this filter drops the cells of the fetched but not queried simple columns that are
+     * older than the primary key liveness info of their row, see {@link #withNotQueriedCellsOlderThanRowDropped}.
+     */
+    public boolean dropsNotQueriedCellsOlderThanRow()
+    {
+        return false;
+    }
+
+    /**
+     * Returns this filter for a source that drops the cells of the fetched but not queried simple columns that are
+     * older than the primary key liveness info of their row. This filter is local to a replica and is not serialized.
+     * See {@code ReadCommand#sstableColumnFilter} for when a read may use it.
+     */
+    public ColumnFilter withNotQueriedCellsOlderThanRowDropped()
+    {
+        return this;
+    }
+
+    /**
+     * Returns this filter without its synthetic columns. See {@code ReadCommand#columnFilter(int)} for the nodes that
+     * are sent it.
+     */
+    public ColumnFilter withoutSyntheticColumns()
+    {
+        return this;
+    }
+
+    /**
      * Checks if this {@code ColumnFilter} is for a wildcard query.
      *
      * @return {@code true} if this {@code ColumnFilter} is for a wildcard query, {@code false} otherwise.
@@ -334,16 +388,17 @@ public abstract class ColumnFilter
     /**
      * Returns the CQL string corresponding to this {@code ColumnFilter}.
      *
+     * @param redaction whether to redact the queried column names, in case they contain sensitive data.
      * @return the CQL string corresponding to this {@code ColumnFilter}.
      */
-    public abstract String toCQLString();
+    public abstract String toCQLString(Redaction redaction);
 
     /**
      * Returns the sub-selections or {@code null} if there are none.
      *
      * @return the sub-selections or {@code null} if there are none
      */
-    protected abstract SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections();
+    public abstract SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections();
 
     /**
      * Returns a {@code ColumnFilter} builder that fetches all regular columns or all columns (and queries the columns
@@ -520,7 +575,7 @@ public abstract class ColumnFilter
                 if (queried == null)
                     return new WildCardColumnFilter(metadata.regularAndStaticColumns());
 
-                if (!returnStaticContentOnPartitionWithNoRows)
+                if (!returnStaticContentOnPartitionWithNoRows && !isUpgradingFromVersionLowerThan50())
                     return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, metadata, queried, s);
 
                 return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_COLUMNS, metadata, queried, s);
@@ -553,9 +608,7 @@ public abstract class ColumnFilter
      */
     public static class WildCardColumnFilter extends ColumnFilter
     {
-        /**
-         * The queried and fetched columns.
-         */
+        // for wildcards, there is no distinction between fetched and queried because queried is already "everything"
         private final RegularAndStaticColumns fetchedAndQueried;
 
         /**
@@ -602,6 +655,12 @@ public abstract class ColumnFilter
         }
 
         @Override
+        public boolean fetchesExplicitly(ColumnMetadata column)
+        {
+            return false;
+        }
+
+        @Override
         public boolean fetchedColumnIsQueried(ColumnMetadata column)
         {
             return true;
@@ -645,7 +704,8 @@ public abstract class ColumnFilter
             return "*/*";
         }
 
-        public String toCQLString()
+        @Override
+        public String toCQLString(Redaction redaction)
         {
             return "*";
         }
@@ -663,7 +723,7 @@ public abstract class ColumnFilter
         }
 
         @Override
-        protected SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections()
+        public SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections()
         {
             return null;
         }
@@ -679,17 +739,14 @@ public abstract class ColumnFilter
     {
         public final FetchingStrategy fetchingStrategy;
 
-        /**
-         * The selected columns
-         */
+        // Materializes the columns required to implement queriedColumns() and fetchedColumns(),
+        // see the comments to superclass's methods
         private final RegularAndStaticColumns queried;
-
-        /**
-         * The columns that need to be fetched to be able
-         */
         private final RegularAndStaticColumns fetched;
 
         private final SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections; // can be null
+
+        private final boolean dropsNotQueriedCellsOlderThanRow;
 
         public static SelectionColumnFilter newInstance(FetchingStrategy fetchingStrategy,
                                                         TableMetadata metadata,
@@ -721,6 +778,15 @@ public abstract class ColumnFilter
                                      RegularAndStaticColumns fetched,
                                      SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections)
         {
+            this(fetchingStrategy, queried, fetched, subSelections, false);
+        }
+
+        private SelectionColumnFilter(FetchingStrategy fetchingStrategy,
+                                      RegularAndStaticColumns queried,
+                                      RegularAndStaticColumns fetched,
+                                      SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections,
+                                      boolean dropsNotQueriedCellsOlderThanRow)
+        {
             assert queried != null;
             assert fetched.includes(queried) : String.format("Queries columns %s are not included in the fetch strategy %s", queried, fetched);
 
@@ -728,6 +794,52 @@ public abstract class ColumnFilter
             this.queried = queried;
             this.fetched = fetched;
             this.subSelections = subSelections;
+            this.dropsNotQueriedCellsOlderThanRow = dropsNotQueriedCellsOlderThanRow;
+        }
+
+        @Override
+        public boolean dropsNotQueriedCellsOlderThanRow()
+        {
+            return dropsNotQueriedCellsOlderThanRow;
+        }
+
+        @Override
+        public ColumnFilter withNotQueriedCellsOlderThanRowDropped()
+        {
+            if (dropsNotQueriedCellsOlderThanRow || allFetchedColumnsAreQueried())
+                return this;
+            return new SelectionColumnFilter(fetchingStrategy, queried, fetched, subSelections, true);
+        }
+
+        @Override
+        public ColumnFilter withoutSyntheticColumns()
+        {
+            // the fetched columns include the queried ones
+            if (!hasSyntheticColumns(fetched))
+                return this;
+
+            return new SelectionColumnFilter(fetchingStrategy,
+                                             withoutSyntheticColumns(queried),
+                                             withoutSyntheticColumns(fetched),
+                                             subSelections);
+        }
+
+        private static boolean hasSyntheticColumns(RegularAndStaticColumns columns)
+        {
+            // synthetic columns sort first
+            Iterator<ColumnMetadata> iterator = columns.regulars.iterator();
+            return iterator.hasNext() && iterator.next().isSynthetic();
+        }
+
+        private static RegularAndStaticColumns withoutSyntheticColumns(RegularAndStaticColumns columns)
+        {
+            RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
+            for (ColumnMetadata column : columns)
+            {
+                if (!column.isSynthetic())
+                    builder.add(column);
+            }
+            return builder.build();
         }
 
         @Override
@@ -758,6 +870,12 @@ public abstract class ColumnFilter
         public boolean fetches(ColumnMetadata column)
         {
             return fetchingStrategy.fetchesAllColumns(column.isStatic()) || fetched.contains(column);
+        }
+
+        @Override
+        public boolean fetchesExplicitly(ColumnMetadata column)
+        {
+            return fetched.contains(column);
         }
 
         /**
@@ -827,7 +945,7 @@ public abstract class ColumnFilter
         }
 
         @Override
-        protected SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections()
+        public SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections()
         {
             return subSelections;
         }
@@ -846,13 +964,14 @@ public abstract class ColumnFilter
             return otherCf.fetchingStrategy == this.fetchingStrategy &&
                    Objects.equals(otherCf.queried, this.queried) &&
                    Objects.equals(otherCf.fetched, this.fetched) &&
-                   Objects.equals(otherCf.subSelections, this.subSelections);
+                   Objects.equals(otherCf.subSelections, this.subSelections) &&
+                   otherCf.dropsNotQueriedCellsOlderThanRow == this.dropsNotQueriedCellsOlderThanRow;
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(fetchingStrategy, queried, fetched, subSelections);
+            return Objects.hash(fetchingStrategy, queried, fetched, subSelections, dropsNotQueriedCellsOlderThanRow);
         }
 
         @Override
@@ -867,20 +986,22 @@ public abstract class ColumnFilter
             {
                 prefix = queried.statics.isEmpty()
                        ? "<all regulars>/"
-                       : String.format("<all regulars>+%s/", toString(queried.statics.selectOrderIterator(), false));
+                       : String.format("<all regulars>+%s/", toString(queried.statics.selectOrderIterator(), false, Redaction.NONE));
             }
 
-            return prefix + toString(queried.selectOrderIterator(), false);
+            return prefix + toString(queried.selectOrderIterator(), false, Redaction.NONE);
         }
 
         @Override
-        public String toCQLString()
+        public String toCQLString(Redaction redaction)
         {
-            return queried.isEmpty() ? "*" : toString(queried.selectOrderIterator(), true);
+            return queried.isEmpty() ? "*" : toString(queried.selectOrderIterator(), true, redaction);
         }
 
-        private String toString(Iterator<ColumnMetadata> columns, boolean cql)
+        private String toString(Iterator<ColumnMetadata> columns, boolean cql, Redaction redaction)
         {
+            assert cql || redaction == Redaction.NONE : "Cannot redact non-CQL representation";
+
             StringJoiner joiner = cql ? new StringJoiner(", ") : new StringJoiner(", ", "[", "]");
 
             while (columns.hasNext())
@@ -895,7 +1016,7 @@ public abstract class ColumnFilter
                 if (s.isEmpty())
                     joiner.add(columnName);
                 else
-                    s.forEach(subSel -> joiner.add(String.format("%s%s", columnName, subSel.toString(cql))));
+                    s.forEach(subSel -> joiner.add(String.format("%s%s", columnName, subSel.toString(cql, redaction))));
             }
             return joiner.toString();
         }

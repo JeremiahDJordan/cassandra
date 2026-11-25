@@ -18,13 +18,24 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -37,8 +48,10 @@ import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -52,29 +65,36 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner.LocalToken;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSReadError;
-import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
+import org.apache.cassandra.io.sstable.format.*;
+import org.apache.cassandra.io.sstable.format.SSTableReader.PartitionPositionBounds;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
@@ -83,25 +103,44 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummarySupport;
 import org.apache.cassandra.io.sstable.keycache.KeyCache;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheSupport;
+import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
+import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.MmappedRegions;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.utils.*;
+import org.apache.cassandra.utils.BloomCalculations;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FilterFactory;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.SelfRefCounted;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_FP_CHANCE_TOLERANCE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_IGNORE_MEMORY_LIMIT_ON_FLUSH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
+import static org.apache.cassandra.io.sstable.SSTable.logger;
+import static org.apache.cassandra.schema.CompressionParams.DEFAULT_CHUNK_LENGTH;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
@@ -118,6 +157,7 @@ public class SSTableReaderTest
     public static final String CF_INDEXED = "Indexed1";
     public static final String CF_STANDARD_LOW_INDEX_INTERVAL = "StandardLowIndexInterval";
     public static final String CF_STANDARD_SMALL_BLOOM_FILTER = "StandardSmallBloomFilter";
+    public static final String CF_STANDARD_PASS_THROUGH_BLOOM_FILTER = "StandardPassThroughBloomFilter";
 
     private final List<Ref<?>> refsToRelease = new ArrayList<>();
     private IPartitioner partitioner;
@@ -134,10 +174,13 @@ public class SSTableReaderTest
         SchemaLoader.createKeyspace(KEYSPACE1,
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD),
-                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD2),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD2)
+                                                .minIndexInterval(8)
+                                                .maxIndexInterval(8),  // ensure close key count estimation
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD3),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_MOVE_AND_OPEN),
-                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_COMPRESSED).compression(CompressionParams.DEFAULT),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_COMPRESSED)
+                                                .compression(CompressionParams.forNewTables(KEYSPACE1)),
                                     SchemaLoader.compositeIndexCFMD(KEYSPACE1, CF_INDEXED, true),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_LOW_INDEX_INTERVAL)
                                                 .minIndexInterval(8)
@@ -146,8 +189,10 @@ public class SSTableReaderTest
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_SMALL_BLOOM_FILTER)
                                                 .minIndexInterval(4)
                                                 .maxIndexInterval(4)
-                                                .bloomFilterFpChance(0.99));
-        
+                                                .bloomFilterFpChance(0.99),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_PASS_THROUGH_BLOOM_FILTER)
+                                                .bloomFilterFpChance(1));
+
         // All tests in this class assume auto-compaction is disabled.
         CompactionManager.instance.disableAutoCompaction();
     }
@@ -155,6 +200,11 @@ public class SSTableReaderTest
     @After
     public void teardown()
     {
+        Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD).truncateBlocking();
+        Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD2).truncateBlocking();
+        BF_RECREATE_ON_FP_CHANCE_CHANGE.setBoolean(false);
+        BF_IGNORE_MEMORY_LIMIT_ON_FLUSH.setBoolean(false);
+
         Throwable exceptions = null;
         for (Ref<?> ref : refsToRelease)
         {
@@ -172,6 +222,9 @@ public class SSTableReaderTest
             fail("Unable to release all tracked references " + exceptions);
 
         refsToRelease.clear();
+
+        // wait for async cleanup completion to avoid impacting BF memory limiter
+        LifecycleTransaction.waitForDeletions();
     }
 
     @Test
@@ -205,7 +258,7 @@ public class SSTableReaderTest
         // confirm that positions increase continuously
         SSTableReader sstable = store.getLiveSSTables().iterator().next();
         long previous = -1;
-        for (SSTableReader.PartitionPositionBounds section : sstable.getPositionsForRanges(ranges))
+        for (PartitionPositionBounds section : sstable.getPositionsForRanges(ranges))
         {
             assert previous <= section.lowerPosition : previous + " ! < " + section.lowerPosition;
             assert section.lowerPosition < section.upperPosition : section.lowerPosition + " ! < " + section.upperPosition;
@@ -374,6 +427,59 @@ public class SSTableReaderTest
                          onDiskSizeForRanges(sstable, Collections.singleton(new Range<>(partitioner.getMinimumToken(), t0(k - 1)))));   // inclusive end
     }
 
+    @Test
+    public void testAssertionsOnDiskSizeForPartitionPositions()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_COMPRESSED);
+        SSTableReader sstable = getNewSSTable(cfs);
+        partitioner = sstable.getPartitioner();
+
+        assertThatThrownBy(() -> sstable.onDiskSizeForPartitionPositions(Collections.singleton(new PartitionPositionBounds(-1, 0))))
+                .isInstanceOf(AssertionError.class);
+        assertThatThrownBy(() -> sstable.onDiskSizeForPartitionPositions(Collections.singleton(new PartitionPositionBounds(2, 1))))
+                .isInstanceOf(AssertionError.class);
+    }
+
+    @Test
+    public void testDiskSizeForEmptyPosition()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_COMPRESSED);
+        SSTableReader sstable = getNewSSTable(cfs);
+        partitioner = sstable.getPartitioner();
+
+        long size = sstable.onDiskSizeForPartitionPositions(Collections.singleton(new PartitionPositionBounds(0, 0)));
+        assertEquals(0, size);
+    }
+
+    @Test
+    public void testDoNotFailOnChunkEndingPosition()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_COMPRESSED);
+
+        // we want the last row to align to the end of chunk
+        int rowCount = DEFAULT_CHUNK_LENGTH;
+
+        // insert data and compact to a single sstable
+        for (int j = 0; j < rowCount; j++)
+        {
+            new RowUpdateBuilder(cfs.metadata(), 15000, k0(j))
+                    .clustering("0")
+                    .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                    .build()
+                    .applyUnsafe();
+        }
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        cfs.forceMajorCompaction();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        partitioner = sstable.getPartitioner();
+
+        long totalDiskSizeForTheWholeRange = onDiskSizeForRanges(sstable, Collections.singleton(new Range<>(t(cut(k0(0), 1)), t0(rowCount))));
+        assertEquals(sstable.onDiskLength(), totalDiskSizeForTheWholeRange);
+    }
+
     long onDiskSizeForRanges(SSTableReader sstable, Collection<Range<Token>> ranges)
     {
         return sstable.onDiskSizeForPartitionPositions(sstable.getPositionsForRanges(ranges));
@@ -404,6 +510,79 @@ public class SSTableReaderTest
         return s.substring(0, s.length() - n);
     }
 
+    public void testEstimatedKeysForRangesAndKeySamples()
+    {
+        // prepare data
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore("Standard2");
+        partitioner = store.getPartitioner();
+
+        Random random = new Random();
+        List<Token> tokens = new ArrayList<>();
+        tokens.add(partitioner.getMinimumToken());
+        if (partitioner.splitter().isPresent())
+            tokens.add(partitioner.getMaximumToken());
+
+        for (int j = 0; j < 100; j++)
+        {
+            Mutation mutation = new RowUpdateBuilder(store.metadata(), j, String.valueOf(random.nextInt())).clustering("0")
+                                                                                                           .add("val",
+                                                                                                                ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                                                                                                           .build();
+            if (j % 4 != 0) // skip some keys
+                mutation.applyUnsafe();
+            tokens.add(mutation.key().getToken());
+        }
+
+        store.forceBlockingFlush(UNIT_TESTS);
+        assertEquals(1, store.getLiveSSTables().size());
+        SSTableReader sstable = store.getLiveSSTables().iterator().next();
+
+        // verify any combination of start and end point among the keys we have, which includes empty, full and
+        // wrap-around ranges
+        for (int i = 0; i < tokens.size(); i++)
+            for (int j = 0; j < tokens.size(); j++)
+            {
+                verifyEstimatedKeysAndKeySamples(sstable, new Range<Token>(tokens.get(i), tokens.get(j)));
+            }
+    }
+
+    private void verifyEstimatedKeysAndKeySamples(SSTableReader sstable, Range<Token> range)
+    {
+        List<DecoratedKey> expectedKeys = new ArrayList<>();
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator rowIterator = scanner.next())
+                {
+                    if (range.contains(rowIterator.partitionKey().getToken()))
+                        expectedKeys.add(rowIterator.partitionKey());
+                }
+            }
+        }
+
+        // check estimated key
+        long estimated = sstable.estimatedKeysForRanges(Collections.singleton(range));
+        assertTrue("Range: " + range + " having " + expectedKeys.size() + " partitions, but estimated "
+                   + estimated, closeEstimation(expectedKeys.size(), estimated));
+
+        // check key samples
+        List<DecoratedKey> sampledKeys = new ArrayList<>();
+        sstable.getKeySamples(range).forEach(sampledKeys::add);
+
+        assertTrue("Range: " + range + " having " + expectedKeys + " keys, but keys sampled: "
+                   + sampledKeys, expectedKeys.containsAll(sampledKeys));
+        // no duplicate
+        assertEquals(expectedKeys.size(), expectedKeys.stream().distinct().count());
+        assertEquals(sampledKeys.size(), sampledKeys.stream().distinct().count());
+    }
+
+    private boolean closeEstimation(long expected, long estimated)
+    {
+        return expected <= estimated + 16 && expected >= estimated - 16;
+    }
+
     @Test
     public void testSpannedIndexPositions() throws IOException
     {
@@ -418,6 +597,7 @@ public class SSTableReaderTest
 
     public void doTestSpannedIndexPositions(int maxSegmentSize) throws IOException
     {
+        // expect to create many regions - that is, the size of index must exceed the page size multiple times
         int originalMaxSegmentSize = MmappedRegions.MAX_SEGMENT_SIZE;
         MmappedRegions.MAX_SEGMENT_SIZE = maxSegmentSize;
 
@@ -445,7 +625,7 @@ public class SSTableReaderTest
                 DecoratedKey dk = Util.dk(String.valueOf(j));
                 FileDataInput file = sstable.getFileDataInput(sstable.getPosition(dk, SSTableReader.Operator.EQ));
                 DecoratedKey keyInDisk = sstable.decorateKey(ByteBufferUtil.readWithShortLength(file));
-                assert keyInDisk.equals(dk) : format("%s != %s in %s", keyInDisk, dk, file.getPath());
+                assert keyInDisk.equals(dk) : format("%s != %s in %s", keyInDisk, dk, file.getFile());
             }
 
             // check no false positives
@@ -569,7 +749,7 @@ public class SSTableReaderTest
         long p6 = sstable.getPosition(dk(6), SSTableReader.Operator.EQ);
         long p7 = sstable.getPosition(dk(7), SSTableReader.Operator.EQ);
 
-        SSTableReader.PartitionPositionBounds p = sstable.getPositionsForRanges(makeRanges(t(2), t(6))).get(0);
+        PartitionPositionBounds p = sstable.getPositionsForRanges(makeRanges(t(2), t(6))).get(0);
 
         // range are start exclusive so we should start at 3
         assert p.lowerPosition == p3;
@@ -625,12 +805,15 @@ public class SSTableReaderTest
         assertEquals(1, keyCache.getRequests());
         assertEquals(0, keyCache.getHits());
         // existing, cached key
+        assertEquals(1, store.getBloomFilterTracker().getTruePositiveCount());
         sstable.getPosition(dk(2), SSTableReader.Operator.EQ);
         assertEquals(2, keyCache.getRequests());
         assertEquals(1, keyCache.getHits());
         // non-existing key (it is specifically chosen to not be rejected by Bloom Filter check)
         sstable.getPosition(dk(14), SSTableReader.Operator.EQ);
         assertEquals(3, keyCache.getRequests());
+        assertEquals(2, store.getBloomFilterTracker().getTruePositiveCount());
+        sstable.getPosition(dk(15), SSTableReader.Operator.EQ);
         assertEquals(1, keyCache.getHits());
     }
 
@@ -641,7 +824,7 @@ public class SSTableReaderTest
 
         // the keys are specifically chosen to cover certain use cases
         // existing key is read from index
-        sstable.getPosition(dk(7), SSTableReader.Operator.EQ);
+        sstable.getPosition(dk(2), SSTableReader.Operator.EQ);
         assertEquals(1, sstable.getFilterTracker().getTruePositiveCount());
         assertEquals(0, sstable.getFilterTracker().getTrueNegativeCount());
         assertEquals(0, sstable.getFilterTracker().getFalsePositiveCount());
@@ -852,6 +1035,7 @@ public class SSTableReaderTest
         Util.flush(store);
 
         SSTableReader sstable = store.getLiveSSTables().iterator().next();
+        assertTrue(SSTableReader.hasGlobalReference(sstable.descriptor));
         Descriptor desc = sstable.descriptor;
 
         // test to see if sstable can be opened as expected
@@ -1074,6 +1258,7 @@ public class SSTableReaderTest
     @Test
     public void testLoadingSummaryUsesCorrectPartitioner() throws Exception
     {
+        Assume.assumeTrue(BigFormat.isSelected());
         ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_INDEXED);
 
         new RowUpdateBuilder(store.metadata(), System.currentTimeMillis(), "k1")
@@ -1105,7 +1290,8 @@ public class SSTableReaderTest
     @Test
     public void testGetScannerForNoIntersectingRanges()
     {
-        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD);
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore(CF_STANDARD3);
         partitioner = store.getPartitioner();
 
         new RowUpdateBuilder(store.metadata(), 0, "k1")
@@ -1115,21 +1301,12 @@ public class SSTableReaderTest
             .applyUnsafe();
 
         Util.flush(store);
-        boolean foundScanner = false;
 
         Set<SSTableReader> liveSSTables = store.getLiveSSTables();
         assertEquals("The table should have only one sstable", 1, liveSSTables.size());
 
-        for (SSTableReader s : liveSSTables)
-        {
-            try (ISSTableScanner scanner = s.getScanner(new Range<>(t(0), t(1))))
-            {
-                // Make sure no data is returned and nothing fails for non-intersecting range.
-                assertFalse(scanner.hasNext());
-                foundScanner = true;
-            }
-        }
-        assertTrue(foundScanner);
+        ISSTableScanner scanner = liveSSTables.iterator().next().getScanner(new Range<>(t(0), t(1)));
+        assertEquals(0, scanner.getLengthInBytes());
     }
 
     @Test
@@ -1160,17 +1337,179 @@ public class SSTableReaderTest
         ranges.add(new Range<Token>(t(98), t(99)));
 
         SSTableReader sstable = store.getLiveSSTables().iterator().next();
-        List<SSTableReader.PartitionPositionBounds> sections = sstable.getPositionsForRanges(ranges);
-        assert sections.size() == 1 : "Expected to find range in sstable";
+        List<PartitionPositionBounds> sections = sstable.getPositionsForRanges(ranges);
+        assert sections.size() == 1 : "Expected to find range in sstable" ;
 
         // re-open the same sstable as it would be during bulk loading
         Set<Component> components = Sets.newHashSet(sstable.descriptor.getFormat().primaryComponents());
-        if (sstable.components.contains(Components.COMPRESSION_INFO))
+        if (sstable.components().contains(Components.COMPRESSION_INFO))
             components.add(Components.COMPRESSION_INFO);
         SSTableReader bulkLoaded = SSTableReader.openForBatch(store, sstable.descriptor, components, store.metadata);
         sections = bulkLoaded.getPositionsForRanges(ranges);
         assert sections.size() == 1 : "Expected to find range in sstable opened for bulk loading";
         bulkLoaded.selfRef().release();
+    }
+
+    @Test
+    public void testGetApproximatePositionsForRangesWithRowIndex()
+    {
+        int columnIndexSizeKiB = DatabaseDescriptor.getColumnIndexSizeInKiB();
+        // This ensures partitions of "any size" have a row index. Though in practice, the code never consider adding
+        // a row index entry unless there is at least 2 rows, hence we add 2 per-partition below.
+        DatabaseDescriptor.setColumnIndexSizeInKiB(0);
+        try
+        {
+            testGetApproximatePositionsForRanges(2);
+        }
+        finally
+        {
+            DatabaseDescriptor.setColumnIndexSizeInKiB(columnIndexSizeKiB);
+        }
+    }
+
+    @Test
+    public void testGetApproximatePositionsForRanges()
+    {
+        testGetApproximatePositionsForRanges(1);
+    }
+
+    public void testGetApproximatePositionsForRanges(int rowPerPartition)
+    {
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD2);
+        partitioner = store.getPartitioner();
+
+        String[] keys = new String[]{
+            "a",
+            "an",
+            "ant",
+            "ante",
+            "anti",
+            "to",
+            "tea",
+            "teal",
+            "team",
+            "ted",
+            "ten",
+            "tend",
+            "yen"
+        };
+        addPartitionsUnsafe(store, rowPerPartition, keys);
+
+        store.forceBlockingFlush(UNIT_TESTS);
+        CompactionManager.instance.performMaximal(store, false);
+
+        SSTableReader sstable = store.getLiveSSTables().iterator().next();
+
+        // To avoid depending on the details of the partitioner, we simply scan the full sstable to collect the
+        // positions of all keys in the data file (and keep them sorted in sstable order).
+        NavigableMap<PartitionPosition, Long> keyPositions = keyPositions(sstable);
+
+        // Ensure that getting the positions corresponding to the ranges passed in argument are "valid" (based on the
+        // actual positions we collected above). This tests both `SSTableReader#getPositionsForRanges` and
+        // `SSTableReader#getApproximatePositionsForRanges`.
+        validatePositions(sstable, new Range<>(partitioner.getMinimumToken(), partitioner.getMinimumToken()), keyPositions);
+        validatePositions(sstable, new Range<>(t("an"), partitioner.getMinimumToken()), keyPositions);
+        validatePositions(sstable, new Range<>(partitioner.getMinimumToken(), t("te")), keyPositions);
+        validatePositions(sstable, new Range<>(t("an"), t("b")), keyPositions);
+        validatePositions(sstable, new Range<>(t("te"), t("tea")), keyPositions);
+        validatePositions(sstable, new Range<>(t("g"), t("yen")), keyPositions);
+        validatePositions(sstable, new Range<>(t("ant"), t("t")), keyPositions);
+
+        // The rest of the tests are designed to work regardless of the partitioner, but those below do depend on
+        // order. Tests do run with ordered partitioner but being defensive.
+        if (partitioner.preservesOrder())
+        {
+            validateEmptyRange(sstable, new Range<>(t("bar"), t("foo")));
+            validateEmptyRange(sstable, new Range<>(t("zoo"), partitioner.getMinimumToken()));
+        }
+    }
+
+    private void addPartitionsUnsafe(ColumnFamilyStore store, int rowPerPartition, String... keys)
+    {
+        for (String key : keys)
+        {
+            for (int i = 0; i < rowPerPartition; i++)
+            {
+                new RowUpdateBuilder(store.metadata(), System.currentTimeMillis(), key)
+                .clustering(String.valueOf(i))
+                .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                .build()
+                .applyUnsafe();
+            }
+        }
+    }
+
+    // Returns a 2-length array with the first element of the iterator, and then the 2nd one. If any of those does not
+    // exist, it is set to the default value.
+    private long[] pullFirst2Values(Iterator<Map.Entry<PartitionPosition, Long>> iter, long defaultValue)
+    {
+        long[] result = new long[]{ defaultValue, defaultValue };
+        if (iter.hasNext())
+        {
+            result[0] = iter.next().getValue();
+            if (iter.hasNext())
+                result[1] = iter.next().getValue();
+        }
+        return result;
+    }
+
+    private void validateEmptyRange(SSTableReader sstable, Range<Token> range)
+    {
+        assertEquals(List.of(), sstable.getPositionsForRanges(List.of(range)));
+        assertEquals(List.of(), sstable.getApproximatePositionsForRanges(List.of(range)));
+    }
+
+    private void validatePositions(SSTableReader sstable, Range<Token> range, NavigableMap<PartitionPosition, Long> keyPositions)
+    {
+        // Testing `getPositionsForRanges` is easy: we can grab the position in `keyPosition` of the `ceiling` entry
+        // for the start, and the `floor` entry for the end, and this is what `getPositionsForRanges` should return.
+        // But `getApproximatePositionsForRanges` is allowed to be "one key off", as long as the returned offset range
+        // still fully cover the requested range (so for the `lowerPosition`, we can return the key just _before_ the
+        // expected one, and for `upperPosition`, we can return key just _after_ the expected one).
+        // To test both, we create 2-element arrays `start` and `end`. In both cases, the first element is the true
+        // expected value (what `getPositionsForRange` should return), and the 2nd element is the only other value that
+        // is still considered correct for `getApproximatePositionsForRange`.
+
+        var startIt = keyPositions.headMap(keyPositions.ceilingKey(range.left.maxKeyBound()), true).descendingMap().entrySet().iterator();
+        long[] start = pullFirst2Values(startIt, 0);
+
+        var endIt = range.right.isMinimum()
+                    ? Collections.<Map.Entry<PartitionPosition, Long>>emptyIterator()
+                    : keyPositions.tailMap(range.right.maxKeyBound(), true).entrySet().iterator();
+        long[] end = pullFirst2Values(endIt, sstable.uncompressedLength());
+
+        // getPositionsForRanges should give us the exact positions we expect.
+        var positions = sstable.getPositionsForRanges(List.of(range));
+        assertEquals(1, positions.size());
+        var pos = positions.get(0);
+        assertEquals(start[0], pos.lowerPosition);
+        assertEquals(end[0], pos.upperPosition);
+
+        // getApproximatePositionsForRanges can give us the exact positions, but it is allowed to be "one off" as
+        // long as it is in the right direction (meaning that the returned ranges covers at least the expected range).
+        positions = sstable.getApproximatePositionsForRanges(List.of(range));
+        assertEquals(1, positions.size());
+        pos = positions.get(0);
+        logger.info("Approx start: {}", pos.lowerPosition);
+        logger.info("Approx end  : {}", pos.upperPosition);
+        assertTrue(String.format("Computed lower position %d is neither %d nor %d", pos.lowerPosition, start[0], start[1]), pos.lowerPosition == start[0] ||  pos.lowerPosition == start[1]);
+        assertTrue(String.format("Computed upper position %d is neither %d nor %d", pos.upperPosition, end[0], end[1]), pos.upperPosition == end[0] ||  pos.upperPosition == end[1]);
+    }
+
+    // Sequentially read the sstable to extract the keys, in token order, and their starting position in the data file.
+    private NavigableMap<PartitionPosition, Long> keyPositions(SSTableReader sstable)
+    {
+        NavigableMap<PartitionPosition, Long> map = new TreeMap<>();
+        ISSTableScanner scanner = sstable.getScanner();
+        while (scanner.hasNext())
+        {
+            // The scanner is positioned at the start of the partition after the `hasNext`. After the `next()`, it will
+            // have read the partition key and be positioned after it. And the next `hasNext` is what "exhaust" the
+            // last returned partition, positioning the scanner after it (and so on the next partition).
+            long pos = scanner.getCurrentPosition();
+            map.put(scanner.next().partitionKey(), pos);
+        }
+        return map;
     }
 
     @Test
@@ -1331,7 +1670,7 @@ public class SSTableReaderTest
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
         SSTableReader sstable = getNewSSTable(cfs);
         Descriptor notLiveDesc = new Descriptor(new File("/testdir"), "", "", SSTableIdFactory.instance.defaultBuilder().generator(Stream.empty()).get());
-        SSTableReader.moveAndOpenSSTable(cfs, sstable.descriptor, notLiveDesc, sstable.components, false);
+        SSTableReader.moveAndOpenSSTable(cfs, sstable.descriptor, notLiveDesc, sstable.components(), false);
     }
 
     @Test(expected = RuntimeException.class)
@@ -1341,7 +1680,7 @@ public class SSTableReaderTest
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
         SSTableReader sstable = getNewSSTable(cfs);
         Descriptor notLiveDesc = new Descriptor(new File("/testdir"), "", "", SSTableIdFactory.instance.defaultBuilder().generator(Stream.empty()).get());
-        SSTableReader.moveAndOpenSSTable(cfs, notLiveDesc, sstable.descriptor, sstable.components, false);
+        SSTableReader.moveAndOpenSSTable(cfs, notLiveDesc, sstable.descriptor, sstable.components(), false);
     }
 
     @Test
@@ -1350,23 +1689,21 @@ public class SSTableReaderTest
         Keyspace keyspace = Keyspace.open(KEYSPACE1);
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_MOVE_AND_OPEN);
         SSTableReader sstable = trackReleaseableRef(() -> getNewSSTable(cfs));
-
         cfs.clearUnsafe();
         File tmpdir = new File(Files.createTempDirectory("testMoveAndOpen"));
         tmpdir.deleteOnExit();
         SSTableId id = SSTableIdFactory.instance.defaultBuilder().generator(Stream.empty()).get();
         Descriptor notLiveDesc = new Descriptor(tmpdir, sstable.descriptor.ksname, sstable.descriptor.cfname, id);
         // make sure the new directory is empty and that the old files exist:
-        for (Component c : sstable.components)
+        for (Component c : sstable.components())
         {
             File f = notLiveDesc.fileFor(c);
             assertFalse(f.exists());
             assertTrue(sstable.descriptor.fileFor(c).exists());
         }
-        trackReleaseableRef(() -> SSTableReader.moveAndOpenSSTable(cfs, sstable.descriptor, notLiveDesc, sstable.components, false));
-
+        trackReleaseableRef(() -> SSTableReader.moveAndOpenSSTable(cfs, sstable.descriptor, notLiveDesc, sstable.components(), false));
         // make sure the files were moved:
-        for (Component c : sstable.components)
+        for (Component c : sstable.components())
         {
             File f = notLiveDesc.fileFor(c);
             assertTrue(f.exists());
@@ -1378,8 +1715,13 @@ public class SSTableReaderTest
 
     private SSTableReader getNewSSTable(ColumnFamilyStore cfs)
     {
+        return getNewSSTable(cfs, 100, 2);
+    }
+
+    private SSTableReader getNewSSTable(ColumnFamilyStore cfs, int numKeys, int step)
+    {
         Set<SSTableReader> before = cfs.getLiveSSTables();
-        for (int j = 0; j < 100; j += 2)
+        for (int j = 0; j < numKeys; j += step)
         {
             new RowUpdateBuilder(cfs.metadata(), j, String.valueOf(j))
             .clustering("0")
@@ -1391,8 +1733,33 @@ public class SSTableReaderTest
         return Sets.difference(cfs.getLiveSSTables(), before).iterator().next();
     }
 
+    private SSTableReader getNewSSTable(ColumnFamilyStore cfs, int numKeys, int step, OperationType operationType)
+    {
+        NavigableMap<DecoratedKey, PartitionUpdate> updates = new TreeMap<>();
+        for (int j = 0; j < numKeys; j += step)
+        {
+            PartitionUpdate update = new RowUpdateBuilder(cfs.metadata(), j, String.valueOf(j))
+                                     .clustering("0")
+                                     .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                                     .buildUpdate();
+            updates.put(update.partitionKey(), update);
+        }
+
+        SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS);
+        LifecycleTransaction txn = LifecycleTransaction.offline(operationType, cfs.metadata);
+        SSTableMultiWriter writer = cfs.createSSTableMultiWriter(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                                                                 numKeys, 0, null, false, header, txn);
+        try (SSTableTxnWriter txnWriter = new SSTableTxnWriter(txn, writer))
+        {
+            for (PartitionUpdate update : updates.values())
+                txnWriter.append(update.unfilteredIterator());
+
+            return txnWriter.finish(true, cfs.getStorageHandler()).iterator().next();
+        }
+    }
+
     @Test
-    public void testGetApproximateKeyCount() throws InterruptedException
+    public void testGetApproximateKeyCount() throws Exception
     {
         ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD);
         getNewSSTable(store);
@@ -1403,6 +1770,31 @@ public class SSTableReaderTest
 
             TimeUnit.MILLISECONDS.sleep(1000); //Giving enough time to clear files.
             List<SSTableReader> sstables = new ArrayList<>(viewFragment1.sstables);
+            assertEquals(50, SSTableReader.getApproximateKeyCount(sstables));
+
+            Field compactionMetadataField = ReflectionUtils.getField(SSTable.class, "compactionMetadata");
+            for (SSTableReader sstable : sstables)
+                compactionMetadataField.set(sstable, null);
+
+            // simulate the case in which CompactionMetadata is not loaded yet
+            for (SSTableReader sstable : sstables)
+                assertNull(compactionMetadataField.get(sstable));
+
+            assertEquals(50, SSTableReader.getApproximateKeyCount(sstables));
+
+            // verify that CompactionMetadata has been loaded from storage
+            for (SSTableReader sstable : sstables)
+            {
+                Optional<CompactionMetadata> compactionMetadata = (Optional<CompactionMetadata>) compactionMetadataField.get(sstable);
+                assertNotNull(compactionMetadata);
+                assertTrue(compactionMetadata.isPresent());
+            }
+
+            // simulate the case in which CompactionMetadata is not present
+            for (SSTableReader sstable : sstables)
+                compactionMetadataField.set(sstable, Optional.empty());
+
+            // in this case the cardinality is not available, so we fallback to the index summary
             assertEquals(50, SSTableReader.getApproximateKeyCount(sstables));
         }
     }
@@ -1450,6 +1842,224 @@ public class SSTableReaderTest
         Descriptor desc = setUpForTestVerfiyCompressionInfoExistence();
         Set<Component> components = desc.discoverComponents();
         CompressionInfoComponent.verifyCompressionInfoExistenceIfApplicable(desc, components);
+    }
+
+    @Test
+    public void testBloomFilterIsCreatedOnLoad() throws IOException
+    {
+        BF_RECREATE_ON_FP_CHANCE_CHANGE.setBoolean(true);
+
+        final int numKeys = 100;
+        final Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD_PASS_THROUGH_BLOOM_FILTER);
+
+        SSTableReader sstable = getNewSSTable(cfs, numKeys, 1);
+        Assert.assertTrue(getFilterSize(sstable) == 0);
+        Assert.assertSame(FilterFactory.AlwaysPresent, getFilter(sstable));
+
+        // should do nothing
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 1, false, numKeys, false);
+
+        // should create BF because the FP has changed
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, BloomCalculations.minSupportedBloomFilterFpChance(), true, numKeys, true);
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 0.05, true, numKeys, true);
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 0.1, true, numKeys, true);
+
+        // should deserialize the existing BF
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 0.1, true, numKeys, false);
+        // should create BF because the FP has changed
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 1 - BF_FP_CHANCE_TOLERANCE.getDouble(), true, numKeys, true);
+        // should install empty filter without changing file or metadata
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 1, false, numKeys, false);
+
+        // corrupted bf file should fail to deserialize and we should fall back to recreating it
+        Files.write(sstable.descriptor.fileFor(Components.FILTER).toPath(), new byte[] { 0, 0, 0, 0});
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 1 - BF_FP_CHANCE_TOLERANCE.getDouble(), true, numKeys, true);
+
+        // missing primary index file should make BF fail to load and we should install the empty one
+        HashSet<Component> nonDataPrimaryComponents = new HashSet<>(sstable.descriptor.getFormat().primaryComponents());
+        nonDataPrimaryComponents.remove(Components.DATA);
+        nonDataPrimaryComponents.remove(Components.COMPRESSION_INFO);
+        nonDataPrimaryComponents.remove(Components.STATS);
+        for (Component component : nonDataPrimaryComponents)
+            sstable.descriptor.fileFor(component).delete();
+        checkSSTableOpenedWithGivenFPChance(cfs, sstable, 0.05, false, numKeys, false);
+    }
+
+    @Test
+    public void testOnDiskComponentsSize()
+    {
+        final int numKeys = 1000;
+        final Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
+
+        SSTableReader sstable = getNewSSTable(cfs, numKeys, 1);
+        assertEquals(sstable.onDiskLength(), FileUtils.size(sstable.descriptor.pathFor(Components.DATA)));
+
+        assertTrue(sstable.components().contains(Components.DATA));
+        assertTrue(sstable.components().size() > 1);
+        assertTrue(sstable.onDiskComponentsSize() > sstable.onDiskLength());
+    }
+
+    @Test
+    public void testSSTableFlushBloomFilterReachedLimit() throws Exception
+    {
+        testSSTableFlushBloomFilterMemoryLimit(false);
+    }
+
+    @Test
+    public void testSSTableFlushBloomFilterIgnoreMemoryLimit() throws Exception
+    {
+        testSSTableFlushBloomFilterMemoryLimit(true);
+    }
+
+    private void testSSTableFlushBloomFilterMemoryLimit(boolean ignoreMemoryLimitOnFlush) throws Exception
+    {
+        final int numKeys = 100; // will use about 128 bytes
+        final Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
+
+        SSTableReader sstable;
+        long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
+        try
+        {
+            BF_IGNORE_MEMORY_LIMIT_ON_FLUSH.setBoolean(ignoreMemoryLimitOnFlush);
+            BloomFilter.memoryLimiter.increment(bfSpace, true);
+            sstable = getNewSSTable(cfs, numKeys, 1);
+            if (ignoreMemoryLimitOnFlush)
+            {
+                Assert.assertTrue(PathUtils.exists(sstable.descriptor.pathFor(Components.FILTER)));
+                Assert.assertNotSame(FilterFactory.AlwaysPresent, getFilter(sstable));
+            }
+            else
+            {
+                Assert.assertFalse(PathUtils.exists(sstable.descriptor.pathFor(Components.FILTER)));
+                Assert.assertSame(FilterFactory.AlwaysPresent, getFilter(sstable));
+            }
+        }
+        finally
+        {
+            // reset
+            BloomFilter.memoryLimiter.decrement(bfSpace);
+        }
+    }
+
+    @Test
+    public void testSSTableNonFlushBloomFilterDoesNotIgnoreMemoryLimit() throws Exception
+    {
+        final int numKeys = 100; // will use about 128 bytes
+        final Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
+
+        SSTableReader sstable;
+        long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
+        try
+        {
+            BF_IGNORE_MEMORY_LIMIT_ON_FLUSH.setBoolean(true);
+            BloomFilter.memoryLimiter.increment(bfSpace, true);
+            sstable = trackReleaseableRef(() -> getNewSSTable(cfs, numKeys, 1, OperationType.WRITE));
+            Assert.assertFalse(PathUtils.exists(sstable.descriptor.pathFor(Components.FILTER)));
+            Assert.assertSame(FilterFactory.AlwaysPresent, getFilter(sstable));
+        }
+        finally
+        {
+            // reset
+            BloomFilter.memoryLimiter.decrement(bfSpace);
+        }
+    }
+
+    private void checkSSTableOpenedWithGivenFPChance(ColumnFamilyStore cfs, SSTableReader sstable, double fpChance, boolean bfShouldExist, int numKeys, boolean expectRecreated) throws IOException
+    {
+        Descriptor desc = sstable.descriptor;
+        TableMetadata metadata = sstable.metadata.get().unbuild().bloomFilterFpChance(fpChance).build();
+        ValidationMetadata prevValidationMetadata = getValidationMetadata(desc);
+        Assert.assertNotNull(prevValidationMetadata);
+        File bfFile = desc.fileFor(Components.FILTER);
+
+        SSTableReader target = null;
+        try
+        {
+            FileTime bf0Time = bfFile.exists() ? Files.getLastModifiedTime(bfFile.toPath()) : FileTime.from(Instant.MIN);
+
+            // make sure we wait enough - some JDK implementations use seconds granularity and we need to wait a bit to actually see the change
+            Uninterruptibles.sleepUninterruptibly(1, Util.supportedMTimeGranularity);
+
+            target = SSTableReader.open(cfs,
+                                        desc,
+                                        TOCComponent.loadTOC(desc),
+                                        TableMetadataRef.forOfflineTools(metadata),
+                                        false,
+                                        false);
+            IFilter bloomFilter = getFilter(target);
+            ValidationMetadata validationMetadata = getValidationMetadata(desc);
+            Assert.assertNotNull(validationMetadata);
+            FileTime bf1Time = bfFile.exists() ? Files.getLastModifiedTime(bfFile.toPath()) : FileTime.from(Instant.MIN);
+
+            if (expectRecreated)
+            {
+                Assert.assertTrue(bf0Time.compareTo(bf1Time) < 0);
+            }
+            else
+            {
+                assertEquals(bf0Time, bf1Time);
+            }
+
+            if (bfShouldExist)
+            {
+                Assert.assertNotEquals(FilterFactory.AlwaysPresent, bloomFilter);
+                Assert.assertTrue(bloomFilter.serializedSize(false) > 0);
+                Assert.assertEquals(fpChance, validationMetadata.bloomFilterFPChance, BF_FP_CHANCE_TOLERANCE.getDouble());
+                Assert.assertTrue(bfFile.exists());
+                Assert.assertEquals(bloomFilter.serializedSize(false), bfFile.length());
+            }
+            else
+            {
+                Assert.assertEquals(FilterFactory.AlwaysPresent, getFilter(sstable));
+                Assert.assertTrue(getFilterSize(sstable) == 0);
+                Assert.assertEquals(prevValidationMetadata.bloomFilterFPChance, validationMetadata.bloomFilterFPChance, BF_FP_CHANCE_TOLERANCE.getDouble());
+                Assert.assertEquals(bfFile.exists(), bfFile.exists());
+            }
+
+            // verify all keys are present according to the BF
+            Token token = new Murmur3Partitioner.LongToken(0L);
+            for (int i = 0; i < numKeys; i++)
+            {
+                DecoratedKey key = new BufferDecoratedKey(token, ByteBufferUtil.bytes(String.valueOf(i)));
+                Assert.assertTrue("Expected key to be in BF: " + i, bloomFilter.isPresent(key));
+            }
+        }
+        finally
+        {
+            if (target != null)
+                target.selfRef().release();
+        }
+    }
+
+    static long getFilterSize(SSTableReader rdr)
+    {
+        return ((SSTableReaderWithFilter) rdr).getFilterSerializedSize();
+    }
+
+    static IFilter getFilter(SSTableReader rdr)
+    {
+        return ((SSTableReaderWithFilter) rdr).getFilter();
+    }
+
+    private static ValidationMetadata getValidationMetadata(Descriptor descriptor)
+    {
+        EnumSet<MetadataType> types = EnumSet.of(MetadataType.VALIDATION);
+
+        Map<MetadataType, MetadataComponent> sstableMetadata;
+        try
+        {
+            sstableMetadata = descriptor.getMetadataSerializer().deserialize(descriptor, types);
+        }
+        catch (Throwable t)
+        {
+            throw new CorruptSSTableException(t, descriptor.fileFor(Components.STATS));
+        }
+
+        return (ValidationMetadata) sstableMetadata.get(MetadataType.VALIDATION);
     }
 
     private Descriptor setUpForTestVerfiyCompressionInfoExistence()

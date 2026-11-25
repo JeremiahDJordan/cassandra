@@ -160,6 +160,12 @@ public class CellWithSource<T> extends Cell<T>
     }
 
     @Override
+    public Cell<?> withPath(CellPath path)
+    {
+        return wrapIfNew(cell.withPath(path));
+    }
+
+    @Override
     public Cell<?> clone(ByteBufferCloner cloner)
     {
         return wrapIfNew(cell.clone(cloner));
@@ -169,6 +175,12 @@ public class CellWithSource<T> extends Cell<T>
     public int dataSize()
     {
         return cell.dataSize();
+    }
+
+    @Override
+    public int dataSizeWithoutPath()
+    {
+        return cell.dataSizeWithoutPath();
     }
 
     @Override
@@ -208,7 +220,7 @@ public class CellWithSource<T> extends Cell<T>
     }
 
     @Override
-    public ColumnData updateAllTimestamp(long newTimestamp)
+    public Cell<?> updateAllTimestamp(long newTimestamp)
     {
         return wrapIfNew(cell.updateAllTimestamp(newTimestamp));
     }
@@ -238,16 +250,21 @@ public class CellWithSource<T> extends Cell<T>
     }
 
     @Override
-    protected int localDeletionTimeAsUnsignedInt()
+    public int localDeletionTimeAsUnsignedInt()
     {
-        // Cannot call cell's localDeletionTimeAsUnsignedInt() because it's protected.
-        throw new UnsupportedOperationException();
+        return cell.localDeletionTimeAsUnsignedInt();
     }
 
     @Override
     public long maxTimestamp()
     {
         return cell.maxTimestamp();
+    }
+
+    @Override
+    public long minTimestamp()
+    {
+        return cell.minTimestamp();
     }
 
     private ColumnData wrapIfNew(ColumnData maybeNewColumnData)

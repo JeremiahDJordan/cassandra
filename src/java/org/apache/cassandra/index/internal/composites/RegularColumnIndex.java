@@ -66,11 +66,11 @@ public class RegularColumnIndex extends CassandraIndex
         return cellValue;
     }
 
-    public <T> CBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
-                                               ClusteringPrefix<T> prefix,
-                                               CellPath path)
+    public <T> ClusteringBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
+                                                            ClusteringPrefix<T> prefix,
+                                                            CellPath path)
     {
-        CBuilder builder = CBuilder.create(getIndexComparator());
+        ClusteringBuilder builder = ClusteringBuilder.create(getIndexComparator());
         builder.add(partitionKey);
         for (int i = 0; i < prefix.size(); i++)
             builder.add(prefix.get(i), prefix.accessor());
@@ -92,7 +92,7 @@ public class RegularColumnIndex extends CassandraIndex
         else
         {
             ClusteringComparator baseComparator = baseCfs.getComparator();
-            CBuilder builder = CBuilder.create(baseComparator);
+            ClusteringBuilder builder = ClusteringBuilder.create(baseComparator);
             for (int i = 0; i < baseComparator.size(); i++)
                 builder.add(clustering, i + 1);
             indexedEntryClustering = builder.build();

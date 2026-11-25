@@ -48,6 +48,7 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
@@ -153,7 +154,7 @@ public class TableViews extends AbstractCollection<View>
         for (ColumnFamilyStore viewCfs : allViewsCfs())
         {
             viewCfs.discardSSTables(truncatedAt);
-            SystemKeyspace.saveTruncationRecord(viewCfs, truncatedAt, replayAfter);
+            SystemKeyspace.saveTruncationRecord(viewCfs.metadata.id, truncatedAt, replayAfter);
         }
     }
 
@@ -170,7 +171,7 @@ public class TableViews extends AbstractCollection<View>
      * @param writeCommitLog whether we should write the commit log for the view updates.
      * @param baseComplete time from epoch in ms that the local base mutation was (or will be) completed
      */
-    public void pushViewReplicaUpdates(PartitionUpdate update, boolean writeCommitLog, AtomicLong baseComplete)
+    public void pushViewReplicaUpdates(PartitionUpdate update, WriteOptions writeOptions, AtomicLong baseComplete)
     {
         assert update.metadata().id.equals(baseTableMetadata.id);
 
@@ -197,7 +198,7 @@ public class TableViews extends AbstractCollection<View>
         Keyspace.openAndGetStore(update.metadata()).metric.viewReadTime.update(nanoTime() - start, TimeUnit.NANOSECONDS);
 
         if (!mutations.isEmpty())
-            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, writeCommitLog, baseComplete, requestTime);
+            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, writeOptions, baseComplete, requestTime);
     }
 
 
@@ -459,7 +460,7 @@ public class TableViews extends AbstractCollection<View>
         NavigableSet<Clustering<?>> names;
         try (BTree.FastBuilder<Clustering<?>> namesBuilder = sliceBuilder == null ? BTree.fastBuilder() : null)
         {
-            for (Row row : updates)
+            for (Row row : updates.rows())
             {
                 // Don't read the existing state if we can prove the update won't affect any views
                 if (!affectsAnyViews(key, row, views))

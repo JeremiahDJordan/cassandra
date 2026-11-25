@@ -24,6 +24,7 @@ import com.google.common.base.Objects;
 
 import org.apache.cassandra.cache.IMeasurableMemory;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.io.ISerializer;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -36,7 +37,7 @@ import static java.lang.Math.min;
 /**
  * Information on deletion of a storage engine object.
  */
-public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasurableMemory
+public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasurableMemory, IDataSize
 {
     private static final int LOCAL_DELETION_TIME_LIVE = Cell.deletionTimeLongToUnsignedInteger(Long.MAX_VALUE);
     private static final long MARKED_FOR_DELETE_AT_LIVE = Long.MIN_VALUE;
@@ -47,7 +48,7 @@ public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasura
      */
     public static final DeletionTime LIVE = new ImmutableDeletionTime(MARKED_FOR_DELETE_AT_LIVE, LOCAL_DELETION_TIME_LIVE);
 
-    private static final Serializer serializer = new Serializer();
+    public static final Serializer serializer = new Serializer();
     private static final Serializer legacySerializer = new LegacySerializer();
 
     protected long markedForDeleteAt;
@@ -70,9 +71,9 @@ public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasura
                 : new ImmutableDeletionTime(markedForDeleteAt, localDeletionTimeUnsignedInteger);
     }
 
-    private DeletionTime(long markedForDeleteAt, long localDeletionTime)
+    protected DeletionTime(long markedForDeleteAt, long localDeletionTime)
     {
-        this(markedForDeleteAt, Cell.deletionTimeLongToUnsignedInteger(localDeletionTime));
+        this(markedForDeleteAt, CellData.deletionTimeLongToUnsignedInteger(localDeletionTime));
     }
 
     private DeletionTime(long markedForDeleteAt, int localDeletionTimeUnsignedInteger)
@@ -97,7 +98,7 @@ public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasura
      */
     public long localDeletionTime()
     {
-        return Cell.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger);
+        return CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger);
     }
 
     public int localDeletionTimeUnsignedInteger()
@@ -171,6 +172,11 @@ public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasura
         return markedForDeleteAt > dt.markedForDeleteAt || (markedForDeleteAt == dt.markedForDeleteAt && CassandraUInt.compare(localDeletionTimeUnsignedInteger, dt.localDeletionTimeUnsignedInteger) > 0);
     }
 
+    public static DeletionTime merge(DeletionTime d1, DeletionTime d2)
+    {
+        return d2.supersedes(d1) ? d2 : d1;
+    }
+
     public boolean deletes(LivenessInfo info)
     {
         return deletes(info.timestamp());
@@ -192,7 +198,7 @@ public abstract class DeletionTime implements Comparable<DeletionTime>, IMeasura
         return markedForDeleteAt != MARKED_FOR_DELETE_AT_LIVE && timestamp <= markedForDeleteAt;
     }
 
-    public boolean deletes(Cell<?> cell)
+    public boolean deletes(CellData<?, ?> cell)
     {
         // check for LIVE first to avoid a potential cell megamorphic call
         return markedForDeleteAt() != MARKED_FOR_DELETE_AT_LIVE && deletes(cell.timestamp());

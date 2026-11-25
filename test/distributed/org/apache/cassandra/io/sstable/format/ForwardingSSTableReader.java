@@ -23,8 +23,9 @@ import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Set;
+import java.util.Optional;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.RateLimiter;
 
 import org.apache.cassandra.config.Config.DiskAccessMode;
@@ -35,6 +36,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.lifecycle.AbstractLogTransaction;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -45,17 +47,20 @@ import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.CheckedFunction;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.EstimatedHistogram;
@@ -250,6 +255,12 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return delegate.keyReaderForScan();
+    }
+
+    @Override
     public KeyIterator keyIterator() throws IOException
     {
         return delegate.keyIterator();
@@ -259,6 +270,12 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     public KeyIterator keyIterator(AbstractBounds<PartitionPosition> range) throws IOException
     {
         return delegate.keyIterator(range);
+    }
+
+    @Override
+    public KeyIterator keyIteratorForScan() throws IOException
+    {
+        return delegate.keyIteratorForScan();
     }
 
     @Override
@@ -292,7 +309,7 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
-    public void markObsolete(Runnable tidier)
+    public void markObsolete(AbstractLogTransaction.ReaderTidier tidier)
     {
         delegate.markObsolete(tidier);
     }
@@ -394,9 +411,9 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
-    public DecoratedKey keyAtPositionFromSecondaryIndex(long keyPositionFromSecondaryIndex) throws IOException
+    public IKeyFetcher openKeyFetcher(boolean isForSASI)
     {
-        return delegate.keyAtPositionFromSecondaryIndex(keyPositionFromSecondaryIndex);
+        return delegate.openKeyFetcher(isForSASI);
     }
 
     @Override
@@ -550,15 +567,21 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
-    public RandomAccessReader openDataReader(RateLimiter limiter)
+    public Optional<CompactionMetadata> getCompactionMetadata() throws IOException
     {
-        return delegate.openDataReader(limiter);
+        return delegate.getCompactionMetadataUnsafe();
     }
 
     @Override
-    public RandomAccessReader openDataReader()
+    public RandomAccessReader openDataReader(RateLimiter limiter, ReadPattern accessPattern)
     {
-        return delegate.openDataReader();
+        return delegate.openDataReader(limiter, accessPattern);
+    }
+
+    @Override
+    public RandomAccessReader openDataReader(ReadPattern accessPattern)
+    {
+        return delegate.openDataReader(accessPattern);
     }
 
     @Override
@@ -688,9 +711,15 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
-    public List<String> getAllFilePaths()
+    public ImmutableSet<Component> components()
     {
-        return delegate.getAllFilePaths();
+        return delegate.components();
+    }
+
+    @Override
+    public int getComponentSize()
+    {
+        return delegate.getComponentSize();
     }
 
     @Override
@@ -703,12 +732,6 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     public long logicalBytesOnDisk()
     {
         return delegate.logicalBytesOnDisk();
-    }
-
-    @Override
-    public Set<Component> getComponents()
-    {
-        return delegate.getComponents();
     }
 
     @Override

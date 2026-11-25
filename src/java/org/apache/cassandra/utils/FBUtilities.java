@@ -41,12 +41,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -64,6 +66,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.vdurmont.semver4j.Semver;
@@ -210,9 +213,9 @@ public class FBUtilities
     {
         if (localInetAddressAndPort == null)
         {
-            if(DatabaseDescriptor.getRawConfig() == null)
+            if (DatabaseDescriptor.getRawConfig() == null)
             {
-                localInetAddressAndPort = InetAddressAndPort.getByAddress(getJustLocalAddress());
+                throw new AssertionError("Local address and port should never be accessed before initializing DatabaseDescriptor");
             }
             else
             {
@@ -254,7 +257,7 @@ public class FBUtilities
         {
             if(DatabaseDescriptor.getRawConfig() == null)
             {
-                broadcastInetAddressAndPort = InetAddressAndPort.getByAddress(getJustBroadcastAddress());
+                throw new AssertionError("Broadcast address and port should never be accessed before initializing DatabaseDescriptor");
             }
             else
             {
@@ -574,6 +577,7 @@ public class FBUtilities
         }
     }
 
+    // Used in CNDB
     public static <T> T waitOnFuture(Future<T> future, Duration timeout)
     {
         Preconditions.checkArgument(!timeout.isNegative(), "Timeout must not be negative, provided %s", timeout);
@@ -592,7 +596,7 @@ public class FBUtilities
         }
         catch (TimeoutException e)
         {
-            throw new RuntimeException("Timeout - task did not finish in " + timeout);
+            throw new RuntimeException("Timeout - task did not finish in " + timeout, e);
         }
     }
 
@@ -749,9 +753,30 @@ public class FBUtilities
      */
     public static <T> Class<T> classForName(String classname, String readable) throws ConfigurationException
     {
+        return classForName(classname, true, readable);
+    }
+
+    /**
+     * Loads the given class and checks it is a {@code type}, without initializing it (so that a class listed by
+     * mistake does not run its static initializers).
+     * @param classname Fully qualified classname.
+     * @param type The type the class must implement or extend.
+     * @param readable Descriptive noun for the role the class plays.
+     * @throws ConfigurationException If the class cannot be found or is not a {@code type}.
+     */
+    public static <T> Class<? extends T> classForName(String classname, Class<T> type, String readable) throws ConfigurationException
+    {
+        Class<?> cls = classForName(classname, false, readable);
+        if (!type.isAssignableFrom(cls))
+            throw new ConfigurationException(String.format("%s class '%s' is not a %s", readable, classname, type.getName()));
+        return cls.asSubclass(type);
+    }
+
+    private static <T> Class<T> classForName(String classname, boolean initialize, String readable) throws ConfigurationException
+    {
         try
         {
-            return (Class<T>)Class.forName(classname);
+            return (Class<T>)Class.forName(classname, initialize, FBUtilities.class.getClassLoader());
         }
         catch (ClassNotFoundException | NoClassDefFoundError e)
         {
@@ -859,6 +884,52 @@ public class FBUtilities
     }
 
     /**
+     * Constructs an instance of the given class, which must have a no-arg or default constructor and be a {@code type}.
+     * @param classname Fully qualified classname.
+     * @param type The type the class must implement or extend.
+     * @param readable Descriptive noun for the role the class plays.
+     * @throws ConfigurationException If the class cannot be found or instantiated, or is not a {@code type}.
+     */
+    public static <T> T construct(String classname, Class<T> type, String readable) throws ConfigurationException
+    {
+        return construct(classForName(classname, type, readable), classname, readable);
+    }
+
+    /**
+     * Constructs an instance of each class of a comma-separated list of fully qualified class names, in the order
+     * they are listed (see {@link #splitCommaSeparated(String)}). Each class must have a no-arg or default constructor
+     * and be a {@code type}; a class listed twice is rejected.
+     *
+     * @param classnames comma-separated fully qualified class names, or null
+     * @param type the type every listed class must implement or extend
+     * @param readable descriptive noun for the role the classes play
+     * @throws ConfigurationException if a class cannot be found or instantiated, is not a {@code type}, or is listed twice
+     */
+    public static <T> List<T> constructAll(@Nullable String classnames, Class<T> type, String readable) throws ConfigurationException
+    {
+        ImmutableList.Builder<T> instances = ImmutableList.builder();
+        Set<String> seen = new HashSet<>();
+        for (String classname : splitCommaSeparated(classnames))
+        {
+            if (!seen.add(classname))
+                throw new ConfigurationException(String.format("%s class '%s' is listed twice", readable, classname));
+            instances.add(construct(classname, type, readable));
+        }
+        return instances.build();
+    }
+
+    /**
+     * @return the entries of a comma-separated list, trimmed and in order, without the blank ones; empty for a null
+     * or blank list
+     */
+    public static List<String> splitCommaSeparated(@Nullable String list)
+    {
+        if (list == null)
+            return Collections.emptyList();
+        return ImmutableList.copyOf(Splitter.on(',').trimResults().omitEmptyStrings().split(list));
+    }
+
+    /**
      * Constructs an instance of the given class after verifying it without initializing it.
      * @param classname Fully qualified classname.
      * @param readable Descriptive noun for the role the class plays.
@@ -884,6 +955,11 @@ public class FBUtilities
         catch (InstantiationException e)
         {
             throw new ConfigurationException(String.format("Cannot use abstract class '%s' as %s.", classname, readable));
+        }
+        catch (LinkageError e)
+        {
+            // e.g. a static initializer that fails, or a dependency missing from the classpath
+            throw new ConfigurationException(String.format("Error initializing %s class '%s'.", readable, classname), e);
         }
         catch (Exception e)
         {
@@ -955,7 +1031,8 @@ public class FBUtilities
     /**
      * Convert the given size in bytes to a human-readable value using binary (i.e. 2^10-based) modifiers.
      * For example, 1.000KiB, 2.100GiB etc., up to 8.000 EiB.
-     * @param size      Number to convert.
+     *
+     * @param size Number to convert.
      */
     public static String prettyPrintMemory(long size)
     {
@@ -1002,6 +1079,7 @@ public class FBUtilities
     public static String prettyPrintMemory(long size, String separator)
     {
         int prefixIndex = (63 - Long.numberOfLeadingZeros(Math.abs(size))) / 10;
+        // Note: if size is 0 we get prefixIndex=0 because the division truncates towards 0 (i.e. -1/10 = 0).
         if (prefixIndex == 0)
             return String.format("%d%sB", size, separator);
         else
@@ -1040,9 +1118,9 @@ public class FBUtilities
 
     /**
      * Convert the given value to a human-readable string using decimal (i.e. 10^3-based) modifiers.
-     * If the number is outside the modifier range (i.e. < 1 qi or > 1 Qi), it will be printed as vEe where e is a
+     * If the number is outside the modifier range (i.e. < 1 q or > 1 Q), it will be printed as vEe where e is a
      * multiple of 3 with sign.
-     * For example, 1.000km, 2.100 ms, 10E+45, NaN.
+     * For example, 1.000km, 215.100 ms, 10.000E+45, NaN.
      * @param value     Number to convert.
      * @param separator Separator between the number and the (modified) unit.
      */
@@ -1172,6 +1250,45 @@ public class FBUtilities
         }
         else
             return Double.parseDouble(value);
+    }
+
+    /**
+     * Parses a human-readable size configuration string.
+     * <p>
+     * Supports plain byte sizes (e.g. {@code 1024B}, {@code 256MiB}, {@code 1GiB}) and relative size via {@code auto}:
+     * {@code auto} or {@code auto@<ratio>} where {@code <ratio>} is a decimal multiplier applied
+     * to {@code maxSizeInBytes}. For example, {@code auto@0.1} returns 10% of {@code maxSizeInBytes}.
+     *
+     * @param maxSizeInBytes base size used when {@code auto} is specified
+     * @param configString user-provided configuration string
+     * @return size in bytes
+     */
+    public static long parseHumanReadableConfig(long maxSizeInBytes, String configString)
+    {
+        long sizeInBytes;
+        Matcher autoPatternMatcher = Pattern.compile("auto(@(\\d+(\\.\\d*)?))?").matcher(configString.toLowerCase());
+        if (autoPatternMatcher.matches())
+        {
+            sizeInBytes = maxSizeInBytes;
+            final String ratioString = autoPatternMatcher.group(2);
+            if (ratioString != null)
+                sizeInBytes = (long) (sizeInBytes * Double.parseDouble(ratioString));
+        }
+        else
+            sizeInBytes = FBUtilities.parseHumanReadableBytes(configString);
+
+        return sizeInBytes;
+    }
+
+    /**
+     * Parse an integer value, allowing the string "max" to mean Integer.MAX_VALUE.
+     */
+    public static int parseIntAllowingMax(String value)
+    {
+        if (value.equalsIgnoreCase("max"))
+            return Integer.MAX_VALUE;
+        else
+            return Integer.parseInt(value);
     }
 
     /**
@@ -1561,5 +1678,74 @@ public class FBUtilities
                adapter.trySuccess(value);
         });
         return adapter;
+    }
+    
+    /**
+     * A class containing some debug methods to be added and removed manually when debugging problems
+     * like failing unit tests.
+     */
+    public static final class Debug
+    {
+        public static final class ThreadInfo
+        {
+            private final String name;
+            private final boolean isDaemon;
+            private final StackTraceElement[] stack;
+
+            public ThreadInfo()
+            {
+                this(Thread.currentThread());
+            }
+
+            public ThreadInfo(Thread thread)
+            {
+                this.name =  thread.getName();
+                this.isDaemon = thread.isDaemon();
+                this.stack = thread.getStackTrace();
+            }
+
+        }
+
+        public static String getStackTrace()
+        {
+            return getStackTrace(new ThreadInfo());
+        }
+
+        public static String getStackTrace(Thread thread)
+        {
+            return getStackTrace(new ThreadInfo(thread));
+        }
+
+        public static String getStackTrace(ThreadInfo threadInfo)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Thread ")
+              .append(threadInfo.name)
+              .append(" (")
+              .append(threadInfo.isDaemon ? "daemon" : "non-daemon")
+              .append(")")
+              .append("\n");
+            for (StackTraceElement element : threadInfo.stack)
+            {
+                sb.append(element);
+                sb.append("\n");
+            }
+            return sb.toString();
+        }
+    }
+
+    public static void busyWaitWhile(Supplier<Boolean> condition)
+    {
+        while (condition.get())
+        {
+            try
+            {
+                Thread.sleep(1);
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
     }
 }

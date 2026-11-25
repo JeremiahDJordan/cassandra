@@ -45,6 +45,7 @@ public abstract class RoleManagementStatement extends AuthenticationStatement
         super.checkPermission(state, Permission.AUTHORIZE, role);
     }
 
+    @Override
     public void validate(ClientState state) throws RequestValidationException
     {
         state.ensureNotAnonymous();

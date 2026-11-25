@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
 
@@ -41,10 +42,10 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.SyncUtil;
@@ -88,6 +89,9 @@ final class HintsStore
 
         //noinspection resource
         lastUsedTimestamp = descriptors.stream().mapToLong(d -> d.timestamp).max().orElse(0L);
+
+        long hintsNum = descriptors.stream().mapToLong(d -> d.statistics().totalCount()).sum();
+        HintsServiceMetrics.hintsOnDisk.inc(hintsNum);
     }
 
     static HintsStore create(UUID hostId, File hintsDirectory, ImmutableMap<String, Object> writerParams, List<HintsDescriptor> descriptors)
@@ -179,8 +183,7 @@ final class HintsStore
     {
         if (hostId.equals(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID))
             return true;
-        InetAddressAndPort address = address();
-        return address != null && FailureDetector.instance.isAlive(address);
+        return HintsEndpointProvider.instance.isAlive(hostId);
     }
 
     HintsDescriptor poll()
@@ -225,6 +228,7 @@ final class HintsStore
         {
             cleanUp(descriptor);
             delete(descriptor);
+            HintsServiceMetrics.corruptedHintsOnDisk.dec(descriptor.statistics().totalCount());
         }
     }
 
@@ -277,7 +281,10 @@ final class HintsStore
     {
         File hintsFile = descriptor.file(hintsDirectory);
         if (hintsFile.tryDelete())
+        {
+            HintsServiceMetrics.hintsOnDisk.dec(descriptor.statistics().totalCount());
             logger.info("Deleted hint file {}", descriptor.fileName());
+        }
         else if (hintsFile.exists())
             logger.error("Failed to delete hint file {}", descriptor.fileName());
         else
@@ -285,11 +292,19 @@ final class HintsStore
 
         //noinspection ResultOfMethodCallIgnored
         descriptor.checksumFile(hintsDirectory).tryDelete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(hintsDirectory, descriptor.statisticsFileName()).tryDelete();
     }
 
     boolean hasFiles()
     {
         return !dispatchDequeue.isEmpty();
+    }
+
+    @VisibleForTesting
+    Stream<HintsDescriptor> descriptors()
+    {
+        return dispatchDequeue.stream();
     }
 
     InputPosition getDispatchOffset(HintsDescriptor descriptor)
@@ -309,13 +324,23 @@ final class HintsStore
     {
         long total = 0;
         for (HintsDescriptor descriptor : Iterables.concat(dispatchDequeue, corruptedFiles))
-            total += descriptor.hintsFileSize(hintsDirectory);
+            total += descriptor.getDataSize();
 
         HintsWriter currentWriter = getWriter();
         if (null != currentWriter)
-            total += currentWriter.descriptor().hintsFileSize(hintsDirectory);
+            total += currentWriter.descriptor().getDataSize();
 
         return total;
+    }
+
+    public int getTotalFilesNum()
+    {
+        return dispatchDequeue.size() + corruptedFiles.size();
+    }
+
+    public int getCorruptedFilesNum()
+    {
+        return corruptedFiles.size();
     }
 
     void cleanUp(HintsDescriptor descriptor)
@@ -327,6 +352,7 @@ final class HintsStore
     void markCorrupted(HintsDescriptor descriptor)
     {
         corruptedFiles.add(descriptor);
+        HintsServiceMetrics.corruptedHintsOnDisk.inc(descriptor.statistics().totalCount());
     }
 
     /*

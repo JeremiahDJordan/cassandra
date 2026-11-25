@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,9 +29,11 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
-import java.util.function.LongPredicate;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableSet;
 
@@ -38,17 +41,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.compaction.CompactionController;
-import org.apache.cassandra.db.compaction.CompactionInfo;
-import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyIterator;
@@ -71,7 +74,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 {
     private final static Logger logger = LoggerFactory.getLogger(SortedTableVerifier.class);
 
-    protected final ColumnFamilyStore cfs;
+    protected final @Nullable CompactionRealm realm;
     protected final R sstable;
 
     protected final ReadWriteLock fileAccessLock;
@@ -90,9 +93,11 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
     protected final OutputHandler outputHandler;
 
-    public SortedTableVerifier(ColumnFamilyStore cfs, R sstable, OutputHandler outputHandler, boolean isOffline, Options options)
+    public SortedTableVerifier(CompactionRealm realm, R sstable, OutputHandler outputHandler, boolean isOffline, Options options)
     {
-        this.cfs = cfs;
+        Preconditions.checkArgument(realm != null || !options.mutateRepairStatus);
+
+        this.realm = realm;
         this.sstable = sstable;
         this.outputHandler = outputHandler;
 
@@ -114,7 +119,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         }
     }
 
-    public CompactionInfo.Holder getVerifyInfo()
+    public AbstractTableOperation getVerifyInfo()
     {
         return verifyInfo;
     }
@@ -130,8 +135,8 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         {
             try
             {
-                sstable.mutateRepairedAndReload(ActiveRepairService.UNREPAIRED_SSTABLE, sstable.getPendingRepair(), sstable.isTransient());
-                cfs.getTracker().notifySSTableRepairedStatusChanged(Collections.singleton(sstable));
+                // note that it additionally uses a lock and verification
+                realm.mutateRepairedWithLock(Collections.singleton(sstable), ActiveRepairService.UNREPAIRED_SSTABLE, sstable.getPendingRepair(), sstable.isTransient());
             }
             catch (IOException ioe)
             {
@@ -155,8 +160,10 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
         verifyBloomFilter();
 
+        verifyStorageAttachedIndexes();
+
         // TODO: when making it possible to clean up system_cluster_metadata, we should make sure that non-cms members don't have any sstables there
-        if (options.checkOwnsTokens && !isOffline && !(cfs.getPartitioner() instanceof LocalPartitioner) && !(cfs.getPartitioner() == MetaStrategy.partitioner))
+        if (options.checkOwnsTokens && !isOffline && !(sstable.getPartitioner() instanceof LocalPartitioner) && !(sstable.getPartitioner() == MetaStrategy.partitioner))
         {
             if (verifyOwnedRanges() == 0)
                 return;
@@ -179,6 +186,52 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         {
             if (outputHandler.isDebugEnabled()) outputHandler.debug("Deserializing bloom filter for %s", sstable);
             deserializeBloomFilter(sstable);
+        }
+        catch (Throwable t)
+        {
+            outputHandler.warn(t);
+            markAndThrow(t);
+        }
+    }
+
+    protected void verifyStorageAttachedIndexes()
+    {
+        if (realm == null || isOffline)
+            return;
+
+        try
+        {
+            SecondaryIndexManager indexManager = realm.getIndexManager();
+            if (indexManager != null)
+            {
+                // Quick verification skips checksum validation
+                boolean validateChecksum = !options.quick;
+                outputHandler.debug("Validating storage attached indexes for %s", sstable);
+                logger.debug("SortedTableVerifier: Validating SAI for {}", sstable.getFilename());
+                // Pass true for throwOnIncomplete to ensure incomplete indexes throw exceptions
+                boolean complete = indexManager.validateSSTableAttachedIndexes(Collections.singleton(sstable), true, validateChecksum);
+                if (!complete)
+                {
+                    // This shouldn't happen since we're throwing on incomplete, but just in case
+                    throw new IOException("SAI validation failed for " + sstable.getFilename());
+                }
+            }
+            else
+            {
+                logger.debug("SortedTableVerifier: No index manager for {}", sstable.getFilename());
+            }
+        }
+        catch (IllegalStateException e)
+        {
+            // Convert IllegalStateException from incomplete indexes to CorruptSSTableException
+            outputHandler.warn(e);
+            markAndThrow(new CorruptSSTableException(e, sstable.getFilename()));
+        }
+        catch (UncheckedIOException e)
+        {
+            // Convert UncheckedIOException from SAI validation to CorruptSSTableException
+            outputHandler.warn(e);
+            markAndThrow(new CorruptSSTableException(e.getCause(), sstable.getFilename()));
         }
         catch (Throwable t)
         {
@@ -220,9 +273,9 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
     {
         List<Range<Token>> ownedRanges = Collections.emptyList();
         if (outputHandler.isDebugEnabled()) outputHandler.debug("Checking that all tokens are owned by the current node");
-        try (KeyIterator iter = sstable.keyIterator())
+        try (KeyIterator iter = sstable.keyIteratorForScan())
         {
-            ownedRanges = Range.normalize(tokenLookup.apply(cfs.metadata.keyspace));
+            ownedRanges = Range.normalize(tokenLookup.apply(sstable.getKeyspaceName()));
             if (ownedRanges.isEmpty())
                 return 0;
             RangeOwnHelper rangeOwnHelper = new RangeOwnHelper(ownedRanges);
@@ -272,21 +325,19 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
     {
         outputHandler.output("Extended Verify requested, proceeding to inspect values");
 
-        try (VerifyController verifyController = new VerifyController(cfs);
-             KeyReader indexIterator = sstable.keyReader())
+        try (KeyReader indexIterator = sstable.keyReaderForScan())
         {
-            if (indexIterator.dataPosition() != 0)
+            if (indexIterator.dataPosition() != sstable.getDataFileSliceDescriptor().dataStart)
                 markAndThrow(new RuntimeException("First row position from index != 0: " + indexIterator.dataPosition()));
 
-            List<Range<Token>> ownedRanges = isOffline ? Collections.emptyList() : Range.normalize(tokenLookup.apply(cfs.metadata().keyspace));
+            List<Range<Token>> ownedRanges = isOffline ? Collections.emptyList() : Range.normalize(tokenLookup.apply(sstable.getKeyspaceName()));
             RangeOwnHelper rangeOwnHelper = new RangeOwnHelper(ownedRanges);
             DecoratedKey prevKey = null;
 
             while (!dataFile.isEOF())
             {
 
-                if (verifyInfo.isStopRequested())
-                    throw new CompactionInterruptedException(verifyInfo.getCompactionInfo());
+                verifyInfo.throwIfStopRequested();
 
                 long rowStart = dataFile.getFilePointer();
                 if (outputHandler.isDebugEnabled()) outputHandler.debug("Reading row at %d", rowStart);
@@ -301,7 +352,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                     markAndThrow(th);
                 }
 
-                if (options.checkOwnsTokens && ownedRanges.size() > 0 && !(cfs.getPartitioner() instanceof LocalPartitioner))
+                if (options.checkOwnsTokens && !ownedRanges.isEmpty() && !(sstable.getPartitioner() instanceof LocalPartitioner))
                 {
                     try
                     {
@@ -345,7 +396,9 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                     if (key == null || dataSize > dataFile.length())
                         markAndThrow(new RuntimeException(String.format("key = %s, dataSize=%d, dataFile.length() = %d", key, dataSize, dataFile.length())));
 
-                    try (UnfilteredRowIterator iterator = SSTableIdentityIterator.create(sstable, dataFile, key))
+                    //mimic the scrub read path
+                    try (UnfilteredRowIterator identity = SSTableIdentityIterator.create(sstable, dataFile, key);
+                         UnfilteredRowIterator iterator = UnfilteredRowIterators.withValidation(identity, dataFile.getFile()))
                     {
                         verifyPartition(key, iterator);
                     }
@@ -391,7 +444,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
     protected void deserializeIndex(SSTableReader sstable) throws IOException
     {
-        try (KeyReader it = sstable.keyReader())
+        try (KeyReader it = sstable.keyReaderForScan())
         {
             ByteBuffer last = it.key();
             while (it.advance()) last = it.key(); // no-op, just check if index is readable
@@ -476,7 +529,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         }
     }
 
-    protected static class VerifyInfo extends CompactionInfo.Holder
+    protected static class VerifyInfo extends AbstractTableOperation
     {
         private final RandomAccessReader dataFile;
         private final SSTableReader sstable;
@@ -491,18 +544,17 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
             verificationCompactionId = TimeUUID.Generator.nextTimeUUID();
         }
 
-        public CompactionInfo getCompactionInfo()
+        public OperationProgress getProgress()
         {
             fileReadLock.lock();
             try
             {
-                return new CompactionInfo(sstable.metadata(),
-                                          OperationType.VERIFY,
-                                          dataFile.getFilePointer(),
-                                          dataFile.length(),
-                                          sstable.onDiskLength(),
-                                          verificationCompactionId,
-                                          ImmutableSet.of(sstable));
+                return new OperationProgress(sstable.metadata(),
+                                             OperationType.VERIFY,
+                                             dataFile.getFilePointer(),
+                                             dataFile.length(),
+                                             verificationCompactionId,
+                                             ImmutableSet.of(sstable)).withTotalCompressed(sstable.onDiskLength());
             }
             catch (Exception e)
             {
@@ -517,20 +569,6 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         public boolean isGlobal()
         {
             return false;
-        }
-    }
-
-    protected static class VerifyController extends CompactionController
-    {
-        public VerifyController(ColumnFamilyStore cfs)
-        {
-            super(cfs, Integer.MAX_VALUE);
-        }
-
-        @Override
-        public LongPredicate getPurgeEvaluator(DecoratedKey key)
-        {
-            return time -> false;
         }
     }
 }

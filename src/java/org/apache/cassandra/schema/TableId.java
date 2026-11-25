@@ -115,6 +115,14 @@ public final class TableId implements Comparable<TableId>
         return metadata.schema.getKeyspaces().stream().anyMatch(ks -> ks.tables.containsTable(tableId));
     }
 
+    public static TableId fromHexString(String nonDashUUID)
+    {
+        ByteBuffer bytes = ByteBufferUtil.hexToBytes(nonDashUUID);
+        long msb = bytes.getLong(0);
+        long lsb = bytes.getLong(8);
+        return fromUUID(new UUID(msb, lsb));
+    }
+
     @Nullable
     public static Pair<String, TableId> tableNameAndIdFromFilename(String filename)
     {
@@ -126,14 +134,6 @@ public final class TableId implements Comparable<TableId>
         String tableName = filename.substring(0, dash);
 
         return Pair.create(tableName, id);
-    }
-
-    private static TableId fromHexString(String nonDashUUID)
-    {
-        ByteBuffer bytes = ByteBufferUtil.hexToBytes(nonDashUUID);
-        long msb = bytes.getLong(0);
-        long lsb = bytes.getLong(8);
-        return fromUUID(new UUID(msb, lsb));
     }
 
     public static TableId fromLong(long start)

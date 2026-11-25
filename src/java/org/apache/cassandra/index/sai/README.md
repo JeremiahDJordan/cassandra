@@ -25,7 +25,8 @@ The project was inspired by SASI (SSTable-Attached Secondary Indexes) and retain
 architectural character (and even some actual code), but makes significant improvements in a number of areas:
 
 - The on-disk/SSTable index formats for both string and numeric data have been completely replaced. Strings are indexed
-  on disk using a byte-ordered trie data structure, while numeric types are indexed using a block-oriented balanced tree.
+  on disk using a byte-ordered trie data structure, while numeric types are indexed using a balanced kd-tree. Vectors
+  are indexed in a graph for approximate nearest neighbor (ANN) search.
 - While indexes continue to be managed at the column level from the user's perspective, the storage design at the column
   index level is row-based, with related offset and token information stored only once at the SSTable level. This
   drastically reduces our on-disk footprint when several columns are indexed on the same table.
@@ -39,7 +40,8 @@ Many similarities with standard secondary indexes remain:
 - Index updates are synchronous with mutations and do not require any kind of read-before-write.
 - Global queries are implemented on the back of C* range reads.
 - Paging is supported.
-- Only token ordering of results is supported.
+- Results are in token order, unless the query orders them by an indexed column with ORDER BY: by similarity to a
+  vector (ANN), by BM25 relevance for an analyzed text column, or by the column's values.
 - Index builds are visible to operators as compactions and are executed on compaction threads.
 - All DML and DDL statements are CQL-based.
 - Single-node management operations are available via nodetool. (ex. stop & rebuild_index)
@@ -89,7 +91,7 @@ Follow the instructions to build and start Cassandra in README.asc in root folde
   2 |  50 | john
 ```
 
-2.) Query for everyone between the ages of 18 and 25.
+2.) Query for everyone between the ages of 18 and 35.
 
 `SELECT * FROM person WHERE age >= 18 AND age <= 35;`
 

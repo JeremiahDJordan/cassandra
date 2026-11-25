@@ -27,6 +27,7 @@ import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.spi.FileSystemProvider;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -37,6 +38,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import com.vdurmont.semver4j.Semver;
 
@@ -49,28 +55,41 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config.DiskAccessMode;
+import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.StartupChecksConfiguration;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.io.filesystem.ForwardingFileSystem;
 import org.apache.cassandra.io.filesystem.ForwardingFileSystemProvider;
 import org.apache.cassandra.io.filesystem.ForwardingPath;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DataResurrectionCheck.Heartbeat;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.SystemInfo;
 
 import static java.util.Collections.singletonList;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_INVALID_LEGACY_SSTABLE_ROOT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_LEGACY_SSTABLE_ROOT;
 import static org.apache.cassandra.io.util.FileUtils.createTempFile;
 import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_CONFIG_PROPERTY;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +120,7 @@ public class StartupChecksTest
     StartupChecks startupChecks;
     Path sstableDir;
     File heartbeatFile;
+    private ListAppender<ILoggingEvent> testAppender;
 
     StartupChecksConfiguration options = new StartupChecksConfiguration(new StartupChecks().withDefaultTests(), new HashMap<>());
 
@@ -118,7 +138,7 @@ public class StartupChecksTest
         for (File dataDir : Directories.getKSChildDirectories(SchemaConstants.SYSTEM_KEYSPACE_NAME))
             dataDir.deleteRecursive();
 
-        File dataDir = new File(DatabaseDescriptor.getAllDataFileLocations()[0]);
+        File dataDir = DatabaseDescriptor.getAllDataFileLocations()[0];
         sstableDir = Paths.get(dataDir.absolutePath(), "Keyspace1", "Standard1");
         Files.createDirectories(sstableDir);
 
@@ -129,12 +149,19 @@ public class StartupChecksTest
                .put(HEARTBEAT_FILE_CONFIG_PROPERTY, heartbeatFile.absolutePath());
 
         startupChecks = new StartupChecks();
+
+        // Create and attach an in-memory ListAppender to capture warnings logged
+        testAppender = new ListAppender<>();
+        testAppender.start();
+        ((Logger) LoggerFactory.getLogger(StartupChecks.class)).addAppender(testAppender);
     }
 
     @After
     public void tearDown() throws IOException
     {
         new File(sstableDir).deleteRecursive();
+        ((Logger) LoggerFactory.getLogger(StartupChecks.class)).detachAppender(testAppender);
+        testAppender.stop();
         heartbeatFile.delete();
     }
 
@@ -162,11 +189,82 @@ public class StartupChecksTest
 
         // and in the system directory as of CASSANDRA-17777
         new File(backupDir).deleteRecursive();
-        File dataDir = new File(DatabaseDescriptor.getAllDataFileLocations()[0]);
+        File dataDir = DatabaseDescriptor.getAllDataFileLocations()[0];
         Path systemDir = Paths.get(dataDir.absolutePath(), "system", "InvalidSystemDirectory");
         Files.createDirectories(systemDir);
         copyInvalidLegacySSTables(systemDir);
         startupChecks.verify(options);
+    }
+
+    @Test
+    public void checkNewerSSTablesInStorageCompatibilityMode() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkSSTablesFormat);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (String version : new String[]{ "na", "oa", "da" })
+            {
+                new File(sstableDir).deleteRecursive();
+                Files.createDirectories(sstableDir);
+                copyLegacySSTables(version, sstableDir);
+
+                boolean newer = !version.equals("na");
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+                // as in Apache Cassandra, CASSANDRA_4 refuses big oa but reads bti da
+                testAppender.list.clear();
+                if (version.equals("oa"))
+                    verifyFailure(startupChecks, "newer than storage_compatibility_mode CASSANDRA_4");
+                else
+                    startupChecks.verify(options);
+                assertTrue(testAppender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+
+                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
+                    testAppender.list.clear();
+                    startupChecks.verify(options);
+                    assertEquals(version + " in " + compatibilityMode,
+                                 newer && compatibilityMode == StorageCompatibilityMode.HCD_1,
+                                 testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+                }
+            }
+
+            new File(sstableDir).deleteRecursive();
+            Files.createDirectories(sstableDir);
+            copyLegacySSTables("oa", sstableDir);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            verifyFailure(startupChecks, "To use this mode, restart with storage_compatibility_mode HCD_1 and the big sstable format, rewrite these sstables " +
+                                         "with nodetool upgradesstables -a, which writes them as nb, then restart with storage_compatibility_mode CASSANDRA_4");
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            testAppender.list.clear();
+            startupChecks.verify(options);
+            assertTrue(testAppender.list.stream().anyMatch(event -> Level.WARN == event.getLevel() &&
+                                                                    event.getFormattedMessage().contains("Found 1 sstables of versions newer than a release of storage_compatibility_mode HCD_1 " +
+                                                                                                         "reads (big nb, bti cc), in Keyspace1.Standard1. A downgrade to such a release " +
+                                                                                                         "isn't possible while they exist; see NEWS.txt for how to rewrite them")));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void failStartupIfInvalidSSTableOfNewerVersionFound() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkSSTablesFormat);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        Files.write(sstableDir.resolve("oa-badid-big-Data.db"), new byte[0]);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            verifyFailure(startupChecks, "Detected unreadable sstables");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
@@ -613,6 +711,16 @@ public class StartupChecksTest
         }
     }
 
+    private void copyLegacySSTables(String version, Path targetDir) throws IOException
+    {
+        File legacySSTableDir = new File(Paths.get(TEST_LEGACY_SSTABLE_ROOT.getString(),
+                                                   version,
+                                                   "legacy_tables",
+                                                   String.format("legacy_%s_simple", version)));
+        for (File f : legacySSTableDir.tryList())
+            Files.copy(f.toPath(), targetDir.resolve(f.name()));
+    }
+
     private void copyInvalidLegacySSTables(Path targetDir) throws IOException
     {
         File legacySSTableRoot = new File(Paths.get(TEST_INVALID_LEGACY_SSTABLE_ROOT.getString(),
@@ -643,5 +751,196 @@ public class StartupChecksTest
         List<String> unsupported = StartupChecks.findDirectIOUnsupportedLocations(
             new String[] { "/this/path/does/not/exist/for/testing" });
         assertThat(unsupported).isEmpty();
+    }
+
+    @Test(expected = StartupException.class)
+    public void yamlConfigFail() throws Exception
+    {
+        // this is expected to fail because of ServerTestUtils.prepare() enabling enable_transient_replication
+        // hack unset `cassandra.test`
+        try (WithProperties properties = new WithProperties().clear(TEST_CASSANDRA_TESTTAG))
+        {
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+        }
+    }
+
+    @Test(expected = StartupException.class)
+    public void yamlConfigFailOnSASI() throws Exception
+    {
+        try
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(false);
+            DatabaseDescriptor.getRawConfig().sasi_indexes_enabled = true;
+            try (WithProperties properties = new WithProperties().clear(TEST_CASSANDRA_TESTTAG))
+            {
+                startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+                startupChecks.verify(options);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
+            DatabaseDescriptor.getRawConfig().sasi_indexes_enabled = false;
+        }
+    }
+
+    @Test
+    public void yamlConfig() throws Exception
+    {
+        // this only works because checkYamlConfig detects this is a test and skips the check
+        startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+        startupChecks.verify(options);
+    }
+
+    @Test
+    public void yamlConfigExplicit() throws Exception
+    {
+        boolean previous = DatabaseDescriptor.isTransientReplicationEnabled();
+        try
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(false);
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+        }
+        finally
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(previous);
+        }
+    }
+
+    @Test
+    public void yamlConfigWarn() throws Exception
+    {
+        SSTableFormat<?, ?> selectedSSTableType = DatabaseDescriptor.getSelectedSSTableFormat();
+        int tokens = DatabaseDescriptor.getNumTokens();
+        boolean hcdDefaults = DatabaseDescriptor.isHcdGuardrailsDefaults();
+        int tombstone_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getTombstoneFailThreshold();
+        int batch_size_fail_threshold_in_kb = DatabaseDescriptor.getBatchSizeFailThresholdInKiB();
+        int columns_per_table_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getColumnsPerTableFailThreshold();
+        int fields_per_udt_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getFieldsPerUDTFailThreshold();
+        DataStorageSpec.LongBytesBound collection_size_warn_threshold_in_kb = DatabaseDescriptor.getGuardrailsConfig().getCollectionSizeWarnThreshold();
+        int items_per_collection_warn_threshold = DatabaseDescriptor.getGuardrailsConfig().getItemsPerCollectionWarnThreshold();
+        int tables_warn_threshold = DatabaseDescriptor.getGuardrailsConfig().getTablesWarnThreshold();
+        int tables_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getTablesFailThreshold();
+        int in_select_cartesian_product_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductFailThreshold();
+        int partition_keys_in_select_failure_threshold = DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectFailThreshold();
+        Set<ConsistencyLevel> write_consistency_levels_disallowed = DatabaseDescriptor.getGuardrailsConfig().getWriteConsistencyLevelsDisallowed();
+        try
+        {
+            DatabaseDescriptor.setHcdGuardrailsDefaults(true);
+            DatabaseDescriptor.getGuardrailsConfig().applyConfig();
+            DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+            DatabaseDescriptor.getRawConfig().num_tokens = 17;
+            DatabaseDescriptor.getGuardrailsConfig().setTombstonesThreshold(DatabaseDescriptor.getGuardrailsConfig().getTombstoneWarnThreshold(), 100001);
+            DatabaseDescriptor.setBatchSizeFailThresholdInKiB(641);
+            DatabaseDescriptor.getGuardrailsConfig().setColumnsPerTableThreshold(DatabaseDescriptor.getGuardrailsConfig().getColumnsPerTableWarnThreshold(), 201);;
+            DatabaseDescriptor.getGuardrailsConfig().setFieldsPerUDTThreshold(DatabaseDescriptor.getGuardrailsConfig().getFieldsPerUDTWarnThreshold(), 101);
+            DatabaseDescriptor.getGuardrailsConfig().setCollectionSizeThreshold(new DataStorageSpec.LongBytesBound.LongBytesBound(10481, DataStorageSpec.DataStorageUnit.KIBIBYTES), DatabaseDescriptor.getGuardrailsConfig().getCollectionSizeFailThreshold());
+            DatabaseDescriptor.getGuardrailsConfig().setItemsPerCollectionThreshold(201, DatabaseDescriptor.getGuardrailsConfig().getItemsPerCollectionFailThreshold());
+            DatabaseDescriptor.getGuardrailsConfig().setTablesThreshold(101, 201);
+            DatabaseDescriptor.getGuardrailsConfig().setInSelectCartesianProductThreshold(DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductWarnThreshold(), 26);
+            DatabaseDescriptor.getGuardrailsConfig().setPartitionKeysInSelectThreshold(DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectWarnThreshold(), 21);
+            DatabaseDescriptor.getGuardrailsConfig().setWriteConsistencyLevelsDisallowed(Collections.emptySet());
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+            assertWarningLogged("Not using murmur3 partitioner (org.apache.cassandra.dht.ByteOrderedPartitioner).");
+            assertWarningLogged("num_tokens 17 too high. Values over 16 poorly impact repairs and node bootstrapping/decommissioning.");
+            assertWarningLogged("Materialised Views should not be enabled.");
+            assertWarningLogged("Using `DROP COMPACT STORAGE` on tables should not be enabled.");
+            assertWarningLogged("Guardrails value 100001 for tombstone_failure_threshold is too high (>100000).");
+            assertWarningLogged("Guardrails value 641 for batch_size_fail_threshold_in_kb is too high (>640).");
+            assertWarningLogged("Guardrails value 201 for columns_per_table_fail_threshold is too high (>200).");
+            assertWarningLogged("Guardrails value 101 for fields_per_udt_fail_threshold is too high (>100).");
+            assertWarningLogged("Guardrails value 10481KiB for collection_size_warn_threshold is too high (>10480).");
+            assertWarningLogged("Guardrails value 201 for items_per_collection_warn_threshold is too high (>200).");
+            assertWarningLogged("Guardrails value 101 for tables_warn_threshold is too high (>100).");
+            assertWarningLogged("Guardrails value 201 for tables_fail_threshold is too high (>200).");
+            assertWarningLogged("Guardrails value 26 for in_select_cartesian_product_fail_threshold is too high (>25).");
+            assertWarningLogged("Guardrails value 21 for partition_keys_in_select_fail_threshold is too high (>20).");
+            assertWarningLogged("Guardrails value \"\" for write_consistency_levels_disallowed does not contain \"ANY\".");
+            assertWarningLogged("Trie-based SSTables (bti) should always be the default (current is big).");
+        }
+        finally
+        {
+            DatabaseDescriptor.setHcdGuardrailsDefaults(hcdDefaults);
+            DatabaseDescriptor.getGuardrailsConfig().applyConfig();
+            DatabaseDescriptor.setSelectedSSTableFormat(selectedSSTableType);
+
+            DatabaseDescriptor.getRawConfig().num_tokens = tokens;
+            DatabaseDescriptor.getGuardrailsConfig().setTombstonesThreshold(DatabaseDescriptor.getGuardrailsConfig().getTombstoneWarnThreshold(), tombstone_failure_threshold);
+            DatabaseDescriptor.setBatchSizeFailThresholdInKiB(batch_size_fail_threshold_in_kb);
+            DatabaseDescriptor.getGuardrailsConfig().setColumnsPerTableThreshold(DatabaseDescriptor.getGuardrailsConfig().getColumnsPerTableWarnThreshold(), columns_per_table_failure_threshold);
+            DatabaseDescriptor.getGuardrailsConfig().setFieldsPerUDTThreshold(DatabaseDescriptor.getGuardrailsConfig().getFieldsPerUDTWarnThreshold(), fields_per_udt_failure_threshold);
+            DatabaseDescriptor.getGuardrailsConfig().setCollectionSizeThreshold(collection_size_warn_threshold_in_kb, DatabaseDescriptor.getGuardrailsConfig().getCollectionSizeWarnThreshold());
+            DatabaseDescriptor.getGuardrailsConfig().setItemsPerCollectionThreshold(items_per_collection_warn_threshold, DatabaseDescriptor.getGuardrailsConfig().getItemsPerCollectionFailThreshold());
+            DatabaseDescriptor.getGuardrailsConfig().setTablesThreshold(tables_warn_threshold, tables_failure_threshold);
+            DatabaseDescriptor.getGuardrailsConfig().setInSelectCartesianProductThreshold(DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductWarnThreshold(), in_select_cartesian_product_failure_threshold);
+            DatabaseDescriptor.getGuardrailsConfig().setPartitionKeysInSelectThreshold(DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectWarnThreshold(), partition_keys_in_select_failure_threshold);
+            DatabaseDescriptor.getGuardrailsConfig().setWriteConsistencyLevelsDisallowed(write_consistency_levels_disallowed);
+        }
+    }
+
+    @Test
+    public void checkDataDirs() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkDataDirs);
+        startupChecks.verify(options);
+    }
+
+    @Test
+    public void checkDataDirsWarn() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkDataDirs);
+        startupChecks.verify(options);
+        File[] previous = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        try
+        {
+            DatabaseDescriptor.setDataDirectories(new File[]{previous[0], new File(Files.createTempDirectory("StartupChecksTest.checkDataDirsFail"))});
+            startupChecks = startupChecks.withTest(StartupChecks.checkDataDirs);
+            startupChecks.verify(options);
+            assertWarningLogged("Multiple 2 data_dir configured.  Best practice is to use a (striped) LVM.");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDataDirectories(previous);
+        }
+    }
+    @Test
+    public void checkTableSettings() throws Exception
+    {
+        QueryProcessor.executeInternal("CREATE KEYSPACE IF NOT EXISTS startupcheckstest WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c1(pk int, ck int, v int, PRIMARY KEY(pk, ck))");
+        startupChecks = startupChecks.withTest(StartupChecks.checkTableSettings);
+        startupChecks.verify(options);
+    }
+
+    @Test
+    public void checkTableSettingsWarn() throws Exception
+    {
+        IPartitioner previous = DatabaseDescriptor.getPartitioner();
+        try
+        {
+            DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
+            QueryProcessor.executeInternal("CREATE KEYSPACE IF NOT EXISTS startupcheckstest WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+            QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c2(pk int, ck int, v int, PRIMARY KEY(pk, ck)) WITH compaction={'class': 'SizeTieredCompactionStrategy'}");
+            QueryProcessor.executeInternal("CREATE TABLE startupcheckstest.c3(pk int PRIMARY KEY, v int) WITH COMPACT STORAGE");
+            startupChecks = startupChecks.withTest(StartupChecks.checkTableSettings);
+            startupChecks.verify(options);
+            assertWarningLogged("The following tables using STCS and LCS should be altered to use UnifiedCompactionStrategy (UCS): startupcheckstest.c2");
+            assertWarningLogged("The following tables are `WITH COMPACT STORAGE` and need to be manually migrated to normal tables (Avoid using `DROP COMPACT STORAGE`): startupcheckstest.c3");
+        }
+        finally
+        {
+            DatabaseDescriptor.setPartitionerUnsafe(previous);
+        }
+    }
+
+    private void assertWarningLogged(String expectedMessage)
+    {
+        boolean found = testAppender.list.stream()
+                .anyMatch(event -> Level.WARN == event.getLevel() && event.getFormattedMessage().contains(expectedMessage));
+
+        assertTrue("Expected warning not logged: " + expectedMessage, found);
     }
 }

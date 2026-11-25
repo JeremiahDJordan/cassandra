@@ -18,8 +18,10 @@
 package org.apache.cassandra.batchlog;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 import com.google.common.collect.Lists;
@@ -44,17 +46,23 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.marshal.BytesType;
-import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.IFailureDetector;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -95,6 +103,7 @@ public class BatchlogManagerTest extends CassandraTestBase
     {
         InetAddressAndPort localhost = InetAddressAndPort.getByName("127.0.0.1");
         Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).truncateBlocking();
+        BatchlogManager.instance.resetLastReplayedUuid();
     }
 
     @Test
@@ -109,8 +118,8 @@ public class BatchlogManagerTest extends CassandraTestBase
                 .applyUnsafe();
 
         DecoratedKey dk = cfs.decorateKey(ByteBufferUtil.bytes("1234"));
-        ImmutableBTreePartition results = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, dk).build());
-        Iterator<Row> iter = results.iterator();
+        Partition results = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, dk).build());
+        Iterator<Row> iter = results.rowIterator();
         assert iter.hasNext();
 
         Mutation mutation = new Mutation(PartitionUpdate.fullPartitionDelete(cfm,
@@ -127,6 +136,8 @@ public class BatchlogManagerTest extends CassandraTestBase
     {
         long initialAllBatches = BatchlogManager.instance.countAllBatches();
         long initialReplayedBatches = BatchlogManager.instance.getTotalBatchesReplayed();
+        long initialBatchlogReplays = StorageMetrics.batchlogReplays.getCount();
+        long initialHintedBatchlogReplays = StorageMetrics.hintedBatchlogReplays.getCount();
 
         TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1).metadata();
 
@@ -162,6 +173,10 @@ public class BatchlogManagerTest extends CassandraTestBase
         // Ensure that the first half, and only the first half, got replayed.
         assertEquals(50, BatchlogManager.instance.countAllBatches() - initialAllBatches);
         assertEquals(50, BatchlogManager.instance.getTotalBatchesReplayed() - initialReplayedBatches);
+        // The local node is the only replica: the mutations are applied locally, nothing is sent and no hint is
+        // written, so every replayed batch is a plain, not a hinted, replay.
+        assertEquals(50, StorageMetrics.batchlogReplays.getCount() - initialBatchlogReplays);
+        assertEquals(0, StorageMetrics.hintedBatchlogReplays.getCount() - initialHintedBatchlogReplays);
 
         for (int i = 0; i < 100; i++)
         {
@@ -201,69 +216,85 @@ public class BatchlogManagerTest extends CassandraTestBase
     {
         TableMetadata cf2 = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD2);
         TableMetadata cf3 = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD3);
-        // Generate 2000 mutations (1000 batchlog entries) and put them all into the batchlog.
-        // Each batchlog entry with a mutation for Standard2 and Standard3.
-        // In the middle of the process, 'truncate' Standard2.
-        for (int i = 0; i < 1000; i++)
+        long initialBatchlogReplays = StorageMetrics.batchlogReplays.getCount();
+        long initialHintedBatchlogReplays = StorageMetrics.hintedBatchlogReplays.getCount();
+
+        try
         {
-            Mutation mutation1 = new RowUpdateBuilder(cf2, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(i))
-                .clustering("name" + i)
-                .add("val", "val" + i)
-                .build();
-            Mutation mutation2 = new RowUpdateBuilder(cf3, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(i))
-                .clustering("name" + i)
-                .add("val", "val" + i)
-                .build();
-
-            List<Mutation> mutations = Lists.newArrayList(mutation1, mutation2);
-
-            // Make sure it's ready to be replayed, so adjust the timestamp.
-            long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
-
-            if (i == 500)
-                SystemKeyspace.saveTruncationRecord(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD2),
-                                                    timestamp,
-                                                    CommitLogPosition.NONE);
-
-            // Adjust the timestamp (slightly) to make the test deterministic.
-            if (i >= 500)
-                timestamp++;
-            else
-                timestamp--;
-
-            BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp, i), FBUtilities.timestampMicros(), mutations));
-        }
-
-        // Flush the batchlog to disk (see CASSANDRA-6822).
-        Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-
-        // Force batchlog replay and wait for it to complete.
-        BatchlogManager.instance.startBatchlogReplay().get();
-
-        // We should see half of Standard2-targeted mutations written after the replay and all of Standard3 mutations applied.
-        for (int i = 0; i < 1000; i++)
-        {
-            UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE1, CF_STANDARD2,i));
-            assertNotNull(result);
-            if (i >= 500)
+            // Generate 2000 mutations (1000 batchlog entries) and put them all into the batchlog.
+            // Each batchlog entry with a mutation for Standard2 and Standard3.
+            // In the middle of the process, 'truncate' Standard2.
+            for (int i = 0; i < 1000; i++)
             {
+                Mutation mutation1 = new RowUpdateBuilder(cf2, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(i))
+                                     .clustering("name" + i)
+                                     .add("val", "val" + i)
+                                     .build();
+                Mutation mutation2 = new RowUpdateBuilder(cf3, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(i))
+                                     .clustering("name" + i)
+                                     .add("val", "val" + i)
+                                     .build();
+
+                List<Mutation> mutations = Lists.newArrayList(mutation1, mutation2);
+
+                // Make sure it's ready to be replayed, so adjust the timestamp.
+                long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
+
+                if (i == 500)
+                    SystemKeyspace.saveTruncationRecord(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD2).metadata.id,
+                                                        timestamp,
+                                                        CommitLogPosition.NONE);
+
+                // Adjust the timestamp (slightly) to make the test deterministic.
+                if (i >= 500)
+                    timestamp++;
+                else
+                    timestamp--;
+
+                BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp, i), FBUtilities.timestampMicros(), mutations));
+            }
+
+            // Flush the batchlog to disk (see CASSANDRA-6822).
+            Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+
+            // Force batchlog replay and wait for it to complete.
+            BatchlogManager.instance.startBatchlogReplay().get();
+
+            // Every batch keeps its Standard3 mutation, so all 1000 are replayed (locally, without hints), the
+            // truncated Standard2 mutations notwithstanding.
+            assertEquals(1000, StorageMetrics.batchlogReplays.getCount() - initialBatchlogReplays);
+            assertEquals(0, StorageMetrics.hintedBatchlogReplays.getCount() - initialHintedBatchlogReplays);
+
+            // We should see half of Standard2-targeted mutations written after the replay and all of Standard3 mutations applied.
+            for (int i = 0; i < 1000; i++)
+            {
+                UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE1, CF_STANDARD2,i));
+                assertNotNull(result);
+                if (i >= 500)
+                {
+                    assertEquals(ByteBufferUtil.bytes(i), result.one().getBytes("key"));
+                    assertEquals("name" + i, result.one().getString("name"));
+                    assertEquals("val" + i, result.one().getString("val"));
+                }
+                else
+                {
+                    assertTrue(result.isEmpty());
+                }
+            }
+
+            for (int i = 0; i < 1000; i++)
+            {
+                UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE1, CF_STANDARD3, i));
+                assertNotNull(result);
                 assertEquals(ByteBufferUtil.bytes(i), result.one().getBytes("key"));
                 assertEquals("name" + i, result.one().getString("name"));
                 assertEquals("val" + i, result.one().getString("val"));
             }
-            else
-            {
-                assertTrue(result.isEmpty());
-            }
         }
-
-        for (int i = 0; i < 1000; i++)
+        finally
         {
-            UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE1, CF_STANDARD3, i));
-            assertNotNull(result);
-            assertEquals(ByteBufferUtil.bytes(i), result.one().getBytes("key"));
-            assertEquals("name" + i, result.one().getString("name"));
-            assertEquals("val" + i, result.one().getString("val"));
+            // don't leak the truncation record into later tests of this class
+            SystemKeyspace.removeTruncationRecord(cf2.id);
         }
     }
 
@@ -373,5 +404,149 @@ public class BatchlogManagerTest extends CassandraTestBase
 
         // Replay should be cancelled as there are no peers in the ring.
         assertEquals(1, BatchlogManager.instance.countAllBatches() - initialAllBatches);
+    }
+
+    @Test
+    public void testBatchlogUsesStorageCompatibleVersion()
+    {
+        // Verify that batches are stored with the storage-compatible messaging version
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1).metadata();
+        long timestamp = currentTimeMillis();
+        TimeUUID uuid = nextTimeUUID();
+
+        List<Mutation> mutations = new ArrayList<>();
+        mutations.add(new RowUpdateBuilder(cfm, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(0))
+                      .clustering("name0")
+                      .add("val", "val0")
+                      .build());
+
+        BatchlogManager.store(Batch.createLocal(uuid, timestamp, mutations));
+
+        // Query the stored batch to verify the version
+        String query = String.format("SELECT version FROM %s.%s WHERE id = ?",
+                                     SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES);
+        UntypedResultSet results = executeInternal(query, uuid);
+        assertFalse("Batch should be stored", results.isEmpty());
+
+        int storedVersion = results.one().getInt("version");
+        int expectedVersion = StorageCompatibilityMode.current().storageMessagingVersion();
+
+        assertEquals("Batch should be stored with storage-compatible messaging version",
+                     expectedVersion, storedVersion);
+
+        // Clean up
+        BatchlogManager.remove(uuid);
+    }
+
+    @Test
+    public void testReplayWithDownPeer() throws Exception
+    {
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        UUID peerHostId = UUID.randomUUID();
+
+        long initialReplayedBatches = BatchlogManager.instance.getTotalBatchesReplayed();
+        long initialHintedBatches = BatchlogManager.instance.getHintedBatchesReplayed();
+        long initialBatchlogReplays = StorageMetrics.batchlogReplays.getCount();
+        long initialHintedBatchlogReplays = StorageMetrics.hintedBatchlogReplays.getCount();
+        long initialHints = StorageMetrics.totalHints.getCount();
+
+        TableMetadata cfm = Keyspace.open(KEYSPACE1)
+                                    .getColumnFamilyStore(CF_STANDARD1)
+                                    .metadata();
+
+        Mutation mutation = new RowUpdateBuilder(cfm,
+                                                 FBUtilities.timestampMicros(),
+                                                 ByteBufferUtil.bytes("down-peer"))
+                            .clustering("name")
+                            .add("val", "value")
+                            .build();
+
+        try
+        {
+            metadata.updateNormalToken(mutation.key().getToken(), peer);
+            metadata.updateHostId(peerHostId, peer);
+
+            // The peer has no live gossip state, so batchlog replay considers it down.
+            assertFalse(IFailureDetector.instance.isAlive(peer));
+
+            long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
+
+            BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp, 0),
+                                                    timestamp * 1000,
+                                                    Collections.singletonList(mutation)));
+
+            BatchlogManager.instance.startBatchlogReplay().get();
+
+            assertEquals(initialReplayedBatches + 1,
+                         BatchlogManager.instance.getTotalBatchesReplayed());
+
+            // Verify that a real hint was generated.
+            assertEquals(initialHints + 1,
+                         StorageMetrics.totalHints.getCount());
+
+            // And verify that the replay is accounted as a hinted replay, both on the MBean and on the meters.
+            assertEquals(initialHintedBatches + 1,
+                         BatchlogManager.instance.getHintedBatchesReplayed());
+            assertEquals(initialHintedBatchlogReplays + 1,
+                         StorageMetrics.hintedBatchlogReplays.getCount());
+            assertEquals(initialBatchlogReplays,
+                         StorageMetrics.batchlogReplays.getCount());
+        }
+        finally
+        {
+            HintsService.instance.deleteAllHintsForEndpoint(peer);
+            metadata.removeEndpoint(peer);
+        }
+    }
+
+    @Test
+    public void testExpiredBatch() throws Exception
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        long initialReplayedBatches = BatchlogManager.instance.getTotalBatchesReplayed();
+        long initialHintedBatches = BatchlogManager.instance.getHintedBatchesReplayed();
+        long initialBatchlogReplays = StorageMetrics.batchlogReplays.getCount();
+        long initialHintedBatchlogReplays = StorageMetrics.hintedBatchlogReplays.getCount();
+
+        TableMetadata cfm = Keyspace.open(KEYSPACE1)
+                                    .getColumnFamilyStore(CF_STANDARD1)
+                                    .metadata();
+
+        // Make the batch old enough to be both replay-eligible and expired.
+        long age = Math.max(BatchlogManager.getBatchlogTimeout(),
+                            cfm.params.gcGraceSeconds * 1000L) + 1000L;
+        long timestamp = currentTimeMillis() - age;
+
+        Mutation mutation = new RowUpdateBuilder(cfm,
+                                                 timestamp * 1000,
+                                                 ByteBufferUtil.bytes("expired"))
+                            .clustering("name")
+                            .add("val", "value")
+                            .build();
+
+        BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp, 0),
+                                                timestamp * 1000,
+                                                Collections.singletonList(mutation)));
+
+        assertEquals(initialAllBatches + 1,
+                     BatchlogManager.instance.countAllBatches());
+
+        // Force batchlog replay and wait for it to complete.
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        // The expired batch is processed and removed...
+        assertEquals(initialAllBatches,
+                     BatchlogManager.instance.countAllBatches());
+        assertEquals(initialReplayedBatches + 1,
+                     BatchlogManager.instance.getTotalBatchesReplayed());
+
+        // ... but no replay was sent, therefore no hint was generated and neither replay meter moved.
+        assertEquals(initialHintedBatches,
+                     BatchlogManager.instance.getHintedBatchesReplayed());
+        assertEquals(initialHintedBatchlogReplays,
+                     StorageMetrics.hintedBatchlogReplays.getCount());
+        assertEquals(initialBatchlogReplays,
+                     StorageMetrics.batchlogReplays.getCount());
     }
 }

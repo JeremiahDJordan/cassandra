@@ -50,9 +50,9 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
         writer.append(partition);
     }
 
-    public Collection<SSTableReader> finish(boolean openResult)
+    public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
     {
-        return Collections.singleton(writer.finish(openResult));
+        return Collections.singleton(writer.finish(openResult, storageHandler));
     }
 
     public Collection<SSTableReader> finished()
@@ -60,10 +60,9 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
         return Collections.singleton(writer.finished());
     }
 
-    public SSTableMultiWriter setOpenResult(boolean openResult)
+    public void openResult(StorageHandler storageHandler)
     {
-        writer.setOpenResult(openResult);
-        return this;
+        writer.openResult(storageHandler);
     }
 
     public String getFilename()
@@ -84,6 +83,11 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     public long getTotalRows()
     {
         return writer.getTotalRows();
+    }
+
+    public int getSegmentCount()
+    {
+        return 1;
     }
 
     public TableId getTableId()

@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.metrics;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 import com.codahale.metrics.Counter;
 
 import static com.codahale.metrics.MetricRegistry.name;
@@ -37,6 +40,8 @@ public class TrieMemtableMetricsView
     private static final String CONTENTION_TIME = "Contention time";
     private static final String LAST_FLUSH_SHARD_SIZES = "Shard sizes during last flush";
 
+    private static final Map<String, TrieMemtableMetricsView> perTableMetrics = new ConcurrentHashMap<>();
+
     // the number of memtable puts that did not need to wait on write lock
     public final Counter uncontendedPuts;
 
@@ -49,9 +54,20 @@ public class TrieMemtableMetricsView
     // shard sizes distribution
     public final MinMaxAvgMetric lastFlushShardDataSizes;
 
-    public TrieMemtableMetricsView(String keyspace, String table)
+    private final TrieMemtableMetricNameFactory factory;
+    private final String keyspace;
+    private final String table;
+
+    public static TrieMemtableMetricsView getOrCreate(String keyspace, String table)
     {
-        MetricNameFactory factory = new TrieMemtableMetricNameFactory(keyspace, table);
+        return perTableMetrics.computeIfAbsent(getKey(keyspace, table), k -> new TrieMemtableMetricsView(keyspace, table));
+    }
+
+    private TrieMemtableMetricsView(String keyspace, String table)
+    {
+        this.keyspace = keyspace;
+        this.table = table;
+        factory = new TrieMemtableMetricNameFactory(keyspace, table);
         
         uncontendedPuts = Metrics.counter(factory.createMetricName(UNCONTENDED_PUTS));
         contendedPuts = Metrics.counter(factory.createMetricName(CONTENDED_PUTS));
@@ -59,8 +75,20 @@ public class TrieMemtableMetricsView
         lastFlushShardDataSizes = new MinMaxAvgMetric(factory, LAST_FLUSH_SHARD_SIZES);
     }
 
+    public void release()
+    {
+        perTableMetrics.remove(getKey(keyspace, table));
+
+        Metrics.remove(factory.createMetricName(UNCONTENDED_PUTS));
+        Metrics.remove(factory.createMetricName(CONTENDED_PUTS));
+        contentionTime.release();
+        lastFlushShardDataSizes.release();
+    }
+
     public static void release(String keyspace, String table)
     {
+        perTableMetrics.remove(getKey(keyspace, table));
+
         TrieMemtableMetricNameFactory factory = new TrieMemtableMetricNameFactory(keyspace, table);
         Metrics.removeIfMatch(fullName -> resolveShortMetricName(fullName, GROUP_NAME, TYPE_NAME, factory.scope()),
                               factory::createMetricName,
@@ -93,5 +121,10 @@ public class TrieMemtableMetricsView
                                                            ",scope=" + table +
                                                            ",name=" + metricName);
         }
+    }
+
+    private static String getKey(String keyspace, String table)
+    {
+        return keyspace + "." + table;
     }
 }

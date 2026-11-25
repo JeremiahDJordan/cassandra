@@ -32,8 +32,8 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.ArrayCell;
-import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
@@ -152,7 +152,7 @@ public abstract class RowUpdateBuilder implements FunctionContext
             }
         }
         assert builder == null : "newRow called without building the previous row";
-        builder = BTreeRow.pooledUnsortedBuilder();
+        builder = PartitionUpdate.rowBuilder(metadata, clustering == Clustering.STATIC_CLUSTERING, false);
         builder.newRow(clustering);
     }
 

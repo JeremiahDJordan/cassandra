@@ -41,6 +41,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
@@ -56,6 +57,7 @@ import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -81,15 +83,28 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaLayout.ForTokenWrite;
 import org.apache.cassandra.locator.ReplicaPlan.ForRead;
+import org.apache.cassandra.metrics.CASClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.CASRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.FailureRecordingCallback.AsMap;
+import org.apache.cassandra.service.Mutator;
+import org.apache.cassandra.service.MutatorProvider;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
+import org.apache.cassandra.service.paxos.Commit.Agreed;
 import org.apache.cassandra.service.paxos.Commit.Proposal;
 import org.apache.cassandra.service.paxos.PaxosPrepare.FoundIncompleteAccepted;
 import org.apache.cassandra.service.paxos.PaxosPrepare.FoundIncompleteCommitted;
@@ -125,11 +140,6 @@ import static org.apache.cassandra.db.Keyspace.openAndGetStore;
 import static org.apache.cassandra.exceptions.RequestFailureReason.TIMEOUT;
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
 import static org.apache.cassandra.locator.ReplicaLayout.forTokenWriteLiveAndDown;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casReadMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casWriteMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetricsMap;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.writeMetricsMap;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult.RETRY_NEW_PROTOCOL;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult.casResult;
@@ -503,7 +513,7 @@ public class Paxos
         {
             if (sizeOfConsensusQuorum > sizeOfPoll())
             {
-                mark(isWrite, m -> m.unavailables, consistencyForConsensus);
+                mark(isWrite, m -> m.unavailables, consistencyForConsensus, ClientRequestsMetricsProvider.instance.metrics(keyspace.getName()));
                 throw new UnavailableException("Cannot achieve consistency level " + consistencyForConsensus + " " + sizeOfConsensusQuorum + " > " + sizeOfPoll(), consistencyForConsensus, sizeOfConsensusQuorum, sizeOfPoll());
             }
         }
@@ -630,11 +640,11 @@ public class Paxos
         /**
          * update relevant counters and throw the relevant exception
          */
-        RequestExecutionException markAndThrowAsTimeoutOrFailure(boolean isWrite, ConsistencyLevel consistency, int failedAttemptsDueToContention)
+        RequestExecutionException markAndThrowAsTimeoutOrFailure(boolean isWrite, ConsistencyLevel consistency, int failedAttemptsDueToContention, ClientRequestsMetrics metrics)
         {
             if (isFailure)
             {
-                mark(isWrite, m -> m.failures, consistency);
+                mark(isWrite, m -> m.failures, consistency, metrics);
                 throw serverError != null ? new RequestFailureException(ExceptionCode.SERVER_ERROR, serverError, consistency, successes, required, failures)
                                           : isWrite
                                             ? new WriteFailureException(consistency, successes, required, WriteType.CAS, failures)
@@ -642,7 +652,7 @@ public class Paxos
             }
             else
             {
-                mark(isWrite, m -> m.timeouts, consistency);
+                mark(isWrite, m -> m.timeouts, consistency, metrics);
                 throw isWrite
                         ? new CasWriteTimeoutException(WriteType.CAS, consistency, successes, required, failedAttemptsDueToContention)
                         : new ReadTimeoutException(consistency, successes, required, false);
@@ -719,28 +729,32 @@ public class Paxos
         SinglePartitionReadCommand readCommand = request.readCommand(FBUtilities.nowInSeconds());
         TableMetadata metadata = readCommand.metadata();
 
-        consistencyForConsensus.validateForCas();
-        consistencyForCommit.validateForCasCommit(Keyspace.open(metadata.keyspace).getReplicationStrategy());
+        registerCasSensors(metadata);
 
+        consistencyForConsensus.validateForCas(metadata.keyspace, clientState);
+        consistencyForCommit.validateForCasCommit(Keyspace.open(metadata.keyspace).getReplicationStrategy(), metadata.keyspace, clientState);
+
+        Ballot minimumBallot = Ballot.atUnixMicrosWithLsb(minHLC, 0, GLOBAL);
         int failedAttemptsDueToContention = 0;
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(metadata.keyspace);
         try (PaxosOperationLock lock = PaxosState.lock(partitionKey, metadata, proposeDeadline, consistencyForConsensus, true))
         {
-            Paxos.Async<PaxosCommit.Status> commit = null;
+            Agreed committedAgreed = null;
+            Participants committedParticipants = null;
             done: while (true)
             {
                 // read the current values and check they validate the conditions
                 Tracing.trace("Reading existing values for CAS precondition");
 
                 BeginResult begin = begin(proposeDeadline, readCommand, consistencyForConsensus,
-                        true, Ballot.atUnixMicrosWithLsb(minHLC, 0, GLOBAL), failedAttemptsDueToContention, requestTime);
+                        true, minimumBallot, failedAttemptsDueToContention, requestTime);
 
                 if (begin.retryWithNewConsenusProtocol)
                 {
-                    casWriteMetrics.beginMigrationRejects.mark();
+                    metrics.casWriteMetrics.beginMigrationRejects.mark();
                     return RETRY_NEW_PROTOCOL;
                 }
 
-                Ballot ballot = begin.ballot;
                 Participants participants = begin.participants;
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
 
@@ -750,140 +764,329 @@ public class Paxos
                     current = FilteredPartition.create(iter);
                 }
 
-                Proposal proposal;
-                boolean conditionMet = request.appliesTo(current);
-                if (!conditionMet)
-                {
-                    if (getPaxosVariant() == v2_without_linearizable_reads_or_rejected_writes)
-                    {
-                        Tracing.trace("CAS precondition rejected", current);
-                        casWriteMetrics.conditionNotMet.inc();
-                        return casResult(current.rowIterator(false));
-                    }
+                CasProposalAttempt attempt = prepareCasProposal(request, current, begin, partitionKey, metadata, clientState, metrics);
+                if (attempt.earlyResult != null)
+                    return casResult(attempt.earlyResult);
+                if (attempt.proposal == null)
+                    continue; // ballot went stale, retry
 
-                    // If we failed to meet our condition, it does not mean we can do nothing: if we do not propose
-                    // anything that is accepted by a quorum, it is possible for our !conditionMet state
-                    // to not be serialized wrt other operations.
-                    // If a later read encounters an "in progress" write that did not reach a majority,
-                    // but that would have permitted conditionMet had it done so (and hence we evidently did not witness),
-                    // that operation will complete the in-progress proposal before continuing, so that this and future
-                    // reads will perceive conditionMet without any intervening modification from the time at which we
-                    // assured a conditional write that !conditionMet.
-                    // So our evaluation is only serialized if we invalidate any in progress operations by proposing an empty update
-                    // See also CASSANDRA-12126
-                    if (begin.isLinearizableRead)
-                    {
-                        Tracing.trace("CAS precondition does not match current values {}; read is already linearizable; aborting", current);
-                        return casResult(conditionNotMet(current));
-                    }
-
-                    Tracing.trace("CAS precondition does not match current values {}; proposing empty update", current);
-                    proposal = Proposal.empty(ballot, partitionKey, metadata);
-                }
-                else if (begin.isPromised)
-                {
-                    // finish the paxos round w/ the desired updates
-                    // TODO "turn null updates into delete?" - what does this TODO even mean?
-                    PartitionUpdate updates = request.makeUpdates(current, clientState, begin.ballot);
-
-                    // Update the metrics before triggers potentially add mutations.
-                    ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(updates);
-
-                    // Apply triggers to cas updates. A consideration here is that
-                    // triggers emit Mutations, and so a given trigger implementation
-                    // may generate mutations for partitions other than the one this
-                    // paxos round is scoped for. In this case, TriggerExecutor will
-                    // validate that the generated mutations are targetted at the same
-                    // partition as the initial updates and reject (via an
-                    // InvalidRequestException) any which aren't.
-                    updates = TriggerExecutor.instance.execute(updates);
-
-                    proposal = Proposal.of(ballot, updates);
-                    Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", ballot);
-                }
-                else
-                {
-                    // must retry, as only achieved read success in begin
-                    Tracing.trace("CAS precondition is met, but ballot stale for proposal; retrying", current);
-                    continue;
-                }
-
-                PaxosPropose.Status propose = propose(proposal, participants, conditionMet).awaitUntil(proposeDeadline);
+                PaxosPropose.Status propose = propose(attempt.proposal, participants, attempt.conditionMet).awaitUntil(proposeDeadline);
                 switch (propose.outcome)
                 {
                     default: throw new IllegalStateException();
                     case MAYBE_FAILURE:
-                        throw propose.maybeFailure().markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
+                        throw propose.maybeFailure().markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                     case SUCCESS:
                     {
-                        if (!conditionMet)
+                        if (!attempt.conditionMet)
                             return casResult(conditionNotMet(current));
 
                         // no need to commit a no-op; either it
                         //   1) reached a majority, in which case it was agreed, had no effect and we can do nothing; or
                         //   2) did not reach a majority, was not agreed, and was not user visible as a result so we can ignore it
-                        if (!proposal.update.isEmpty())
-                            commit = commit(proposal.agreed(), participants, consistencyForConsensus, consistencyForCommit, true);
+                        if (!attempt.proposal.update.isEmpty())
+                        {
+                            committedAgreed = attempt.proposal.agreed();
+                            committedParticipants = participants;
+                        }
 
                         break done;
                     }
 
                     case SUPERSEDED:
                     {
-                        Superseded superseded = propose.superseded();
-                        switch (superseded.hadSideEffects)
-                        {
-                            default: throw new IllegalStateException();
-
-                            case MAYBE:
-                                // We don't know if our update has been applied, as the competing ballot may have completed
-                                // our proposal.  We yield our uncertainty to the caller via timeout exception.
-                                // TODO: should return more useful result to client, and should also avoid this situation where possible
-                                throw new MaybeFailure(false, participants.sizeOfPoll(), participants.sizeOfConsensusQuorum, 0, emptyMap())
-                                        .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
-
-                            case NO:
-                                // We have been superseded without our proposal being accepted by anyone, so we can safely retry
-                                Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
-                                if (!waitForContention(proposeDeadline, ++failedAttemptsDueToContention, metadata, partitionKey, consistencyForConsensus, WRITE))
-                                    throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
-                        }
+                        throwIfMayHaveSideEffects(propose.superseded(), participants, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+                        minimumBallot = propose.superseded().by;
+                        // We have been superseded without our proposal being accepted by anyone, so we can safely retry
+                        Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
+                        waitForContentionOrThrow(proposeDeadline, ++failedAttemptsDueToContention, metadata, partitionKey,
+                                                 consistencyForConsensus, WRITE, participants, metrics);
                     }
                 }
                 // continue to retry
             }
 
-            if (commit != null)
-            {
-                PaxosCommit.Status result = commit.awaitUntil(commitDeadline);
-                if (!result.isSuccess())
-                    throw result.maybeFailure().markAndThrowAsTimeoutOrFailure(true, consistencyForCommit, failedAttemptsDueToContention);
-            }
+            completeCasCommit(committedAgreed, committedParticipants, consistencyForConsensus, consistencyForCommit,
+                              commitDeadline, failedAttemptsDueToContention, metrics);
             Tracing.trace("CAS successful");
             return casResult((RowIterator)null);
 
         }
         finally
         {
-            final long latency = nanoTime() - requestTime.startedAtNanos();
+            recordCasWriteLatency(metadata, partitionKey, consistencyForConsensus, metrics, requestTime.startedAtNanos(), failedAttemptsDueToContention);
+            // Populate cost sensors (WRITE_COST, READ_COST, TOTAL_COST) from the byte/time sensors accumulated
+            // during this CAS round, mirroring what StorageProxy.legacyCas does in its own finally block.
+            RequestSensors casSensors = RequestTracker.instance.get();
+            if (casSensors != null)
+                CostCalculator.populateCostSensors(casSensors);
+        }
+    }
 
-            if (failedAttemptsDueToContention > 0)
+    /**
+     * Initialises the coordinator-side {@link RequestSensors} for a v2 CAS operation, mirroring the
+     * full sensor setup performed by {@code StorageProxy.legacyCas} for v1 so that both paths produce
+     * identical sensor output in CQL responses.
+     * <p>
+     * A fresh {@link RequestSensors} is always created and set on {@link RequestTracker} so the sensors
+     * are scoped to this CAS operation and do not inherit stale state from a prior request on the same
+     * thread.  If a {@link RequestSensors} was already present on the tracker (e.g. set by an enclosing
+     * context before this call), it is replaced — matching the behaviour of {@code legacyCas}, which
+     * also unconditionally creates and sets a new instance.
+     */
+    private static void registerCasSensors(TableMetadata metadata)
+    {
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(metadata.keyspace));
+        RequestTracker.instance.set(sensors);
+        Context context = Context.from(metadata);
+        sensors.registerSensor(context, Type.READ_BYTES);
+        sensors.registerSensor(context, Type.WRITE_BYTES);
+        sensors.registerSensor(context, Type.INDEX_WRITE_BYTES);
+        sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.WRITE_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+    }
+
+    /**
+     * Outcome of evaluating the CAS condition against the current values and building the proposal for one
+     * round of {@link #cas}: either a client-visible result short-circuiting the whole operation
+     * ({@link #earlyResult} non-null), a proposal to submit ({@link #proposal} non-null, with
+     * {@link #conditionMet} telling whether it carries the requested updates or is an empty update
+     * linearizing the rejected condition), or neither, meaning the ballot went stale and the round must be
+     * retried.
+     */
+    private static final class CasProposalAttempt
+    {
+        @Nullable final Proposal proposal;
+        final boolean conditionMet;
+        @Nullable final RowIterator earlyResult;
+
+        private CasProposalAttempt(Proposal proposal, boolean conditionMet, RowIterator earlyResult)
+        {
+            this.proposal = proposal;
+            this.conditionMet = conditionMet;
+            this.earlyResult = earlyResult;
+        }
+
+        static CasProposalAttempt propose(Proposal proposal, boolean conditionMet)
+        {
+            return new CasProposalAttempt(proposal, conditionMet, null);
+        }
+
+        static CasProposalAttempt earlyResult(RowIterator result)
+        {
+            return new CasProposalAttempt(null, false, result);
+        }
+
+        static CasProposalAttempt retry()
+        {
+            return new CasProposalAttempt(null, false, null);
+        }
+    }
+
+    private static CasProposalAttempt prepareCasProposal(CASRequest request,
+                                                         FilteredPartition current,
+                                                         BeginResult begin,
+                                                         DecoratedKey partitionKey,
+                                                         TableMetadata metadata,
+                                                         ClientState clientState,
+                                                         ClientRequestsMetrics metrics)
+    {
+        boolean conditionMet = request.appliesTo(current);
+        if (!conditionMet)
+        {
+            if (getPaxosVariant() == v2_without_linearizable_reads_or_rejected_writes)
             {
-                casWriteMetrics.contention.update(failedAttemptsDueToContention);
-                openAndGetStore(metadata).metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
+                Tracing.trace("CAS precondition rejected", current);
+                metrics.casWriteMetrics.conditionNotMet.inc();
+                return CasProposalAttempt.earlyResult(current.rowIterator());
             }
 
+            // If we failed to meet our condition, it does not mean we can do nothing: if we do not propose
+            // anything that is accepted by a quorum, it is possible for our !conditionMet state
+            // to not be serialized wrt other operations.
+            // If a later read encounters an "in progress" write that did not reach a majority,
+            // but that would have permitted conditionMet had it done so (and hence we evidently did not witness),
+            // that operation will complete the in-progress proposal before continuing, so that this and future
+            // reads will perceive conditionMet without any intervening modification from the time at which we
+            // assured a conditional write that !conditionMet.
+            // So our evaluation is only serialized if we invalidate any in progress operations by proposing an empty update
+            // See also CASSANDRA-12126
+            if (begin.isLinearizableRead)
+            {
+                Tracing.trace("CAS precondition does not match current values {}; read is already linearizable; aborting", current);
+                return CasProposalAttempt.earlyResult(conditionNotMet(current));
+            }
 
-            casWriteMetrics.addNano(latency);
-            writeMetricsMap.get(consistencyForConsensus).addNano(latency);
+            Tracing.trace("CAS precondition does not match current values {}; proposing empty update", current);
+            return CasProposalAttempt.propose(Proposal.empty(begin.ballot, partitionKey, metadata), false);
         }
+
+        if (begin.isPromised)
+        {
+            // finish the paxos round w/ the desired updates
+            // TODO "turn null updates into delete?" - what does this TODO even mean?
+            PartitionUpdate updates = request.makeUpdates(current, clientState, begin.ballot);
+
+            // Update the metrics before triggers potentially add mutations.
+            ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(updates);
+
+            // Apply triggers to cas updates. A consideration here is that
+            // triggers emit Mutations, and so a given trigger implementation
+            // may generate mutations for partitions other than the one this
+            // paxos round is scoped for. In this case, TriggerExecutor will
+            // validate that the generated mutations are targetted at the same
+            // partition as the initial updates and reject (via an
+            // InvalidRequestException) any which aren't.
+            updates = TriggerExecutor.instance.execute(updates);
+
+            Proposal proposal = Proposal.of(begin.ballot, updates);
+            Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", begin.ballot);
+            return CasProposalAttempt.propose(proposal, true);
+        }
+
+        // must retry, as only achieved read success in begin
+        Tracing.trace("CAS precondition is met, but ballot stale for proposal; retrying", current);
+        return CasProposalAttempt.retry();
+    }
+
+    /**
+     * Surfaces a superseded proposal that may have produced side effects: we don't know if our update has
+     * been applied, as the competing ballot may have completed our proposal, so we yield our uncertainty to
+     * the caller via timeout exception. Returns normally when the proposal is known to have had no side
+     * effects, in which case the caller can safely retry.
+     */
+    // TODO: should return more useful result to client, and should also avoid this situation where possible
+    private static void throwIfMayHaveSideEffects(PaxosPropose.Superseded superseded,
+                                                  Participants participants,
+                                                  ConsistencyLevel consistencyForConsensus,
+                                                  int failedAttemptsDueToContention,
+                                                  ClientRequestsMetrics metrics)
+    {
+        switch (superseded.hadSideEffects)
+        {
+            default: throw new IllegalStateException();
+
+            case MAYBE:
+                throw new MaybeFailure(false, participants.sizeOfPoll(), participants.sizeOfConsensusQuorum, 0, emptyMap())
+                        .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+
+            case NO:
+                return;
+        }
+    }
+
+    /**
+     * Backs off after a contention-induced retry, or, if the contention strategy decided to give up (for
+     * instance because the operation deadline expired), marks the timeout metrics and throws.
+     */
+    private static void waitForContentionOrThrow(long deadline,
+                                                 int failedAttemptsDueToContention,
+                                                 TableMetadata metadata,
+                                                 DecoratedKey partitionKey,
+                                                 ConsistencyLevel consistencyForConsensus,
+                                                 ContentionStrategy.Type type,
+                                                 Participants participants,
+                                                 ClientRequestsMetrics metrics)
+    {
+        if (!waitForContention(deadline, failedAttemptsDueToContention, metadata, partitionKey, consistencyForConsensus, type))
+            throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+    }
+
+    /**
+     * Announces an agreed CAS update to the installed {@link Mutator}, then dispatches its commit and awaits
+     * it, pairing the announcement with a terminal outcome. A no-op when {@code agreed} is null (nothing to
+     * commit: the operation proposed an empty update).
+     *
+     * <p>The announcement may veto the commit of the DECIDED value (see
+     * {@link MutatorProvider#notifyCasCommit}): the dispatch is skipped, UNCONFIRMED is reported (a later
+     * operation or repair will complete it) and the operation fails with the veto. Likewise, when the commit
+     * is dispatched but not acknowledged in time, the terminal is reported as UNCONFIRMED before the failure
+     * surfaces to the client; the value may still be completed by a later operation or repair.
+     *
+     * <p>Returning normally means the commit reached a consistencyForCommit quorum and the value is now
+     * readable at that consistency, reported as APPLIED. Note that, unlike the v1 path in StorageProxy, we do
+     * not need to special case commits at consistency ANY here: v1 does not block at all for ANY (it fires
+     * the commits off and returns), so it must suppress this notification; here we always await PaxosCommit,
+     * which requires one genuine replica acknowledgement for ANY (hints are not counted as accepts), so
+     * reaching the end means the commit really was applied on at least the replicas that consistencyForCommit
+     * requires.
+     */
+    private static void completeCasCommit(@Nullable Agreed agreed,
+                                          Participants participants,
+                                          ConsistencyLevel consistencyForConsensus,
+                                          ConsistencyLevel consistencyForCommit,
+                                          long commitDeadline,
+                                          int failedAttemptsDueToContention,
+                                          ClientRequestsMetrics metrics)
+    {
+        if (agreed == null)
+            return;
+
+        announceCasCommit(agreed, consistencyForCommit, Mutator.CasCommitOrigin.CLIENT_OPERATION, true, metrics);
+        PaxosCommit.Status result = commit(agreed, participants, consistencyForConsensus, consistencyForCommit, true)
+                                    .awaitUntil(commitDeadline);
+        if (!result.isSuccess())
+        {
+            MutatorProvider.notifyCasCommitCompleted(agreed, consistencyForCommit, Mutator.CasCommitOrigin.CLIENT_OPERATION, Mutator.CasCommitOutcome.UNCONFIRMED);
+            throw result.maybeFailure().markAndThrowAsTimeoutOrFailure(true, consistencyForCommit, failedAttemptsDueToContention, metrics);
+        }
+        MutatorProvider.notifyCasCommitCompleted(agreed, consistencyForCommit, Mutator.CasCommitOrigin.CLIENT_OPERATION, Mutator.CasCommitOutcome.APPLIED);
+    }
+
+    /**
+     * Announces a commit dispatch to the installed {@link Mutator}, handling a veto: a
+     * {@link RequestExecutionException} thrown by {@link Mutator#onCasCommit} (see
+     * {@link MutatorProvider#notifyCasCommit}) marks the client request metrics matching the exception
+     * family, pairs the announcement with an UNCONFIRMED terminal, and propagates, so that the caller skips
+     * the dispatch and the driving operation fails with the veto.
+     */
+    private static void announceCasCommit(Commit commit,
+                                          ConsistencyLevel consistency,
+                                          Mutator.CasCommitOrigin origin,
+                                          boolean isWrite,
+                                          ClientRequestsMetrics metrics)
+    {
+        try
+        {
+            MutatorProvider.notifyCasCommit(commit, consistency, origin);
+        }
+        catch (RequestExecutionException e)
+        {
+            markCasVeto(e, isWrite, consistency, metrics);
+            MutatorProvider.notifyCasCommitCompleted(commit, consistency, origin, Mutator.CasCommitOutcome.UNCONFIRMED);
+            throw e;
+        }
+    }
+
+    private static void recordCasWriteLatency(TableMetadata metadata,
+                                              DecoratedKey partitionKey,
+                                              ConsistencyLevel consistencyForConsensus,
+                                              ClientRequestsMetrics metrics,
+                                              long start,
+                                              int failedAttemptsDueToContention)
+    {
+        final long latency = nanoTime() - start;
+
+        if (failedAttemptsDueToContention > 0)
+        {
+            metrics.casWriteMetrics.contention.update(failedAttemptsDueToContention);
+            openAndGetStore(metadata).metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
+        }
+
+        metrics.casWriteMetrics.executionTimeMetrics.addNano(latency);
+        metrics.writeMetricsForLevel(consistencyForConsensus).executionTimeMetrics.addNano(latency);
     }
 
     private static RowIterator conditionNotMet(FilteredPartition read)
     {
         Tracing.trace("CAS precondition rejected", read);
-        casWriteMetrics.conditionNotMet.inc();
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(null);
+        metrics.casWriteMetrics.conditionNotMet.inc();
         return read.rowIterator(false);
     }
 
@@ -900,6 +1103,7 @@ public class Paxos
         SinglePartitionReadCommand read = group.queries.get(0);
         // Allow potential txn conflicts since Paxos will manage them
         read = read.withTransactionalSettings(false, read.nowInSec());
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(read.metadata().keyspace);
         try (PaxosOperationLock lock = PaxosState.lock(read.partitionKey(), read.metadata(), deadline, consistencyForConsensus, false))
         {
             while (true)
@@ -910,7 +1114,7 @@ public class Paxos
 
                 if (begin.retryWithNewConsenusProtocol)
                 {
-                    casReadMetrics.beginMigrationRejects.mark();
+                    metrics.casReadMetrics.beginMigrationRejects.mark();
                     return RETRY_NEW_PROTOCOL;
                 }
 
@@ -936,7 +1140,7 @@ public class Paxos
                 {
                     default: throw new IllegalStateException();
                     case MAYBE_FAILURE:
-                        throw propose.maybeFailure().markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention);
+                        throw propose.maybeFailure().markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                     case SUCCESS:
                         return serialReadResult(begin.readResponse);
@@ -953,14 +1157,14 @@ public class Paxos
                                 // our proposal.  We yield our uncertainty to the caller via timeout exception.
                                 // TODO: should return more useful result to client, and should also avoid this situation where possible
                                 throw new MaybeFailure(false, begin.participants.sizeOfPoll(), begin.participants.sizeOfConsensusQuorum, 0, emptyMap())
-                                      .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
+                                      .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                             case NO:
                                 minimumBallot = propose.superseded().by;
                                 // We have been superseded without our proposal being accepted by anyone, so we can safely retry
                                 Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
                                 if (!waitForContention(deadline, ++failedAttemptsDueToContention, group.metadata(), group.queries.get(0).partitionKey(), consistencyForConsensus, READ))
-                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
+                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
                         }
                         break;
                 }
@@ -973,13 +1177,15 @@ public class Paxos
             // client request. This is a measure of how long this specific individual read took, not total time since
             // processing of the client began.
             long latency = nanoTime() - start;
-            readMetrics.addNano(latency);
-            casReadMetrics.addNano(latency);
-            readMetricsMap.get(consistencyForConsensus).addNano(latency);
+            metrics.readMetrics.executionTimeMetrics.addNano(latency);
+            metrics.casReadMetrics.executionTimeMetrics.addNano(latency);
+            metrics.readMetricsForLevel(consistencyForConsensus).executionTimeMetrics.addNano(latency);
             TableMetadata table = read.metadata();
-            Keyspace.open(table.keyspace).getColumnFamilyStore(table.name).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.open(table.keyspace).getColumnFamilyStore(table.name);
+            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
             if (failedAttemptsDueToContention > 0)
-                casReadMetrics.contention.update(failedAttemptsDueToContention);
+                metrics.casReadMetrics.contention.update(failedAttemptsDueToContention);
         }
     }
 
@@ -1049,11 +1255,19 @@ public class Paxos
         Participants initialParticipants = Participants.get(query.metadata(), query.partitionKey(), consistencyForConsensus);
         initialParticipants.assureSufficientLiveNodes(isWrite);
         PaxosPrepare preparing = prepare(minimumBallot, initialParticipants, query, isWrite, acceptEarlyReadPermission);
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(query.metadata().keyspace);
+        // A commit fused into the following prepare (commitAndPrepare, used to finish another proposer's
+        // round) has no separable ack; its fate is only known when that prepare resolves at the next
+        // awaitUntil below. Stash it here so we can deliver a terminal onCasCommitCompleted then.
+        Commit pendingFused = null;
+        Mutator.CasCommitOrigin pendingFusedOrigin = null;
         while (true)
         {
             // prepare
             PaxosPrepare retry = null;
-            PaxosPrepare.Status prepare = preparing.awaitUntil(deadline);
+            PaxosPrepare.Status prepare = awaitPrepareWithFusedCommit(preparing, deadline, pendingFused, pendingFusedOrigin, consistencyForConsensus);
+            pendingFused = null;
+            pendingFusedOrigin = null;
 
             // After performing the prepare phase we may discover that we can't propose
             // our own transaction on this protocol by discovering a new CM Epoch
@@ -1069,18 +1283,16 @@ public class Paxos
                 case FOUND_INCOMPLETE_COMMITTED:
                 {
                     FoundIncompleteCommitted incomplete = prepare.incompleteCommitted();
-                    Tracing.trace("Repairing replicas that missed the most recent commit");
-                    retry = commitAndPrepare(incomplete.committed, incomplete.participants, query, isWrite, acceptEarlyReadPermission);
+                    retry = refreshIncompleteCommit(incomplete, query, isWrite, acceptEarlyReadPermission, consistencyForConsensus, metrics);
+                    pendingFused = incomplete.committed;           // terminal delivered when 'retry' resolves
+                    pendingFusedOrigin = Mutator.CasCommitOrigin.REFRESH_COMMITTED;
                     break;
                 }
                 case FOUND_INCOMPLETE_ACCEPTED:
                 {
                     FoundIncompleteAccepted inProgress = prepare.incompleteAccepted();
                     Tracing.trace("Finishing incomplete paxos round {}", inProgress.accepted);
-                    if (isWrite)
-                        casWriteMetrics.unfinishedCommit.inc();
-                    else
-                        casReadMetrics.unfinishedCommit.inc();
+                    casRequestMetrics(isWrite, metrics).unfinishedCommit.inc();
 
                     // we DO NOT need to change the timestamp of this commit - either we or somebody else will finish it
                     // and the original timestamp is correctly linearised. By not updatinig the timestamp we leave enough
@@ -1094,11 +1306,20 @@ public class Paxos
                     {
                         default: throw new IllegalStateException();
                         case MAYBE_FAILURE:
-                            throw proposeResult.maybeFailure().markAndThrowAsTimeoutOrFailure(isWrite, consistencyForConsensus, failedAttemptsDueToContention);
+                            throw proposeResult.maybeFailure().markAndThrowAsTimeoutOrFailure(isWrite, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                         case SUCCESS:
-                            retry = commitAndPrepare(repropose.agreed(), inProgress.participants, query, isWrite, acceptEarlyReadPermission);
+                        {
+                            Agreed reproposeAgreed = repropose.agreed();
+                            // A veto aborts the driving operation; the round stays uncommitted and is
+                            // re-attempted by a later operation or by the paxos auto-repair machinery,
+                            // re-firing the notification.
+                            announceCasCommit(reproposeAgreed, consistencyForConsensus, Mutator.CasCommitOrigin.REPAIR_IN_PROGRESS, isWrite, metrics);
+                            retry = commitAndPrepare(reproposeAgreed, inProgress.participants, query, isWrite, acceptEarlyReadPermission);
+                            pendingFused = reproposeAgreed;        // terminal delivered when 'retry' resolves
+                            pendingFusedOrigin = Mutator.CasCommitOrigin.REPAIR_IN_PROGRESS;
                             break retry;
+                        }
 
                         case SUPERSEDED:
                             // since we are proposing a previous value that was maybe superseded by us before completion
@@ -1112,28 +1333,16 @@ public class Paxos
                 {
                     Tracing.trace("Some replicas have already promised a higher ballot than ours; aborting");
                     // sleep a random amount to give the other proposer a chance to finish
-                    if (!waitForContention(deadline, ++failedAttemptsDueToContention, query.metadata(), query.partitionKey(), consistencyForConsensus, isWrite ? WRITE : READ))
-                        throw MaybeFailure.noResponses(prepare.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
+                    waitForContentionOrThrow(deadline, ++failedAttemptsDueToContention, query.metadata(), query.partitionKey(),
+                                             consistencyForConsensus, isWrite ? WRITE : READ, prepare.participants, metrics);
                     retry = prepare(prepare.retryWithAtLeast(), prepare.participants, query, isWrite, acceptEarlyReadPermission);
                     break;
                 }
                 case PROMISED: isPromised = true;
                 case READ_PERMITTED:
                 {
-                    // We have received a quorum of promises (or read permissions) that have all witnessed the commit of the prior paxos
-                    // round's proposal (if any).
-                    PaxosPrepare.Success success = prepare.success();
-
-                    Supplier<Participants> plan = () -> success.participants;
-                    DataResolver<?, ?> resolver = new DataResolver<>(ReadCoordinator.DEFAULT, query, plan, NoopReadRepair.instance, requestTime);
-                    for (int i = 0 ; i < success.responses.size() ; ++i)
-                        resolver.preprocess(success.responses.get(i));
-
-                    class WasRun implements Runnable { boolean v; public void run() { v = true; } }
-                    WasRun hadShortRead = new WasRun();
-                    PartitionIterator result = resolver.resolve(hadShortRead);
-
-                    if (!isPromised && hadShortRead.v)
+                    BeginResult result = resolveBeginRead(prepare.success(), query, isPromised, failedAttemptsDueToContention, requestTime);
+                    if (result == null)
                     {
                         // we need to propose an empty update to linearize our short read, but only had read success
                         // since we may continue to perform short reads, we ask our prepare not to accept an early
@@ -1142,12 +1351,11 @@ public class Paxos
                         acceptEarlyReadPermission = false;
                         break;
                     }
-
-                    return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !hadShortRead.v && success.isReadSafe, isPromised, success.supersededBy, false);
+                    return result;
                 }
 
                 case MAYBE_FAILURE:
-                    throw prepare.maybeFailure().markAndThrowAsTimeoutOrFailure(isWrite, consistencyForConsensus, failedAttemptsDueToContention);
+                    throw prepare.maybeFailure().markAndThrowAsTimeoutOrFailure(isWrite, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                 case ELECTORATE_MISMATCH:
                     Participants participants = Participants.get(query.metadata(), query.partitionKey(), consistencyForConsensus);
@@ -1161,13 +1369,97 @@ public class Paxos
             {
                 Tracing.trace("Some replicas have already promised a higher ballot than ours; retrying");
                 // sleep a random amount to give the other proposer a chance to finish
-                if (!waitForContention(deadline, ++failedAttemptsDueToContention, query.metadata(), query.partitionKey(), consistencyForConsensus, isWrite ? WRITE : READ))
-                    throw MaybeFailure.noResponses(prepare.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention);
+                waitForContentionOrThrow(deadline, ++failedAttemptsDueToContention, query.metadata(), query.partitionKey(),
+                                         consistencyForConsensus, isWrite ? WRITE : READ, prepare.participants, metrics);
                 retry = prepare(prepare.retryWithAtLeast(), prepare.participants, query, isWrite, acceptEarlyReadPermission);
             }
 
             preparing = retry;
         }
+    }
+
+    /**
+     * Awaits the resolution of a prepare, delivering the terminal {@link Mutator.CasCommitOutcome} for the
+     * commit fused into it, if any. A commit batched into a commit-and-prepare (used to finish another
+     * proposer's round) has no separable acknowledgement, so its fate is only known when that prepare
+     * resolves: a promise-quorum outcome confirms it, anything else leaves it unconfirmed (including a
+     * failure to resolve at all, reported before the failure propagates).
+     */
+    private static PaxosPrepare.Status awaitPrepareWithFusedCommit(PaxosPrepare preparing,
+                                                                   long deadline,
+                                                                   @Nullable Commit pendingFused,
+                                                                   Mutator.CasCommitOrigin pendingFusedOrigin,
+                                                                   ConsistencyLevel consistencyForConsensus)
+    {
+        PaxosPrepare.Status prepare;
+        try
+        {
+            prepare = preparing.awaitUntil(deadline);
+        }
+        catch (Throwable t)
+        {
+            if (pendingFused != null)
+                MutatorProvider.notifyCasCommitCompleted(pendingFused, consistencyForConsensus, pendingFusedOrigin, Mutator.CasCommitOutcome.UNCONFIRMED);
+            throw t;
+        }
+        if (pendingFused != null)
+            MutatorProvider.notifyCasCommitCompleted(pendingFused, consistencyForConsensus, pendingFusedOrigin, fusedCommitOutcome(prepare.outcome));
+        return prepare;
+    }
+
+    /**
+     * Repairs the replicas that missed the most recent commit witnessed by a prepare, batching the commit
+     * refresh with the next prepare attempt. The refresh is announced to the installed {@link Mutator}
+     * first, which may veto it (see {@link #announceCasCommit}): the driving operation is then aborted and
+     * the lagging replicas are refreshed by a later operation or repair instead.
+     *
+     * @return the batched commit-and-prepare for the caller to await
+     */
+    private static PaxosPrepare refreshIncompleteCommit(FoundIncompleteCommitted incomplete,
+                                                        SinglePartitionReadCommand query,
+                                                        boolean isWrite,
+                                                        boolean acceptEarlyReadPermission,
+                                                        ConsistencyLevel consistencyForConsensus,
+                                                        ClientRequestsMetrics metrics)
+    {
+        Tracing.trace("Repairing replicas that missed the most recent commit");
+        announceCasCommit(incomplete.committed, consistencyForConsensus, Mutator.CasCommitOrigin.REFRESH_COMMITTED, isWrite, metrics);
+        return commitAndPrepare(incomplete.committed, incomplete.participants, query, isWrite, acceptEarlyReadPermission);
+    }
+
+    private static CASClientRequestMetrics casRequestMetrics(boolean isWrite, ClientRequestsMetrics metrics)
+    {
+        return isWrite ? metrics.casWriteMetrics : metrics.casReadMetrics;
+    }
+
+    /**
+     * Resolves the read responses attached to a successful prepare into the {@link BeginResult}, or returns
+     * null when the read came up short and only a read permission (not a promise) was obtained: the caller
+     * must then retry the prepare without accepting an early read permission, so that the empty update
+     * linearizing the short read can be proposed.
+     */
+    @Nullable
+    private static BeginResult resolveBeginRead(PaxosPrepare.Success success,
+                                                SinglePartitionReadCommand query,
+                                                boolean isPromised,
+                                                int failedAttemptsDueToContention,
+                                                Dispatcher.RequestTime requestTime)
+    {
+        // We have received a quorum of promises (or read permissions) that have all witnessed the commit of the prior paxos
+        // round's proposal (if any).
+        Supplier<Participants> plan = () -> success.participants;
+        DataResolver<?, ?> resolver = new DataResolver<>(ReadCoordinator.DEFAULT, query, plan, NoopReadRepair.instance, requestTime, QueryInfoTracker.ReadTracker.NOOP);
+        for (int i = 0 ; i < success.responses.size() ; ++i)
+            resolver.preprocess(success.responses.get(i));
+
+        class WasRun implements Runnable { boolean v; public void run() { v = true; } }
+        WasRun hadShortRead = new WasRun();
+        PartitionIterator result = resolver.resolve(hadShortRead);
+
+        if (!isPromised && hadShortRead.v)
+            return null;
+
+        return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !hadShortRead.v && success.isReadSafe, isPromised, success.supersededBy, false);
     }
 
     public static boolean isInRangeAndShouldProcess(InetAddressAndPort from, DecoratedKey key, TableMetadata table, boolean includesRead)
@@ -1183,6 +1475,29 @@ public class Paxos
         ).contains(getBroadcastAddressAndPort());
     }
 
+    /**
+     * Maps the outcome of a fused commit-and-prepare (the prepare that carried a batched commit) to the
+     * terminal {@link Mutator.CasCommitOutcome} for that commit. A promise-quorum outcome
+     * (PROMISED/READ_PERMITTED, or FOUND_INCOMPLETE_* which likewise require a quorum of promises) implies
+     * the batched commit reached that quorum, because each replica applies the commit before answering the
+     * prepare; SUPERSEDED means pre-empted before a quorum; anything else is not confirmed.
+     */
+    private static Mutator.CasCommitOutcome fusedCommitOutcome(PaxosPrepare.Status.Outcome outcome)
+    {
+        switch (outcome)
+        {
+            case PROMISED:
+            case READ_PERMITTED:
+            case FOUND_INCOMPLETE_ACCEPTED:
+            case FOUND_INCOMPLETE_COMMITTED:
+                return Mutator.CasCommitOutcome.CONFIRMED_BY_PREPARE;
+            case SUPERSEDED:
+                return Mutator.CasCommitOutcome.SUPERSEDED;
+            default: // MAYBE_FAILURE, ELECTORATE_MISMATCH
+                return Mutator.CasCommitOutcome.UNCONFIRMED;
+        }
+    }
+
     static ConsistencyLevel nonSerial(ConsistencyLevel serial)
     {
         switch (serial)
@@ -1193,18 +1508,37 @@ public class Paxos
         }
     }
 
-    private static void mark(boolean isWrite, Function<ClientRequestMetrics, Meter> toMark, ConsistencyLevel consistency)
+    private static void mark(boolean isWrite, Function<ClientRequestMetrics, Meter> toMark, ConsistencyLevel consistency, ClientRequestsMetrics metrics)
     {
         if (isWrite)
         {
-            toMark.apply(casWriteMetrics).mark();
-            toMark.apply(writeMetricsMap.get(consistency)).mark();
+            toMark.apply(metrics.casWriteMetrics).mark();
+            toMark.apply(metrics.writeMetricsForLevel(consistency)).mark();
         }
         else
         {
-            toMark.apply(casReadMetrics).mark();
-            toMark.apply(readMetricsMap.get(consistency)).mark();
+            toMark.apply(metrics.casReadMetrics).mark();
+            toMark.apply(metrics.readMetricsForLevel(consistency)).mark();
         }
+    }
+
+    /**
+     * Marks the client request metrics for a {@link Mutator#onCasCommit} veto (see
+     * {@link MutatorProvider#notifyCasCommit}) with the meter matching the exception family, mirroring
+     * what the v1 engine's catch chains record for the same client-visible outcomes. Exception types
+     * without a dedicated meter mark nothing; the callers' finally blocks still record latency.
+     * Known family divergence, accepted for such an exotic veto type: a {@code ReadAbortException}
+     * (a {@code ReadFailureException} subtype) counts as a failure here, where the v1 chains would
+     * route it to {@code markAbort}.
+     */
+    private static void markCasVeto(RequestExecutionException veto, boolean isWrite, ConsistencyLevel consistency, ClientRequestsMetrics metrics)
+    {
+        if (veto instanceof OverloadedException || veto instanceof UnavailableException)
+            mark(isWrite, m -> m.unavailables, consistency, metrics);
+        else if (veto instanceof RequestTimeoutException)
+            mark(isWrite, m -> m.timeouts, consistency, metrics);
+        else if (veto instanceof RequestFailureException)
+            mark(isWrite, m -> m.failures, consistency, metrics);
     }
 
     public static Ballot newBallot(@Nullable Ballot minimumBallot, ConsistencyLevel consistency)

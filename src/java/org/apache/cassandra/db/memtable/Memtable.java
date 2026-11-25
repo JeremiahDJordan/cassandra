@@ -24,19 +24,28 @@ import java.util.function.Supplier;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.db.CellSourceIdentifier;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredSource;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
@@ -150,6 +159,25 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
         {
             return false;
         }
+
+        /**
+         * Override this method to include implementation-specific memtable metrics in the table metrics.
+         *
+         * Memtable metrics lifecycle matches table lifecycle. It is the table that owns the metrics and
+         * decides when to release them.
+         */
+        default TableMetrics.ReleasableMetric createMemtableMetrics(TableMetadataRef metadataRef)
+        {
+            return null;
+        }
+
+        /**
+         * Override this method to provide a custom partition update factory for more efficient merging of updates.
+         */
+        default PartitionUpdate.Factory partitionUpdateFactory()
+        {
+            return BTreePartitionUpdate.FACTORY;
+        }
     }
 
     /**
@@ -179,6 +207,16 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
          * {@link #localRangesUpdated()} call.
          */
         ShardBoundaries localRangeSplits(int shardCount);
+
+        /**
+         * Get the op-order primitive that protects data for the duration of reads.
+         */
+        public OpOrder readOrdering();
+
+        /**
+         * Get the memtable flush period in millis based on schema config or system configs
+         */
+        int getMemtableFlushPeriodInMs();
     }
 
     // Main write and read operations
@@ -215,6 +253,52 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     default boolean limitsConcurrentWritesTo(int maxWriters)
     {
         return false;
+    }
+
+    /**
+     * Whether {@link #put} applies each update atomically and completes its index transaction before the next write to
+     * the partition: a {@code put} that throws leaves none of the update's rows and deletions and ends the transaction
+     * with {@link UpdateTransaction#abort}, and {@code put} ends the transaction while it holds the lock that
+     * serializes writes to the partition. The secondary index manager then holds the index events of an update until
+     * {@code commit()} and drops them on {@code abort()}; otherwise it delivers them as the update is merged (but see
+     * {@link #appliesUpdatesAtomicallyOnRequest}). An indexer that throws in {@code commit()} misses its event, and the
+     * write fails. The flag is inherited: a subclass that overrides {@link #put}, or a memtable that wraps another one,
+     * must re-evaluate or forward it.
+     */
+    default boolean appliesUpdatesAtomically()
+    {
+        return false;
+    }
+
+    /**
+     * Whether {@link #put} applies an update atomically for the indexers that need it, when its index transaction asks
+     * for that with {@link UpdateTransaction#requiresAtomicApply}. Only asked if {@link #appliesUpdatesAtomically} is
+     * false. For such a transaction, {@code put} merges the update and makes it visible under a partition lock that
+     * every such update takes, calls {@link UpdateTransaction#onAttemptLost} for each merge it doesn't apply and {@link
+     * UpdateTransaction#onApplied} for the one it applies before releasing the lock, and calls neither for an update it
+     * fails to apply. The flag is inherited: once {@code put} has asked and been told true, the held events of an
+     * update that it doesn't report applied are dropped.
+     */
+    default boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        return false;
+    }
+
+    /**
+     * Get the partition for the specified key. Returns null if no such partition is present.
+     */
+    Partition getPartition(DecoratedKey key);
+
+    /// Get a cell for the specified path directly.
+    Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column);
+
+    interface MemtableUnfilteredPartitionIterator extends UnfilteredPartitionIterator
+    {
+        /**
+         * Returns the minimum local deletion time for all partitions in the range.
+         * Required for the efficiency of partition range read commands.
+         */
+        long getMinLocalDeletionTime();
     }
 
     /**
@@ -255,11 +339,23 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     /** Size of the data not accounting for any metadata / mapping overheads */
     long getLiveDataSize();
 
+    /** Average size of the data of each row */
+    long getEstimatedAverageRowSize();
+
     /**
      * Number of "operations" (in the sense defined in {@link PartitionUpdate#operationCount()}) the memtable has
      * executed.
      */
     long operationCount();
+
+    /** Minimum timestamp of all stored data */
+    long getMinTimestamp();
+
+    /** Min partition key inserted so far. */
+    DecoratedKey minPartitionKey();
+
+    /** Max partition key inserted so far. */
+    DecoratedKey maxPartitionKey();
 
     /**
      * The table's definition metadata.
@@ -268,6 +364,16 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      * the memtable.
      */
     TableMetadata metadata();
+
+    /**
+     * The {@link OpOrder} that guards reads from this memtable. This is used to ensure that the memtable does not corrupt any
+     * active reads because of other operations on it. Returns null if the memtable is not protected by an OpOrder
+     * (overridden by {@link AbstractAllocatorMemtable}).
+     */
+    default OpOrder readOrdering()
+    {
+        return null;
+    }
 
 
     // Memory usage tracking
@@ -300,6 +406,28 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
         return usage;
     }
 
+    /**
+     * Estimates the total number of rows stored in the memtable.
+     * It is optimized for speed, not for accuracy.
+     */
+    static long estimateRowCount(Memtable memtable)
+    {
+        long rowSize = memtable.getEstimatedAverageRowSize();
+        return rowSize > 0 ? memtable.getLiveDataSize() / rowSize : 0;
+    }
+
+    /**
+     * Returns the amount of on-heap memory that has been allocated for this memtable but is not yet used.
+     * This is not counted in the memory usage to have a better flushing decision behaviour -- we do not want to flush
+     * immediately after allocating a new buffer but when we have actually used the space provided.
+     * The method is provided for testing the memory usage tracking of memtables.
+     */
+    @VisibleForTesting
+    default long unusedReservedOnHeapMemory()
+    {
+        return 0;
+    }
+
     @NotThreadSafe
     class MemoryUsage
     {
@@ -322,6 +450,14 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
                                  ownershipRatioOffHeap * 100);
         }
     }
+
+    /**
+     * Signal underlying memtable that flush is required for given reason
+     *
+     * @param flushReason reason to flush
+     * @param skipIfSignaled skip signaling if memtable is already requested to switch
+     */
+    void signalFlushRequired(ColumnFamilyStore.FlushReason flushReason, boolean skipIfSignaled);
 
     /**
      * Adjust the used on-heap space by the given size (e.g. to reflect memory used by a non-table-based index).
@@ -386,6 +522,7 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
             return memtable().metadata();
         }
 
+        long partitionCount();
         default boolean isEmpty()
         {
             return partitionCount() > 0;
@@ -409,6 +546,15 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     void switchOut(OpOrder.Barrier writeBarrier, AtomicReference<CommitLogPosition> commitLogUpperBound);
 
     /**
+     * Called when the write barrier of a flush expires, i.e. when this memtable has been switched out and all writes to
+     * it have completed, before it is flushed. Can be used by the memtable to release internal state supporting writes.
+     */
+    default void writeComplete()
+    {
+        // nothing in base class
+    }
+
+    /**
      * This memtable is no longer in use or required for outstanding flushes or operations.
      * All held memory must be released.
      */
@@ -422,6 +568,16 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     boolean accepts(OpOrder.Group opGroup, CommitLogPosition commitLogPosition);
 
     long getMemtableId();
+
+    /**
+     * Whether this memtable cannot take the given update while a memtable created now could, because the update has
+     * columns that were added to the table (or added and dropped again) after this memtable was created. Called for
+     * every write, see {@code ColumnFamilyStore.switchMemtableIfOutdatedFor}.
+     */
+    default boolean predatesColumnsOf(PartitionUpdate update)
+    {
+        return false;
+    }
 
     /** Approximate commit log lower bound, <= getCommitLogLowerBound, used as a time stamp for ordering */
     CommitLogPosition getApproximateCommitLogLowerBound();

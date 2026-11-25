@@ -28,12 +28,15 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -44,12 +47,18 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> extends ResponseResolver<E, P>
 {
     private volatile Message<ReadResponse> dataResponse;
+    private final QueryInfoTracker.ReadTracker readTracker;
 
-    public DigestResolver(ReadCoordinator coordinator, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime)
+    public DigestResolver(ReadCoordinator coordinator,
+                          ReadCommand command,
+                          ReplicaPlan.Shared<E, P> replicaPlan,
+                          Dispatcher.RequestTime requestTime,
+                          QueryInfoTracker.ReadTracker readTracker)
     {
         super(coordinator, command, replicaPlan, requestTime);
         Preconditions.checkArgument(command instanceof SinglePartitionReadCommand,
                                     "DigestResolver can only be used with SinglePartitionReadCommand commands");
+        this.readTracker = readTracker;
     }
 
     @Override
@@ -78,16 +87,29 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
     {
         Collection<Message<ReadResponse>> responses = this.responses.snapshot();
 
+        // The replicas of reads whose row filter isn't strict may return rows that don't match it (CASSANDRA-19018),
+        // so the rows of a single replica can't be returned even if the responses match: they are all data responses
+        // (see AbstractReadExecutor#executeAsync), which are reconciled with short read protection, and filtered with
+        // replica filtering protection.
+        if (command.returnsCandidateRows())
+            return resolveDataResponses(responses);
+
         if (!hasTransientResponse(responses))
         {
-            return UnfilteredPartitionIterators.filter(dataResponse.payload.makeIterator(command), command.nowInSec());
+            UnfilteredPartitionIterator unfilteredPartitionIterator = dataResponse.payload.makeIterator(command);
+            if (!QueryInfoTracker.ReadTracker.NOOP.equals(readTracker) && !QueryInfoTracker.LWTWriteTracker.NOOP.equals(readTracker))
+            {
+                unfilteredPartitionIterator = Transformation.apply(unfilteredPartitionIterator,
+                                                                  new ReadTrackingTransformation(readTracker));
+            }
+            return UnfilteredPartitionIterators.filter(unfilteredPartitionIterator, command.nowInSec());
         }
         else
         {
             // This path can be triggered only if we've got responses from full replicas and they match, but
             // transient replica response still contains data, which needs to be reconciled.
             DataResolver<E, P> dataResolver
-                    = new DataResolver<>(coordinator, command, replicaPlan, NoopReadRepair.instance, requestTime);
+                    = new DataResolver<>(coordinator, command, replicaPlan, NoopReadRepair.instance, requestTime, readTracker);
 
             dataResolver.preprocess(dataResponse);
             // Reconcile with transient replicas
@@ -100,6 +122,20 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
 
             return dataResolver.resolve();
         }
+    }
+
+    private PartitionIterator resolveDataResponses(Collection<Message<ReadResponse>> responses)
+    {
+        DataResolver<E, P> dataResolver
+                = new DataResolver<>(command, replicaPlan, NoopReadRepair.instance, requestTime, readTracker);
+        for (Message<ReadResponse> response : responses)
+        {
+            // these reads send no digest requests (see AbstractReadExecutor), and resolving fewer responses than the
+            // consistency level needs would be wrong
+            assert !response.payload.isDigestResponse() : "Unexpected digest response from " + response.from() + " to " + command;
+            dataResolver.preprocess(response);
+        }
+        return dataResolver.resolve();
     }
 
     public boolean responsesMatch()
@@ -149,6 +185,11 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
             ret[i] = new DigestResolverDebugResult(message.from(), digestHex, message.payload.isDigestResponse());
         }
         return ret;
+    }
+
+    public QueryInfoTracker.ReadTracker getReadTracker()
+    {
+        return readTracker;
     }
 
     public static class DigestResolverDebugResult

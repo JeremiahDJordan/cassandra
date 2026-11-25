@@ -30,22 +30,23 @@ import org.assertj.core.api.ThrowableAssert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.CustomIndexTest;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
+import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -54,7 +55,6 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.utils.Pair;
 
 import static java.lang.String.format;
-import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE;
 import static org.apache.cassandra.db.filter.IndexHints.CONFLICTING_INDEXES_ERROR;
 import static org.apache.cassandra.db.filter.IndexHints.MISSING_INDEX_ERROR;
 import static org.apache.cassandra.db.filter.IndexHints.TOO_MANY_INDEXES_ERROR;
@@ -74,10 +74,8 @@ public class IndexHintsTest extends CQLTester
     @BeforeClass
     public static void setUpClass()
     {
-        // Set the messaging version that adds support for the new index hints before starting the server
         CQLTester.setUpClass();
         CQLTester.enableCoordinatorExecution();
-        DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(true);
     }
 
     /**
@@ -96,7 +94,7 @@ public class IndexHintsTest extends CQLTester
         execute(query + "WITH included_indexes={} AND excluded_indexes={}");
 
         // index hints with unparseable properties
-        assertInvalidThrowMessage("mismatched input",
+        assertInvalidThrowMessage("Invalid value for property 'included_indexes'. It should be a set of identifiers.",
                                   SyntaxException.class,
                                   query + "WITH included_indexes={'a': 'b'}");
 
@@ -358,7 +356,7 @@ public class IndexHintsTest extends CQLTester
         // without index hints
         String formattedQuery = formatQuery("SELECT * FROM %%s WHERE a = 0");
         ReadCommand command = parseReadCommand(formattedQuery);
-        Assertions.assertThat(command.toCQLString())
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .doesNotContain("included_indexes")
                   .doesNotContain("excluded_indexes");
 
@@ -366,7 +364,7 @@ public class IndexHintsTest extends CQLTester
         formattedQuery = formatQuery("SELECT * FROM %%s WHERE a = 0 AND b = 0 " +
                                      "WITH included_indexes={} AND excluded_indexes={}");
         command = parseReadCommand(formattedQuery);
-        Assertions.assertThat(command.toCQLString())
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .doesNotContain("included_indexes")
                   .doesNotContain("excluded_indexes");
 
@@ -374,7 +372,7 @@ public class IndexHintsTest extends CQLTester
         formattedQuery = formatQuery("SELECT * FROM %%s WHERE a = 0 AND b = 0 " +
                                      "WITH included_indexes={idx1,idx2}");
         command = parseReadCommand(formattedQuery);
-        Assertions.assertThat(command.toCQLString())
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .contains(" WITH included_indexes = {idx1, idx2}")
                   .doesNotContain("excluded_indexes");
 
@@ -382,7 +380,7 @@ public class IndexHintsTest extends CQLTester
         formattedQuery = formatQuery("SELECT * FROM %%s WHERE a = 0 AND b = 0 ALLOW FILTERING " +
                                      "WITH excluded_indexes={idx1,idx2}");
         command = parseReadCommand(formattedQuery);
-        Assertions.assertThat(command.toCQLString())
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .contains(" WITH excluded_indexes = {idx1, idx2}")
                   .doesNotContain("included_indexes");
 
@@ -390,14 +388,14 @@ public class IndexHintsTest extends CQLTester
         formattedQuery = formatQuery("SELECT * FROM %%s WHERE a = 0 AND b = 0 ALLOW FILTERING " +
                                      "WITH included_indexes={idx1} AND excluded_indexes={idx2}");
         command = parseReadCommand(formattedQuery);
-        Assertions.assertThat(command.toCQLString())
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .contains(" WITH included_indexes = {idx1} AND excluded_indexes = {idx2}");
 
         // with a single-partition read command
         formattedQuery = formatQuery("SELECT * FROM %%s WHERE k=1 AND a = 0 AND b = 0 ALLOW FILTERING " +
                                      "WITH included_indexes={idx1} AND excluded_indexes={idx2}");
-        SinglePartitionReadCommand.Group group = parseReadCommandGroup(formattedQuery);
-        Assertions.assertThat(group.queries.get(0).toCQLString())
+        command = parseReadCommand(formattedQuery);
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT))
                   .contains(" WITH included_indexes = {idx1} AND excluded_indexes = {idx2}");
     }
 
@@ -457,11 +455,11 @@ public class IndexHintsTest extends CQLTester
         {
             // ...with a version that supports index hints
             DataOutputBuffer out = new DataOutputBuffer();
-            ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_60);
-            Assertions.assertThat(ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_60))
+            ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_12);
+            Assertions.assertThat(ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_12))
                       .isEqualTo(out.buffer().remaining());
             DataInputBuffer in = new DataInputBuffer(out.buffer(), true);
-            command = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_60);
+            command = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_12);
             actualHints = command.rowFilter().indexHints;
             Assertions.assertThat(actualHints).isEqualTo(expectedHints);
 
@@ -471,22 +469,22 @@ public class IndexHintsTest extends CQLTester
             {
                 try
                 {
-                    ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_50);
+                    ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_11);
                 }
                 catch (IllegalStateException e)
                 {
                     // expected
                     Assertions.assertThat(e)
-                              .hasMessageContaining("Unable to serialize index hints with messaging version: " + MessagingService.VERSION_50);
+                              .hasMessageContaining("Unable to serialize index hints with messaging version: " + MessagingService.VERSION_DS_11);
                 }
             }
             else
             {
-                ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_50);
-                Assertions.assertThat(ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_50))
+                ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_11);
+                Assertions.assertThat(ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_11))
                           .isEqualTo(out.buffer().remaining());
                 in = new DataInputBuffer(out.buffer(), true);
-                command = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_50);
+                command = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_11);
                 actualHints = command.rowFilter().indexHints;
                 Assertions.assertThat(actualHints).isEqualTo(IndexHints.NONE);
             }
@@ -640,8 +638,8 @@ public class IndexHintsTest extends CQLTester
     public void testSAIWithAllowFiltering() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
-        String idx1 = createIndex("CREATE INDEX idx1 ON %s(v1) USING 'sai'");
-        String idx2 = createIndex("CREATE INDEX idx2 ON %s(v2) USING 'sai'");
+        String idx1 = createIndex("CREATE CUSTOM INDEX idx1 ON %s(v1) USING 'StorageAttachedIndex'");
+        String idx2 = createIndex("CREATE CUSTOM INDEX idx2 ON %s(v2) USING 'StorageAttachedIndex'");
 
         String insert = "INSERT INTO %s (k, v1, v2, v3) VALUES (?, ?, ?, ?)";
         Object[] row1 = new Object[]{ 1, 0, 1, 1 };
@@ -713,8 +711,8 @@ public class IndexHintsTest extends CQLTester
     public void testSAIWithoutAllowFiltering() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
-        String idx1 = createIndex("CREATE INDEX idx1 ON %s(v1) USING 'sai'");
-        String idx2 = createIndex("CREATE INDEX idx2 ON %s(v2) USING 'sai'");
+        String idx1 = createIndex("CREATE CUSTOM INDEX idx1 ON %s(v1) USING 'StorageAttachedIndex'");
+        String idx2 = createIndex("CREATE CUSTOM INDEX idx2 ON %s(v2) USING 'StorageAttachedIndex'");
 
         String insert = "INSERT INTO %s (k, v1, v2, v3) VALUES (?, ?, ?, ?)";
         Object[] row1 = new Object[]{ 1, 0, 1, 1 };
@@ -785,20 +783,9 @@ public class IndexHintsTest extends CQLTester
     @Test
     public void testLegacy()
     {
-        testSingletonIndex("CREATE INDEX %s ON %%s(%s) USING 'legacy_local_table'");
-    }
-
-    @Test
-    public void testSASI()
-    {
-        testSingletonIndex("CREATE CUSTOM INDEX %s ON %%s(%s) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
-    }
-
-    private void testSingletonIndex(String createIndexQuery)
-    {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int)");
-        String idx1 = createIndex(format(createIndexQuery, "idx1", "v1"));
-        String idx2 = createIndex(format(createIndexQuery, "idx2", "v2"));
+        String idx1 = createIndex("CREATE INDEX idx1 ON %s(v1) USING 'legacy_local_table'");
+        String idx2 = createIndex("CREATE INDEX idx2 ON %s(v2) USING 'legacy_local_table'");
 
         String insert = "INSERT INTO %s (k, v1, v2) VALUES (?, ?, ?)";
         Object[] row1 = new Object[]{ 1, 0, 0 };
@@ -848,8 +835,8 @@ public class IndexHintsTest extends CQLTester
     public void testMixedIndexImplementations()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
-        String idx1 = createIndex("CREATE INDEX idx1 ON %s(v1) USING 'sai'");
-        String idx2 = createIndex("CREATE INDEX idx2 ON %s(v2) USING 'sai'");
+        String idx1 = createIndex("CREATE CUSTOM INDEX idx1 ON %s(v1) USING 'StorageAttachedIndex'");
+        String idx2 = createIndex("CREATE CUSTOM INDEX idx2 ON %s(v2) USING 'StorageAttachedIndex'");
         String idx3 = createIndex("CREATE INDEX idx3 ON %s(v3) USING 'legacy_local_table'");
 
         String insert = "INSERT INTO %s (k, v1, v2, v3) VALUES (?, ?, ?, ?)";
@@ -966,52 +953,10 @@ public class IndexHintsTest extends CQLTester
     }
 
     @Test
-    public void testMultipleIndexesOnSameColumnLegacyAndSASI()
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String sasi = createIndex("CREATE CUSTOM INDEX sasi ON %s(v) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
-        String legacy = createIndex("CREATE INDEX legacy ON %s(v) USING 'legacy_local_table'");
-
-        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
-        Object[] row1 = new Object[]{ 1, 1 };
-        Object[] row2 = new Object[]{ 2, 2 };
-        Object[] row3 = new Object[]{ 3, 3 };
-        execute(insert, row1);
-        execute(insert, row2);
-        execute(insert, row3);
-
-        // without any hints
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0").selectsAnyOf(legacy, sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=1", row1).selectsAnyOf(legacy, sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v>1", row2, row3).selects(sasi); // legacy doesn't support >
-
-        // including SASI
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH included_indexes={sasi}").selects(sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=1 WITH included_indexes={sasi}", row1).selects(sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v>1 WITH included_indexes={sasi}", row2, row3).selects(sasi);
-
-        // including legacy
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH included_indexes={legacy}").selects(legacy);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=1 WITH included_indexes={legacy}", row1).selects(legacy);
-        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v>1 WITH included_indexes={legacy}"); // legacy doesn't support >
-
-        // excluding SASI
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH excluded_indexes={sasi}").selects(legacy);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=1 WITH excluded_indexes={sasi}", row1).selects(legacy);
-        assertIndexDoesNotSupportOperator("SELECT * FROM %s WHERE v>1 WITH excluded_indexes={sasi}"); // legacy doesn't support >
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v>1 ALLOW FILTERING WITH excluded_indexes={sasi}", row2, row3).selectsNone();
-
-        // excluding legacy
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH excluded_indexes={legacy}").selects(sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=1 WITH excluded_indexes={legacy}", row1).selects(sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v>1 WITH excluded_indexes={legacy}", row2, row3).selects(sasi); // legacy doesn't support >
-    }
-
-    @Test
     public void testMultipleIndexesOnSameColumnLegacyAndSAI()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String sai = createIndex("CREATE INDEX sai ON %s(v) USING 'sai'");
+        String sai = createIndex("CREATE CUSTOM INDEX sai ON %s(v) USING 'StorageAttachedIndex'");
         String legacy = createIndex("CREATE INDEX legacy ON %s(v) USING 'legacy_local_table'");
 
         String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
@@ -1031,26 +976,312 @@ public class IndexHintsTest extends CQLTester
     }
 
     @Test
-    public void testMultipleIndexesOnSameColumnSAIAndSASI()
+    public void testMultipleIndexesPerColumnAndUnsupportedEqOnAnalyzer()
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String sai = createIndex("CREATE INDEX sai ON %s(v) USING 'sai'");
-        String sasi = createIndex("CREATE CUSTOM INDEX sasi ON %s(v) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String legacy = createIndex("CREATE INDEX legacy ON %s(v) USING 'legacy_local_table'");
+        String literal = createIndex("CREATE CUSTOM INDEX literal ON %s(v) USING 'StorageAttachedIndex'");
+        String analyzed = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' " +
+                                      "WITH OPTIONS = { 'equals_behaviour_when_analyzed': 'UNSUPPORTED', 'index_analyzer': 'standard' }");
 
         String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
-        Object[] row1 = new Object[]{ 1, 0 };
-        Object[] row2 = new Object[]{ 2, 1 };
+        Object[] row1 = new Object[]{ 1, "Richard Strauss" };
+        Object[] row2 = new Object[]{ 2, "Johann Strauss" };
+        Object[] row3 = new Object[]{ 3, "Strauss" };
+        execute(insert, row1);
+        execute(insert, row2);
+        execute(insert, row3);
+
+        // test index selection with EQ query
+        String query = "SELECT * FROM %s WHERE v = 'Strauss' ";
+        assertThatIndexQueryPlanFor(query, row3).selects(literal);
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={legacy}", row3).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row3).selects(literal).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={analyzed}"); // analyzed is not applicable to =
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // literal is selected over legacy
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}"); // analyzed is not applicable to =
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}"); // analyzed is not applicable to =
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}"); // analyzed is not applicable to =, literal is selected over legacy
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row3).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row3).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row3).selects(literal).doesntWarn();
+        assertIndexDoesNotSupportOperator(query + "WITH excluded_indexes={legacy,literal}", "v");
+        assertThatIndexQueryPlanFor(query + "ALLOW FILTERING WITH excluded_indexes={legacy,literal}", row3).selectsNone().doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,analyzed}", row3).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal,analyzed}", row3).selects(legacy).doesntWarn();
+        assertNeedsAllowFiltering(query + "WITH excluded_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "ALLOW FILTERING WITH excluded_indexes={legacy,literal,analyzed}", row3).selectsNone();
+
+        // test the same EQ query with a different value
+        query = "SELECT * FROM %s WHERE v = 'Richard Strauss' ";
+        assertThatIndexQueryPlanFor(query, row1).selects(literal);
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={legacy}", row1).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row1).selects(literal).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={analyzed}"); // analyzed is not applicable to =
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // literal is selected over legacy
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row1).selects(literal).doesntWarn();
+        assertIndexDoesNotSupportOperator(query + "WITH excluded_indexes={legacy,literal}", "v");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,analyzed}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal,analyzed}", row1).selects(legacy).doesntWarn();
+        assertNeedsAllowFiltering(query + "WITH excluded_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "ALLOW FILTERING WITH excluded_indexes={legacy,literal,analyzed}", row1).selectsNone().doesntWarn();
+
+        // test index selection with MATCH query
+        query = "SELECT * FROM %s WHERE v : 'strauss' ";
+        assertThatIndexQueryPlanFor(query, row1, row2, row3).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy}"); // legacy is not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal}"); // literal is not applicable to :
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // legacy and literal are not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={analyzed}", "v");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={legacy,analyzed}", "v");
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={literal,analyzed}", "v");
+        assertMatchNeedsIndex(query + "WITH excluded_indexes={legacy,literal,analyzed}", "v", "strauss");
+
+        // test the same MATCH query with a different value
+        query = "SELECT * FROM %s WHERE v : 'Richard Strauss' ";
+        assertThatIndexQueryPlanFor(query, row1).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy}"); // legacy is not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal}"); // literal is not applicable to :
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // legacy and literal are not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={analyzed}", "v");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={legacy,analyzed}", "v");
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={literal,analyzed}", "v");
+        assertMatchNeedsIndex(query + "WITH excluded_indexes={legacy,literal,analyzed}", "v", "Richard Strauss");
+    }
+
+    @Test
+    public void testMultipleIndexesPerColumnAndMatchEqOnAnalyzer()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String legacy = createIndex("CREATE INDEX legacy ON %s(v) USING 'legacy_local_table'");
+        String literal = createIndex("CREATE CUSTOM INDEX literal ON %s(v) USING 'StorageAttachedIndex'");
+        String analyzed = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' " +
+                                      "WITH OPTIONS = { 'equals_behaviour_when_analyzed': 'MATCH', 'index_analyzer': 'standard' }");
+
+        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
+        Object[] row1 = new Object[]{ 1, "Richard Strauss" };
+        Object[] row2 = new Object[]{ 2, "Johann Strauss" };
+        Object[] row3 = new Object[]{ 3, "Strauss" };
+        execute(insert, row1);
+        execute(insert, row2);
+        execute(insert, row3);
+
+        // equality queries using the analyzed index should emit a warning
+        String warning = format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING, 'v', analyzed);
+
+        // test index selection with EQ query, the hints will disambiguate the query and will produce different results
+        // depending on the selected index
+        String query = "SELECT * FROM %s WHERE v = 'Strauss' ";
+        assertEqualityPredicateIsAmbiguous(query);
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={legacy}", row3).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row3).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1, row2, row3).selects(analyzed).warns(warning);
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={legacy,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={literal,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH excluded_indexes={legacy}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH excluded_indexes={literal}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row3).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1, row2, row3).selects(analyzed).warns(warning);
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,analyzed}", row3).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal,analyzed}", row3).selects(legacy).doesntWarn();
+        assertNeedsAllowFiltering(query + "WITH excluded_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "ALLOW FILTERING WITH excluded_indexes={legacy,literal,analyzed}", row3).selectsNone().doesntWarn();
+
+        // test the same EQ query with a different value
+        query = "SELECT * FROM %s WHERE v = 'Richard Strauss' ";
+        assertEqualityPredicateIsAmbiguous(query);
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={legacy}", row1).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1).selects(analyzed).warns(warning);
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={legacy,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={literal,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH excluded_indexes={legacy}");
+        assertEqualityPredicateIsAmbiguous(query + "WITH excluded_indexes={literal}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1).selects(analyzed).warns(warning);
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,analyzed}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal,analyzed}", row1).selects(legacy).doesntWarn();
+        assertNeedsAllowFiltering(query + "WITH excluded_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "ALLOW FILTERING WITH excluded_indexes={legacy,literal,analyzed}", row1).selectsNone().doesntWarn();
+
+        // test index selection with MATCH query
+        query = "SELECT * FROM %s WHERE v : 'strauss' ";
+        assertThatIndexQueryPlanFor(query, row1, row2, row3).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy}"); // legacy is not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal}"); // literal is not applicable to :
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // legacy and literal are not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={analyzed}", "v");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1, row2, row3).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={legacy,analyzed}", "v");
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={literal,analyzed}", "v");
+        assertMatchNeedsIndex(query + "WITH excluded_indexes={legacy,literal,analyzed}", "v", "strauss");
+
+        // test the same MATCH query with a different value
+        query = "SELECT * FROM %s WHERE v : 'Richard Strauss' ";
+        assertThatIndexQueryPlanFor(query, row1).selects(analyzed);
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy}"); // legacy is not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal}"); // literal is not applicable to :
+        assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal}"); // legacy and literal are not applicable to :
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={literal,analyzed}");
+        assertNonIncludableIndexesError(query + "WITH included_indexes={legacy,literal,analyzed}");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={analyzed}", "v");
+        assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={legacy,literal}", row1).selects(analyzed).doesntWarn();
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={legacy,analyzed}", "v");
+        assertIndexDoesNotSupportAnalyzerMatches(query + "WITH excluded_indexes={literal,analyzed}", "v");
+        assertMatchNeedsIndex(query + "WITH excluded_indexes={legacy,literal,analyzed}", "v", "Richard Strauss");
+    }
+
+    @Test
+    public void testMultipleIndexesPerColumnAndMatchInOnAnalyzer()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String literal = createIndex("CREATE CUSTOM INDEX literal ON %s(v) USING 'StorageAttachedIndex'");
+        String analyzed = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' " +
+                                      "WITH OPTIONS = { 'equals_behaviour_when_analyzed': 'MATCH', 'index_analyzer': 'standard' }");
+
+        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
+        Object[] row1 = new Object[]{ 1, "Richard Strauss" };
+        Object[] row2 = new Object[]{ 2, "Johann Strauss" };
+        Object[] row3 = new Object[]{ 3, "Strauss" };
+        execute(insert, row1);
+        execute(insert, row2);
+        execute(insert, row3);
+
+        // IN queries using the analyzed index should emit the same warning as equality queries
+        String warning = format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING, 'v', analyzed);
+
+        // IN is a disjunction of equalities, so it is ambiguous as they are, and the hints disambiguate it the same way
+        for (String query : new String[]{ "SELECT * FROM %s WHERE v IN ('Strauss', 'Bach') ", "SELECT * FROM %s WHERE v IN ('Strauss') " })
+        {
+            assertEqualityPredicateIsAmbiguous(query);
+            assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={literal,analyzed}");
+            assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row3).selects(literal).doesntWarn();
+            assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1, row2, row3).selects(analyzed).warns(warning);
+            assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row3).selects(literal).doesntWarn();
+            assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1, row2, row3).selects(analyzed).warns(warning);
+        }
+    }
+
+    @Test
+    public void testMultipleIndexesPerColumnAndContains()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v list<text>)");
+        String legacy = createIndex("CREATE INDEX legacy ON %s(v) USING 'legacy_local_table'");
+        String literal = createIndex("CREATE CUSTOM INDEX literal ON %s(v) USING 'StorageAttachedIndex'");
+        String analyzed = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
+        Object[] row1 = new Object[]{ 1, list("Johann Strauss") };
+        Object[] row2 = new Object[]{ 2, list("Richard Strauss", "Johann Sebastian Bach") };
         execute(insert, row1);
         execute(insert, row2);
 
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0", row1).selectsAnyOf(sai, sasi); // SAI and SASI have the same selectivity
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH included_indexes={sai}", row1).selects(sai);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH included_indexes={sasi}", row1).selects(sasi);
-        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v=0 WITH included_indexes={sai,sasi}");
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH excluded_indexes={sai}", row1).selects(sasi);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 WITH excluded_indexes={sasi}", row1).selects(sai);
-        assertNeedsAllowFiltering("SELECT * FROM %s WHERE v=0 WITH excluded_indexes={sai,sasi}");
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v=0 ALLOW FILTERING WITH excluded_indexes={sai,sasi}", row1).selectsNone();
+        // CONTAINS and NOT CONTAINS with hints including the legacy index.
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH included_indexes={legacy}", row2).selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH included_indexes={legacy}").selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH included_indexes={legacy}").selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH included_indexes={legacy}").selects(legacy).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH included_indexes={legacy}").selects(legacy).doesntWarn();
+        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH included_indexes={legacy}");
+        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH included_indexes={legacy}");
+        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH included_indexes={legacy}");
+        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH included_indexes={legacy}");
+        assertNonIncludableIndexesError("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH included_indexes={legacy}");
+
+        // CONTAINS and NOT CONTAINS with hints including the non-analyzed index.
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH included_indexes={literal}", row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH included_indexes={literal}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH included_indexes={literal}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH included_indexes={literal}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH included_indexes={literal}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH included_indexes={literal}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH included_indexes={literal}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH included_indexes={literal}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH included_indexes={literal}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH included_indexes={literal}", row1, row2).selects(literal).doesntWarn();
+
+        // CONTAINS and NOT CONTAINS with hints including the analyzed index.
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH included_indexes={analyzed}", row2).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH included_indexes={analyzed}", row1, row2).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH included_indexes={analyzed}", row1, row2).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH included_indexes={analyzed}", row2).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH included_indexes={analyzed}", row1, row2).selects(analyzed).doesntWarn();
+
+        // CONTAINS and NOT CONTAINS with hints excluding the legacy index.
+        String warning = format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', literal);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH excluded_indexes={legacy}", row2).selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH excluded_indexes={legacy}").selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH excluded_indexes={legacy}", row1).selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH excluded_indexes={legacy}", row1, row2).selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH excluded_indexes={legacy}", row1, row2).selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH excluded_indexes={legacy}", row1, row2).selects(literal).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH excluded_indexes={legacy}", row1, row2).selects(literal).warns(warning);
+
+        // CONTAINS and NOT CONTAINS with hints excluding the non-analyzed index.
+        warning = format(SingleColumnRestriction.ContainsRestriction.MULTIPLE_INDEXES_WARNING, 'v', legacy);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH excluded_indexes={literal}", row2).selects(legacy).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH excluded_indexes={literal}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH excluded_indexes={literal}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH excluded_indexes={literal}", row1, row2).selects(analyzed).doesntWarn();
+
+        // CONTAINS and NOT CONTAINS with hints excluding the analyzed index.
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard Strauss' WITH excluded_indexes={analyzed}", row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Strauss' WITH excluded_indexes={analyzed}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={analyzed}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH excluded_indexes={analyzed}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH excluded_indexes={analyzed}").selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH excluded_indexes={analyzed}", row1).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH excluded_indexes={analyzed}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH excluded_indexes={analyzed}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH excluded_indexes={analyzed}", row1, row2).selects(literal).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Debussy' WITH excluded_indexes={analyzed}", row1, row2).selects(literal).doesntWarn();
     }
 
     @Test
@@ -1058,24 +1289,19 @@ public class IndexHintsTest extends CQLTester
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
         String idx1 = createIndex("CREATE INDEX idx1 ON %s(v1) USING 'legacy_local_table'");
-        String idx2 = createIndex("CREATE INDEX idx2 ON %s(v2) USING 'sai'");
-        String idx3 = createIndex("CREATE CUSTOM INDEX idx3 ON %s(v3) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
+        String idx2 = createIndex("CREATE CUSTOM INDEX idx2 ON %s(v2) USING 'StorageAttachedIndex'");
 
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v1=0 WITH included_indexes={idx1,idx1}").selects(idx1);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v2=0 WITH included_indexes={idx2,idx2}").selects(idx2);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v3=0 WITH included_indexes={idx3,idx3}").selects(idx3);
 
         assertNeedsAllowFiltering("SELECT * FROM %s WHERE v1=0 WITH excluded_indexes={idx1,idx1}");
         assertNeedsAllowFiltering("SELECT * FROM %s WHERE v2=0 WITH excluded_indexes={idx2,idx2}");
-        assertNeedsAllowFiltering("SELECT * FROM %s WHERE v3=0 WITH excluded_indexes={idx3,idx3}");
 
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v1=0 ALLOW FILTERING WITH excluded_indexes={idx1,idx1}").selectsNone();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v2=0 ALLOW FILTERING WITH excluded_indexes={idx2,idx2}").selectsNone();
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v3=0 ALLOW FILTERING WITH excluded_indexes={idx3,idx3}").selectsNone();
 
         assertConflictingHints("SELECT * FROM %s WHERE v1=0 WITH included_indexes={idx1} AND excluded_indexes={idx1}", "idx1");
         assertConflictingHints("SELECT * FROM %s WHERE v2=0 WITH included_indexes={idx2} AND excluded_indexes={idx2}", "idx2");
-        assertConflictingHints("SELECT * FROM %s WHERE v3=0 WITH included_indexes={idx3} AND excluded_indexes={idx3}", "idx3");
     }
 
     /**
@@ -1086,7 +1312,7 @@ public class IndexHintsTest extends CQLTester
     public void testWildcardExcludedIndexes()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
-        createIndex("CREATE INDEX idx1 ON %s(v1)");
+        createIndex("CREATE INDEX idx1 ON %s(v1) USING 'legacy_local_table'");
         createIndex("CREATE CUSTOM INDEX idx2 ON %s(v2) USING 'StorageAttachedIndex'");
         Object[] row = row(0, 0, 0, 0);
         execute("INSERT INTO %s (k, v1, v2, v3) VALUES (0, 0, 0, 0)");
@@ -1132,37 +1358,6 @@ public class IndexHintsTest extends CQLTester
     }
 
     /**
-     * Tests that the size limit is also enforced on the set of excluded indexes that results from expanding the
-     * {@code *} wildcard, since the check on the raw CQL names doesn't catch it.
-     */
-    @Test
-    public void testWildcardExcludedIndexesOverGuardrailLimit()
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v1 int, v2 int, v3 int)");
-        createIndex("CREATE INDEX idx1 ON %s(v1)");
-        createIndex("CREATE INDEX idx2 ON %s(v2)");
-        createIndex("CREATE INDEX idx3 ON %s(v3)");
-
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        int warn = Guardrails.instance.getSecondaryIndexesPerTableWarnThreshold();
-        int fail = Guardrails.instance.getSecondaryIndexesPerTableFailThreshold();
-        try
-        {
-            // lower the guardrail below the table's existing index count
-            Guardrails.instance.setSecondaryIndexesPerTableThreshold(-1, 2);
-
-            Set<QualifiedName> excluded = Collections.singleton(QualifiedName.WILDCARD);
-            Assertions.assertThatThrownBy(() -> IndexHints.fromCQLNames(null, excluded, cfs.metadata(), cfs.indexManager))
-                      .isInstanceOf(InvalidRequestException.class)
-                      .hasMessageContaining(TOO_MANY_INDEXES_ERROR + 3);
-        }
-        finally
-        {
-            Guardrails.instance.setSecondaryIndexesPerTableThreshold(warn, fail);
-        }
-    }
-
-    /**
      * Tests that CQL will throw an exception when trying to specify more indexes than can fit in a short.
      */
     @Test
@@ -1200,7 +1395,7 @@ public class IndexHintsTest extends CQLTester
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             IndexHints hints = IndexHints.create(indexes, null);
-            Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_60))
+            Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12))
                       .isInstanceOf(AssertionError.class)
                       .hasMessageContaining(TOO_MANY_INDEXES_ERROR + indexes.size());
         }
@@ -1209,7 +1404,7 @@ public class IndexHintsTest extends CQLTester
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             IndexHints hints = IndexHints.create(null, indexes);
-            Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_60))
+            Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12))
                       .isInstanceOf(AssertionError.class)
                       .hasMessageContaining(TOO_MANY_INDEXES_ERROR + indexes.size());
         }
@@ -1222,52 +1417,27 @@ public class IndexHintsTest extends CQLTester
     public void testMaxHintsOnSerializationAtTheLimit() throws IOException
     {
         // prepare a set of indexes that reaches the limit without exceeding it
-        int limit = IndexHints.maxIncludedOrExcludedIndexCount();
         Set<IndexMetadata> indexes = new HashSet<>();
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < Short.MAX_VALUE; i++)
             indexes.add(IndexMetadata.fromSchemaMetadata("idx" + i, IndexMetadata.Kind.CUSTOM, Collections.emptyMap()));
-        Assertions.assertThat(indexes).hasSize(limit);
 
         // test the limit of included indexes
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             IndexHints hints = IndexHints.create(indexes, null);
-            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_60);
-            Assertions.assertThat(out.getLength())
-                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_60));
+            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12);
+            Assertions.assertThat((long) out.getLength())
+                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_DS_12));
         }
 
         // test the limit of excluded indexes
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             IndexHints hints = IndexHints.create(null, indexes);
-            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_60);
-            Assertions.assertThat(out.getLength())
-                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_60));
+            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12);
+            Assertions.assertThat((long) out.getLength())
+                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_DS_12));
         }
-    }
-
-    @Test
-    public void testMultipleIndexesPerColumnAndCaseSensitivity()
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        String sensitive = createIndex("CREATE INDEX sensitive ON %s(v) USING 'legacy_local_table'");
-        String insensitive = createIndex("CREATE INDEX insensitive ON %s(v) USING 'sai' WITH OPTIONS = { 'case_sensitive' : false }");
-
-        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
-        Object[] row1 = new Object[]{ 1, "A" };
-        Object[] row2 = new Object[]{ 2, "a" };
-        execute(insert, row1);
-        execute(insert, row2);
-
-        String query = "SELECT * FROM %s WHERE v='A'";
-        assertThatIndexQueryPlanFor(query, row1, row2).selects(insensitive); // SAI has priority over legacy
-        assertThatIndexQueryPlanFor(query + " WITH included_indexes={sensitive}", row1).selects(sensitive);
-        assertThatIndexQueryPlanFor(query + " WITH included_indexes={insensitive}", row1, row2).selects(insensitive);
-        assertThatIndexQueryPlanFor(query + " WITH excluded_indexes={sensitive}", row1, row2).selects(insensitive);
-        assertThatIndexQueryPlanFor(query + " WITH excluded_indexes={insensitive}", row1).selects(sensitive);
-        assertNeedsAllowFiltering(query + " WITH excluded_indexes={sensitive, insensitive}");
-        assertThatIndexQueryPlanFor(query + " ALLOW FILTERING WITH excluded_indexes={sensitive, insensitive}", row1).selectsNone();
     }
 
     private void assertNonIncludableIndexesError(String query)
@@ -1286,14 +1456,37 @@ public class IndexHintsTest extends CQLTester
     {
         Assertions.assertThatThrownBy(callable)
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessage(REQUIRES_ALLOW_FILTERING_MESSAGE);
+                  .hasMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE);
     }
 
-    private void assertIndexDoesNotSupportOperator(String query)
+    private void assertIndexDoesNotSupportOperator(String query, String column)
     {
         Assertions.assertThatThrownBy(() -> execute(query))
                   .isInstanceOf(InvalidRequestException.class)
-                  .hasMessage(REQUIRES_ALLOW_FILTERING_MESSAGE);
+                  .hasMessage(format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, column));
+    }
+
+    private void assertIndexDoesNotSupportAnalyzerMatches(String query, String column)
+    {
+        Assertions.assertThatThrownBy(() -> execute(query))
+                  .isInstanceOf(InvalidRequestException.class)
+                  .hasMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE, column));
+    }
+
+    private void assertMatchNeedsIndex(String query, String column, String value)
+    {
+        Assertions.assertThatThrownBy(() -> execute(query))
+                  .isInstanceOf(InvalidRequestException.class)
+                  .hasMessage(format(StatementRestrictions.RESTRICTION_REQUIRES_INDEX_MESSAGE,
+                                     ':',
+                                     format("%s : '%s'", column, value)));
+    }
+
+    private void assertEqualityPredicateIsAmbiguous(String query)
+    {
+        Assertions.assertThatThrownBy(() -> execute(query))
+                  .isInstanceOf(InvalidRequestException.class)
+                  .hasMessageContaining("equality predicate is ambiguous");
     }
 
     private void assertConflictingHints(String query, String indexName)

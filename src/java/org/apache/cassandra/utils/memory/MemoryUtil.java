@@ -21,9 +21,11 @@ import java.lang.reflect.Field;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.sun.jna.Native;
 
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import jdk.internal.ref.Cleaner;
@@ -34,6 +36,7 @@ public abstract class MemoryUtil
 {
     private static final long UNSAFE_COPY_THRESHOLD = 1024 * 1024L; // copied from java.nio.Bits
 
+    private static final AtomicLong memoryAllocated = new AtomicLong(0);
     protected static final Unsafe unsafe;
     private static final Class<?> DIRECT_BYTE_BUFFER_CLASS, RO_DIRECT_BYTE_BUFFER_CLASS;
     private static final long DIRECT_BYTE_BUFFER_ADDRESS_OFFSET;
@@ -51,19 +54,25 @@ public abstract class MemoryUtil
             Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
             field.setAccessible(true);
             unsafe = (sun.misc.Unsafe) field.get(null);
-            Class<?> clazz = ByteBuffer.allocateDirect(0).getClass();
+            // OpenJDK for some reason allocates bytes when capacity == 0. When -Dsun.nio.PageAlignDirectMemory is false
+            // DirectByteBuffer allocates 1 byte, when true a whole page is allocated.
+            // This breaks our native memory metrics tests that don't expect Bits.RESERVED_MEMORY > Bits.TOTAL_CAPACITY.
+            // The buffer will be manually cleaned to mitigate the problem.
+            ByteBuffer byteBuffer = ByteBuffer.allocateDirect(0);
+            Class<?> clazz = byteBuffer.getClass();
             DIRECT_BYTE_BUFFER_ADDRESS_OFFSET = unsafe.objectFieldOffset(Buffer.class.getDeclaredField("address"));
             DIRECT_BYTE_BUFFER_CAPACITY_OFFSET = unsafe.objectFieldOffset(Buffer.class.getDeclaredField("capacity"));
             DIRECT_BYTE_BUFFER_LIMIT_OFFSET = unsafe.objectFieldOffset(Buffer.class.getDeclaredField("limit"));
             DIRECT_BYTE_BUFFER_POSITION_OFFSET = unsafe.objectFieldOffset(Buffer.class.getDeclaredField("position"));
             DIRECT_BYTE_BUFFER_ATTACHMENT_OFFSET = unsafe.objectFieldOffset(clazz.getDeclaredField("att"));
             DIRECT_BYTE_BUFFER_CLASS = clazz;
-            RO_DIRECT_BYTE_BUFFER_CLASS = ByteBuffer.allocateDirect(0).asReadOnlyBuffer().getClass();
+            RO_DIRECT_BYTE_BUFFER_CLASS = byteBuffer.asReadOnlyBuffer().getClass();
 
             clazz = ByteBuffer.allocate(0).getClass();
             BYTE_BUFFER_CLASS = clazz;
 
             BYTE_ARRAY_BASE_OFFSET = unsafe.arrayBaseOffset(byte[].class);
+            FileUtils.clean(byteBuffer);
         }
         catch (Exception e)
         {
@@ -84,12 +93,19 @@ public abstract class MemoryUtil
 
     public static long allocate(long size)
     {
+        memoryAllocated.addAndGet(size);
         return Native.malloc(size);
     }
 
-    public static void free(long peer)
+    public static void free(long peer, long size)
     {
+        memoryAllocated.addAndGet(-size);
         Native.free(peer);
+    }
+
+    public static long allocated()
+    {
+        return memoryAllocated.get();
     }
 
     public static void setByte(long address, byte b)
@@ -107,9 +123,28 @@ public abstract class MemoryUtil
         return unsafe.getByte(address);
     }
 
-    public static ByteBuffer getByteBuffer(long address, int length)
+    public static long getStaticFieldOffset(Field field)
     {
-        return getByteBuffer(address, length, ByteOrder.nativeOrder());
+        return unsafe.staticFieldOffset(field);
+    }
+
+    /**
+     * @param address the memory address to use for the new buffer
+     * @param length in bytes of the new buffer
+     * @param capacity in bytes of the new buffer
+     * @param order byte order of the new buffer
+     * @param attachment byte buffer attachment
+     * @return a new DirectByteBuffer setup with the address, length and order required
+     */
+    public static ByteBuffer allocateByteBuffer(long address, int length, int capacity, ByteOrder order, Object attachment)
+    {
+        ByteBuffer instance = getHollowDirectByteBuffer(order);
+        setDirectByteBuffer(instance, address, length, capacity);
+
+        if (attachment != null)
+            MemoryUtil.setAttachment(instance, attachment);
+
+        return instance;
     }
 
     public static ByteBuffer getByteBuffer(long address, int length, ByteOrder order)
@@ -151,7 +186,7 @@ public abstract class MemoryUtil
     }
 
     // Note: If encryption is used, the Object attached must implement sun.nio.ch.DirectBuffer
-    // @see CASSANDRA-18081
+    // @see CASSANDRA-18180
     public static void setAttachment(ByteBuffer instance, Object next)
     {
         assert instance.getClass() == DIRECT_BYTE_BUFFER_CLASS;
@@ -177,10 +212,20 @@ public abstract class MemoryUtil
 
     public static void setDirectByteBuffer(ByteBuffer instance, long address, int length)
     {
+        setDirectByteBuffer(instance, address, length, length);
+    }
+
+    public static void setDirectByteBuffer(ByteBuffer instance, long address, int length, int capacity)
+    {
         unsafe.putLong(instance, DIRECT_BYTE_BUFFER_ADDRESS_OFFSET, address);
         unsafe.putInt(instance, DIRECT_BYTE_BUFFER_POSITION_OFFSET, 0);
-        unsafe.putInt(instance, DIRECT_BYTE_BUFFER_CAPACITY_OFFSET, length);
+        unsafe.putInt(instance, DIRECT_BYTE_BUFFER_CAPACITY_OFFSET, capacity);
         unsafe.putInt(instance, DIRECT_BYTE_BUFFER_LIMIT_OFFSET, length);
+    }
+
+    public static void setObjectVolatile(Object o, long l, Object o1)
+    {
+        unsafe.putObjectVolatile(o, l, o1);
     }
 
     public static void setByteBufferCapacity(ByteBuffer instance, int capacity)
@@ -208,6 +253,12 @@ public abstract class MemoryUtil
             setBytes(targetAddress, sourceBuffer.array(), sourceBuffer.arrayOffset() + start, count);
     }
 
+    /**
+     * Transfers the contents of a buffer to Memory
+     *
+     * @param address start offset in the memory
+     * @param buffer the data buffer
+     */
     public static void setBytes(long address, ByteBuffer buffer)
     {
         int start = buffer.position();

@@ -19,11 +19,15 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Set;
 
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -36,9 +40,19 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
+@RunWith(Parameterized.class)
 public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
 {
     private static Cluster CLUSTER;
+
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
 
     @BeforeClass
     public static void setUpCluster() throws IOException
@@ -72,7 +86,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         if (sai)
         {
             CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(s0) USING 'sai'"));
-            SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
         }
 
         CLUSTER.get(3).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET s0='foo', v0='c' WHERE  pk0 = 2.9 AND  ck0 IN (false, true)"));
@@ -106,7 +120,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         if (sai)
         {
             CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(s1) USING 'sai'"));
-            SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
         }
 
         CLUSTER.get(3).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET v0 = false WHERE pk0 = true AND ck0 = 'D'"));
@@ -148,7 +162,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         if (sai)
         {
             CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(ck1) USING 'sai'"));
-            SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
         }
 
         CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, ck1, s0, s1, v0) " +
@@ -184,7 +198,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         if (sai)
         {
             CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(s1) USING 'sai'"));
-            SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+            SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
         }
 
         // Node 3 gets a row at ck0=false with an old s1 value. This will be locally live but globally dead once the range tombstone on node 2 is considered.
@@ -202,6 +216,14 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // node 2 is not included in the first pass query, it will not be available to shadow the logically deleted rows.
         String select = withKeyspace("SELECT ck0, ck1 FROM %s." + table + " WHERE s1 = 42" + (sai ? "" : " ALLOW FILTERING"));
         assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(true, 5.0));
+    }
+
+    @Before
+    public void setUp()
+    {
+        SAIUtil.setNonStrictReplicaFiltering(CLUSTER, nonStrict);
+        CLUSTER.schemaChange("DROP KEYSPACE IF EXISTS " + KEYSPACE);
+        init(CLUSTER, 3);
     }
 
     @Test

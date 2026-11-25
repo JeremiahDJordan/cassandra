@@ -30,6 +30,10 @@ import com.google.common.collect.Iterables;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components.Types;
 
+import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.PathUtils;
+
 /**
  * SSTables are made up of multiple components in separate files. Components are
  * identified by a type and an id, but required unique components (such as the Data
@@ -37,7 +41,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components.Types;
  */
 public class Component
 {
-    public static final char separator = '-';
+    public static final char SEPARATOR = '-';
 
     /**
      * WARNING: Be careful while changing the names or string representation of the enum
@@ -54,6 +58,7 @@ public class Component
         public final String repr;
         public final boolean streamable;
         private final Component singleton;
+        private final Pattern pattern;
 
         @SuppressWarnings("rawtypes")
         public final Class<? extends SSTableFormat> formatClass;
@@ -92,6 +97,7 @@ public class Component
             this.id = typesCollector.size();
             this.formatClass = formatClass == null ? SSTableFormat.class : formatClass;
             this.singleton = isSingleton ? new Component(this) : null;
+            this.pattern = (repr != null) ? Pattern.compile(repr) : null;
 
             registerType(this);
         }
@@ -120,9 +126,13 @@ public class Component
         @VisibleForTesting
         public static Type fromRepresentation(String repr, SSTableFormat<?, ?> format)
         {
+            if (repr == null)
+                throw new IllegalArgumentException("Component representation cannot be null");
+
             for (Type type : Type.all)
             {
-                if (type.repr != null && Pattern.matches(type.repr, repr) && type.formatClass.isAssignableFrom(format.getClass()))
+                if (type.pattern != null && type.pattern.matcher(repr).matches() 
+                        && type.formatClass.isAssignableFrom((null != format ? format.getClass() : SSTableFormat.class)))
                     return type;
             }
             return Types.CUSTOM;
@@ -163,10 +173,10 @@ public class Component
             return Objects.requireNonNull(singleton);
         }
 
-        public Component createComponent(String repr)
+        public Component createComponent(String componentFileName)
         {
             Preconditions.checkArgument(singleton == null);
-            return new Component(this, repr);
+            return new Component(this, componentFileName);
         }
     }
 
@@ -179,7 +189,7 @@ public class Component
         this(type, type.repr);
     }
 
-    private Component(Type type, String name)
+    public Component(Type type, String name)
     {
         assert name != null : "Component name cannot be null";
 
@@ -223,10 +233,24 @@ public class Component
         return type.formatClass.isAssignableFrom(descriptor.version.format.getClass());
     }
 
+    public File getFile(String absolutePath)
+    {
+        File ret;
+        if (absolutePath.lastIndexOf(SEPARATOR) != (absolutePath.length() - 1))
+            ret = new File(PathUtils.getPath(absolutePath + SEPARATOR + name));
+        else
+            ret = new File(PathUtils.getPath(absolutePath + name));
+
+        return StorageProvider.instance.withOpenOptions(ret, this);
+    }
+
     @Override
     public String toString()
     {
-        return this.name();
+        return "Component{" +
+               "name='" + name + '\'' +
+               ", type=" + type +
+               '}';
     }
 
     @Override

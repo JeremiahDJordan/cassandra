@@ -51,6 +51,7 @@ import javax.management.Notification;
 import javax.management.NotificationListener;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.Runnables;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +68,7 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.concurrent.ScheduledThreadPoolExecutorPlus;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -130,9 +132,11 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepair;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.ClientState;
@@ -384,7 +388,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (!internodeMessagingStarted)
             {
-                inInstancelogger.debug("Dropping outbound message {} to {} as internode messaging has not been started yet",
+                // to avoid NPE in case this is called before inInstancelogger is created
+                if (inInstancelogger != null)
+                    inInstancelogger.debug("Dropping outbound message {} to {} as internode messaging has not been started yet",
                                        message, to);
                 return false;
             }
@@ -999,6 +1005,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     public Future<Void> shutdown(boolean runOnExitThreads, boolean shutdownMessagingGracefully)
     {
+        // a drained node has already flushed every keyspace and shut down its flush executors
+        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
+            flush(SchemaKeyspace.metadata().name);
+
         Future<?> future = async((ExecutorService executor) -> {
             Throwable error = null;
             inInstancelogger.warn("Shutting down in thread {}", Thread.currentThread().getName());
@@ -1016,7 +1026,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             if (config.has(GOSSIP) || config.has(NETWORK))
             {
-                StorageService.instance.shutdownServer();
+                JVMStabilityInspector.removeShutdownHooks();
                 error = parallelRun(error, executor,
                                     () -> Gossiper.instance.stopShutdownAndWait(1L, MINUTES));
             }
@@ -1075,7 +1085,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> UncommittedTableData.shutdownAndWait(1L, MINUTES),
                                 () -> AbstractAllocatorMemtable.MEMORY_POOL.shutdownAndWait(1L, MINUTES),
                                 () -> DiagnosticSnapshotService.instance.shutdownAndWait(1L, MINUTES),
-                                () -> SSTableReader.shutdownBlocking(1L, MINUTES),
                                 () -> shutdownAndWait(Collections.singletonList(ActiveRepairService.repairCommandExecutor())),
                                 () -> ActiveRepairService.instance().shutdownNowAndWait(1L, MINUTES),
                                 () -> EpochAwareDebounce.instance.close(),
@@ -1110,6 +1119,16 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             // it down while a flush can still run just means a fresh worker afterwards
             error = parallelRun(error, executor, () -> shutdownJVectorPhysicalCoreExecutor(1L, MINUTES));
 
+            // The deletions of the sstables a compaction made obsolete run on the non-periodic tasks executor, queued when
+            // the last reference to each goes, and SSTableReader.GlobalTidy deletes nothing for a descriptor that is no
+            // longer in its lookup, which SSTableReader.shutdownBlocking clears. Compactions can finish during this stop
+            // (for instance one triggered by the flush of the schema tables at the start of the stop), and the stages and
+            // the shared executor pool can hold the last reference to an input until they are down: only then let the
+            // queued deletions run, and clear the lookup after them, or the inputs and the compaction's committed
+            // transaction log stay on disk after the stop.
+            error = parallelRun(error, executor, () -> waitForDeletions(1L, MINUTES));
+            error = parallelRun(error, executor, () -> SSTableReader.shutdownBlocking(1L, MINUTES));
+
             // ScheduledExecutors shuts down after MessagingService, as MessagingService may issue tasks to it and
             // before CommitLog, as any thread calling executeInternal could wait indefinitely
             // on commitlog allocator (e.g. SSTableReader tidier on non-periodic calling
@@ -1125,6 +1144,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             // ScheduledExecutors shuts down after MessagingService, as MessagingService may issue tasks to it.
             error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
+
+            // Nodes persists the local and peers information on its own executor, which the gossip stage and the
+            // scheduled tasks submit to: stop it after them.
+            error = parallelRun(error, executor, () -> Nodes.getInstance().shutdownAndWait(1L, MINUTES));
             
             error = parallelRun(error, executor, this::stopJmx);
 
@@ -1158,6 +1181,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 super.shutdown();
                 startedAt.set(0L);
                 //withThreadLeakCheck();
+
+                // when the instance is eventually stopped, we need to release buffer pools manually
+                // they are assumed to gone along with JVM, but this is not the case in dtests
+                BufferPools.forNetworking().unsafeReset(true);
+                BufferPools.forChunkCache().unsafeReset(true);
             }
         });
     }
@@ -1433,6 +1461,34 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     public long killAttempts()
     {
         return callOnInstance(InstanceKiller::getKillAttempts);
+    }
+
+    /**
+     * {@code LifecycleTransaction.waitForDeletions} with a bound: lets the deletions already queued on the non-periodic
+     * tasks executor run. After a drain that executor is already shut down and its queued tasks were dropped, so there
+     * is nothing to wait for.
+     */
+    private static void waitForDeletions(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException
+    {
+        if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
+            return;
+        // Under the simulator the executors are simulated (its executor factory replaces ScheduledThreadPoolExecutorPlus),
+        // tasks run only when the simulation schedules them and its file system is in memory, so a timed wait here
+        // can expire even though nothing is stuck. Only wait on a real executor.
+        if (!(ScheduledExecutors.nonPeriodicTasks instanceof ScheduledThreadPoolExecutorPlus))
+            return;
+        Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS);
+        try
+        {
+            barrier.get(timeout, unit);
+        }
+        catch (TimeoutException e)
+        {
+            barrier.cancel(false);
+            TimeoutException failure = new TimeoutException("Timed out after " + unit.toMillis(timeout) + " ms waiting for the queued sstable deletions");
+            failure.initCause(e);
+            throw failure;
+        }
     }
 
     private static void shutdownAndWait(List<ExecutorService> executors) throws TimeoutException, InterruptedException

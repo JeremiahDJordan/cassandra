@@ -27,6 +27,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.base.Throwables;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Param;
@@ -45,6 +47,8 @@ import org.apache.cassandra.utils.FBUtilities;
 @State(Scope.Benchmark)
 public abstract class SimpleTableWriter extends CQLTester
 {
+    private final static Logger logger = LoggerFactory.getLogger(SimpleTableWriter.class);
+
     static String keyspace;
     String table;
     ColumnFamilyStore cfs;
@@ -67,14 +71,19 @@ public abstract class SimpleTableWriter extends CQLTester
     @Param({ "32" })
     int threadCount;
 
+    @Param({"1", "1000"})
+    int rowsPerPartition = 1;
+
+    int partitions;
+
     public void commonSetup() throws Throwable
     {
         rand = new Random(1);
         executorService = Executors.newFixedThreadPool(threadCount);
+        partitions = Math.max(1, count / rowsPerPartition);
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         DatabaseDescriptor.setAutoSnapshot(false);
-        System.err.println("setupClass done.");
+        logger.info("setupClass done.");
         String memtableSetup = "";
         if (!memtableClass.isEmpty())
             memtableSetup = String.format(" AND memtable = '%s'", memtableClass);
@@ -89,7 +98,8 @@ public abstract class SimpleTableWriter extends CQLTester
             executeNet(getDefaultVersion(), "use " + keyspace + ";");
         }
         writeStatement = "INSERT INTO " + table + "(userid,picid,commentid)VALUES(?,?,?)";
-        System.err.println("Prepared, batch " + BATCH + " threads " + threadCount + extraInfo());
+        System.err.println(String.format("Prepared, batch %s threads %s flush %s", BATCH, threadCount, extraInfo()));
+        System.err.println(String.format("%s writes in %s partitions x %s rows", count, partitions, rowsPerPartition));
         System.err.println("Disk access mode " + DatabaseDescriptor.getDiskAccessMode() +
                            " index " + DatabaseDescriptor.getIndexAccessMode());
 
@@ -190,7 +200,7 @@ public abstract class SimpleTableWriter extends CQLTester
 
         Memtable memtable = cfs.getTracker().getView().getCurrentMemtable();
         Memtable.MemoryUsage usage = Memtable.getMemoryUsage(memtable);
-        System.err.format("\n%s in %s mode: %d ops, %s serialized bytes, %s\n",
+        logger.info("\n{} in {} mode: {} ops, {} serialized bytes, {}\n",
                           memtable.getClass().getSimpleName(),
                           DatabaseDescriptor.getMemtableAllocationType(),
                           memtable.operationCount(),

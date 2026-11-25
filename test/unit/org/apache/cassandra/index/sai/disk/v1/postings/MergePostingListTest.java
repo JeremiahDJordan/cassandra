@@ -20,87 +20,83 @@ package org.apache.cassandra.index.sai.disk.v1.postings;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
-import java.util.stream.LongStream;
-
-import com.google.common.primitives.Longs;
+import java.util.stream.IntStream;
 
 import org.junit.Test;
 
-import org.apache.cassandra.index.sai.disk.ArrayPostingList;
-import org.apache.cassandra.index.sai.postings.PeekablePostingList;
-import org.apache.cassandra.index.sai.postings.PostingList;
-import org.apache.cassandra.index.sai.utils.SAIRandomizedTester;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
+import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.fail;
-
-public class MergePostingListTest extends SAIRandomizedTester
+public class MergePostingListTest extends SaiRandomizedTest
 {
     @Test
     public void shouldMergeInterleavedPostingLists() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 4, 6),
-                                                                          new ArrayPostingList(2, 3, 4),
-                                                                          new ArrayPostingList(1, 6),
-                                                                          new ArrayPostingList(2, 5),
-                                                                          new ArrayPostingList(3, 6),
-                                                                          new ArrayPostingList(3, 5, 6));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 4, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 3, 4 }),
+                new IntArrayPostingList(new int[]{ 1, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 5 }),
+                new IntArrayPostingList(new int[]{ 3, 6 }),
+                new IntArrayPostingList(new int[]{ 3, 5, 6 }));
 
         final PostingList merged = MergePostingList.merge(lists);
 
-        assertPostingListEquals(new ArrayPostingList(1, 2, 3, 4, 5, 6), merged);
+        assertPostingListEquals(new IntArrayPostingList(new int[]{ 1, 2, 3, 4, 5, 6 }), merged);
     }
 
     @Test
     public void shouldMergeDisjointPostingLists() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 6),
-                                                                          new ArrayPostingList(8, 9, 11),
-                                                                          new ArrayPostingList(15));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 6 }),
+                new IntArrayPostingList(new int[]{ 8, 9, 11 }),
+                new IntArrayPostingList(new int[]{ 15 }));
 
         final PostingList merged = MergePostingList.merge(lists);
 
-        assertPostingListEquals(new ArrayPostingList(1, 6, 8, 9, 11, 15), merged);
+        assertPostingListEquals(new IntArrayPostingList(new int[]{ 1, 6, 8, 9, 11, 15 }), merged);
     }
 
     @Test
     public void shouldMergeSinglePostingList() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 4, 6));
+        var lists = listOfLists(new IntArrayPostingList(new int[]{ 1, 4, 6 }));
 
         final PostingList merged = MergePostingList.merge(lists);
 
-        assertPostingListEquals(new ArrayPostingList(1, 4, 6), merged);
+        assertPostingListEquals(new IntArrayPostingList(new int[]{ 1, 4, 6 }), merged);
     }
 
     @Test
     public void shouldMergeSamePostingLists() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(0),
-                                                                          new ArrayPostingList(0));
+        var lists = listOfLists(new IntArrayPostingList(new int[]{ 0 }),
+                                                                                 new IntArrayPostingList(new int[]{ 0 }));
 
         final PostingList merged = MergePostingList.merge(lists);
 
-        assertPostingListEquals(new ArrayPostingList(0), merged);
+        assertPostingListEquals(new IntArrayPostingList(new int[]{ 0 }), merged);
     }
 
     @Test
     public void shouldAdvanceAllMergedLists() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 5, 10),
-                                                                          new ArrayPostingList(2, 3, 8),
-                                                                          new ArrayPostingList(3, 5, 9));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 5, 10 }),
+                new IntArrayPostingList(new int[]{ 2, 3, 8 }),
+                new IntArrayPostingList(new int[]{ 3, 5, 9 }));
 
         final PostingList merged = MergePostingList.merge(lists);
-        final PostingList expected = new ArrayPostingList(1, 2, 3, 5, 8, 9, 10);
+        final PostingList expected = new IntArrayPostingList(new int[]{ 1, 2, 3, 5, 8, 9, 10 });
 
-        assertEquals(expected.advance(9), merged.advance(9));
+        assertEquals(expected.advance(9),
+                     merged.advance(9));
 
         assertPostingListEquals(expected, merged);
     }
@@ -109,37 +105,51 @@ public class MergePostingListTest extends SAIRandomizedTester
     @Test
     public void shouldConsumeDuplicatedPostingOnAdvance() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 4, 6),
-                                                                          new ArrayPostingList(2, 3, 4),
-                                                                          new ArrayPostingList(1, 6),
-                                                                          new ArrayPostingList(2, 5),
-                                                                          new ArrayPostingList(3, 6),
-                                                                          new ArrayPostingList(3, 5, 6));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 4, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 3, 4 }),
+                new IntArrayPostingList(new int[]{ 1, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 5 }),
+                new IntArrayPostingList(new int[]{ 3, 6 }),
+                new IntArrayPostingList(new int[]{ 3, 5, 6 }));
 
         final PostingList merged = MergePostingList.merge(lists);
 
         assertEquals(2, merged.advance(2));
         assertEquals(4, merged.advance(4));
-        assertPostingListEquals(new ArrayPostingList(5, 6), merged);
+        assertPostingListEquals(new IntArrayPostingList(new int[]{ 5, 6 }), merged);
+    }
+
+    @Test
+    public void handleEmptyLists() throws IOException
+    {
+        var lists = listOfLists(
+        new IntArrayPostingList(new int[]{ }),
+        new IntArrayPostingList(new int[]{ }));
+
+        final PostingList merged = MergePostingList.merge(lists);
+
+        // merged.advance() should not throw
+        assertEquals(PostingList.END_OF_STREAM, merged.advance(-1));
     }
 
     @Test
     public void shouldInterleaveNextAndAdvance() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 4, 6),
-                                                                          new ArrayPostingList(2, 3, 4),
-                                                                          new ArrayPostingList(1, 6),
-                                                                          new ArrayPostingList(2, 5),
-                                                                          new ArrayPostingList(3, 6),
-                                                                          new ArrayPostingList(3, 5, 6));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 4, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 3, 4 }),
+                new IntArrayPostingList(new int[]{ 1, 6 }),
+                new IntArrayPostingList(new int[]{ 2, 5 }),
+                new IntArrayPostingList(new int[]{ 3, 6 }),
+                new IntArrayPostingList(new int[]{ 3, 5, 6 }));
 
-        try (PostingList merged = MergePostingList.merge(lists))
-        {
-            assertEquals(2, merged.advance(2));
-            assertEquals(3, merged.nextPosting());
-            assertEquals(5, merged.advance(5));
-            assertEquals(6, merged.nextPosting());
-        }
+        final PostingList merged = MergePostingList.merge(lists);
+
+        assertEquals(2, merged.advance(2));
+        assertEquals(3, merged.nextPosting());
+        assertEquals(5, merged.advance(5));
+        assertEquals(6, merged.nextPosting());
     }
 
     @Test
@@ -151,50 +161,31 @@ public class MergePostingListTest extends SAIRandomizedTester
     @Test
     public void shouldNotSkipUnconsumedElementOnAdvance() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 2),
-                                                                          new ArrayPostingList(3));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 1, 2 }),
+                new IntArrayPostingList(new int[]{ 3 }));
 
-        try (PostingList merged = MergePostingList.merge(lists))
-        {
-            assertEquals(1, merged.nextPosting());
-            assertEquals(2, merged.advance(2));
-            assertEquals(3, merged.nextPosting());
-        }
+        final PostingList merged = MergePostingList.merge(lists);
+        assertEquals(1, merged.nextPosting());
+        assertEquals(2, merged.advance(2));
+        assertEquals(3, merged.nextPosting());
     }
 
     @Test
     public void shouldNotReadFromExhaustedChild() throws IOException
     {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(2),
-                                                                          new ArrayPostingList(1, 3, 4));
+        var lists = listOfLists(
+                new IntArrayPostingList(new int[]{ 2 }),
+                new IntArrayPostingList(new int[]{ 1, 3, 4 }));
 
-        try (PostingList merged = MergePostingList.merge(lists))
-        {
-            assertEquals(1, merged.nextPosting());
-            assertEquals(3, merged.advance(3));
-            assertEquals(4, merged.advance(4));
-        }
+        final PostingList merged = MergePostingList.merge(lists);
+        assertEquals(1, merged.nextPosting());
+        assertEquals(3, merged.advance(3));
+        assertEquals(4, merged.advance(4));
     }
 
     @Test
-    public void shouldSkipDuplicates() throws IOException
-    {
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(1, 1, 2, 2, 2, 2, 5, 5),
-                                                                          new ArrayPostingList(1, 2, 2, 3, 3, 4, 4, 5));
-
-        try (PostingList merged = MergePostingList.merge(lists))
-        {
-            assertEquals(1, merged.nextPosting());
-            assertEquals(2, merged.nextPosting());
-            assertEquals(3, merged.advance(3));
-            assertEquals(4, merged.advance(4));
-            assertEquals(5, merged.nextPosting());
-            assertEquals(PostingList.END_OF_STREAM, merged.nextPosting());
-        }
-    }
-
-    @Test
-    public void shouldInterleaveNextAndAdvanceOnRandom()
+    public void shouldInterleaveNextAndAdvanceOnRandom() throws IOException
     {
         for (int i = 0; i < 1000; ++i)
         {
@@ -202,40 +193,42 @@ public class MergePostingListTest extends SAIRandomizedTester
         }
     }
 
-    private PriorityQueue<PeekablePostingList> newPriorityQueue(PostingList...postingLists)
+    private ArrayList<PostingList> listOfLists(PostingList...postingLists)
     {
-        PriorityQueue<PeekablePostingList> queue = new PriorityQueue<>(postingLists.length, Comparator.comparingLong(PeekablePostingList::peek));
+        var L = new ArrayList<PostingList>();
         for (PostingList postingList : postingLists)
-            queue.add(PeekablePostingList.makePeekable(postingList));
-        return queue;
+            L.add(postingList);
+        return L;
     }
     
-    private void testAdvancingOnRandom()
+    private void testAdvancingOnRandom() throws IOException
     {
         final int postingsCount = nextInt(1, 50_000);
         final int postingListCount = nextInt(5, 50);
 
         final AtomicInteger rowId = new AtomicInteger();
-        final long[] postings = LongStream.generate(() -> rowId.addAndGet(nextInt(0, 10)))
-                                          .limit(postingsCount)
-                                          .toArray();
-        final long[] postingsWithoutDuplicates = LongStream.of(postings)
-                                                           .distinct()
-                                                           .toArray();
+        final int[] postings = IntStream.generate(() -> rowId.addAndGet(nextInt(0, 10)))
+                                        .limit(postingsCount)
+                                        .toArray();
+        final int[] postingsWithoutDuplicates = IntStream.of(postings)
+                                                         .distinct()
+                                                         .toArray();
 
         // split postings into multiple lists
-        final Map<Integer, List<Long>> splitPostings = Arrays.stream(postings)
-                                                             .boxed()
-                                                             .collect(Collectors.groupingBy(it -> nextInt(postingListCount)));
+        final Map<Integer, List<Integer>> splitPostings = Arrays.stream(postings)
+                                                                .boxed()
+                                                                .collect(Collectors.groupingBy(it -> nextInt(postingListCount)));
 
-        final PriorityQueue<PeekablePostingList> splitPostingLists = new PriorityQueue<>(splitPostings.size(), Comparator.comparingLong(PeekablePostingList::peek));
-        for (List<Long> split : splitPostings.values())
+        var splitPostingLists = new ArrayList<PostingList>();
+        for (List<Integer> split : splitPostings.values())
         {
-            splitPostingLists.add(PeekablePostingList.makePeekable(new ArrayPostingList(Longs.toArray(split))));
+            // Remove any duplicates in each individual set
+            int[] data = split.stream().distinct().mapToInt(Integer::intValue).toArray();
+            splitPostingLists.add(new IntArrayPostingList(data));
         }
 
         final PostingList merge = MergePostingList.merge(splitPostingLists);
-        final PostingList expected = new ArrayPostingList(postingsWithoutDuplicates);
+        final PostingList expected = new IntArrayPostingList(postingsWithoutDuplicates);
 
         final List<PostingListAdvance> actions = new ArrayList<>();
         for (int idx = 0; idx < postingsWithoutDuplicates.length; idx++)
@@ -258,7 +251,7 @@ public class MergePostingListTest extends SAIRandomizedTester
             {
                 final int skips = nextInt(0, 10);
                 idx = Math.min(idx + skips, postingsWithoutDuplicates.length - 1);
-                final long rowID = postingsWithoutDuplicates[idx];
+                final int rowID = postingsWithoutDuplicates[idx];
                 actions.add((postingList) -> {
                     while (true)
                     {
@@ -286,49 +279,48 @@ public class MergePostingListTest extends SAIRandomizedTester
 
     private void testAdvancingToAllElements()
     {
-        final long[] postings1 = randomPostings();
-        final long[] postings2 = randomPostings();
+        final int[] postings1 = randomPostings();
+        final int[] postings2 = randomPostings();
 
-        final long[] mergedPostings = LongStream.concat(LongStream.of(postings1), LongStream.of(postings2))
-                                                .distinct()
-                                                .sorted()
-                                                .toArray();
+        final int[] mergedPostings = IntStream.concat(IntStream.of(postings1), IntStream.of(postings2))
+                                              .distinct()
+                                              .sorted()
+                                              .toArray();
 
-        final PriorityQueue<PeekablePostingList> lists = newPriorityQueue(new ArrayPostingList(postings1), new ArrayPostingList(postings2));
+        var lists = listOfLists(new IntArrayPostingList(postings1), new IntArrayPostingList(postings2));
 
-        try (PostingList merged = MergePostingList.merge(lists))
+        final PostingList merged = MergePostingList.merge(lists);
+
+        // tokens are equal row IDs in this test case
+        for (int targetRowID : mergedPostings)
         {
-            // tokens are equal row IDs in this test case
-            for (long targetRowID : mergedPostings)
+            long rowID;
+            while (true)
             {
-                long rowID;
-                while (true)
+                try
                 {
-                    try
-                    {
-                        rowID = merged.advance(targetRowID);
-                        break;
-                    }
-                    catch (Exception e)
-                    {
-                        fail();
-                    }
+                    rowID = merged.advance(targetRowID);
+                    break;
                 }
-                assertEquals(targetRowID, rowID);
+                catch (Exception e)
+                {
+                    fail();
+                }
             }
+            assertEquals(targetRowID, rowID);
         }
     }
 
-    private long[] randomPostings()
+    private int[] randomPostings()
     {
         final AtomicInteger rowId = new AtomicInteger();
-        return LongStream.generate(() -> rowId.getAndAdd(getRandom().nextIntBetween(0, 5)))
-                         .limit(getRandom().nextIntBetween(1 << 10, 1 << 12))
-                         .toArray();
+        return IntStream.generate(() -> rowId.getAndAdd(randomIntBetween(0, 5)))
+                        .limit(randomIntBetween(1 << 10, 1 << 12))
+                        .toArray();
     }
 
     private interface PostingListAdvance
     {
-        long advance(PostingList list);
+        long advance(PostingList list) throws IOException;
     }
 }

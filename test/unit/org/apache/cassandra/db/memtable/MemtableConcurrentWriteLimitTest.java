@@ -29,6 +29,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.InheritingClass;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.db.memtable.AbstractShardedMemtable.SHARDS_OPTION;
 import static org.apache.cassandra.db.memtable.ShardedSkipListMemtable.LOCKING_OPTION;
@@ -48,6 +49,10 @@ public class MemtableConcurrentWriteLimitTest extends CQLTester
     public static void setUpClass()
     {
         prePrepareServer();
+
+        // The sharded memtable configurations cannot be written to the schema in the CC4-compatible storage
+        // compatibility modes (HCD_1, the test default, and CASSANDRA_4), see MemtableParams.asSchemaValueMap
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
 
         LinkedHashMap<String, InheritingClass> memtableConfig = new LinkedHashMap<>();
         memtableConfig.put("skiplist", new InheritingClass(null, SkipListMemtable.class.getName(), Map.of()));

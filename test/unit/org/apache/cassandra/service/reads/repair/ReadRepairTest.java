@@ -40,7 +40,6 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -163,7 +162,7 @@ public class ReadRepairTest
 
     private static Mutation mutation(Cell<?>... cells)
     {
-        Row.Builder builder = BTreeRow.unsortedBuilder();
+        Row.Builder builder = PartitionUpdate.rowBuilder(cfm, false, false);
         builder.newRow(Clustering.EMPTY);
         for (Cell<?> cell: cells)
         {
@@ -193,11 +192,12 @@ public class ReadRepairTest
     private static void assertMutationEqual(Mutation expected, Mutation actual)
     {
         Assert.assertEquals(expected.getKeyspaceName(), actual.getKeyspaceName());
+        Assert.assertEquals(expected.getKeyspace(), actual.getKeyspace());
         Assert.assertEquals(expected.key(), actual.key());
         Assert.assertEquals(expected.key(), actual.key());
         PartitionUpdate expectedUpdate = Iterables.getOnlyElement(expected.getPartitionUpdates());
         PartitionUpdate actualUpdate = Iterables.getOnlyElement(actual.getPartitionUpdates());
-        assertRowsEqual(Iterables.getOnlyElement(expectedUpdate), Iterables.getOnlyElement(actualUpdate));
+        assertRowsEqual(Iterables.getOnlyElement(expectedUpdate.rows()), Iterables.getOnlyElement(actualUpdate.rows()));
     }
 
     @Test

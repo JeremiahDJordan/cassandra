@@ -27,6 +27,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.ChecksumType;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -64,7 +65,7 @@ public class DataIntegrityMetadataTest
         assertEquals("digest file fixture doesn't contain what this test expects",
                      digestContent.getBytes(StandardCharsets.UTF_8).length, digestFile.length());
 
-        assertThatThrownBy(() -> new DataIntegrityMetadata.FileDigestValidator(dataFile, digestFile).validate())
+        assertThatThrownBy(() -> new DataIntegrityMetadata.FileDigestValidator(dataFile, digestFile, ChecksumType.CRC32).validate())
         .isInstanceOf(IOException.class)
         .hasMessageContaining("Corrupted file: invalid digest value in " + digestFile)
         .hasCauseInstanceOf(NumberFormatException.class);

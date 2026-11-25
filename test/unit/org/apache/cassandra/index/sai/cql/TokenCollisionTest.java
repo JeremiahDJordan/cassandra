@@ -21,8 +21,10 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.junit.Before;
 import org.junit.Test;
 
+import com.datastax.driver.core.Row;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -31,6 +33,35 @@ import static org.junit.Assert.assertEquals;
 
 public class TokenCollisionTest extends SAITester
 {
+    @Before
+    public void setup()
+    {
+        requireNetwork();
+    }
+
+    @Test
+    public void testSkippingWhenTokensCollide()
+    {
+        createTable("CREATE TABLE %s (pk blob, value text, PRIMARY KEY (pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
+
+        ByteBuffer prefix = ByteBufferUtil.bytes("key");
+        final int numRows = 640; // 5 blocks x 128 postings, so skip table will contain 5 entries
+        for (int i = 0; i < numRows; i++)
+        {
+            ByteBuffer pk = Util.generateMurmurCollision(prefix, (byte) (i / 64), (byte) (i % 64));
+            execute("INSERT INTO %s (pk, value) VALUES (?, ?)", pk, "abc");
+        }
+        // sanity check, all should have the same partition key
+        assertEquals(numRows, execute("SELECT pk FROM %s WHERE token(pk) = token(?)", prefix).size());
+        flush();
+
+        // A storage-attached index will advance token flow to the token that is shared between all indexed rows,
+        // and cause binary search on the postings skip table that looks like this [3, 3, 3, 3, 3].
+        List<Row> rows = executeNet("SELECT * FROM %s WHERE token(pk) >= token(?) AND value = 'abc'", prefix).all();
+        // we should match all the rows
+        assertEquals(numRows, rows.size());
+    }
     @Test
     public void skinnyPartitionTest()
     {
@@ -46,8 +77,8 @@ public class TokenCollisionTest extends SAITester
     private void doSkinnyPartitionTest(int v1Match, int v2Match)
     {
         createTable("CREATE TABLE %s (pk blob, v1 int, v2 int, PRIMARY KEY (pk))");
-        createIndex("CREATE INDEX ON %s(v1) USING 'sai'");
-        createIndex("CREATE INDEX ON %s(v2) USING 'sai'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v1) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex'");
 
         ByteBuffer prefix = ByteBufferUtil.bytes("key");
         int numRows = 100;
@@ -87,8 +118,8 @@ public class TokenCollisionTest extends SAITester
     private void doWidePartitionTest(int numRows, int v1Match, int v2Match)
     {
         createTable("CREATE TABLE %s (pk blob, ck int, v1 int, v2 int, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s(v1) USING 'sai'");
-        createIndex("CREATE INDEX ON %s(v2) USING 'sai'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v1) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex'");
 
         ByteBuffer prefix = ByteBufferUtil.bytes("key");
         int pkCount = 0;

@@ -224,14 +224,14 @@ public class AtomicBTreePartitionMemtableAccountingTest
         {
             // Test regular row updates
             Pair<Row, Row> regularRows = makeInitialAndUpdate(r1md, c2md);
-            PartitionUpdate initial = PartitionUpdate.singleRowUpdate(metadata, partitionKey, regularRows.left, null);
-            PartitionUpdate update = PartitionUpdate.singleRowUpdate(metadata, partitionKey, regularRows.right, null);
+            PartitionUpdate initial = BTreePartitionUpdate.singleRowUpdate(metadata, partitionKey, regularRows.left);
+            PartitionUpdate update = BTreePartitionUpdate.singleRowUpdate(metadata, partitionKey, regularRows.right);
             validateUpdates(metadata, partitionKey, Arrays.asList(initial, update));
 
             // Test static row updates
             Pair<Row, Row> staticRows = makeInitialAndUpdate(s3md, c4md);
-            PartitionUpdate staticInitial = PartitionUpdate.singleRowUpdate(metadata, partitionKey, null, staticRows.left);
-            PartitionUpdate staticUpdate = PartitionUpdate.singleRowUpdate(metadata, partitionKey, null, staticRows.right);
+            PartitionUpdate staticInitial = BTreePartitionUpdate.singleRowUpdate(metadata, partitionKey, staticRows.left);
+            PartitionUpdate staticUpdate = BTreePartitionUpdate.singleRowUpdate(metadata, partitionKey, staticRows.right);
             validateUpdates(metadata, partitionKey, Arrays.asList(staticInitial, staticUpdate));
         }
 
@@ -301,7 +301,8 @@ public class AtomicBTreePartitionMemtableAccountingTest
             AtomicBTreePartition partition = new AtomicBTreePartition(metadataRef, partitionKey, allocator);
 
             // For each update, apply it and verify the allocator is positive
-            long unreleasable = updates.stream().mapToLong(update -> {
+            long unreleasable = updates.stream().mapToLong(updateUntyped -> {
+                BTreePartitionUpdate update = BTreePartitionUpdate.asBTreeUpdate(updateUntyped);
                 DeletionTime exsDeletion = partition.deletionInfo().getPartitionDeletion();
                 DeletionTime updDeletion = update.deletionInfo().getPartitionDeletion();
                 long updateUnreleasable = 0;
@@ -320,7 +321,7 @@ public class AtomicBTreePartitionMemtableAccountingTest
 
                 OpOrder.Group writeOp = opOrder.getCurrent();
                 Cloner cloner = allocator.cloner(writeOp);
-                partition.addAll(update, cloner, writeOp, indexer);
+                partition.addAll(update, cloner, writeOp, indexer, applied -> {});
                 opOrder.newBarrier().issue();
 
                 assertThat(allocator.onHeap().owns()).isGreaterThanOrEqualTo(0L);
@@ -332,10 +333,11 @@ public class AtomicBTreePartitionMemtableAccountingTest
             AtomicBTreePartition recreated = new AtomicBTreePartition(metadataRef, partitionKey, recreatedAllocator);
             try (UnfilteredRowIterator iter = partition.unfilteredIterator())
             {
-                PartitionUpdate update = PartitionUpdate.fromIterator(iter, ColumnFilter.NONE);
+                BTreePartitionUpdate update = BTreePartitionUpdate.fromIterator(iter, ColumnFilter.NONE);
                 opOrder.newBarrier().issue();
                 OpOrder.Group writeOp = opOrder.getCurrent();
                 Cloner cloner = recreatedAllocator.cloner(writeOp);
+                // the deprecated four-argument form accounts for the update in the allocator as well
                 recreated.addAll(update, cloner, writeOp, indexer);
             }
 
@@ -373,7 +375,7 @@ public class AtomicBTreePartitionMemtableAccountingTest
             updDeletion = updRow.deletion().time();
 
         long size = 0;
-        for (ColumnData exsCd : exsRow.columnData())
+        for (ColumnData exsCd : exsRow)
         {
             ColumnData updCd = updRow.getColumnData(exsCd.column());
             if (exsCd instanceof Cell)

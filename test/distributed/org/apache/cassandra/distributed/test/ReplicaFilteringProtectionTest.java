@@ -20,6 +20,8 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 
+import com.google.common.collect.Iterators;
+
 import org.assertj.core.api.ListAssert;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -116,6 +118,44 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
             assertThat(e).hasMessageContaining("has cached " + REPLICAS * ROWS_PER_PARTITION + " rows")
                          .hasMessageContaining("cached_replica_rows_fail_threshold");
         }
+    }
+
+    /**
+     * Replica filtering protection splits the partitions of single-partition queries into pages of at most the query's
+     * row limit (the page size or the LIMIT). The per-partition limit must still apply to the whole partition, not to
+     * each page.
+     */
+    @Test
+    public void testPerPartitionLimitAcrossPages()
+    {
+        String table = createRangeTombstoneTable("ppl_across_pages");
+
+        // Matches at c = 0 to 3 on both replicas, which disagree on a non-filtered value, so the digests mismatch
+        for (int c = 0; c < 4; c++)
+        {
+            write(1, "INSERT INTO %s (k, c, v) VALUES (0, " + c + ", 1) USING TIMESTAMP 1", table);
+            write(2, "INSERT INTO %s (k, c, v) VALUES (0, " + c + ", 1) USING TIMESTAMP 1", table);
+        }
+        cluster.schemaChange("ALTER TABLE " + table + " ADD x int");
+        write(2, "UPDATE %s USING TIMESTAMP 2 SET x = 1 WHERE k = 0 AND c = 0", table);
+
+        for (int pageSize : new int[]{ 1, 2, 3, 4 })
+        {
+            assertRows(cluster.coordinator(1).executeWithPaging("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 1 ALLOW FILTERING", ALL, pageSize),
+                       row(0));
+            assertRows(cluster.coordinator(1).executeWithPaging("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 2 ALLOW FILTERING", ALL, pageSize),
+                       row(0), row(1));
+            assertRows(cluster.coordinator(1).executeWithPaging("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 ALLOW FILTERING", ALL, pageSize),
+                       row(0), row(1), row(2), row(3));
+            assertRows(cluster.coordinator(1).executeWithPaging("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 1 LIMIT 2 ALLOW FILTERING", ALL, pageSize),
+                       row(0));
+        }
+
+        // Without paging, a LIMIT above the per-partition limit splits the partition the same way
+        assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 1 LIMIT 2 ALLOW FILTERING", ALL),
+                   row(0));
+        assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING", ALL),
+                   row(0), row(1));
     }
 
     @Test
@@ -217,12 +257,53 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                    row(1), row(2), row(7));
     }
 
+    @Test
+    public void testPagedPartitionReadWithMissedUpdates()
+    {
+        String table = createTable("paged_missed_updates", "(k int, c1 int, c2 int, s int static, v int, PRIMARY KEY (k, c1, c2))");
+
+        // Node 2 has two matching rows, node 1 newer versions of both that don't match.
+        write(2, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 0, 2, 1) USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 1, 2, 2) USING TIMESTAMP 40", table);
+        write(1, "INSERT INTO %s (k, c1, c2, v) VALUES (0, 1, 0, 0) USING TIMESTAMP 59", table);
+        write(1, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 1, 0, 6) USING TIMESTAMP 184", table);
+
+        // Paged by 1, each page reads the partition with a limit, so it is completed at several checkpoints, and
+        // each of them can add a row to read by name from node 1.
+        String query = "SELECT c1, c2, v, s FROM " + table + " WHERE k = 0 AND c2 < 3 AND v > 0 ORDER BY c1 ASC ALLOW FILTERING";
+        assertRows(cluster.coordinator(1).execute(query, ALL));
+        assertRows(Iterators.toArray(cluster.coordinator(1).executeWithPaging(query, ALL, 1), Object[].class));
+    }
+
+    @Test
+    public void testNoShortReadProtectionWhenReturnedRowsFillLimit()
+    {
+        String tableName = "no_srp_when_rows_fill_limit";
+        String table = createTable(tableName, "(k int, c int, v int, PRIMARY KEY (k, c))");
+
+        // The same rows on both replicas, all of them match
+        for (int k = 0; k < PARTITIONS; k++)
+            for (int c = 0; c < 10; c++)
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (?, ?, 1)", ALL, k, c);
+
+        // The rows both replicas return fill the limit, so neither replica is asked for the rest of the partition
+        assertRows(cluster.coordinator(1).execute("SELECT k, c FROM " + table + " WHERE v = 1 LIMIT 2 ALLOW FILTERING", ALL),
+                   row(1, 0), row(1, 1));
+        assertEquals(0, shortReadProtectionRequestCount(cluster.get(1), tableName));
+        assertEquals(0, protectionQueryCount(cluster.get(1), tableName));
+    }
+
     private String createRangeTombstoneTable(String name)
+    {
+        return createTable(name, "(k int, c int, v int, PRIMARY KEY (k, c))");
+    }
+
+    private String createTable(String name, String columns)
     {
         cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsWarnThreshold(DEFAULT_WARN_THRESHOLD));
         cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsFailThreshold(DEFAULT_FAIL_THRESHOLD));
         String table = KEYSPACE + '.' + name;
-        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
+        cluster.schemaChange("CREATE TABLE " + table + ' ' + columns + " WITH read_repair = 'NONE'");
         return table;
     }
 
@@ -338,6 +419,13 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                     .anyMatch(w -> w.contains("cached_replica_rows_warn_threshold"));
         else
             warnings.isEmpty();
+    }
+
+    private long shortReadProtectionRequestCount(IInvokableInstance instance, String tableName)
+    {
+        return instance.callOnInstance(() -> Keyspace.open(KEYSPACE)
+                                                     .getColumnFamilyStore(tableName)
+                                                     .metric.shortReadProtectionRequests.getCount());
     }
 
     private long protectionQueryCount(IInvokableInstance instance, String tableName)

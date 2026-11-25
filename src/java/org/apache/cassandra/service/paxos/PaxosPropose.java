@@ -21,6 +21,7 @@ package org.apache.cassandra.service.paxos;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
@@ -41,6 +42,14 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.paxos.Commit.Proposal;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -141,6 +150,10 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
     /** Invoke on reaching a terminal status */
     final OnDone onDone;
 
+    /** Coordinator-side sensors captured at construction; used to accumulate WRITE_EXECUTION_TIME from replica responses. */
+    private final RequestSensors requestSensors;
+    private final ExecutionTimeSensorAccumulator execTimeAccumulator;
+
     /**
      * bit 0-20:  accepts
      * bit 21-41: refusals/errors
@@ -165,6 +178,25 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
         this.participants = participants;
         this.required = required;
         this.onDone = onDone;
+        this.requestSensors = RequestTracker.instance.get();
+        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(required);
+    }
+
+    public TableMetadata getTableMetadata()
+    {
+        return proposal.update.metadata();
+    }
+
+    @Override
+    public RequestSensors getRequestSensors()
+    {
+        return requestSensors;
+    }
+
+    @Override
+    public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+        execTimeAccumulator.accumulate(context, type, value);
     }
 
     /**
@@ -264,6 +296,8 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
     {
         if (logger.isTraceEnabled())
             logger.trace("{} for {} from {}", acceptResult, proposal, from);
+
+        execTimeAccumulator.onResponse(requestSensors);
 
         Ballot supersededBy = acceptResult.supersededBy;
         if (supersededBy != null)
@@ -414,13 +448,41 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
         {
             ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
 
+            // Initialize the sensor and set ExecutorLocals
+            RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(message.payload.proposal.update.metadata().keyspace));
+            Context context = Context.from(message.payload.proposal.update.metadata());
+
+            // Propose phase consults the Paxos table for more recent promises, so a read sensor is registered in addition to the write sensor.
+            // INDEX_WRITE_BYTES is not registered here because propose only writes to system.paxos, which has no indexes.
+            // READ_EXECUTION_TIME tracks the system.paxos read time (loadPaxosState), transferred to user-table context.
+            sensors.registerSensor(context, Type.READ_BYTES);
+            sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.WRITE_BYTES);
+            sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.INTERNODE_BYTES);
+            sensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
+            RequestTracker.instance.set(sensors);
+
             try
             {
+                // WRITE_EXECUTION_TIME is tracked in SystemKeyspace.savePaxosProposal, so that it
+                // only covers the system.paxos write and not the preceding loadPaxosState read.
                 AcceptResult acceptResult = execute(message.payload.proposal, message.from());
-                if (acceptResult == null)
-                    MessagingService.instance().respondWithFailure(UNKNOWN, message);
+
+                // calculate outbound internode bytes before adding the sensor to the response
+                if (acceptResult != null)
+                {
+                    Message.Builder<AcceptResult> reply = message.responseWithBuilder(acceptResult);
+                    int size = reply.currentPayloadSize(MessagingService.current_version);
+                    sensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
+                    sensors.syncAllSensors();
+                    SensorsCustomParams.addSensorsToInternodeResponse(sensors, reply);
+                    MessagingService.instance().send(reply.build(), message.from());
+                }
                 else
-                    MessagingService.instance().respond(acceptResult, message);
+                {
+                    MessagingService.instance().respondWithFailure(UNKNOWN, message);
+                }
             }
             catch (RetryOnDifferentSystemException e)
             {

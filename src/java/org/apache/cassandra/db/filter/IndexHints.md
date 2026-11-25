@@ -23,7 +23,8 @@ They consist of a set of indexes that should be used (included) and a set of ind
 The CQL syntax is:
 ```
 SELECT ... FROM ... WHERE ...
-WITH included_indexes = { ... } AND excluded_indexes = { ... };
+  WITH included_indexes = { ... } 
+    AND excluded_indexes = { ... };
 ```
 So, for example, given the following schema:
 ```
@@ -34,15 +35,16 @@ CREATE TABLE users (
   phone text
 );
 
-CREATE INDEX birth_year_idx ON users (birth_year) USING 'sai';
-CREATE INDEX country_idx ON users (country) USING 'sai';
-CREATE INDEX phone_idx ON users (phone) USING 'sai';
+CREATE INDEX birth_year_idx ON users (birth_year);
+CREATE INDEX country_idx ON users (country);
+CREATE INDEX phone_idx ON users (phone);
 ```
 The following query will use the index on `birth_year` and will not use the indexes on `country` and `phone`:
 ```
 SELECT * FROM users
-WHERE birth_year = 1981 AND country = 'FR'
-WITH included_indexes = {birth_year_idx} AND excluded_indexes = {country_idx, phone_idx};
+  WHERE birth_year = 1981 AND country = 'FR' ALLOW FILTERING
+  WITH included_indexes = {birth_year_idx}
+    AND excluded_indexes = {country_idx, phone_idx};
 ```
 Please note that the query requires `ALLOW FILTERING` because there is a restriction on the `country` column, 
 and we are explicitly excluding the index on that column.
@@ -84,19 +86,60 @@ an index that also exists on the table, combining it with `excluded_indexes = {*
 "indexes cannot be both included and excluded" error as if that index had been explicitly excluded, since the
 wildcard is expanded before that check is performed.
 
+## Disambiguating queries
+
+Index hints can also be used to disambiguate queries where a restricted column has multiple indexes that return 
+different results. For example, we can have analyzed and not-analyzed indexes in the same column. An equality query on
+that column would throw an exception due to the ambiguity:
+```
+CREATE TABLE t(k int PRIMARY KEY, v text);
+CREATE CUSTOM INDEX not_analyzed_idx ON t(v) USING 'StorageAttachedIndex';
+CREATE CUSTOM INDEX analyzed_idx ON t(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' };
+SELECT * FROM t WHERE v = '...'; # rejected query due to ambiguity
+```
+But the query will work if we add hints to include or exclude one of the indexes. 
+The following will use non-analyzed index and restrict according the exact equality semantics:
+```
+SELECT * FROM t WHERE v = '...' WITH included_indexes = {not_analyzed_idx};
+SELECT * FROM t WHERE v = '...' WITH excluded_indexes = {analyzed_idx};
+```
+The following will use analyzed index and restrict according the analyzer-based matching semantics
+```
+SELECT * FROM t WHERE v = '...' WITH included_indexes = {analyzed_idx};
+SELECT * FROM t WHERE v = '...' WITH excluded_indexes = {not_analyzed_idx};
+```
+A similar disambiguation can be done for `CONTAINS` queries where the column has both analyzed and not-analyzed indexes:
+```
+CREATE TABLE t(k int PRIMARY KEY, v set<text>);
+CREATE CUSTOM INDEX not_analyzed_idx ON t(v) USING 'StorageAttachedIndex';
+CREATE CUSTOM INDEX analyzed_idx ON t(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' };
+INSERT INTO t(k, v) VALUES ( 0, {'apple banana'});
+INSERT INTO t(k, v) VALUES ( 1, {'apple'});
+```
+By default, `CONTAINS` queries will use the not-analyzed index:
+```
+SELECT * FROM t WHERE v CONTAINS 'apple';
+```
+This will use the not-analyzed index and return one row only.
+But we can use hints to force the use of the analyzed index:
+```
+SELECT * FROM t WHERE v CONTAINS 'apple' WITH included_indexes = {analyzed_idx};
+```
+This will use the analyzed index and return two rows instead.
+
 ## Unshading queries
 
 The presence of indexes can shade queries that used to have a different behaviour without indexes.
-For example, a case-insensitive index will shade `ALLOW FILTERING`'s full-value equality:
+For example, an analyzed index will shade `ALLOW FILTERING`'s full-value equality:
 ```
 CREATE TABLE t(k int PRIMARY KEY, v text);
 SELECT * FROM t WHERE v = '...' ALLOW FILTERING; # exact equality match
-CREATE INDEX idx ON t(v) USING 'sai' WITH OPTIONS = { 'case_sensitive' : false };
-SELECT * FROM t WHERE v = '...' ALLOW FILTERING; # uses the case-insensitive index, shading the previous query
+CREATE CUSTOM INDEX idx ON t(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' };
+SELECT * FROM t WHERE v = '...' ALLOW FILTERING; # uses the analyzed index, shading the previous query
 ```
 But we can use hints to exclude that index and get access to the not-indexed behaviour:
 ```
-SELECT * FROM t WHERE v = '...' ALLOW FILTERING WITH excluded_indexes = {idx}; # uses case-sensitive filtering
+SELECT * FROM t WHERE v = '...' ALLOW FILTERING WITH excluded_indexes = {idx}; # uses not-analyzed filtering
 ```
 
 ## Choosing between index implementations
@@ -105,13 +148,13 @@ Columns can have multiple indexes with different implementations.
 For example, we can have a legacy index and a SAI index on the same column:
 ```
 CREATE TABLE t(k int PRIMARY KEY, v text);
-CREATE INDEX legacy_idx ON t(v) USING 'legacy_local_table';
-CREATE INDEX sai_idx ON t(v) USING 'sai';
+CREATE INDEX legacy_idx ON t(v);
+CREATE CUSTOM INDEX sai_idx ON t(v) USING 'StorageAttachedIndex';
 SELECT * FROM t WHERE v = '...'; # uses the SAI index
 ```
-The index manager will prefer the legacy index by default.
-However, we can use hints to prefer the SAI index:
+The index manager will always prefer the SAI index over the legacy index. 
+However, we can use hints to prefer the legacy index:
 ```
-SELECT * FROM t WHERE v = '...' WITH included_indexes = {sai_idx}; # uses the SAI index
-SELECT * FROM t WHERE v = '...' WITH excluded_indexes = {legacy_idx}; # also uses the SAI index
+SELECT * FROM t WHERE v = '...' WITH included_indexes = {legacy_idx}; # uses the legacy index
+SELECT * FROM t WHERE v = '...' WITH excluded_indexes = {sai_idx}; # also uses the legacy index
 ```

@@ -57,27 +57,41 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.JMXServerOptions;
 import org.apache.cassandra.config.StartupChecksConfiguration;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
+import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
+import org.apache.cassandra.locator.SimpleSnitch;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaUtils;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.INativeLibrary;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_KERNEL_BUG_1057843_CHECK;
@@ -131,6 +145,8 @@ public class StartupChecks
                                                                       checkSystemKeyspaceState,
                                                                       checkLegacyAuthTables,
                                                                       checkKernelParamsForAsyncProfiler,
+                                                                      checkYamlConfig,
+                                                                      checkTableSettings,
                                                                       new DataResurrectionCheck());
 
     public List<StartupCheck> getChecks()
@@ -147,6 +163,8 @@ public class StartupChecks
         }
         return null;
     }
+
+    private final static String WARN_SUFFIX = " This will impact your level of production support.";
 
     public StartupChecks withDefaultTests()
     {
@@ -468,7 +486,7 @@ public class StartupChecks
                 if (!jvmOptionsContainsOneOf("-XX:OnOutOfMemoryError="))
                     logger.warn("The JVM is not configured to stop on OutOfMemoryError which can cause data corruption."
                             + " Either upgrade your JRE to a version greater or equal to 8u92 and use -XX:+ExitOnOutOfMemoryError/-XX:+CrashOnOutOfMemoryError"
-                            + " or use -XX:OnOutOfMemoryError=\"<cmd args>;<cmd args>\" on your current JRE.");
+                            + " or use -XX:OnOutOfMemoryError=\"<cmd args>;<cmd args>\" on your current JRE." + WARN_SUFFIX);
             }
         }
 
@@ -505,7 +523,7 @@ public class StartupChecks
             if (configuration.isDisabled(name()))
                 return;
             // Fail-fast if the native library could not be linked.
-            if (!NativeLibrary.isAvailable())
+            if (!INativeLibrary.instance.isAvailable())
                 throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE, "The native library could not be initialized properly. ");
         }
     };
@@ -665,8 +683,8 @@ public class StartupChecks
             long maxMapCount = getMaxMapCount();
             if (maxMapCount < EXPECTED_MAX_MAP_COUNT)
                 logger.warn("Maximum number of memory map areas per process (vm.max_map_count) {} " +
-                            "is too low, recommended value: {}, you can change it with sysctl.",
-                            maxMapCount, EXPECTED_MAX_MAP_COUNT);
+                            "is too low, recommended value: {}, you can change it with sysctl. {}",
+                            maxMapCount, EXPECTED_MAX_MAP_COUNT, WARN_SUFFIX);
         }
     };
 
@@ -684,30 +702,30 @@ public class StartupChecks
             if (configuration.isDisabled(name()))
                 return;
             // check all directories(data, commitlog, saved cache) for existence and permission
-            Iterable<String> dirs = Iterables.concat(Arrays.asList(DatabaseDescriptor.getAllDataFileLocations()),
+            Iterable<File> dirs = Iterables.concat(Arrays.asList(DatabaseDescriptor.getAllDataFileLocations()),
                                                      Arrays.asList(DatabaseDescriptor.getCommitLogLocation(),
                                                                    DatabaseDescriptor.getSavedCachesLocation(),
-                                                                   DatabaseDescriptor.getHintsDirectory().absolutePath()));
-            for (String dataDir : dirs)
-            {
-                logger.debug("Checking directory {}", dataDir);
-                File dir = new File(dataDir);
-
+                                                                   DatabaseDescriptor.getHintsDirectory()));
+            for (File dir : dirs) {
+                logger.debug("Checking directory {}", dir);
+    
                 // check that directories exist.
-                if (!dir.exists())
-                {
-                    logger.warn("Directory {} doesn't exist", dataDir);
+                if (!dir.exists()) {
+                    logger.warn("Directory {} doesn't exist", dir);
                     // if they don't, failing their creation, stop cassandra.
                     if (!dir.tryCreateDirectories())
                         throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
-                                                   "Has no permission to create directory "+ dataDir);
+                                "Has no permission to create directory " + dir);
                 }
-
+    
                 // if directories exist verify their permissions
-                if (!Directories.verifyFullPermissions(dir, dataDir))
+                if (!Directories.verifyFullPermissions(dir))
                     throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
-                                               "Insufficient permissions on directory " + dataDir);
+                            "Insufficient permissions on directory " + dir);
             }
+            if (DatabaseDescriptor.getAllDataFileLocations().length > 1)
+                logger.warn("Multiple {} data_dir configured.  Best practice is to use a (striped) LVM. {}",
+                            DatabaseDescriptor.getAllDataFileLocations().length, WARN_SUFFIX);
         }
     };
 
@@ -782,6 +800,8 @@ public class StartupChecks
             if (configuration.isDisabled(name()))
                 return;
             final Set<String> invalid = new HashSet<>();
+            final Set<String> refusedByCompatibilityMode = new HashSet<>();
+            final Set<Descriptor> newerThanCompatibilityMode = new HashSet<>();
             final Set<String> nonSSTablePaths = new HashSet<>();
             final List<String> withIllegalGenId = new ArrayList<>();
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getCommitLogLocation()));
@@ -801,13 +821,18 @@ public class StartupChecks
                         Descriptor desc = Descriptor.fromFileWithComponent(file, false).left;
                         if (!desc.isCompatible())
                             invalid.add(file.toString());
+                        else if (desc.version.isNewerThanStorageCompatibilityMode())
+                            newerThanCompatibilityMode.add(desc);
 
                         if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
                             withIllegalGenId.add(file.toString());
                     }
                     catch (Exception e)
                     {
-                        invalid.add(file.toString());
+                        if (Descriptor.isRefusedByStorageCompatibilityMode(file))
+                            refusedByCompatibilityMode.add(file.toString());
+                        else
+                            invalid.add(file.toString());
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -857,11 +882,11 @@ public class StartupChecks
                 }
             };
 
-            for (String dataDir : DatabaseDescriptor.getAllDataFileLocations())
+            for (File dataDir : DatabaseDescriptor.getAllDataFileLocations())
             {
                 try
                 {
-                    Files.walkFileTree(new File(dataDir).toPath(), sstableVisitor);
+                    Files.walkFileTree(dataDir.toPath(), sstableVisitor);
                 }
                 catch (IOException e)
                 {
@@ -876,6 +901,40 @@ public class StartupChecks
                                                          "all required intermediate versions, running " +
                                                          "upgradesstables",
                                                          Joiner.on(",").join(invalid)));
+
+            if (!refusedByCompatibilityMode.isEmpty())
+                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                           String.format("Detected sstables %s of versions newer than storage_compatibility_mode %s " +
+                                                         "reads. To use this mode, restart with storage_compatibility_mode %s and " +
+                                                         "the %s sstable format, rewrite these sstables with nodetool upgradesstables -a, " +
+                                                         "which writes them as %s, then restart with storage_compatibility_mode %s. " +
+                                                         "See NEWS.txt",
+                                                         Joiner.on(",").join(refusedByCompatibilityMode),
+                                                         DatabaseDescriptor.getStorageCompatibilityMode(),
+                                                         StorageCompatibilityMode.HCD_1,
+                                                         BigFormat.NAME,
+                                                         BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
+                                                         DatabaseDescriptor.getStorageCompatibilityMode()));
+
+            if (!newerThanCompatibilityMode.isEmpty())
+                logger.warn("Found {} sstables of versions newer than a release of storage_compatibility_mode {} reads " +
+                            "(big {}, bti {}), in {}. A downgrade to such a release isn't possible while they exist; see " +
+                            "NEWS.txt for how to rewrite them",
+                            newerThanCompatibilityMode.size(),
+                            DatabaseDescriptor.getStorageCompatibilityMode(),
+                            BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
+                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
+                            newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
+
+            Version btiVersion = BtiFormat.getInstance().getLatestVersion();
+            if (btiVersion.isNewerThanStorageCompatibilityMode())
+                logger.warn("-D{}={} makes this node write bti sstables of a version newer than a release of " +
+                            "storage_compatibility_mode {} reads ({}). A downgrade to such a release isn't possible while " +
+                            "they exist; see NEWS.txt",
+                            CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                            btiVersion,
+                            DatabaseDescriptor.getStorageCompatibilityMode(),
+                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
 
             if (!withIllegalGenId.isEmpty())
                 throw new StartupException(StartupException.ERR_WRONG_CONFIG,
@@ -1069,5 +1128,133 @@ public class StartupChecks
                         Joiner.on(", ").join(existing), SchemaConstants.AUTH_KEYSPACE_NAME));
         else
             return Optional.empty();
+    };
+
+    public static final StartupCheck checkYamlConfig = new StartupCheck()
+    {
+        @Override
+        public void execute(StartupChecksOptions options) throws StartupException
+        {
+            if (options.isDisabled(getStartupCheckType()))
+                return;
+
+            if (Murmur3Partitioner.instance != DatabaseDescriptor.getPartitioner())
+                logger.warn("Not using murmur3 partitioner ({}). {}", DatabaseDescriptor.getPartitioner().getClass().getName(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getEndpointSnitch() instanceof SimpleSnitch)
+                logger.warn("SimpleSnitch is only for dev/test environments. {}", WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getNumTokens() > 16)
+                logger.warn("num_tokens {} too high. Values over 16 poorly impact repairs and node bootstrapping/decommissioning. {}",
+                            DatabaseDescriptor.getNumTokens(), WARN_SUFFIX);
+
+            if (!BtiFormat.NAME.equals(DatabaseDescriptor.getSelectedSSTableFormat().name()))
+                logger.warn("Trie-based SSTables (bti) should always be the default (current is {}). {}", DatabaseDescriptor.getSelectedSSTableFormat().name(), WARN_SUFFIX);
+
+            // ServerTestUtils.prepare() enables transient replication, so we have to skip this when we're inside a unit test
+            if(DatabaseDescriptor.isTransientReplicationEnabled() && "cassandra.testtag_IS_UNDEFINED".equals(CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG.getString()))
+                throw new StartupException(StartupException.ERR_WRONG_CONFIG, "Transient Replication cannot be used in HCD.");
+
+            if(DatabaseDescriptor.getMaterializedViewsEnabled())
+                logger.warn("Materialised Views should not be enabled. {}", WARN_SUFFIX);
+
+            // skip this when we're inside a unit test
+            if(DatabaseDescriptor.getSASIIndexesEnabled() && "cassandra.testtag_IS_UNDEFINED".equals(CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG.getString()))
+                throw new StartupException(StartupException.ERR_WRONG_CONFIG, "SASI cannot be used in HCD. All SASI indexes must be dropped and this option disabled.");
+
+            if(DatabaseDescriptor.enableDropCompactStorage())
+                logger.warn("Using `DROP COMPACT STORAGE` on tables should not be enabled. {}", WARN_SUFFIX);
+
+            if(null != DatabaseDescriptor.getDefaultCompaction()
+                    && !UnifiedCompactionStrategy.class.getSimpleName().equals(DatabaseDescriptor.getDefaultCompaction().class_name))
+                logger.warn("UnifiedCompactionStrategy should always be the default. {}", WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getTombstoneFailThreshold() > 100000)
+                logger.warn("Guardrails value {} for tombstone_failure_threshold is too high (>100000). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getTombstoneFailThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getBatchSizeFailThresholdInKiB() > 640)
+                logger.warn("Guardrails value {} for batch_size_fail_threshold_in_kb is too high (>640). {}",
+                        DatabaseDescriptor.getBatchSizeFailThresholdInKiB(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getColumnsPerTableFailThreshold() > 200)
+                logger.warn("Guardrails value {} for columns_per_table_fail_threshold is too high (>200). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getColumnsPerTableFailThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getFieldsPerUDTFailThreshold() > 100)
+                logger.warn("Guardrails value {} for fields_per_udt_fail_threshold is too high (>100). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getFieldsPerUDTFailThreshold(), WARN_SUFFIX);
+
+            DataStorageSpec.LongBytesBound collectionSizeWarnThreshold = DatabaseDescriptor.getGuardrailsConfig().getCollectionSizeWarnThreshold();
+            if (collectionSizeWarnThreshold != null && collectionSizeWarnThreshold.toKibibytes() > 10480)
+                logger.warn("Guardrails value {} for collection_size_warn_threshold is too high (>10480). {}",
+                            collectionSizeWarnThreshold, WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getItemsPerCollectionWarnThreshold() > 200)
+                logger.warn("Guardrails value {} for items_per_collection_warn_threshold is too high (>200). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getItemsPerCollectionWarnThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getTablesWarnThreshold() > 100)
+                logger.warn("Guardrails value {} for tables_warn_threshold is too high (>100). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getTablesWarnThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getTablesFailThreshold() > 200)
+                logger.warn("Guardrails value {} for tables_fail_threshold is too high (>200). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getTablesFailThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductFailThreshold() > 25)
+                logger.warn("Guardrails value {} for in_select_cartesian_product_fail_threshold is too high (>25). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductFailThreshold(), WARN_SUFFIX);
+
+            if (DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectFailThreshold() > 20)
+                logger.warn("Guardrails value {} for partition_keys_in_select_fail_threshold is too high (>20). {}",
+                            DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectFailThreshold(), WARN_SUFFIX);
+
+            if (!DatabaseDescriptor.getGuardrailsConfig().getWriteConsistencyLevelsDisallowed().contains(ConsistencyLevel.ANY))
+                logger.warn("Guardrails value \"{}\" for write_consistency_levels_disallowed does not contain \"ANY\". {}",
+                            StringUtils.join(DatabaseDescriptor.getGuardrailsConfig().getWriteConsistencyLevelsDisallowed(), ','), WARN_SUFFIX);
+        }
+    };
+
+    public static final StartupCheck checkTableSettings = new StartupCheck()
+    {
+        @Override
+        public void execute(StartupChecksOptions options)
+        {
+            if (options.isDisabled(getStartupCheckType()))
+                return;
+                
+            List<String> stcsOrLcsTables = new ArrayList<>();
+            List<String> compactTables = new ArrayList<>();
+            List<String> nonSAITables = new ArrayList<>();
+            for (String ksName : Schema.instance.getUserKeyspaces())
+            {
+                KeyspaceMetadata ks = Schema.instance.getKeyspaceMetadata(ksName);
+                if (ks == null)
+                    continue;
+                for (TableMetadata t : ks.tables)
+                {
+                    if (SizeTieredCompactionStrategy.class == t.params.compaction.klass() || LeveledCompactionStrategy.class == t.params.compaction.klass())
+                        stcsOrLcsTables.add(t.keyspace + '.' + t.name);
+                    if (t.isCompactTable())
+                        compactTables.add(t.keyspace + '.' + t.name);
+                    for (IndexMetadata i : t.indexes)
+                        if (!StorageAttachedIndex.class.getName().equals(i.getIndexClassName()))
+                            nonSAITables.add(t.keyspace + '.' + t.name);
+                }
+            }
+
+            if (!stcsOrLcsTables.isEmpty())
+                logger.warn("The following tables using STCS and LCS should be altered to use UnifiedCompactionStrategy (UCS): {}. {}",
+                            StringUtils.join(stcsOrLcsTables, ','), WARN_SUFFIX);
+
+            if (!compactTables.isEmpty())
+                logger.warn("The following tables are `WITH COMPACT STORAGE` and need to be manually migrated to normal tables (Avoid using `DROP COMPACT STORAGE`): {}. {}",
+                        StringUtils.join(compactTables, ','), WARN_SUFFIX);
+
+            if (!nonSAITables.isEmpty())
+                logger.warn("The following tables with non-SAI indexes should be altered to use SAI: {}. {}",
+                        StringUtils.join(nonSAITables, ','), WARN_SUFFIX);
+        }
     };
 }

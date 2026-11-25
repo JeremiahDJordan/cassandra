@@ -116,6 +116,53 @@ public final class Guardrails implements GuardrailsMBean
                                : format("Tables cannot have more than %s secondary indexes, aborting the creation of secondary index %s",
                                         threshold, what));
 
+    public static final MaxThreshold sasiIndexesPerTable =
+    new MaxThreshold("sasi_indexes_per_table",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getSasiIndexesPerTableWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getSasiIndexesPerTableFailThreshold(),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Creating SASI index %s, current number of indexes %s exceeds warning threshold of %s.",
+                                        what, value, threshold)
+                               : format("Tables cannot have more than %s SASI indexes, aborting the creation of secondary index %s",
+                                        threshold, what));
+
+    public static final MaxThreshold saiIndexesPerTable =
+    new MaxThreshold("sai_indexes_per_table",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getStorageAttachedIndexesPerTableWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getStorageAttachedIndexesPerTableFailThreshold(),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Creating StorageAttachedIndex secondary index %s, current number of StorageAttachedIndex secondary indexes %s exceeds warning threshold of %s.",
+                                        what, value, threshold)
+                               : format("Tables cannot have more than %s StorageAttachedIndex secondary indexes, aborting the creation of secondary index %s",
+                                        threshold, what));
+
+    public static final MaxThreshold saiIndexesTotal =
+    new MaxThreshold("sai_indexes_total",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getStorageAttachedIndexesTotalWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getStorageAttachedIndexesTotalFailThreshold(),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Creating StorageAttachedIndex secondary index %s, current number of StorageAttachedIndex secondary indexes across all keyspaces %s exceeds warning threshold of %s.",
+                                        what, value, threshold)
+                               : format("Cannot have more than %s StorageAttachedIndex secondary indexes across all keyspaces, aborting the creation of secondary index %s",
+                                        threshold, what));
+
+    /**
+     * Guardrail on the number of trusted custom secondary indexes per table, counted per implementation class.
+     */
+    public static final MaxThreshold trustedIndexesPerTable =
+    new MaxThreshold("trusted_indexes_per_table",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getTrustedIndexesPerTableWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getTrustedIndexesPerTableFailThreshold(),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Creating trusted custom secondary index %s, current number of indexes of the same class %s exceeds warning threshold of %s.",
+                                        what, value, threshold)
+                               : format("Tables cannot have more than %s trusted custom secondary indexes of the same class, aborting the creation of secondary index %s",
+                                        threshold, what));
+
     /**
      * Guardrail disabling user's ability to create secondary indexes
      */
@@ -169,6 +216,12 @@ public final class Guardrails implements GuardrailsMBean
                    null,
                    state -> CONFIG_PROVIDER.getOrCreate(state).getUserTimestampsEnabled(),
                    "User provided timestamps (USING TIMESTAMP)");
+
+    public static final EnableFlag loggedBatchEnabled =
+    new EnableFlag("logged_batch",
+                   null,
+                   state -> CONFIG_PROVIDER.getOrCreate(state).getLoggedBatchEnabled(),
+                   "LOGGED batch");
 
     public static final EnableFlag groupByEnabled =
     new EnableFlag("group_by",
@@ -288,6 +341,20 @@ public final class Guardrails implements GuardrailsMBean
                                         what, value, threshold));
 
     /**
+     * Guardrail on the weight (bytes) of elements returned within page.
+     */
+    public static final MaxThreshold pageWeight =
+    new MaxThreshold("page_weight",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getPageWeightWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getPageWeightFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Query for table %s with page weight %s bytes exceeds warning threshold of %s bytes.",
+                                        what, value, threshold)
+                               : format("Aborting query for table %s, page weight %s bytes exceeds fail threshold of %s bytes.",
+                                        what, value, threshold));
+
+    /**
      * Guardrail on the number of partition keys in the IN clause.
      */
     public static final MaxThreshold partitionKeysInSelect =
@@ -329,6 +396,15 @@ public final class Guardrails implements GuardrailsMBean
                    null,
                    state -> CONFIG_PROVIDER.getOrCreate(state).getSimpleStrategyEnabled(),
                    "SimpleStrategy");
+
+    /**
+     * Guardrail disabling use of Counters
+     */
+    public static final EnableFlag counterEnabled =
+    new EnableFlag("counter",
+                   null,
+                   state -> CONFIG_PROVIDER.getOrCreate(state).getCounterEnabled(),
+                   "Counter");
 
     /**
      * Guardrail on the number of restrictions created by a cartesian product of a CQL's {@code IN} query.
@@ -546,6 +622,18 @@ public final class Guardrails implements GuardrailsMBean
                             what, value, isWarning ? "warning" : "failure", threshold));
 
     /**
+     * Guardrail on the maximum value for the rerank_k parameter, an ANN query option.
+     */
+    public static final MaxThreshold annRerankKMaxValue =
+    new MaxThreshold("sai_ann_rerank_k_max_value",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getSaiAnnRerankKWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getSaiAnnRerankKFailThreshold(),
+                      (isWarning, what, value, threshold) ->
+                      format("%s specifies rerank_k=%s, this exceeds the %s threshold of %s.",
+                             what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
      * Guardrail on the data disk usage on the local node, used by a periodic task to calculate and propagate that status.
      * See {@link org.apache.cassandra.service.disk.usage.DiskUsageMonitor} and {@link DiskUsageBroadcaster}.
      */
@@ -615,6 +703,8 @@ public final class Guardrails implements GuardrailsMBean
         long minNotifyInterval = CassandraRelevantProperties.DISK_USAGE_NOTIFY_INTERVAL_MS.getLong();
         localDataDiskUsage.minNotifyIntervalInMs(minNotifyInterval);
         replicaDiskUsage.minNotifyIntervalInMs(minNotifyInterval);
+        collectionSize.minNotifyIntervalInMs(minNotifyInterval);
+        itemsPerCollection.minNotifyIntervalInMs(minNotifyInterval);
     }
 
     /**
@@ -727,6 +817,58 @@ public final class Guardrails implements GuardrailsMBean
                    "Executing a query on secondary indexes without partition key restriction might degrade performance",
                    state -> CONFIG_PROVIDER.getOrCreate(state).getNonPartitionRestrictedQueryEnabled(),
                    "Non-partition key restricted query");
+    public static final Threshold scannedTombstones =
+    new MaxThreshold("scanned_tombstones",
+                      null,
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getTombstoneWarnThreshold(),
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getTombstoneFailThreshold(),
+                      (isWarning, what, v, t) -> isWarning ?
+                                                 format("Scanned over %s tombstone rows for query %1.512s - more than the warning threshold %s", v, what, t) :
+                                                 format("Scanned over %s tombstone rows during query %1.512s - more than the maximum allowed %s; query aborted", v, what, t));
+
+
+    public static final Threshold batchSize =
+    new MaxThreshold("batch_size",
+                      null,
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getBatchSizeWarnThreshold(),
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getBatchSizeFailThreshold(),
+                      (isWarning, what, v, t) -> isWarning
+                                                 ? format("Batch for %s is of size %s, exceeding specified warning threshold %s", what, v, t)
+                                                 : format("Batch for %s is of size %s, exceeding specified failure threshold %s", what, v, t));
+
+    public static final Threshold unloggedBatchAcrossPartitions =
+    new MaxThreshold("unlogged_batch_across_partitions",
+                      null,
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getUnloggedBatchAcrossPartitionsWarnThreshold(),
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getUnloggedBatchAcrossPartitionsFailThreshold(),
+                      (x, what, v, t) -> format("Unlogged batch covering %s partitions detected " +
+                                                "against table%s %s. You should use a logged batch for " +
+                                                "atomicity, or asynchronous writes for performance.",
+                                                v, what.contains(", ") ? "s" : "", what));
+
+    /**
+     * Guardrail on the number of rows that a SELECT query with LIMIT/OFFSET can skip.
+     */
+    public static final Threshold offsetRows =
+    new MaxThreshold("offset_rows",
+                     null,
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getOffsetRowsWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getOffsetRowsFailThreshold(),
+                     (isWarning, what, v, t) -> isWarning
+                                                ? format("%s requested to skip %s rows, this exceeds the warning threshold of %s.", what, v, t)
+                                                : format("%s requested to skip %s rows, this exceeds the failure threshold of %s.", what, v, t));
+
+    /**
+     * Guardrail on the number of query filtering operations per SELECT query (after analysis).
+     */
+    public static final Threshold queryFilters =
+    new MaxThreshold("query_filters",
+                      null,
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getQueryFiltersWarnThreshold(),
+                      state -> CONFIG_PROVIDER.getOrCreate(state).getQueryFiltersFailThreshold(),
+                      (isWarning, what, v, t) -> isWarning
+                                                 ? format("%s has %s column value filters after analysis, this exceeds the warning threshold of %s.", what, v, t)
+                                                 : format("%s has %s column value filters after analysis, this exceeds the failure threshold of %s.", what, v, t));
 
     public static final EnableFlag unsetTrainingMinFrequency =
     new EnableFlag("unset_training_min_frequency_enabled",
@@ -832,6 +974,60 @@ public final class Guardrails implements GuardrailsMBean
     public boolean getSecondaryIndexesEnabled()
     {
         return DEFAULT_CONFIG.getSecondaryIndexesEnabled();
+    }
+
+    @Override
+    public int getStorageAttachedIndexesPerTableWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getStorageAttachedIndexesPerTableWarnThreshold();
+    }
+
+    @Override
+    public int getStorageAttachedIndexesPerTableFailThreshold()
+    {
+        return DEFAULT_CONFIG.getStorageAttachedIndexesPerTableFailThreshold();
+    }
+
+    @Override
+    public void setStorageAttachedIndexesPerTableThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setStorageAttachedIndexesPerTableThreshold(warn, fail);
+    }
+
+    @Override
+    public int getStorageAttachedIndexesTotalWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getStorageAttachedIndexesPerTableWarnThreshold();
+    }
+
+    @Override
+    public int getStorageAttachedIndexesTotalFailThreshold()
+    {
+        return DEFAULT_CONFIG.getStorageAttachedIndexesPerTableFailThreshold();
+    }
+
+    @Override
+    public void setStorageAttachedIndexesTotalThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setStorageAttachedIndexesTotalThreshold(warn, fail);
+    }
+
+    @Override
+    public int getTrustedIndexesPerTableWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getTrustedIndexesPerTableWarnThreshold();
+    }
+
+    @Override
+    public int getTrustedIndexesPerTableFailThreshold()
+    {
+        return DEFAULT_CONFIG.getTrustedIndexesPerTableFailThreshold();
+    }
+
+    @Override
+    public void setTrustedIndexesPerTableThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setTrustedIndexesPerTableThreshold(warn, fail);
     }
 
     @Override
@@ -1117,6 +1313,18 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
+    public boolean getLoggedBatchEnabled()
+    {
+        return DEFAULT_CONFIG.getLoggedBatchEnabled();
+    }
+
+    @Override
+    public void setLoggedBatchEnabled(boolean enabled)
+    {
+        DEFAULT_CONFIG.setLoggedBatchEnabled(enabled);
+    }
+
+    @Override
     public boolean getDropTruncateTableEnabled()
     {
         return DEFAULT_CONFIG.getDropTruncateTableEnabled();
@@ -1188,6 +1396,26 @@ public final class Guardrails implements GuardrailsMBean
     public void setPageSizeInBytesThreshold(@Nullable String warnSize, @Nullable String failSize)
     {
         DEFAULT_CONFIG.setPageSizeInBytesThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getPageWeightWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getPageWeightWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getPageWeightFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getPageWeightFailThreshold());
+    }
+
+    @Override
+    public void setPageWeightThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setPageWeightThreshold(intSizeFromString(warnSize), intSizeFromString(failSize));
     }
 
     @Override
@@ -1584,6 +1812,24 @@ public final class Guardrails implements GuardrailsMBean
     public void setVectorDimensionsThreshold(int warn, int fail)
     {
         DEFAULT_CONFIG.setVectorDimensionsThreshold(warn, fail);
+    }
+
+    @Override
+    public int getSaiAnnRerankKWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getSaiAnnRerankKWarnThreshold();
+    }
+
+    @Override
+    public int getSaiAnnRerankKFailThreshold()
+    {
+        return DEFAULT_CONFIG.getSaiAnnRerankKFailThreshold();
+    }
+
+    @Override
+    public void setSaiAnnRerankKThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setSaiAnnRerankKThreshold(warn, fail);
     }
 
     @Override
@@ -2033,6 +2279,42 @@ public final class Guardrails implements GuardrailsMBean
         DEFAULT_CONFIG.setZstdCompressionLevelThreshold(warn, fail);
     }
 
+    @Override
+    public int getOffsetRowsWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getOffsetRowsWarnThreshold();
+    }
+
+    @Override
+    public int getOffsetRowsFailThreshold()
+    {
+        return DEFAULT_CONFIG.getOffsetRowsFailThreshold();
+    }
+
+    @Override
+    public void setOffsetRowsThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setOffsetRowsThreshold(warn, fail);
+    }
+
+    @Override
+    public int getQueryFiltersWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getQueryFiltersWarnThreshold();
+    }
+
+    @Override
+    public int getQueryFiltersFailThreshold()
+    {
+        return DEFAULT_CONFIG.getQueryFiltersFailThreshold();
+    }
+
+    @Override
+    public void setQueryFiltersThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setQueryFiltersThreshold(warn, fail);
+    }
+
     private static String toCSV(Set<String> values)
     {
         return values == null || values.isEmpty() ? "" : String.join(",", values);
@@ -2072,6 +2354,11 @@ public final class Guardrails implements GuardrailsMBean
         return size == null ? -1 : size.toBytes();
     }
 
+    private static Integer sizeToBytes(@Nullable DataStorageSpec.IntBytesBound size)
+    {
+        return size == null ? -1 : size.toBytes();
+    }
+
     private static String sizeToString(@Nullable DataStorageSpec size)
     {
         return size == null ? null : size.toString();
@@ -2080,6 +2367,11 @@ public final class Guardrails implements GuardrailsMBean
     private static DataStorageSpec.LongBytesBound sizeFromString(@Nullable String size)
     {
         return StringUtils.isEmpty(size) ? null : new DataStorageSpec.LongBytesBound(size);
+    }
+
+    private static DataStorageSpec.IntBytesBound intSizeFromString(@Nullable String size)
+    {
+        return StringUtils.isEmpty(size) ? null : new DataStorageSpec.IntBytesBound(size);
     }
 
     private static String durationToString(@Nullable DurationSpec duration)

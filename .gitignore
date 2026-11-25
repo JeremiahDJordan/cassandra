@@ -62,15 +62,22 @@ nbactions.xml
 #VS code
 .vscode/
 
+# Aider (aider.chat)
+.aider*
+
 # Maven, etc.
 out/
 target/
+
+# AI agents
+.ai/
 
 # General
 **/__pycache__
 *.pyc
 *~
 *.bak
+*.log
 *.sw[o,p]
 *.tmp
 .DS_Store

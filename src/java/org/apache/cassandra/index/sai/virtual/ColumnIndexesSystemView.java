@@ -27,7 +27,9 @@ import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -91,18 +93,19 @@ public class ColumnIndexesSystemView extends AbstractVirtualTable
 
                 if (group != null)
                 {
-                    group.getIndexes().forEach(i -> {
-                        StorageAttachedIndex index = (StorageAttachedIndex) i;
-                        String indexName = index.identifier().indexName;
+                    for (Index index : group.getIndexes())
+                    {
+                        IndexContext context = ((StorageAttachedIndex) index).getIndexContext();
+                        String indexName = context.getIndexName();
 
                         dataset.row(ks.name, indexName)
                                .column(TABLE_NAME, cfs.name)
-                               .column(COLUMN_NAME, index.termType().columnName())
+                               .column(COLUMN_NAME, context.getColumnName())
                                .column(IS_QUERYABLE, manager.isIndexQueryable(index))
                                .column(IS_BUILDING, manager.isIndexBuilding(indexName))
-                               .column(IS_STRING, index.termType().isLiteral())
-                               .column(ANALYZER, index.hasAnalyzer() ? index.analyzer().toString() : "NoOpAnalyzer");
-                    });
+                               .column(IS_STRING, context.isLiteral())
+                               .column(ANALYZER, context.getAnalyzerFactory().toString());
+                    }
                 }
             }
         }

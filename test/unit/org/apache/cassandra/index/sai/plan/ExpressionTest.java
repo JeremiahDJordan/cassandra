@@ -22,12 +22,13 @@ import java.nio.ByteBuffer;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class ExpressionTest
 {
@@ -35,11 +36,10 @@ public class ExpressionTest
     @Test
     public void testBoundHashCode()
     {
-        IndexTermType indexTermType = SAITester.createIndexTermType(UTF8Type.instance);
         ByteBuffer buf1 = UTF8Type.instance.decompose("blah");
-        Expression.Bound b1 = new Expression.Bound(buf1, indexTermType, true);
+        Expression.Bound b1 = new Expression.Bound(buf1, UTF8Type.instance, true);
         ByteBuffer buf2 = UTF8Type.instance.decompose("blah");
-        Expression.Bound b2 = new Expression.Bound(buf2, indexTermType, true);
+        Expression.Bound b2 = new Expression.Bound(buf2, UTF8Type.instance, true);
         assertEquals(b1, b2);
         assertEquals(b1.hashCode(), b2.hashCode());
     }
@@ -47,12 +47,85 @@ public class ExpressionTest
     @Test
     public void testNotMatchingBoundHashCode()
     {
-        IndexTermType indexTermType = SAITester.createIndexTermType(UTF8Type.instance);
         ByteBuffer buf1 = UTF8Type.instance.decompose("blah");
-        Expression.Bound b1 = new Expression.Bound(buf1, indexTermType, true);
+        Expression.Bound b1 = new Expression.Bound(buf1, UTF8Type.instance, true);
         ByteBuffer buf2 = UTF8Type.instance.decompose("blah2");
-        Expression.Bound b2 = new Expression.Bound(buf2, indexTermType, true);
+        Expression.Bound b2 = new Expression.Bound(buf2, UTF8Type.instance, true);
         assertNotEquals(b1, b2);
         assertNotEquals(b1.hashCode(), b2.hashCode());
+    }
+
+    @Test
+    public void toStringRedactionTest()
+    {
+        // test a few operators, just enough to see different variants to the string representations
+        Expression expression = makeExpression(Operator.EQ);
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: EQ, lower: (?, true), upper: (?, true), exclusions: []}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: EQ, lower: (sensitive, true), upper: (sensitive, true), exclusions: []}");
+
+        expression = makeExpression(Operator.GT);
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (?, false), upper: (null, false), exclusions: []}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (sensitive, false), upper: (null, false), exclusions: []}");
+
+        expression = makeExpression(Operator.GTE);
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (?, true), upper: (null, false), exclusions: []}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (sensitive, true), upper: (null, false), exclusions: []}");
+
+        expression = makeExpression(Operator.LT);
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (null, false), upper: (?, false), exclusions: []}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (null, false), upper: (sensitive, false), exclusions: []}");
+
+        expression = makeExpression(Operator.LTE);
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (null, false), upper: (?, true), exclusions: []}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (null, false), upper: (sensitive, true), exclusions: []}");
+
+        // test exclusions, which also need redaction
+        expression = new Expression(SAITester.createIndexContext("col", UTF8Type.instance));
+        expression.add(Operator.GT, UTF8Type.instance.decompose("sensitive_1"));
+        expression.add(Operator.NEQ, UTF8Type.instance.decompose("sensitive_2"));
+        assertThat(expression.toString(true))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (?, false), upper: (null, false), exclusions: [?]}");
+        assertThat(expression.toString(false))
+                .isEqualTo("Expression{name: col, op: RANGE, lower: (sensitive_1, false), upper: (null, false), exclusions: [sensitive_2]}");
+    }
+
+    @Test
+    public void testWildcardFreePatternsAreEqualities()
+    {
+        // wildcard-free LIKE patterns (LIKE_MATCHES without '%' or '_') match a single term: served as equalities
+        // on their unescaped literal
+        assertEquals(Expression.Op.EQ, makeExpression(Operator.LIKE_MATCHES, "abc").getOp());
+        assertEquals(makeExpression(Operator.EQ, "abc"), makeExpression(Operator.LIKE_MATCHES, "abc"));
+        assertEquals(makeExpression(Operator.EQ, "é日😀_%\\"), makeExpression(Operator.LIKE_MATCHES, "é日😀\\_\\%\\\\"));
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_MATCHES, "a%c").getOp());
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_MATCHES, "a_c").getOp());
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_MATCHES, "a\\\\_").getOp());
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_MATCHES, "%abc%").getOp());
+        // the other pattern operators carry the literal left once their leading/trailing wildcards were trimmed
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_SUFFIX, "abc").getOp());
+        assertEquals(Expression.Op.AUTOMATON, makeExpression(Operator.LIKE_CONTAINS, "abc").getOp());
+        assertEquals(Expression.Op.PREFIX, makeExpression(Operator.LIKE_PREFIX, "abc").getOp());
+    }
+
+    private static Expression makeExpression(Operator op)
+    {
+        return makeExpression(op, "sensitive");
+    }
+
+    private static Expression makeExpression(Operator op, String value)
+    {
+        Expression expression = new Expression(SAITester.createIndexContext("col", UTF8Type.instance));
+        expression.add(op, UTF8Type.instance.decompose(value));
+        return expression;
     }
 }

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,7 +48,8 @@ public class SlabAllocator extends MemtableBufferAllocator
 {
     private static final Logger logger = LoggerFactory.getLogger(SlabAllocator.class);
 
-    private final static int REGION_SIZE = 1024 * 1024;
+    @VisibleForTesting
+    public final static int REGION_SIZE = 1024 * 1024;
     private final static int MAX_CLONED_SIZE = 128 * 1024; // bigger than this don't go in the region
 
     // globally stash any Regions we allocate but are beaten to using, and use these up before allocating any more
@@ -72,6 +74,17 @@ public class SlabAllocator extends MemtableBufferAllocator
     public EnsureOnHeap ensureOnHeap()
     {
         return ensureOnHeap;
+    }
+
+    @Override
+    public long unusedReservedOnHeapMemory()
+    {
+        if (!allocateOnHeapOnly)
+            return 0;
+        Region current = currentRegion.get();
+        if (current == null)
+            return 0;
+        return current.unusedReservedMemory();
     }
 
     public ByteBuffer allocate(int size)
@@ -119,6 +132,14 @@ public class SlabAllocator extends MemtableBufferAllocator
         super.setDiscarded();
     }
 
+    @Override
+    public void overwriteAllData()
+    {
+        assert !isLive();
+        for (Region region : offHeapRegions)
+            ByteBufferUtil.overwriteWithRandomBytes(region.data);
+    }
+
     /**
      * Get the current region, or, if there is no current region, allocate a new one
      */
@@ -152,9 +173,10 @@ public class SlabAllocator extends MemtableBufferAllocator
         }
     }
 
-    public Cloner cloner(OpOrder.Group writeOp)
+    @Override
+    public Cloner cloner(OpOrder.Group opGroup)
     {
-        return allocator(writeOp);
+        return allocator(opGroup);
     }
 
     /**
@@ -210,6 +232,11 @@ public class SlabAllocator extends MemtableBufferAllocator
         {
             return "Region@" + System.identityHashCode(this) +
                    "waste=" + Math.max(0, data.capacity() - nextFreeOffset.get());
+        }
+
+        long unusedReservedMemory()
+        {
+            return data.capacity() - nextFreeOffset.get();
         }
     }
 }

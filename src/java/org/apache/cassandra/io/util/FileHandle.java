@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.nio.ByteOrder;
 import java.util.Optional;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
@@ -24,15 +25,21 @@ import java.util.function.Function;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.CompressionMetadata;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
+import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.RefCounted;
 import org.apache.cassandra.utils.concurrent.SharedCloseableImpl;
 
+import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.config.Config.DiskAccessMode;
 
 /**
@@ -56,9 +63,14 @@ public class FileHandle extends SharedCloseableImpl
         RETAIN_FILE_OPEN
     }
 
+    private static final Logger logger = LoggerFactory.getLogger(FileHandle.class);
+
     public final ChannelProxy channel;
 
     public final long onDiskLength;
+    private final ByteOrder order;
+
+    public final SliceDescriptor sliceDescriptor;
 
     /*
      * Rebufferer factory to use when constructing RandomAccessReaders
@@ -84,6 +96,7 @@ public class FileHandle extends SharedCloseableImpl
                        ChannelProxy channel,
                        RebuffererFactory rebuffererFactory,
                        CompressionMetadata compressionMetadata,
+                       ByteOrder order,
                        long onDiskLength,
                        DiskAccessMode diskAccessMode,
                        ChunkCache chunkCache,
@@ -91,12 +104,14 @@ public class FileHandle extends SharedCloseableImpl
                        DoubleSupplier crcCheckChanceSupplier,
                        long lengthOverride,
                        int bufferSize,
-                       BufferType bufferType)
+                       BufferType bufferType,
+                       SliceDescriptor sliceDescriptor)
     {
         super(cleanup);
         this.rebuffererFactory = rebuffererFactory;
         this.channel = channel;
         this.compressionMetadata = Optional.ofNullable(compressionMetadata);
+        this.order = order;
         this.onDiskLength = onDiskLength;
         this.diskAccessMode = diskAccessMode;
         this.chunkCache = chunkCache;
@@ -105,6 +120,7 @@ public class FileHandle extends SharedCloseableImpl
         this.lengthOverride = lengthOverride;
         this.bufferSize = bufferSize;
         this.bufferType = bufferType;
+        this.sliceDescriptor = sliceDescriptor;
     }
 
     private FileHandle(FileHandle copy)
@@ -113,6 +129,7 @@ public class FileHandle extends SharedCloseableImpl
         channel = copy.channel;
         rebuffererFactory = copy.rebuffererFactory;
         compressionMetadata = copy.compressionMetadata;
+        order = copy.order;
         onDiskLength = copy.onDiskLength;
         diskAccessMode = copy.diskAccessMode;
         chunkCache = copy.chunkCache;
@@ -121,6 +138,7 @@ public class FileHandle extends SharedCloseableImpl
         lengthOverride = copy.lengthOverride;
         bufferSize = copy.bufferSize;
         bufferType = copy.bufferType;
+        sliceDescriptor = copy.sliceDescriptor;
     }
 
     public Builder toBuilder()
@@ -133,7 +151,9 @@ public class FileHandle extends SharedCloseableImpl
                .withLengthOverride(lengthOverride)
                .withChunkCache(chunkCache)
                .bufferSize(bufferSize)
-               .bufferType(bufferType);
+               .bufferType(bufferType)
+               .order(order)
+               .slice(sliceDescriptor);
     }
 
     /**
@@ -149,9 +169,18 @@ public class FileHandle extends SharedCloseableImpl
         return channel.filePath();
     }
 
+    /**
+     * @return the length of the data readable through this handle, i.e. the {@link RandomAccessReader#length()} of its
+     * readers. For an {@link Builder#encryptionOnly() encryption-only} file opened without a
+     * {@link Builder#withLengthOverride length override} this is only an upper bound: it is the usable end of the
+     * file's last chunk, whereas the content may end earlier in that chunk (e.g. the row index, whose last chunk is
+     * padded on disk; see {@link RandomAccessReader#bytesRemaining()}). A truncated file that does not end with a full
+     * chunk keeps its physical length if it ends in the usable part of a chunk (reading that chunk reports it as
+     * corrupted), and cannot be opened if it ends inside a hole.
+     */
     public long dataLength()
     {
-        return compressionMetadata.map(c -> c.dataLength).orElseGet(rebuffererFactory::fileLength);
+        return rebuffererFactory.fileLength();
     }
 
     public RebuffererFactory rebuffererFactory()
@@ -187,22 +216,51 @@ public class FileHandle extends SharedCloseableImpl
     }
 
     /**
-     * Create {@link RandomAccessReader} with configured method of reading content of the file.
+     * Create {@link RandomAccessReader} with configured method of reading content of the file. Positions the reader
+     * at the start of the file or the start of the data if the handle is created for a slice (see {@link SliceDescriptor}).
      *
      * @return RandomAccessReader for the file
      */
     public RandomAccessReader createReader()
     {
-        return createReader(null);
+        return createReader(ReadPattern.RANDOM);
     }
 
-    /**
-     * Create {@link RandomAccessReader} with configured method of reading content of the file.
-     * Reading from file will be rate limited by given {@link RateLimiter}.
-     *
-     * @param limiter RateLimiter to use for rate limiting read
-     * @return RandomAccessReader for the file
-     */
+    public RandomAccessReader createReaderForScan()
+    {
+        return createReaderForScan(null);
+    }
+
+    public RandomAccessReader createReaderForScan(RateLimiter limiter)
+    {
+        return createReader(limiter, true, sliceDescriptor.dataStart, ReadPattern.SEQUENTIAL);
+    }
+
+    public RandomAccessReader createReaderForScan(long position)
+    {
+        return createReader(null, true, position, ReadPattern.SEQUENTIAL);
+    }
+
+    public RandomAccessReader createReader(ReadPattern accessPattern)
+    {
+        return createReader(null, accessPattern);
+    }
+
+    public RandomAccessReader createReader(RateLimiter limiter, ReadPattern accessPattern)
+    {
+        return createReader(limiter, false, sliceDescriptor.dataStart, accessPattern);
+    }
+
+    public RandomAccessReader createReader(long position)
+    {
+        return createReader(null, false, position, ReadPattern.RANDOM);
+    }
+
+    public RandomAccessReader createReader(long position, ReadPattern accessPattern)
+    {
+        return createReader(null, false, position, accessPattern);
+    }
+
     public RandomAccessReader createReader(RateLimiter limiter)
     {
         return createReader(limiter, false);
@@ -217,40 +275,41 @@ public class FileHandle extends SharedCloseableImpl
     {
         if (onReaderClose == OnReaderClose.CLOSE_FILE)
         {
-            return new RandomAccessReader.RandomAccessReaderWithOwnFile(instantiateRebufferer(limiter, isScan), this);
+            Rebufferer.BufferHolder bufferHolder = sliceDescriptor.dataStart > 0
+                                                   ? Rebufferer.emptyBufferHolderAt(sliceDescriptor.dataStart)
+                                                   : Rebufferer.EMPTY;
+            return new RandomAccessReader.RandomAccessReaderWithOwnFile(instantiateRebufferer(limiter, isScan, ReadPattern.RANDOM), order, bufferHolder, this);
         }
         else if (onReaderClose == OnReaderClose.RETAIN_FILE_OPEN)
         {
-            return new RandomAccessReader(instantiateRebufferer(limiter, isScan));
+            return createReader(limiter, isScan, sliceDescriptor.dataStart, ReadPattern.RANDOM);
         }
         throw new IllegalArgumentException("Unknown close policy: " + onReaderClose);
     }
 
-    public FileDataInput createReader(long position)
+    public RandomAccessReader createReader(long position, boolean isScan)
     {
-        return createReader(position, false);
+        return createReader(null, isScan, position, ReadPattern.RANDOM);
     }
 
-    public FileDataInput createReader(long position, boolean isScan)
+    /**
+     * Create {@link RandomAccessReader} with configured method of reading content of the file.
+     * Reading from file will be rate limited by given {@link RateLimiter}.
+     *
+     * @param limiter RateLimiter to use for rate limiting read
+     * @param position Position in the file to start reading from
+     * @param accessPattern the access pattern expected for the reads made against the returned reader (this is
+     *                      mostly a hint that may optimize the reader for the provided patter, typically enabling
+     *                      prefetching for {@link ReadPattern#SEQUENTIAL}).
+     * @return RandomAccessReader for the file
+     */
+    public RandomAccessReader createReader(RateLimiter limiter, boolean forScan, long position, ReadPattern accessPattern)
     {
-        RandomAccessReader reader = createReader(null, isScan);
-        try
-        {
-            reader.seek(position);
-            return reader;
-        }
-        catch (Throwable t)
-        {
-            try
-            {
-                reader.close();
-            }
-            catch (Throwable t2)
-            {
-                t.addSuppressed(t2);
-            }
-            throw t;
-        }
+        assert position >= 0 : "Position must be non-negative - file: " + channel.filePath() + ", position: " + position;
+        Rebufferer.BufferHolder bufferHolder = position > 0
+                                               ? Rebufferer.emptyBufferHolderAt(position)
+                                               : Rebufferer.EMPTY;
+        return new RandomAccessReader(instantiateRebufferer(limiter, forScan, accessPattern), order, bufferHolder);
     }
 
     /**
@@ -264,21 +323,27 @@ public class FileHandle extends SharedCloseableImpl
             if (before >= metadata.dataLength)
                 return 0L;
             else
-                return metadata.chunkFor(before).offset;
-        }).orElse(before);
-        NativeLibrary.trySkipCache(channel.getFileDescriptor(), 0, position, file().absolutePath());
+                return metadata.chunkFor(before).offset - metadata.chunkFor(sliceDescriptor.sliceStart).offset;
+        }).orElse(before - sliceDescriptor.sliceStart);
+
+        if (position > 0)
+            channel.trySkipCache(0, position);
+        else
+            channel.trySkipCache(0, onDiskLength);
     }
 
-    public Rebufferer instantiateRebufferer(RateLimiter limiter)
+    public Rebufferer instantiateRebufferer(RateLimiter limiter, ReadPattern accessPattern)
     {
-        return instantiateRebufferer(limiter, false);
+        return instantiateRebufferer(limiter, false, accessPattern);
     }
 
-    public Rebufferer instantiateRebufferer(RateLimiter limiter, boolean isScan)
+    public Rebufferer instantiateRebufferer(RateLimiter limiter, boolean forScan, ReadPattern accessPattern)
     {
-        Rebufferer rebufferer = rebuffererFactory.instantiateRebufferer(isScan);
+        Rebufferer rebufferer = accessPattern == ReadPattern.SEQUENTIAL
+                                ? PrefetchingRebufferer.withPrefetching(rebuffererFactory, forScan)
+                                : rebuffererFactory.instantiateRebufferer(forScan);
 
-        if (limiter != null)
+        if (limiter != null && limiter.getRate() < Double.MAX_VALUE)
             rebufferer = new LimitingRebufferer(rebufferer, limiter, DiskOptimizationStrategy.MAX_BUFFER_SIZE);
         return rebufferer;
     }
@@ -291,17 +356,14 @@ public class FileHandle extends SharedCloseableImpl
         final ChannelProxy channel;
         final RebuffererFactory rebufferer;
         final CompressionMetadata compressionMetadata;
-        final Optional<ChunkCache> chunkCache;
 
         private Cleanup(ChannelProxy channel,
                         RebuffererFactory rebufferer,
-                        CompressionMetadata compressionMetadata,
-                        ChunkCache chunkCache)
+                        CompressionMetadata compressionMetadata)
         {
             this.channel = channel;
             this.rebufferer = rebufferer;
             this.compressionMetadata = compressionMetadata;
-            this.chunkCache = Optional.ofNullable(chunkCache);
         }
 
         public String name()
@@ -311,7 +373,8 @@ public class FileHandle extends SharedCloseableImpl
 
         public void tidy()
         {
-            chunkCache.ifPresent(cache -> cache.invalidateFile(name()));
+            // Note: we cannot release data held by the chunk cache at this point, because this would release data that
+            // is pre-cached by early open. Release is done during SSTableReader cleanup. See EarlyOpenCachingTest.
             try
             {
                 if (compressionMetadata != null)
@@ -348,8 +411,12 @@ public class FileHandle extends SharedCloseableImpl
         private int bufferSize = RandomAccessReader.DEFAULT_BUFFER_SIZE;
         private BufferType bufferType = BufferType.OFF_HEAP;
         private DiskAccessMode diskAccessMode = DiskAccessMode.standard;
+        private ByteOrder order = ByteOrder.BIG_ENDIAN;
         private long lengthOverride = -1;
         private MmappedRegionsCache mmappedRegionsCache;
+        private SliceDescriptor sliceDescriptor = SliceDescriptor.NONE;
+        private boolean adviseRandom = false;
+        private boolean encryptionOnly = false;
 
         public Builder(File file)
         {
@@ -432,6 +499,17 @@ public class FileHandle extends SharedCloseableImpl
         }
 
         /**
+         * Set the byte order to apply to each buffer.
+         * @param order
+         * @return
+         */
+        public Builder order(ByteOrder order)
+        {
+            this.order = order;
+            return this;
+        }
+
+        /**
          * Override the file length.
          *
          * @param lengthOverride Override file length (in bytes) so that read cannot go further than this value.
@@ -441,6 +519,38 @@ public class FileHandle extends SharedCloseableImpl
         public Builder withLengthOverride(long lengthOverride)
         {
             this.lengthOverride = lengthOverride;
+            return this;
+        }
+
+        public Builder slice(SliceDescriptor sliceDescriptor)
+        {
+            this.sliceDescriptor = sliceDescriptor;
+            return this;
+        }
+
+        public Builder adviseRandom()
+        {
+            adviseRandom = true;
+            return this;
+        }
+
+        /**
+         * Marks the file as encryption-only, i.e. written by
+         * {@link org.apache.cassandra.io.compress.EncryptedSequentialWriter}: it is read through an
+         * {@link EncryptedChunkReader} with the encryptor ({@link ICompressor#encryptionOnly()}) of the compressor of
+         * the {@link #withCompressionMetadata(CompressionMetadata) compression metadata}, and its logical length is
+         * computed from the file itself rather than taken from the metadata.
+         * <p>
+         * The compression metadata must be set, and its compressor must have an encryption-only part;
+         * conversely, an {@link CompressionMetadata#encryptedOnly(CompressionParams) encryption-only} metadata
+         * requires this flag. {@link #complete()} fails with an {@link IllegalStateException} otherwise. Only the
+         * parameters of the metadata are used, so an encryption-only instance is enough.
+         *
+         * @return this object
+         */
+        public Builder encryptionOnly()
+        {
+            this.encryptionOnly = true;
             return this;
         }
 
@@ -478,14 +588,20 @@ public class FileHandle extends SharedCloseableImpl
         {
             ChannelProxy channel = null;
             MmappedRegions regions = null;
+            checkEncryptionOnly();
+
             CompressionMetadata compressionMetadata = null;
             try
             {
                 compressionMetadata = this.compressionMetadata != null ? this.compressionMetadata.sharedCopy() : null;
                 channel = channelProxyFactory.apply(file);
 
-                long fileLength = (compressionMetadata != null) ? compressionMetadata.compressedFileLength : channel.size();
-                long length = lengthOverride > 0 ? lengthOverride : fileLength;
+                long fileLength;
+                if (compressionMetadata != null && !encryptionOnly)
+                    fileLength = compressionMetadata.compressedFileLength;
+                else
+                    fileLength = channel.size();
+                long length = lengthOverride >= 0 ? lengthOverride : fileLength;
 
                 RebuffererFactory rebuffererFactory;
                 if (length == 0)
@@ -496,42 +612,80 @@ public class FileHandle extends SharedCloseableImpl
                 {
                     if (compressionMetadata != null)
                     {
-                        regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, compressionMetadata, bufferSize)
-                                                              : MmappedRegions.map(channel, compressionMetadata);
-                        rebuffererFactory = maybeCached(new CompressedChunkReader.Mmap(channel, compressionMetadata, regions, crcCheckChanceSupplier));
+                        // Check if this is encryption rather than compression
+                        if (encryptionOnly)
+                        {
+                            // For encrypted files, we need to map the actual file size, not logical data length
+                            // MmappedRegions maps physical file regions, not logical data
+                            ICompressor encryptor = compressionMetadata.compressor().encryptionOnly();
+
+                            // Map the actual file size, with chunks aligned to CHUNK_SIZE
+                            int chunkSize = EncryptedSequentialWriter.CHUNK_SIZE;
+                            regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, fileLength, chunkSize, sliceDescriptor.sliceStart)
+                                                                  : MmappedRegions.map(channel, fileLength, chunkSize, sliceDescriptor.sliceStart, adviseRandom);
+                            // Without an explicit length override pass -1: EncryptedChunkReader then derives the
+                            // logical length from the file length minus the part of the last chunk that cannot hold
+                            // data (encryption padding and footer), if the file ends with a full chunk (see
+                            // EncryptedChunkReader.defaultLength)
+                            long encryptedOverrideLength = (lengthOverride >= 0) ? length : -1;
+                            rebuffererFactory = maybeCached(EncryptedChunkReader.createMmap(channel, regions, encryptor, compressionMetadata.parameters, fileLength, encryptedOverrideLength));
+                        }
+                        else
+                        {
+                            regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, compressionMetadata, bufferSize, sliceDescriptor.sliceStart)
+                                                                  : MmappedRegions.map(channel, compressionMetadata, sliceDescriptor.sliceStart, adviseRandom);
+                            rebuffererFactory = maybeCached(new CompressedChunkReader.Mmap(channel, compressionMetadata, regions, crcCheckChanceSupplier, sliceDescriptor.sliceStart));
+                        }
                     }
                     else
                     {
-                        regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, length, bufferSize)
-                                                              : MmappedRegions.map(channel, length, bufferSize);
-                        rebuffererFactory = new MmapRebufferer(channel, length, regions);
+                        regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, sliceDescriptor.dataEndOr(length), bufferSize, sliceDescriptor.sliceStart)
+                                                              : MmappedRegions.map(channel, sliceDescriptor.dataEndOr(length), bufferSize, sliceDescriptor.sliceStart, adviseRandom);
+                        rebuffererFactory = new MmapRebufferer(channel, sliceDescriptor.dataEndOr(length), regions);
+
                     }
                 }
                 else
                 {
+                    if (adviseRandom)
+                        logger.warn("adviseRandom ignored for non-mmapped FileHandle {}", file);
+
                     if (compressionMetadata != null)
                     {
-                        final CompressedChunkReader compressedChunkReader;
-                        if (DiskAccessMode.direct == diskAccessMode)
+                        // Check if this is encryption rather than compression
+                        if (encryptionOnly)
                         {
-                            compressedChunkReader = new CompressedChunkReader.Direct(channel, compressionMetadata, crcCheckChanceSupplier);
+                            ICompressor encryptor = compressionMetadata.compressor().encryptionOnly();
+                            // Without an explicit length override pass -1: EncryptedChunkReader then derives the
+                            // logical length from the file length minus the part of the last chunk that cannot hold
+                            // data (encryption padding and footer), if the file ends with a full chunk (see
+                            // EncryptedChunkReader.defaultLength)
+                            long encryptedOverrideLength = (lengthOverride >= 0) ? length : -1;
+                            rebuffererFactory = maybeCached(EncryptedChunkReader.createStandard(channel, encryptor, compressionMetadata.parameters, fileLength, encryptedOverrideLength));
+                        }
+                        else if (DiskAccessMode.direct == diskAccessMode)
+                        {
+                            rebuffererFactory = maybeCached(new CompressedChunkReader.Direct(channel, compressionMetadata, crcCheckChanceSupplier));
                         }
                         else
                         {
-                            compressedChunkReader = new CompressedChunkReader.Standard(channel, compressionMetadata, crcCheckChanceSupplier);
+                            rebuffererFactory = maybeCached(new CompressedChunkReader.Standard(channel, compressionMetadata, crcCheckChanceSupplier, sliceDescriptor.sliceStart));
                         }
-                        rebuffererFactory = maybeCached(compressedChunkReader);
                     }
                     else
                     {
                         int chunkSize = DiskOptimizationStrategy.roundForCaching(bufferSize, ChunkCache.roundUp);
-                        rebuffererFactory = maybeCached(new SimpleChunkReader(channel, length, bufferType, chunkSize));
+                        if (sliceDescriptor.chunkSize > 0 && sliceDescriptor.chunkSize < chunkSize)
+                            // if the chunk size in the slice was smaller than the one we used in the rebufferer,
+                            // we could end up aligning the file position to the value lower than the slice start
+                            chunkSize = sliceDescriptor.chunkSize;
+                        rebuffererFactory = maybeCached(new SimpleChunkReader(channel, sliceDescriptor.dataEndOr(length), bufferType, chunkSize, sliceDescriptor.sliceStart));
                     }
                 }
 
-                Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata, chunkCache);
-                return new FileHandle(cleanup, channel, rebuffererFactory, compressionMetadata, length, diskAccessMode, chunkCache,
-                                      mmappedRegionsCache, crcCheckChanceSupplier, lengthOverride, bufferSize, bufferType);
+                Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata);
+                return new FileHandle(cleanup, channel, rebuffererFactory, compressionMetadata, order, length, diskAccessMode, chunkCache,
+                                      mmappedRegionsCache, crcCheckChanceSupplier, lengthOverride, bufferSize, bufferType, sliceDescriptor);
             }
             catch (Throwable t)
             {
@@ -540,10 +694,27 @@ public class FileHandle extends SharedCloseableImpl
             }
         }
 
+        /**
+         * Checks that the {@link #encryptionOnly()} flag and the compression metadata agree.
+         */
+        private void checkEncryptionOnly()
+        {
+            checkState(!encryptionOnly || (compressionMetadata != null
+                                           && compressionMetadata.compressor() != null
+                                           && compressionMetadata.compressor().encryptionOnly() != null),
+                       "%s is marked as encryption-only but its compression metadata has no encrypting compressor " +
+                       "(compression parameters: %s)",
+                       file, compressionMetadata == null ? null : compressionMetadata.parameters);
+            checkState(encryptionOnly || compressionMetadata == null || !compressionMetadata.isEncryptionOnly(),
+                       "%s has encryption-only compression metadata but is not marked as encryption-only " +
+                       "(see FileHandle.Builder.encryptionOnly())",
+                       file);
+        }
+
         private RebuffererFactory maybeCached(ChunkReader reader)
         {
             if (chunkCache != null && chunkCache.capacity() > 0)
-                return chunkCache.wrap(reader);
+                return chunkCache.maybeWrap(reader);
             return reader;
         }
     }

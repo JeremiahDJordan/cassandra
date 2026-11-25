@@ -29,7 +29,7 @@ import org.apache.cassandra.utils.TimeUUID;
 public class WrappedLifecycleTransaction implements ILifecycleTransaction
 {
 
-    final ILifecycleTransaction delegate;
+    protected final ILifecycleTransaction delegate;
     public WrappedLifecycleTransaction(ILifecycleTransaction delegate)
     {
         this.delegate = delegate;
@@ -38,6 +38,12 @@ public class WrappedLifecycleTransaction implements ILifecycleTransaction
     public void checkpoint()
     {
         delegate.checkpoint();
+    }
+
+    @Override
+    public Throwable abortCheckpoint(Throwable accumulate)
+    {
+        return delegate.abortCheckpoint(accumulate);
     }
 
     public void update(SSTableReader reader, boolean original)
@@ -100,6 +106,12 @@ public class WrappedLifecycleTransaction implements ILifecycleTransaction
         delegate.trackNew(table);
     }
 
+    @Override
+    public void trackNewWritten(SSTable table)
+    {
+        delegate.trackNewWritten(table);
+    }
+
     public void untrackNew(SSTable table)
     {
         delegate.untrackNew(table);
@@ -115,11 +127,13 @@ public class WrappedLifecycleTransaction implements ILifecycleTransaction
         return delegate.isOffline();
     }
 
+    @Override
     public TimeUUID opId()
     {
         return delegate.opId();
     }
 
+    @Override
     public void cancel(SSTableReader removedSSTable)
     {
         delegate.cancel(removedSSTable);

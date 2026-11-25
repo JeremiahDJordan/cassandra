@@ -19,17 +19,25 @@ package org.apache.cassandra.io.sstable.format.bti;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.GaugeProvider;
@@ -43,20 +51,29 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Bigtable format with trie indices. See BTIFormat.md for the format documentation.
  */
 public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWriter>
 {
-    public static final String NAME = "bti";
+    private final static Logger logger = LoggerFactory.getLogger(BtiFormat.class);
 
-    private final Version latestVersion = new BtiVersion(this, BtiVersion.current_version);
+    public static final String NAME = "bti";
+    // the version written by default in storage compatibility mode HCD_1, the newest one its releases read
+    public static final String STORAGE_COMPATIBILITY_HCD_1_VERSION = "cc";
+
+    private final String currentVersion = currentVersion();
+    private final Version latestVersion = new BtiVersion(this, currentVersion);
     static final BtiTableReaderFactory readerFactory = new BtiTableReaderFactory();
     static final BtiTableWriterFactory writerFactory = new BtiTableWriterFactory();
 
@@ -71,6 +88,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         public final static Component PARTITION_INDEX = Types.PARTITION_INDEX.getSingleton();
 
         public final static Component ROW_INDEX = Types.ROW_INDEX.getSingleton();
+
+        // Used by CNDB, preserved from CC 4.0
+        private static final Set<Component> REQUIRED_COMPONENTS = ImmutableSet.of(DATA,
+                                                                                  PARTITION_INDEX,
+                                                                                  ROW_INDEX,
+                                                                                  STATS);
 
         private final static Set<Component> PRIMARY_COMPONENTS = ImmutableSet.of(DATA,
                                                                                  PARTITION_INDEX);
@@ -97,6 +120,8 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
                                                                              COMPRESSION_INFO,
                                                                              FILTER,
                                                                              DIGEST,
+                                                                             DIGEST_CRC32C,
+                                                                             DIGEST_CRC64NVME,
                                                                              CRC,
                                                                              TOC);
 
@@ -107,11 +132,29 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     public BtiFormat(Map<String, String> options)
     {
         super(NAME, options);
+        logger.debug("Trie index format current version: {}", currentVersion);
+    }
+
+    /**
+     * @return the version written: the one set by -Dcassandra.trie_index_format_version, else
+     * {@link #STORAGE_COMPATIBILITY_HCD_1_VERSION} in storage compatibility mode HCD_1 and "da", as Apache Cassandra
+     * writes, in the others
+     */
+    private static String currentVersion()
+    {
+        if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
+            return BtiVersion.checkWritable(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString());
+        return DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : "da";
     }
 
     public static boolean is(SSTableFormat<?, ?> format)
     {
         return format.name().equals(NAME);
+    }
+
+    public static BtiFormat getInstance()
+    {
+        return (BtiFormat) Objects.requireNonNull(DatabaseDescriptor.getSSTableFormats().get(NAME), "Unknown SSTable format: " + NAME);
     }
 
     public static boolean isSelected()
@@ -141,6 +184,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     public BtiTableReaderFactory getReaderFactory()
     {
         return readerFactory;
+    }
+
+    @Override
+    public Set<Component> requiredComponents()
+    {
+        return Components.REQUIRED_COMPONENTS;
     }
 
     @Override
@@ -229,7 +278,19 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         @Override
         public Pair<DecoratedKey, DecoratedKey> readKeyRange(Descriptor descriptor, IPartitioner partitioner) throws IOException
         {
-            return PartitionIndex.readFirstAndLastKey(descriptor.fileFor(Components.PARTITION_INDEX), partitioner);
+            return readKeyRange(descriptor, partitioner, null);
+        }
+
+        @Override
+        public Pair<DecoratedKey, DecoratedKey> readKeyRange(Descriptor descriptor, IPartitioner partitioner, @Nullable ZeroCopyMetadata zeroCopyMetadata) throws IOException
+        {
+            File partitionIndexFile = descriptor.fileFor(Components.PARTITION_INDEX);
+            if (!partitionIndexFile.exists())
+            {
+                logger.debug("Partition index {} does not exist", partitionIndexFile.absolutePath());
+                return null;
+            }
+            return PartitionIndex.readFirstAndLastKey(descriptor, Components.PARTITION_INDEX, partitioner, zeroCopyMetadata, descriptor.version.getByteComparableVersion());
         }
 
         @Override
@@ -259,24 +320,115 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
 
     static class BtiVersion extends Version
     {
-        public static final String current_version = "ea";
-        public static final String earliest_supported_version = "da";
+        // the versions that can be written: the released ones
+        private static final Set<String> WRITABLE_VERSIONS = ImmutableSet.of("aa", "ac", "ad", "ba", "bb", "ca", "cb", "cc", "da");
+
+        public static final String earliest_supported_version = "aa";
+        // the newest version read, whatever version is written
+        public static final String latest_supported_version = "da";
+
+        // aa (DSE 6.0): trie index format
+        // ab (DSE pre-6.8): ILLEGAL - handled as 'ba' (it was renamed to 'ba'). Pre-GA "LABS" releases of DSE 6.8
+        //                   used this sstable version; its features are those of 'ba' (see mapAb).
+        // ac (DSE 6.0.11, 6.7.6): corrected sstable min/max clustering (DB-3691/CASSANDRA-14861)
+        // ad (DSE 6.0.14, 6.7.11): added hostId of the node from which the sstable originated (DB-4629)
+        // b  (DSE early 6.8 "LABS") has some of 6.8 features but not all
+        // ba (DSE 6.8): encrypted indices and metadata
+        //               new BloomFilter serialization format
+        //               add incremental NodeSync information to metadata
+        //               improved min/max clustering representation
+        //               presence marker for partition level deletions
+        // bb (DSE 6.8.5): added hostId of the node from which the sstable originated (DB-4629)
+        // ca (DSE-DB aka Stargazer based on OSS 4.0): bb fields without maxColumnValueLengths + all OSS fields
+        // cb (OSS 5.0): token space coverage
+        // cc : added explicitly frozen tuples in header, non-frozen UDT columns dropping support
 
         // versions aa-cz are not supported in OSS
         // da (5.0): initial version of the BTI format
         // ea (6.0): compression dictionary metadata in CompressionInfo component
-        // NOTE: when adding a new version, please add that to LegacySSTableTest, too.
+        // NOTE: when adding a new version, please add that to LegacySSTableTest and update latest_supported_version, too.
 
+        // the version its format writes
+        private final String currentVersion;
         private final boolean isLatestVersion;
 
+        /**
+         * DB-2648/CASSANDRA-9067: DSE 6.8/OSS 4.0 bloom filter representation changed (bitset data is no longer stored
+         * as BIG_ENDIAN longs, which avoids some redundant bit twiddling).
+         */
+        private final boolean hasOldBfFormat;
+        private final boolean hasAccurateLegacyMinMax;
+        private final boolean hasOriginatingHostId;
+        private final boolean hasMaxColumnValueLengths;
+        private final boolean hasImprovedMinMax;
+        private final boolean hasLegacyMinMax;
+        private final boolean hasZeroCopyMetadata;
+        private final boolean hasIncrementalNodeSyncMetadata;
+        private final boolean hasIsTransient;
+        private final boolean hasTokenSpaceCoverage;
+        private final boolean hasMisplacedPartitionLevelDeletionsPresenceMarker;
+
+
         private final int correspondingMessagingVersion;
+        private final ByteComparable.Version byteComparableVersion;
+        private final boolean hasPartitionLevelDeletionsPresenceMarker;
+        private final boolean hasKeyRange;
+        private final boolean hasUIntDeletionTime;
+        private final boolean hasImplicitlyFrozenTuples;
+        private final boolean indicesAreEncrypted;
+        private final boolean metadataIsEncrypted;
 
         BtiVersion(BtiFormat format, String version)
         {
             super(format, version);
 
-            isLatestVersion = version.compareTo(current_version) == 0;
+            currentVersion = format.currentVersion;
+            isLatestVersion = version.compareTo(currentVersion) == 0;
+            // the features below are computed for 'ba' when the version is 'ab'
+            version = mapAb(version);
+
+            boolean dOrLater = version.compareTo("d") >= 0;
+            boolean cOrLater = dOrLater || version.startsWith("c");
+            boolean bOrLater = cOrLater || version.startsWith("b");
+            boolean aOrLater = bOrLater || version.startsWith("a");
+
             correspondingMessagingVersion = MessagingService.VERSION_50;
+            byteComparableVersion = version.compareTo("da") >= 0 ? ByteComparable.Version.OSS50
+                                                                 : version.compareTo("ca") >= 0 ? ByteComparable.Version.OSS41
+                                                                                                : ByteComparable.Version.LEGACY;
+            hasOldBfFormat = aOrLater && !bOrLater;
+            hasImprovedMinMax = bOrLater;
+            hasLegacyMinMax = aOrLater && !bOrLater;
+            hasAccurateLegacyMinMax = !bOrLater && version.compareTo("ac") >= 0;
+            hasOriginatingHostId = bOrLater && version.compareTo("bb") >= 0 || !bOrLater && version.compareTo("ad") >= 0;
+            hasIsTransient = cOrLater;
+            hasTokenSpaceCoverage = version.compareTo("cb") >= 0;
+            hasMisplacedPartitionLevelDeletionsPresenceMarker = bOrLater && !dOrLater;
+            hasPartitionLevelDeletionsPresenceMarker = dOrLater;
+            hasKeyRange = dOrLater;
+            hasUIntDeletionTime = dOrLater;
+
+            hasMaxColumnValueLengths = bOrLater && !cOrLater; // DSE only field
+            hasZeroCopyMetadata = bOrLater && !cOrLater; // DSE only field
+            hasIncrementalNodeSyncMetadata = bOrLater && !cOrLater; // DSE only field
+
+            hasImplicitlyFrozenTuples = version.compareTo("cc") < 0 || version.compareTo("da") >= 0; // `da` is found in C* 5.0 and CC `main-5.0`, and both have implicitly frozen tuples
+
+            // encryption support, when the compressor has an encryption component
+            // indexes encrypted from "b"
+            indicesAreEncrypted = bOrLater;
+            // metadata encrypted from "ba"
+            metadataIsEncrypted = (bOrLater && version.compareTo("ba") >= 0);
+        }
+
+        /**
+         * The 'ab' version was used by pre-GA "LABS" releases of DSE 6.8, and then renamed to 'ba': sstables of
+         * version 'ab' have the features of 'ba'. Only the features are mapped: the version string, which names the
+         * sstable files, is kept.
+         */
+        private static String mapAb(String version)
+        {
+            return "ab".equals(version) ? "ba" : version;
         }
 
         @Override
@@ -315,10 +467,17 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
             return true;
         }
 
+        // this field is not present in DSE
         @Override
         public boolean hasIsTransient()
         {
-            return true;
+            return hasIsTransient;
+        }
+
+        @Override
+        public ByteComparable.Version getByteComparableVersion()
+        {
+            return byteComparableVersion;
         }
 
         @Override
@@ -330,67 +489,132 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         @Override
         public boolean hasOldBfFormat()
         {
-            return false;
+            return hasOldBfFormat;
         }
 
         @Override
         public boolean hasAccurateMinMax()
         {
-            return true;
+            return hasAccurateLegacyMinMax;
         }
 
         public boolean hasLegacyMinMax()
         {
-            return false;
+            return hasLegacyMinMax;
         }
 
         @Override
         public boolean hasOriginatingHostId()
         {
-            return true;
+            return hasOriginatingHostId;
         }
 
         @Override
         public boolean hasImprovedMinMax() {
-            return true;
+            return hasImprovedMinMax;
         }
 
         @Override
         public boolean hasTokenSpaceCoverage()
         {
-            return true;
+            return hasTokenSpaceCoverage;
         }
 
         @Override
         public boolean hasPartitionLevelDeletionsPresenceMarker()
         {
-            return true;
+            return hasPartitionLevelDeletionsPresenceMarker;
+        }
+
+        @Override
+        public boolean hasMisplacedPartitionLevelDeletionsPresenceMarker()
+        {
+            return hasMisplacedPartitionLevelDeletionsPresenceMarker;
         }
 
         @Override
         public boolean hasKeyRange()
         {
-            return true;
+            return hasKeyRange;
+        }
+
+        @Override
+        public boolean indicesAreEncrypted()
+        {
+            return indicesAreEncrypted;
+        }
+        
+        @Override
+        public boolean metadataIsEncrypted()
+        {
+            return metadataIsEncrypted;
         }
 
         @Override
         public boolean isCompatible()
         {
-            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= current_version.charAt(0);
+            return isSupported(version);
+        }
+
+        @Override
+        public boolean isNewerThanStorageCompatibilityMode()
+        {
+            return isSupported(version)
+                   && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+                   && version.charAt(0) > STORAGE_COMPATIBILITY_HCD_1_VERSION.charAt(0);
+        }
+
+        private static boolean isSupported(String version)
+        {
+            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= latest_supported_version.charAt(0);
+        }
+
+        // the version written must be a released one: "ab" and "b" were pre-release versions
+        private static String checkWritable(String version)
+        {
+            if (!WRITABLE_VERSIONS.contains(version))
+                throw new ConfigurationException(String.format("Unsupported %s %s: the bti versions written are %s",
+                                                               CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                                                               version,
+                                                               String.join(", ", WRITABLE_VERSIONS)));
+            return version;
         }
 
         @Override
         public boolean isCompatibleForStreaming()
         {
-            return isCompatible() && version.charAt(0) == current_version.charAt(0);
+            return isCompatible() && version.charAt(0) == currentVersion.charAt(0);
         }
 
         @Override
         public boolean hasUIntDeletionTime()
         {
-            return true;
+            return hasUIntDeletionTime;
         }
 
+        @Override
+        public boolean hasZeroCopyMetadata()
+        {
+            return hasZeroCopyMetadata;
+        }
+
+        @Override
+        public boolean hasIncrementalNodeSyncMetadata()
+        {
+            return hasIncrementalNodeSyncMetadata;
+        }
+
+        @Override
+        public boolean hasMaxColumnValueLengths()
+        {
+            return hasMaxColumnValueLengths;
+        }
+
+        @Override
+        public boolean hasImplicitlyFrozenTuples()
+        {
+            return hasImplicitlyFrozenTuples;
+        }
     }
 
     private static class BtiTableSpecificMetricsProviders implements MetricsProviders

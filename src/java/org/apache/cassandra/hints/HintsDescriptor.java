@@ -18,7 +18,12 @@
 package org.apache.cassandra.hints;
 
 import java.io.DataInput;
+import java.io.DataInputStream;
+import java.io.DataOutput;
+import java.io.DataOutputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -44,16 +49,19 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.FBUtilities.updateChecksumInt;
 
@@ -71,7 +79,11 @@ final class HintsDescriptor
     static final int VERSION_40 = 2;
     static final int VERSION_50 = 3;
     static final int VERSION_60 = 4;
-    static final int CURRENT_VERSION = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? VERSION_40 : VERSION_60;
+    static final int VERSION_DS_10 = MessagingService.VERSION_DS_10;
+    static final int VERSION_DS_11 = MessagingService.VERSION_DS_11;
+    static final int VERSION_DS_12 = MessagingService.VERSION_DS_12;
+    static final int VERSION_DS_20 = MessagingService.VERSION_DS_20;
+    static final int CURRENT_VERSION = hintsVersionFromMessagingVersion(MessagingService.current_version);
 
     static final String COMPRESSION = "compression";
     static final String ENCRYPTION = "encryption";
@@ -88,8 +100,14 @@ final class HintsDescriptor
     final ImmutableMap<String, Object> parameters;
     final ParameterizedClass compressionConfig;
 
+    // It's set when HintsWriter closed for new hint file or
+    // when descriptor is deserialized from local hint file.
+    private volatile long dataSize = 0;
+
     private final Cipher cipher;
     private final ICompressor compressor;
+
+    private volatile Statistics statistics = EMPTY_STATS;
 
     HintsDescriptor(UUID hostId, int version, long timestamp, ImmutableMap<String, Object> parameters)
     {
@@ -120,12 +138,58 @@ final class HintsDescriptor
 
     HintsDescriptor(UUID hostId, long timestamp, ImmutableMap<String, Object> parameters)
     {
-        this(hostId, CURRENT_VERSION, timestamp, parameters);
+        this(hostId, currentStorageVersion(), timestamp, parameters);
     }
 
     HintsDescriptor(UUID hostId, long timestamp)
     {
-        this(hostId, CURRENT_VERSION, timestamp, ImmutableMap.<String, Object>of());
+        this(hostId, currentStorageVersion(), timestamp, ImmutableMap.<String, Object>of());
+    }
+
+    /**
+     * Returns the hints version to use for new hints files, respecting storage compatibility mode.
+     * When compatibility mode is set (e.g., HCD_1), this ensures hints are written in a format
+     * that older versions can read.
+     *
+     * @return the hints version appropriate for the current storage compatibility mode
+     */
+    static int currentStorageVersion()
+    {
+        return hintsVersionFromMessagingVersion(StorageCompatibilityMode.current().storageMessagingVersion());
+    }
+
+    /**
+     * Translates a messaging version to the corresponding hints file version.
+     * This is necessary because hints versions have their own numbering scheme
+     * (1, 2, 3 for OSS versions 3.0, 4.0, 5.0) that differs from messaging versions.
+     *
+     * @param messagingVersion the messaging protocol version
+     * @return the hints file version corresponding to the messaging version
+     */
+    @VisibleForTesting
+    static int hintsVersionFromMessagingVersion(int messagingVersion)
+    {
+        switch (messagingVersion)
+        {
+            case MessagingService.VERSION_30:
+            case MessagingService.VERSION_3014:
+                return VERSION_30;
+            case MessagingService.VERSION_40:
+                return VERSION_40;
+            case MessagingService.VERSION_50:
+                return VERSION_50;
+            case MessagingService.VERSION_DS_10:
+                return VERSION_DS_10;
+            case MessagingService.VERSION_DS_11:
+                return VERSION_DS_11;
+            case MessagingService.VERSION_DS_12:
+                return VERSION_DS_12;
+            case MessagingService.VERSION_DS_20:
+            case MessagingService.VERSION_DS_21: // serialized as VERSION_DS_20
+                return VERSION_DS_20;
+            default:
+                throw new IllegalStateException("Unknown messaging version " + messagingVersion);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -194,6 +258,36 @@ final class HintsDescriptor
         }
     }
 
+    public void setDataSize(long length)
+    {
+        this.dataSize = length;
+    }
+
+    public long getDataSize()
+    {
+        return dataSize;
+    }
+
+    public void setStatistics(Statistics statistics)
+    {
+        this.statistics = statistics;
+    }
+
+    public Statistics statistics()
+    {
+        return statistics;
+    }
+
+    String statisticsFileName()
+    {
+        return statisticsFileName(hostId, timestamp, version);
+    }
+
+    static String statisticsFileName(UUID hostId, long timestamp, int version)
+    {
+        return String.format("%s-%s-%s-Statistics.hints", hostId, timestamp, version);
+    }
+
     private static final class EncryptionData
     {
         final Cipher cipher;
@@ -256,11 +350,19 @@ final class HintsDescriptor
             case VERSION_30:
                 return MessagingService.VERSION_30;
             case VERSION_40:
-                return MessagingService.VERSION_40;
+                return MessagingService.Version.VERSION_40.value;
             case VERSION_50:
-                return MessagingService.VERSION_50;
+                return MessagingService.Version.VERSION_50.value;
             case VERSION_60:
                 return MessagingService.VERSION_60;
+            case VERSION_DS_10:
+                return MessagingService.VERSION_DS_10;
+            case VERSION_DS_11:
+                return MessagingService.VERSION_DS_11;
+            case VERSION_DS_12:
+                return MessagingService.VERSION_DS_12;
+            case VERSION_DS_20:
+                return MessagingService.Version.VERSION_DS_20.value;
             default:
                 throw new AssertionError();
         }
@@ -275,7 +377,10 @@ final class HintsDescriptor
     {
         try (FileInputStreamPlus raf = new FileInputStreamPlus(path))
         {
-            return Optional.of(deserialize(raf));
+            HintsDescriptor descriptor = deserialize(raf);
+            descriptor.setDataSize(FileUtils.size(path));
+            descriptor.loadStatsComponent(path.getParent());
+            return Optional.of(descriptor);
         }
         catch (ChecksumMismatchException e)
         {
@@ -309,18 +414,6 @@ final class HintsDescriptor
         catch (IOException ex)
         {
             logger.error("Error handling corrupt hints file {}", path.toString(), ex);
-        }
-    }
-
-    static HintsDescriptor readFromFile(File path)
-    {
-        try (FileInputStreamPlus raf = new FileInputStreamPlus(path))
-        {
-            return deserialize(raf);
-        }
-        catch (IOException e)
-        {
-            throw new FSReadError(e, path);
         }
     }
 
@@ -491,5 +584,74 @@ final class HintsDescriptor
     {
         if (expected != actual)
             throw new ChecksumMismatchException("Hints Descriptor CRC Mismatch");
+    }
+
+    @VisibleForTesting
+    void loadStatsComponent(Path hintsDirectory)
+    {
+        Path file = hintsDirectory.resolve(statisticsFileName());
+        try (InputStream inputStream = Files.newInputStream(file);
+             DataInputStream statsFile = new DataInputStream(inputStream))
+        {
+            this.statistics = Statistics.deserialize(statsFile);
+        }
+        catch (FileNotFoundException e)
+        {
+            // Statistics are only used for metrics; it's ok to ignore an absent component during upgrades
+            logger.warn("Cannot find stats component `{}` for hints descriptor, initialising with empty statistics.", file);
+            this.statistics = EMPTY_STATS;
+        }
+        catch (IOException e)
+        {
+            // Ignore error in case of corruption
+            logger.error("Cannot read stats component `{}` for hints descriptor, initialising with empty statistics.", file, e);
+            this.statistics = EMPTY_STATS;
+        }
+    }
+
+    void writeStatsComponent(Path directory)
+    {
+        File file = new File(directory, statisticsFileName());
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(file.toPath())))
+        {
+            statistics.serialize(out);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, file);
+        }
+    }
+
+    public static Statistics EMPTY_STATS = new Statistics(0);
+
+    public static class Statistics
+    {
+        private final long totalCount;
+
+        public Statistics(long totalCount)
+        {
+            this.totalCount = totalCount;
+        }
+
+        public long totalCount()
+        {
+            return totalCount;
+        }
+
+        public void serialize(DataOutput out) throws IOException
+        {
+            out.writeLong(totalCount);
+        }
+
+        public static Statistics deserialize(DataInput in) throws IOException
+        {
+            long totalCount = in.readLong();
+            return new Statistics(totalCount);
+        }
+
+        public static int serializedSize()
+        {
+            return Long.BYTES;
+        }
     }
 }

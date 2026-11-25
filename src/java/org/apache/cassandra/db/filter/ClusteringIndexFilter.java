@@ -23,6 +23,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -163,7 +164,16 @@ public interface ClusteringIndexFilter
     public Kind kind();
 
     public String toString(TableMetadata metadata);
-    public String toCQLString(TableMetadata metadata, RowFilter rowFilter);
+
+    /**
+     * Returns a CQL string representing this clustering index filter and the specified {@link RowFilter}.
+     *
+     * @param metadata the table metadata
+     * @param rowFilter a row filter
+     * @param redaction whether to redact the clustering column value
+     * @return a CQL string representing this clustering index filter and the specified {@link RowFilter}
+     */
+    String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction);
 
     public interface Serializer
     {

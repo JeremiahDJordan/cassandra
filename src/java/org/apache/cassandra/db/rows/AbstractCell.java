@@ -27,6 +27,7 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.MarshalException;
@@ -110,12 +111,6 @@ public abstract class AbstractCell<V> extends Cell<V>
         return this;
     }
 
-
-    public Cell<?> purgeDataOlderThan(long timestamp)
-    {
-        return this.timestamp() < timestamp ? null : this;
-    }
-
     @Override
     public Cell<?> clone(ByteBufferCloner cloner)
     {
@@ -151,6 +146,7 @@ public abstract class AbstractCell<V> extends Cell<V>
         return new BufferCell(column, isTombstone() ? newTimestamp - 1 : newTimestamp, ttl(), localDeletionTime, buffer(), path());
     }
 
+    @Override
     public int dataSize()
     {
         CellPath path = path();
@@ -212,6 +208,11 @@ public abstract class AbstractCell<V> extends Cell<V>
         return timestamp();
     }
 
+    public long minTimestamp()
+    {
+        return timestamp();
+    }
+
     public static <V1, V2> boolean equals(Cell<V1> left, Cell<V2> right)
     {
         return left.column().equals(right.column())
@@ -220,7 +221,18 @@ public abstract class AbstractCell<V> extends Cell<V>
                && left.ttl() == right.ttl()
                && left.localDeletionTime() == right.localDeletionTime()
                && ValueAccessor.equals(left.value(), left.accessor(), right.value(), right.accessor())
-               && Objects.equals(left.path(), right.path());
+               && pathsEqual(left.column, left.path(), right.path());
+    }
+
+    private static boolean pathsEqual(ColumnMetadata column, CellPath path1, CellPath path2)
+    {
+        if (path1 == path2)
+            return true;
+        if (path1 == null || path2 == null)
+            return false; // already true if both null
+
+        assert column.isComplex();
+        return ((MultiCellCapableType<?>)column.type).nameComparator().compare(path1.get(0), path2.get(0)) == 0;
     }
 
     @Override
@@ -253,7 +265,7 @@ public abstract class AbstractCell<V> extends Cell<V>
             CollectionType<?> ct = (CollectionType<?>) type;
             return String.format("[%s[%s]=%s %s]",
                                  column().name,
-                                 ct.nameComparator().getString(path().get(0)),
+                                 path() == null ? "?" : ct.nameComparator().getString(path().get(0)),
                                  isTombstone() ? "<tombstone>" : ct.valueComparator().getString(value(), accessor()),
                                  livenessInfoString());
         }

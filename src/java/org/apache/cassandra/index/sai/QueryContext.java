@@ -18,82 +18,511 @@
 
 package org.apache.cassandra.index.sai;
 
-import java.util.Collection;
-import java.util.concurrent.TimeUnit;
-
+import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
-import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.exceptions.QueryCancelledException;
-import org.apache.cassandra.index.sai.plan.FilterTree;
-import org.apache.cassandra.index.sai.plan.QueryController;
-import org.apache.cassandra.utils.Clock;
+import com.google.common.annotations.VisibleForTesting;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_TEST_DISABLE_TIMEOUT;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.index.sai.plan.Plan;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.utils.MonotonicClock;
+
+import static java.lang.Math.max;
 
 /**
  * Tracks state relevant to the execution of a single query, including metrics and timeout monitoring.
- * <p>
- * Fields here are non-volatile, as they are accessed from a single thread.
  */
-@NotThreadSafe
+@NotThreadSafe // this should only be manipulated by the single thread running the query it belongs to
 public class QueryContext
 {
-    private static final boolean DISABLE_TIMEOUT = SAI_TEST_DISABLE_TIMEOUT.getBoolean();
+    public static final boolean DISABLE_TIMEOUT = CassandraRelevantProperties.TEST_SAI_DISABLE_TIMEOUT.getBoolean();
 
-    private final ReadCommand readCommand;
+    private final ReadCommand command;
+
+    /** The thread ID that the query is running on, used to verify single-threaded access. */
+    private final long owningThreadId = Thread.currentThread().getId();
+
+    /** The query start time, in nanoseconds. Used to measure the query execution time. */
     private final long queryStartTimeNanos;
 
-    public final long executionQuotaNano;
+    /**
+     * Whether the query has timed out, checked at {@link #checkpoint()}.
+     */
+    private boolean queryTimedOut = false;
 
-    public long sstablesHit = 0;
-    public long segmentsHit = 0;
-    public long partitionsRead = 0;
-    public long rowsFiltered = 0;
+    /** Number of sstables visited by the query. */
+    private long sstablesHit = 0;
 
-    public long trieSegmentsHit = 0;
-    public long triePostingsSkips = 0;
-    public long triePostingsDecodes = 0;
-
-    public long balancedTreePostingListsHit = 0;
-    public long balancedTreeSegmentsHit = 0;
-    public long balancedTreePostingsSkips = 0;
-    public long balancedTreePostingsDecodes = 0;
-
-    public boolean queryTimedOut = false;
+    /** Number of index segments having results for the query. */
+    private long segmentsHit = 0;
 
     /**
-     * {@code true} if the local query for this context has matches from Memtable-attached indexes or indexes on
-     * unrepaired SSTables, and {@code false} otherwise. When this is {@code false}, {@link FilterTree} can ignore the
-     * coordinator suggestion to downgrade to non-strict filtering, potentially reducing the number of false positives.
-     *
-     * @see QueryController#getIndexQueryResults(Collection)
-     * */
-    public boolean hasUnrepairedMatches = false;
+     * Number of partition/row keys fetched from the indexes and that will be used to fetch rows from the base table.
+     * They will be either partition keys in AA, or row keys in the later row-aware disk formats.
+     */
+    private long keysFetched = 0;
 
-    public QueryContext(ReadCommand readCommand, long executionQuotaMs)
+    /** Number of live partitions fetched from the storage engine, before post-filtering. */
+    private long partitionsFetched = 0;
+
+    /** Number of live partitions returned to the coordinator, after post-filtering. */
+    private long partitionsReturned = 0;
+
+    /** Number of deleted partitions that have been fetched. */
+    private long partitionTombstonesFetched = 0;
+
+    /** Number of live rows fetched from the storage engine, before post-filtering. */
+    private long rowsFetched = 0;
+    // the row count estimates that failed, for which the query planner assumed that all the rows of the index match
+    private long estimatesFailed = 0;
+
+    /** Number of live rows returned to the coordinator, after post-filtering. */
+    private long rowsReturned = 0;
+
+    /** Number of deleted individual rows or ranges of rows that have been fetched. */
+    private long rowTombstonesFetched = 0;
+
+    /** Number of cells fetched from the storage engine, regardless of liveness, before post-filtering. */
+    private long cellsFetched = 0;
+
+    /** Number of cells returned to the coordinator, regardless of liveness, after post-filtering. */
+    private long cellsReturned = 0;
+
+    /** Number of trie (literal or key) segments visited by the query. */
+    private long trieSegmentsHit = 0;
+
+    /** Number of times the query has jumped to the position of a row ID within a trie (literal or key) posting list. */
+    private long triePostingsSkips = 0;
+
+    /** Number of times the query has advanced into a trie (literal or key) posting list. */
+    private long triePostingsDecodes = 0;
+
+    /** Number of BKD (numeric) segments visited by the query. */
+    private long bkdSegmentsHit = 0;
+
+    /** Number of BKD (numeric) merged posting lists visited by the query. */
+    private long bkdPostingListsHit = 0;
+
+    /** Number of times the query has jumped to the position of a row ID within a BKD (numeric) posting list. */
+    private long bkdPostingsSkips = 0;
+
+    /** Number of times the query has advanced into a BKD (numeric) posting list. */
+    private long bkdPostingsDecodes = 0;
+
+    /** Cumulative time spent searching ANN graph, in nanoseconds. */
+    private long annGraphSearchLatency = 0;
+
+    /** The worst approximate score observed in ANN. */
+    private float annRerankFloor = 0.0f; // only called from single-threaded setup code
+
+    private long postFilteringReadLatency = 0;
+
+    // Determines the order of using indexes for filtering and sorting.
+    // Null means the query execution order hasn't been decided yet.
+    private FilterSortOrder filterSortOrder = null;
+
+    /** Metrics about the query plan. */
+    private PlanInfo queryPlanInfo;
+
+    /**
+     * Whether the local query found index matches in memtables or on unrepaired SSTables, computed only for a filter
+     * that isn't strict. If not, the post-filtering can keep its intersections (see
+     * QueryController#usesStrictFiltering).
+     */
+    private boolean hasUnrepairedMatches = false;
+
+    @VisibleForTesting
+    public QueryContext()
     {
-        this.readCommand = readCommand;
-        executionQuotaNano = TimeUnit.MILLISECONDS.toNanos(executionQuotaMs);
-        queryStartTimeNanos = Clock.Global.nanoTime();
+        this(null);
+    }
+
+    public QueryContext(ReadCommand command)
+    {
+        this.command = command;
+        this.queryStartTimeNanos = MonotonicClock.Global.approxTime.now();
+    }
+
+    /**
+     * @return {@code true} if the local query found index matches in Memtable indexes or in indexes on unrepaired
+     * SSTables, {@code false} otherwise
+     */
+    public boolean hasUnrepairedMatches()
+    {
+        return hasUnrepairedMatches;
+    }
+
+    /**
+     * Records that the local query found index matches in Memtable indexes or in indexes on unrepaired SSTables.
+     */
+    public void markUnrepairedMatches()
+    {
+        hasUnrepairedMatches = true;
     }
 
     public long totalQueryTimeNs()
     {
-        return Clock.Global.nanoTime() - queryStartTimeNanos;
+        checkThreadOwnership();
+        return MonotonicClock.Global.approxTime.now() - queryStartTimeNanos;
     }
 
+    public void addSstablesHit(long val)
+    {
+        checkThreadOwnership();
+        sstablesHit += val;
+    }
+
+    public void addSegmentsHit(long val)
+    {
+        checkThreadOwnership();
+        segmentsHit += val;
+    }
+
+    public void addKeysFetched(long val)
+    {
+        checkThreadOwnership();
+        keysFetched += val;
+    }
+
+    public void addPartitionsFetched(long val)
+    {
+        checkThreadOwnership();
+        partitionsFetched += val;
+    }
+
+    public void addPartitionsReturned(long val)
+    {
+        checkThreadOwnership();
+        partitionsReturned += val;
+    }
+
+    public void addPartitionTombstonesFetched(long val)
+    {
+        checkThreadOwnership();
+        partitionTombstonesFetched += val;
+    }
+
+    public void addRowsFetched(long val)
+    {
+        checkThreadOwnership();
+        rowsFetched += val;
+    }
+
+    public void addEstimateFailure()
+    {
+        checkThreadOwnership();
+        estimatesFailed++;
+    }
+
+    public void addRowsReturned(long val)
+    {
+        checkThreadOwnership();
+        rowsReturned += val;
+    }
+
+    public void addRowTombstonesFetched(long val)
+    {
+        checkThreadOwnership();
+        rowTombstonesFetched += val;
+    }
+
+    public void addCellsFetched(long val)
+    {
+        checkThreadOwnership();
+        cellsFetched += val;
+    }
+
+    public void addCellsReturned(long val)
+    {
+        checkThreadOwnership();
+        cellsReturned += val;
+    }
+
+    public void addTrieSegmentsHit(long val)
+    {
+        checkThreadOwnership();
+        trieSegmentsHit += val;
+    }
+
+    public void addTriePostingsSkips(long val)
+    {
+        checkThreadOwnership();
+        triePostingsSkips += val;
+    }
+
+    public void addTriePostingsDecodes(long val)
+    {
+        checkThreadOwnership();
+        triePostingsDecodes += val;
+    }
+
+    public void addBkdSegmentsHit(long val)
+    {
+        checkThreadOwnership();
+        bkdSegmentsHit += val;
+    }
+
+    public void addBkdPostingListsHit(long val)
+    {
+        checkThreadOwnership();
+        bkdPostingListsHit += val;
+    }
+
+    public void addBkdPostingsSkips(long val)
+    {
+        checkThreadOwnership();
+        bkdPostingsSkips += val;
+    }
+
+    public void addBkdPostingsDecodes(long val)
+    {
+        checkThreadOwnership();
+        bkdPostingsDecodes += val;
+    }
+
+    public void addAnnGraphSearchLatency(long val)
+    {
+        checkThreadOwnership();
+        annGraphSearchLatency += val;
+    }
+
+    public void addPostFilteringReadLatency(long val)
+    {
+        checkThreadOwnership();
+        postFilteringReadLatency += val;
+    }
+
+    /**
+     * Checks if the query has exceeded its execution quota and aborts it if it has timed out.
+     *
+     * @throws AbortedOperationException if the query has timed out
+     */
     public void checkpoint()
     {
-        if (totalQueryTimeNs() >= executionQuotaNano && !DISABLE_TIMEOUT)
+        checkThreadOwnership();
+
+        if (command != null && !DISABLE_TIMEOUT && command.isAborted())
         {
             queryTimedOut = true;
-            throw new QueryCancelledException(readCommand);
+            throw new AbortedOperationException();
         }
     }
 
-    public int limit()
+    public float getAnnRerankFloor()
     {
-        return readCommand.limits().count();
+        checkThreadOwnership();
+        return annRerankFloor;
+    }
+
+    public void updateAnnRerankFloor(float observedFloor)
+    {
+        checkThreadOwnership();
+
+        if (observedFloor < Float.POSITIVE_INFINITY)
+            annRerankFloor = max(annRerankFloor, observedFloor);
+    }
+
+    public long getPostFilteringReadLatency()
+    {
+        checkThreadOwnership();
+        return postFilteringReadLatency;
+    }
+
+    /**
+     * Determines the order of filtering and sorting operations.
+     * Currently used only by vector search.
+     */
+    public enum FilterSortOrder
+    {
+        /** First get the matching keys from the non-vector indexes, then use vector index to return the top K by similarity order */
+        SEARCH_THEN_ORDER,
+
+        /** First get the candidates in ANN order from the vector index, then fetch the rows and filter them until we find K matching the predicates */
+        SCAN_THEN_FILTER
+    }
+
+    public void recordQueryPlan(Plan.RowsIteration originalPlan, Plan.RowsIteration optimizedPlan)
+    {
+        if (CassandraRelevantProperties.SAI_QUERY_PLAN_METRICS_ENABLED.getBoolean())
+            this.queryPlanInfo = new PlanInfo(originalPlan, optimizedPlan);
+    }
+
+    /**
+     * @return a {@link Snapshot} representing an immutable version of this query context.
+     */
+    public Snapshot snapshot()
+    {
+        checkThreadOwnership();
+        return new Snapshot(this);
+    }
+
+    /**
+     * Verifies that the current thread is the owning thread of this QueryContext.
+     * This is used to enforce single-threaded access to the QueryContext.
+     *
+     * @throws AssertionError if assertions are enabled and the current thread is not the owning thread
+     */
+    private void checkThreadOwnership()
+    {
+        assert Thread.currentThread().getId() == owningThreadId
+                : String.format("QueryContext accessed from wrong thread. Expected thread ID: %d, Actual thread: %s (ID: %d)",
+                owningThreadId, Thread.currentThread().getName(), Thread.currentThread().getId());
+    }
+
+    /**
+     * A snapshot of all relevant metrics in a {@link QueryContext} at a specific point in time.
+     * This class memoizes the values of those metrics so that they can be reused by multiple metrics instances,
+     * without calculating the same values once and again.
+     * Also, this class should be more lightweight than the full {@link QueryContext}, in case of needing to retain it
+     * for long-ish periods of time, as in the case of the slow query logger, which tracks the metrics of the slowest
+     * queries over a fixed period of time.
+     */
+    public static class Snapshot
+    {
+        public final long totalQueryTimeNs;
+        public final long sstablesHit;
+        public final long segmentsHit;
+        public final long keysFetched;
+        public final long partitionsFetched;
+        public final long partitionsReturned;
+        public final long partitionTombstonesFetched;
+        public final long rowsFetched;
+        public final long estimatesFailed;
+        public final long rowsReturned;
+        public final long rowTombstonesFetched;
+        public final long cellsFetched;
+        public final long cellsReturned;
+        public final long trieSegmentsHit;
+        public final long triePostingsSkips;
+        public final long triePostingsDecodes;
+        public final long bkdSegmentsHit;
+        public final long bkdPostingListsHit;
+        public final long bkdPostingsSkips;
+        public final long bkdPostingsDecodes;
+        public final boolean queryTimedOut;
+        public final long annGraphSearchLatency;
+        public final long postFilteringReadLatency;
+        public final FilterSortOrder filterSortOrder;
+
+        @Nullable
+        public final PlanInfo queryPlanInfo;
+
+        /**
+         * Creates a snapshot of all the metrics in the given {@link QueryContext}.
+         *
+         * @param context the query context to snapshot
+         */
+        private Snapshot(QueryContext context)
+        {
+            totalQueryTimeNs = context.totalQueryTimeNs();
+            sstablesHit = context.sstablesHit;
+            segmentsHit = context.segmentsHit;
+            keysFetched = context.keysFetched;
+            partitionsFetched = context.partitionsFetched;
+            partitionsReturned = context.partitionsReturned;
+            partitionTombstonesFetched = context.partitionTombstonesFetched;
+            rowsFetched = context.rowsFetched;
+            estimatesFailed = context.estimatesFailed;
+            rowsReturned = context.rowsReturned;
+            rowTombstonesFetched = context.rowTombstonesFetched;
+            cellsFetched = context.cellsFetched;
+            cellsReturned = context.cellsReturned;
+            trieSegmentsHit = context.trieSegmentsHit;
+            triePostingsSkips = context.triePostingsSkips;
+            triePostingsDecodes = context.triePostingsDecodes;
+            bkdSegmentsHit = context.bkdSegmentsHit;
+            bkdPostingListsHit = context.bkdPostingListsHit;
+            bkdPostingsSkips = context.bkdPostingsSkips;
+            bkdPostingsDecodes = context.bkdPostingsDecodes;
+            queryTimedOut = context.queryTimedOut;
+            annGraphSearchLatency = context.annGraphSearchLatency;
+            postFilteringReadLatency = context.postFilteringReadLatency;
+            filterSortOrder = context.filterSortOrder;
+            queryPlanInfo = context.queryPlanInfo;
+        }
+
+        /**
+         * Appends the metrics of this snapshot to the given string builder, with each line indented by the specified prefix.
+         *
+         * @param sb the string builder
+         * @param indent the indentation prefix for each line
+         */
+        public void appendMetrics(StringBuilder sb, String indent)
+        {
+            appendMetric(sb, indent, "sstablesHit", sstablesHit);
+            appendMetric(sb, indent, "segmentsHit", segmentsHit);
+            appendMetric(sb, indent, "keysFetched", keysFetched);
+            appendMetric(sb, indent, "partitionsFetched", partitionsFetched);
+            appendMetric(sb, indent, "partitionsReturned", partitionsReturned);
+            appendMetric(sb, indent, "partitionTombstonesFetched", partitionTombstonesFetched);
+            appendMetric(sb, indent, "rowsFetched", rowsFetched);
+            appendMetric(sb, indent, "estimatesFailed", estimatesFailed);
+            appendMetric(sb, indent, "rowsReturned", rowsReturned);
+            appendMetric(sb, indent, "rowTombstonesFetched", rowTombstonesFetched);
+            appendMetric(sb, indent, "cellsFetched", cellsFetched);
+            appendMetric(sb, indent, "cellsReturned", cellsReturned);
+            appendMetric(sb, indent, "trieSegmentsHit", trieSegmentsHit);
+            appendMetric(sb, indent, "triePostingsSkips", triePostingsSkips);
+            appendMetric(sb, indent, "triePostingsDecodes", triePostingsDecodes);
+            appendMetric(sb, indent, "bkdSegmentsHit", bkdSegmentsHit);
+            appendMetric(sb, indent, "bkdPostingListsHit", bkdPostingListsHit);
+            appendMetric(sb, indent, "bkdPostingsSkips", bkdPostingsSkips);
+            appendMetric(sb, indent, "bkdPostingsDecodes", bkdPostingsDecodes);
+            appendMetric(sb, indent, "annGraphSearchLatencyNanos", annGraphSearchLatency);
+        }
+
+        private static void appendMetric(StringBuilder sb, String indent, String name, Object value)
+        {
+            sb.append(indent).append(name).append(": ").append(value).append('\n');
+        }
+
+        /**
+         * Returns a multi-line string containing all metrics with the given indentation.
+         *
+         * @param indent the indentation prefix for each line
+         * @return the formatted metrics string
+         */
+        public String toLogString(String indent)
+        {
+            StringBuilder sb = new StringBuilder();
+            appendMetrics(sb, indent);
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\n')
+                sb.setLength(sb.length() - 1);
+            return sb.toString();
+        }
+    }
+
+    /**
+     * Captures relevant information about a query plan, both original and optimized.
+     */
+    public static class PlanInfo
+    {
+        public final boolean searchExecutedBeforeOrder;
+        public final boolean filterExecutedAfterOrderedScan;
+
+        public final long costEstimated;
+        public final long rowsToReturnEstimated;
+        public final long rowsToFetchEstimated;
+        public final long keysToIterateEstimated;
+        public final int logSelectivityEstimated;
+
+        public final int indexReferencesInQuery;
+        public final int indexReferencesInPlan;
+
+        public PlanInfo(@Nonnull Plan.RowsIteration originalPlan, @Nonnull Plan.RowsIteration optimizedPlan)
+        {
+            this.costEstimated = Math.round(optimizedPlan.fullCost());
+            this.rowsToReturnEstimated = Math.round(optimizedPlan.expectedRows());
+            this.rowsToFetchEstimated = Math.round(optimizedPlan.estimatedRowsToFetch());
+            this.keysToIterateEstimated = Math.round(optimizedPlan.estimatedKeysToIterate());
+            this.logSelectivityEstimated = Math.min(20, (int) Math.floor(-Math.log10(optimizedPlan.selectivity())));
+            this.indexReferencesInQuery = originalPlan.referencedIndexCount();
+            this.indexReferencesInPlan = optimizedPlan.referencedIndexCount();
+            this.searchExecutedBeforeOrder = optimizedPlan.isSearchThenOrderHybrid();
+            this.filterExecutedAfterOrderedScan = optimizedPlan.isOrderedScanThenFilterHybrid();
+        }
     }
 }

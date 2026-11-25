@@ -18,8 +18,6 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,9 +28,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,11 +41,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-
+import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
 import javax.management.openmbean.CompositeData;
@@ -66,6 +69,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Longs;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.slf4j.Logger;
@@ -77,20 +81,31 @@ import org.apache.cassandra.cache.RowCacheKey;
 import org.apache.cassandra.cache.RowCacheSentinel;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.FutureTask;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
-import org.apache.cassandra.db.compaction.AbstractCompactionStrategy;
-import org.apache.cassandra.db.compaction.CompactionInfo;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
+import org.apache.cassandra.db.compaction.CompactionStrategyContainer;
+import org.apache.cassandra.db.compaction.CompactionStrategyFactory;
 import org.apache.cassandra.db.compaction.CompactionStrategyManager;
+import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.compaction.unified.Environment;
+import org.apache.cassandra.db.compaction.unified.RealEnvironment;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.SSTableIntervalTree;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.lifecycle.View;
@@ -100,7 +115,6 @@ import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.repair.CassandraTableRepairManager;
-import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.streaming.CassandraStreamManager;
 import org.apache.cassandra.db.view.TableViews;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -113,6 +127,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.exceptions.TruncateException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
@@ -124,20 +139,22 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
+import org.apache.cassandra.io.sstable.StorageHandler;
+import org.apache.cassandra.io.sstable.filter.BloomFilterTracker;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.metrics.KeyspaceMetrics;
 import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.metrics.Sampler.Sample;
 import org.apache.cassandra.metrics.Sampler.SamplerType;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.metrics.TopPartitionTracker;
 import org.apache.cassandra.repair.TableRepairManager;
-import org.apache.cassandra.repair.consistent.admin.CleanupSummary;
 import org.apache.cassandra.repair.consistent.admin.PendingStat;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -148,6 +165,10 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.schema.TableParams;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
@@ -159,6 +180,7 @@ import org.apache.cassandra.streaming.TableStreamManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.DefaultValue;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -166,16 +188,20 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.OverlapIterator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLED_AUTO_COMPACTION_PROPERTY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_RECLAIM_THREADS;
 import static org.apache.cassandra.config.DatabaseDescriptor.getFlushWriters;
 import static org.apache.cassandra.db.commitlog.CommitLogPosition.NONE;
 import static org.apache.cassandra.db.compaction.CompactionManager.NO_GC;
@@ -183,12 +209,12 @@ import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 import static org.apache.cassandra.utils.Throwables.merge;
+import static org.apache.cassandra.utils.Throwables.perform;
 import static org.apache.cassandra.utils.concurrent.CountDownLatch.newCountDownLatch;
 
-public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner, SSTable.Owner
+public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner, SSTable.Owner, CompactionRealm
 {
     private static final Logger logger = LoggerFactory.getLogger(ColumnFamilyStore.class);
-
     /*
     We keep a pool of threads for each data directory, size of each pool is memtable_flush_writers.
     When flushing we start a Flush runnable in the flushExecutor. Flush calculates how to split the
@@ -197,24 +223,40 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     are finished. By having flushExecutor size the same size as each of the perDiskflushExecutors we make sure we can
     have that many flushes going at the same time.
     */
-    private static final ExecutorPlus flushExecutor = DatabaseDescriptor.isDaemonInitialized() 
+    private static final ExecutorPlus flushExecutor = DatabaseDescriptor.enableMemtableAndCommitLog()
                                                       ? executorFactory().withJmxInternal().pooled("MemtableFlushWriter", getFlushWriters())
                                                       : null;
 
     // post-flush executor is single threaded to provide guarantee that any flush Future on a CF will never return until prior flushes have completed
-    private static final ExecutorPlus postFlushExecutor = DatabaseDescriptor.isDaemonInitialized()
+    private static final ExecutorPlus postFlushExecutor = DatabaseDescriptor.enableMemtableAndCommitLog()
                                                           ? executorFactory().withJmxInternal().sequential("MemtablePostFlush")
                                                           : null;
 
-    private static final ExecutorPlus reclaimExecutor = DatabaseDescriptor.isDaemonInitialized()
-                                                        ? executorFactory().withJmxInternal().sequential("MemtableReclaimMemory")
-                                                        : null;
-
-    private static final PerDiskFlushExecutors perDiskflushExecutors = DatabaseDescriptor.isDaemonInitialized()
+    private static final PerDiskFlushExecutors perDiskflushExecutors = DatabaseDescriptor.enableMemtableAndCommitLog()
                                                                        ? new PerDiskFlushExecutors(DatabaseDescriptor.getFlushWriters(),
                                                                                                   DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations(),
                                                                                                   DatabaseDescriptor.useSpecificLocationForLocalSystemData())
                                                                        : null;
+
+    // we use multiple reclaim executors to permit reclaim when a CFS's read order gets blocked
+    private static ExecutorPlus[] reclaimExecutors;
+
+    static
+    {
+        if (DatabaseDescriptor.enableMemtableAndCommitLog())
+        {
+            int count = MEMTABLE_RECLAIM_THREADS.getInt();
+            if (count <= 0)
+                throw new ConfigurationException(MEMTABLE_RECLAIM_THREADS.name() + " must be 1 or greater, was " + count);
+            reclaimExecutors = new ExecutorPlus[count];
+            for (int i = 0; i < count; ++i)
+            {
+                reclaimExecutors[i] = executorFactory().withJmxInternal().sequential("MemtableReclaimMemory" + (i > 0 ? Integer.toString(i) : ""));
+            }
+        }
+        else
+            reclaimExecutors = null;
+    }
 
     /**
      * Reason for initiating a memtable flush.
@@ -244,7 +286,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         OWNED_RANGES_CHANGE,
         ACCORD,
         ACCORD_TXN_GC,
-        UNIT_TESTS // explicitly requested flush needed for a test
+        UNIT_TESTS, // explicitly requested flush needed for a test
+        /** Flush performed to a remote storage. Used by remote commit log replay */
+        REMOTE_REPLAY,
+        BATCHLOG_REPLAY,
+        TRIE_LIMIT,
+        INDEX_MEMTABLE_LIMIT,
+        INDEX_MEMTABLE_PERIOD_EXPIRED,
     }
 
     private static final String[] COUNTER_NAMES = new String[]{"table", "count", "error", "value"};
@@ -282,7 +330,39 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     /** @deprecated See CASSANDRA-9448 */
     @Deprecated(since = "3.0")
     private final String oldMBeanName;
-    private volatile boolean valid = true;
+
+    public enum STATUS
+    {
+        /**
+         * Initial status when CFS is created
+         */
+        VALID,
+        /**
+         * When table is invalidated with unloading data
+         */
+        INVALID_UNLOADED,
+        /**
+         * When table is invalidated with dropping data
+         */
+        INVALID_DROPPED;
+
+        /**
+         * @return true if CFS is not invalidated
+         */
+        public boolean isValid()
+        {
+            return this == VALID;
+        }
+
+        /**
+         * @return true if CFS is invalidated and sstables should be dropped locally and remotely
+         */
+        public boolean isInvalidAndShouldDropData()
+        {
+            return this == INVALID_DROPPED;
+        }
+    }
+    private volatile STATUS status = STATUS.VALID;
 
     private volatile Memtable.Factory memtableFactory;
 
@@ -291,7 +371,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      *
      * We synchronize on the Tracker to ensure isolation when we want to make sure
      * that the memtable we're acting on doesn't change out from under us.  I.e., flush
-     * syncronizes on it to make sure it can submit on both executors atomically,
+     * synchronizes on it to make sure it can submit on both executors atomically,
      * so anyone else who wants to make sure flush doesn't interfere should as well.
      */
     private final Tracker data;
@@ -302,6 +382,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     /* This is used to generate the next index for a SSTable */
     private final Supplier<? extends SSTableId> sstableIdGenerator;
 
+    private final StorageHandler storageHandler;
     public final SecondaryIndexManager indexManager;
     public final TableViews viewManager;
 
@@ -310,11 +391,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private volatile DefaultValue<Integer> maxCompactionThreshold;
     private volatile DefaultValue<Double> crcCheckChance;
 
-    private final CompactionStrategyManager compactionStrategyManager;
+    private final CompactionStrategyFactory strategyFactory;
+    private volatile CompactionStrategyContainer strategyContainer;
 
     private final Directories directories;
 
-    public final TableMetrics metric;
+    public volatile TableMetrics metric;
     private final Runnable memtableMetricsReleaser;
     public volatile long sampleReadLatencyMicros;
     public volatile long additionalWriteLatencyMicros;
@@ -332,6 +414,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     // Tombtone partitions that ignore the gc_grace_seconds during compaction
     private final Set<DecoratedKey> partitionKeySetIgnoreGcGrace = ConcurrentHashMap.newKeySet();
+
+    /** The local ranges are used by the {@link DiskBoundaryManager} to create the disk boundaries but can also be
+     * used independently. They are created lazily and invalidated whenever {@link this#invalidateLocalRangesAndDiskBoundaries()}
+     * is called.
+     */
+    private volatile SortedLocalRanges localRanges;
 
     @VisibleForTesting
     final DiskBoundaryManager diskBoundaryManager = new DiskBoundaryManager();
@@ -362,6 +450,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     private final PaxosRepairHistoryLoader paxosRepairHistory = new PaxosRepairHistoryLoader();
 
+    // BloomFilterTracker is updated from corresponding {@link SSTableReader}s. Metrics are queried via CFS instance.
+    private final BloomFilterTracker bloomFilterTracker = BloomFilterTracker.createMeterTracker();
+
+    private final RequestTracker requestTracker = RequestTracker.instance;
+
+    private final ReentrantLock longRunningSerializedOperationsLock = new ReentrantLock();
+
+    private final List<Future<?>> initialBuilds = new LinkedList<>();
+
     public static void shutdownPostFlushExecutor() throws InterruptedException
     {
         postFlushExecutor.shutdown();
@@ -371,9 +468,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public static void shutdownExecutorsAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
         List<ExecutorService> executors = new ArrayList<>();
-        Collections.addAll(executors, reclaimExecutor, postFlushExecutor, flushExecutor);
+        Collections.addAll(executors, postFlushExecutor, flushExecutor);
+        Collections.addAll(executors, reclaimExecutors);
         perDiskflushExecutors.appendAllExecutors(executors);
         ExecutorUtils.shutdownAndWait(timeout, unit, executors);
+    }
+
+    public boolean isReadyToServeData()
+    {
+        return storageHandler.isReady();
     }
 
     public void reload()
@@ -396,50 +499,72 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             for (ColumnFamilyStore cfs : concatWithIndexes())
                 cfs.crcCheckChance = new DefaultValue<>(tableMetadata.params.crcCheckChance);
 
-        compactionStrategyManager.maybeReloadParamsFromSchema(tableMetadata.params.compaction);
+        reloadCompactionStrategy(tableMetadata.params.compaction, CompactionStrategyContainer.ReloadReason.METADATA_CHANGE);
         compressionDictionaryManager.maybeReloadFromSchema(tableMetadata.params.compression);
 
         indexManager.reload(tableMetadata);
 
         memtableFactory = tableMetadata.params.memtable.factory();
-        if (DatabaseDescriptor.isDaemonInitialized())
+        if (DatabaseDescriptor.enableMemtableAndCommitLog())
             switchMemtableOrNotify(FlushReason.SCHEMA_CHANGE, tableMetadata, Memtable::metadataUpdated);
+
+        if (metric.metricsAggregation != TableMetrics.MetricsAggregation.fromMetadata(tableMetadata))
+        { // Reload the metrics if histogram aggregation has changed
+            metric.release(); // release first because of those static tables containing metric names
+            metric = new TableMetrics(this, memtableFactory.createMemtableMetrics(metadata));
+        }
+    }
+
+    /**
+     * Reload the compaction strategy using the given compaction parameters and reason.
+     */
+    private void reloadCompactionStrategy(CompactionParams compactionParams, CompactionStrategyContainer.ReloadReason reason)
+    {
+        CompactionStrategyContainer previous = strategyContainer;
+        strategyContainer = strategyFactory.reload(strategyContainer, compactionParams, reason, storageHandler.enableAutoCompaction());
+        if (strategyContainer != previous)
+        {
+            getTracker().subscribe(strategyContainer);
+            if (previous != null)
+                getTracker().unsubscribe(previous);
+        }
     }
 
     public static Runnable getBackgroundCompactionTaskSubmitter()
     {
-        return () -> {
-            for (Keyspace keyspace : Keyspace.all())
-            {
-                for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
-                {
-                    if (SchemaConstants.ACCORD_KEYSPACE_NAME.equals(cfs.keyspace.getName()))
-                        continue;
-
-                    CompactionManager.instance.submitBackground(cfs);
-                }
-            }
-
-        };
+        return () -> CompactionManager.instance.submitBackground(ImmutableSet.copyOf(Iterables.filter(all(), cfs -> !SchemaConstants.ACCORD_KEYSPACE_NAME.equals(cfs.keyspace.getName()))));
     }
 
+    @VisibleForTesting
+    public CompactionStrategyFactory getCompactionFactory()
+    {
+        return strategyFactory;
+    }
+
+    @Override
+    public CompactionParams getCompactionParams()
+    {
+        return strategyContainer.getCompactionParams();
+    }
+
+    @Override
     public Map<String, String> getCompactionParameters()
     {
-        return compactionStrategyManager.getCompactionParams().asMap();
+        return getCompactionParams().asMap();
     }
 
+    @Override
     public String getCompactionParametersJson()
     {
         return JsonUtils.writeAsJsonString(getCompactionParameters());
     }
 
+    @Override
     public void setCompactionParameters(Map<String, String> options)
     {
         try
         {
-            CompactionParams compactionParams = CompactionParams.fromMap(options);
-            compactionParams.validate();
-            compactionStrategyManager.overrideLocalParams(compactionParams);
+            reloadCompactionStrategy(CompactionParams.fromMap(options), CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
         }
         catch (Throwable t)
         {
@@ -449,21 +574,25 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    @Override
     public void setCompactionParametersJson(String options)
     {
         setCompactionParameters(JsonUtils.fromJsonMap(options));
     }
 
+    @Override
     public Map<String,String> getCompressionParameters()
     {
         return metadata.getLocal().params.compression.asMap();
     }
 
+    @Override
     public String getCompressionParametersJson()
     {
         return JsonUtils.writeAsJsonString(getCompressionParameters());
     }
 
+    @Override
     public void setCompressionParameters(Map<String,String> opts)
     {
         try
@@ -480,6 +609,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    @Override
     public void setCompressionParametersJson(String options)
     {
         setCompressionParameters(JsonUtils.fromJsonMap(options));
@@ -523,14 +653,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         additionalWriteLatencyMicros = DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MICROSECONDS) / 2;
         memtableFactory = initMetadata.params.memtable.factory();
 
-        logger.info("Initializing {}.{}", getKeyspaceName(), name);
+        logger.debug("Initializing {}.{}", getKeyspaceName(), name);
 
-        Memtable initialMemtable = DatabaseDescriptor.isDaemonInitialized() ?
-                                   createMemtable(new AtomicReference<>(CommitLog.instance.getCurrentPosition())) :
-                                   null;
+        // Create Memtable and its metrics object only on online
+        Memtable initialMemtable = null;
+        TableMetrics.ReleasableMetric memtableMetrics = null;
+        if (DatabaseDescriptor.enableMemtableAndCommitLog())
+        {
+            initialMemtable = createMemtable(new AtomicReference<>(CommitLog.instance.getCurrentPosition()));
+            memtableMetrics = memtableFactory.createMemtableMetrics(metadata);
+            data = new Tracker(this, initialMemtable, loadSSTables);
+        }
+        else
+        {
+            data = new Tracker(this, null, false);
+        }
         memtableMetricsReleaser = memtableFactory.createMemtableMetricsReleaser(metadata);
-
-        data = new Tracker(this, initialMemtable, loadSSTables);
 
         // Note that this needs to happen before we load the first sstables, or the global sstable tracker will not
         // be notified on the initial loading.
@@ -542,40 +680,47 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         // opens. Were this still null by then, each such sstable would leak a dictionary reference (CASSANDRA-21047).
         compressionDictionaryManager = new CompressionDictionaryManager(this, registerBookeeping);
 
+        storageHandler = StorageHandler.create(this, metadata, directories, data);
+        logger.debug("Initialized storage handler with {} for {}.{}", storageHandler.getClass().getSimpleName(), keyspace.getName(), name);
+
         Collection<SSTableReader> sstables = null;
         // scan for sstables corresponding to this cf and load them
-        if (data.loadsstables)
-        {
-            Directories.SSTableLister sstableFiles = directories.sstableLister(Directories.OnTxnErr.IGNORE).skipTemporary(true);
-            sstables = SSTableReader.openAll(this, sstableFiles.list().entrySet(), metadata);
-            data.addInitialSSTablesWithoutUpdatingSize(sstables);
-        }
+        if (loadSSTables)
+            sstables = storageHandler.loadInitialSSTables();
 
         // compaction strategy should be created after the CFS has been prepared
-        compactionStrategyManager = new CompactionStrategyManager(this);
+        this.strategyFactory = new CompactionStrategyFactory(this);
+        this.strategyContainer = strategyFactory.reload(null,
+                                                        metadata.get().params.compaction,
+                                                        CompactionStrategyContainer.ReloadReason.FULL,
+                                                        storageHandler.enableAutoCompaction());
+        getTracker().subscribe(strategyContainer);
 
-        if (maxCompactionThreshold.value() <= 0 || minCompactionThreshold.value() <=0)
+        if (!strategyContainer.isEnabled() || DISABLED_AUTO_COMPACTION_PROPERTY.getBoolean())
         {
-            logger.warn("Disabling compaction strategy by setting compaction thresholds to 0 is deprecated, set the compaction option 'enabled' to 'false' instead.");
-            this.compactionStrategyManager.disable();
+            logger.info("Strategy driven background compactions for {} are disabled: strategy container={}, {}={}",
+                        metadata, strategyContainer.isEnabled(), DISABLED_AUTO_COMPACTION_PROPERTY.getKey(),
+                        DISABLED_AUTO_COMPACTION_PROPERTY.getBoolean());
+            this.strategyContainer.disable();
+        }
+
+        indexManager = new SecondaryIndexManager(this);
+
+        // The metrics must exist before the indexes are added: adding an index can start its initial build, which
+        // records metrics, and SAI loads (and may invalidate, which updates the tracked size of) the index components
+        // of the SSTables right away when the node starts. The index manager is created first, as some gauges read it.
+        metric = new TableMetrics(this, memtableMetrics);
+
+        if (data.loadsstables && sstables != null)
+        {
+            data.updateInitialSSTableSize(sstables);
         }
 
         // create the private ColumnFamilyStores for the secondary column indexes
-        indexManager = new SecondaryIndexManager(this);
-
         if (addIndexes)
         {
             for (IndexMetadata info : initMetadata.indexes)
-                indexManager.addIndex(info, true);
-        }
-
-        // See CASSANDRA-16228. We need to ensure that metrics are exposed after the CFS is initialized,
-        // so the order of the following line is important and should not be moved.
-        metric = new TableMetrics(this);
-
-        if (data.loadsstables)
-        {
-            data.updateInitialSSTableSize(sstables);
+                initialBuilds.add(indexManager.addIndex(info, true));
         }
 
         if (registerBookeeping)
@@ -604,6 +749,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             topPartitions = new TopPartitionTracker(initMetadata);
     }
 
+    /**
+     * Waits for the completion of index builds created during CFS initialization.
+     * <p>
+     * This method blocks until all initial index builds have been completed or the timeout expires. Note that this method
+     * will throw if initial build tasks failed.
+     *
+     * @param timeout the maximum time to wait before timing out
+     * @param unit    the time unit of the timeout argument
+     */
+    public void awaitInitialIndexBuilds(long timeout, TimeUnit unit)
+    {
+        FBUtilities.waitOnFutures(initialBuilds, timeout, unit);
+    }
+
     public static String getTableMBeanName(String ks, String name, boolean isIndex)
     {
         return String.format("org.apache.cassandra.db:type=%s,keyspace=%s,table=%s",
@@ -622,8 +781,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         try
         {
-            sampleReadLatencyMicros = metadata().params.speculativeRetry.calculateThreshold(metric.coordinatorReadLatency, sampleReadLatencyMicros);
-            additionalWriteLatencyMicros = metadata().params.additionalWritePolicy.calculateThreshold(metric.coordinatorWriteLatency, additionalWriteLatencyMicros);
+            sampleReadLatencyMicros = metadata().params.speculativeRetry.calculateThreshold(metric.coordinatorReadLatency.tableOrKeyspaceTimer(), sampleReadLatencyMicros);
+            additionalWriteLatencyMicros = metadata().params.additionalWritePolicy.calculateThreshold(metric.coordinatorWriteLatency.tableOrKeyspaceTimer(), additionalWriteLatencyMicros);
         }
         catch (Throwable e)
         {
@@ -646,14 +805,44 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return repairManager;
     }
 
+    @Override
+    public Environment makeUCSEnvironment()
+    {
+        return new RealEnvironment(this);
+    }
+
     public TableMetadata metadata()
     {
         return metadata.get();
     }
 
+    @Override
+    public TableMetadataRef metadataRef()
+    {
+        return metadata;
+    }
+
+    @Override
+    public TableMetrics metrics()
+    {
+        return metric;
+    }
+
+    @Override
+    public AbstractReplicationStrategy getKeyspaceReplicationStrategy()
+    {
+        return keyspace.getReplicationStrategy();
+    }
+
+    @Override
     public Directories getDirectories()
     {
         return directories;
+    }
+
+    public StorageHandler getStorageHandler()
+    {
+        return storageHandler;
     }
 
     @Override
@@ -690,7 +879,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor, long keyCount, long repairedAt, TimeUUID pendingRepair, boolean isTransient, SerializationHeader header, ILifecycleTransaction txn)
     {
-        return createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, null, 0, header, txn);
+        return createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, IntervalSet.empty(), 0, header, txn);
     }
 
     public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor, long keyCount, long repairedAt, TimeUUID pendingRepair, boolean isTransient, IntervalSet<CommitLogPosition> commitLogPositions, SerializationHeader header, ILifecycleTransaction txn)
@@ -700,12 +889,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor, long keyCount, long repairedAt, TimeUUID pendingRepair, boolean isTransient, IntervalSet<CommitLogPosition> commitLogPositions, int sstableLevel, SerializationHeader header, ILifecycleTransaction txn)
     {
-        return getCompactionStrategyManager().createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions, sstableLevel, header, indexManager.listIndexGroups(), txn);
+        return getCompactionStrategy().createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions, sstableLevel, header, indexManager.listIndexGroups(), txn);
     }
 
+    @Override
     public boolean supportsEarlyOpen()
     {
-        return compactionStrategyManager.supportsEarlyOpen();
+        return strategyContainer.supportsEarlyOpen();
     }
 
     /** call when dropping or renaming a CF. Performs mbean housekeeping and invalidates CFS to other operations */
@@ -721,8 +911,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public void invalidate(boolean expectMBean, boolean dropData)
     {
+        if (logger.isTraceEnabled())
+        {
+            logger.trace("Invalidating CFS {}, status: {}, expectMBean: {}, dropData: {}",
+                         metadata.name, status, expectMBean, dropData);
+        }
+
         // disable and cancel in-progress compactions before invalidating
-        valid = false;
+        status = dropData ? STATUS.INVALID_DROPPED : STATUS.INVALID_UNLOADED;
 
         try
         {
@@ -738,20 +934,41 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
         }
 
-        compactionStrategyManager.shutdown();
+        strategyContainer.shutdown();
 
         // Do not remove truncation records for index CFs, given they have the same ID as their backing/base tables.
         if (!metadata.get().isIndex())
             SystemKeyspace.removeTruncationRecord(metadata.id);
 
-        if (dropData)
-        {
-            data.dropSSTables();
-            LifecycleTransaction.waitForDeletions();
-        }
-        indexManager.dropAllIndexes(dropData);
+        storageHandler.runWithReloadingDisabled(() -> {
+            if (status.isInvalidAndShouldDropData())
+            {
+                data.dropSSTables();
+
+                indexManager.dropAllIndexes(dropData);
+            }
+            else
+            {
+                // In CNDB, because of multi-tenancy, we might just unload a CFS without deleting the data as
+                // a tenant can be moved to a different set of nodes, which will then need to read data from remote storage
+                data.unloadSSTables();
+
+                indexManager.unloadAllIndexes();
+            }
+
+            storageHandler.unload();
+
+            // wait for sstable GlobalTidy to complete
+            if (!status.isValid())
+            {
+                LifecycleTransaction.waitForDeletions(); // just in case an index had a reference on the sstable
+            }
+        });
 
         invalidateCaches();
+        if (logger.isTraceEnabled())
+            logger.trace("CFS {} invalidated", metadata.name);
+
         if (topPartitions != null)
             topPartitions.close();
 
@@ -862,7 +1079,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         // cleanup incomplete saved caches
         Pattern tmpCacheFilePattern = Pattern.compile(metadata.keyspace + '-' + metadata.name + "-(Key|Row)Cache.*\\.tmp$");
-        File dir = new File(DatabaseDescriptor.getSavedCachesLocation());
+        File dir = DatabaseDescriptor.getSavedCachesLocation();
 
         if (dir.exists())
         {
@@ -897,6 +1114,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     /** @deprecated See CASSANDRA-6719 */
     @Deprecated(since = "4.0")
+    @Override
     public void loadNewSSTables()
     {
 
@@ -904,10 +1122,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         sstableImporter.importNewSSTables(options);
     }
 
+    /**
+     * #{@inheritDoc}
+     */
     @Override
-    public List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired,
-                                          boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches,
-                                          boolean extendedVerify, boolean copyData)
+    public synchronized List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify, boolean copyData)
     {
         return sstableImporter.importNewSSTables(SSTableImporter.Options.options(srcPaths)
                                                                         .resetLevel(resetLevel)
@@ -920,9 +1139,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     }
 
     @Override
-    public List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired,
-                                          boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches,
-                                          boolean extendedVerify)
+    public List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify)
     {
         return sstableImporter.importNewSSTables(SSTableImporter.Options.options(srcPaths)
                                                                         .resetLevel(resetLevel)
@@ -983,32 +1200,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         cfs.indexManager.rebuildIndexesBlocking(Sets.newHashSet(Arrays.asList(idxNames)));
     }
 
-    public AbstractCompactionStrategy createCompactionStrategyInstance(CompactionParams compactionParams)
-    {
-        try
-        {
-            Constructor<? extends AbstractCompactionStrategy> constructor =
-                compactionParams.klass().getConstructor(ColumnFamilyStore.class, Map.class);
-            return constructor.newInstance(this, compactionParams.options());
-        }
-        catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException | InstantiationException e)
-        {
-            throw new RuntimeException(e);
-        }
-    }
-
     /** @deprecated See CASSANDRA-9448 */
     @Deprecated(since = "3.0")
+    @Override
     public String getColumnFamilyName()
     {
         return getTableName();
     }
 
+    @Override
     public String getTableName()
     {
         return name;
     }
 
+    @Override
     public String getKeyspaceName()
     {
         return keyspace.getName();
@@ -1019,6 +1225,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return getKeyspaceName() + '.' + getTableName();
     }
 
+    public KeyspaceMetrics getKeyspaceMetrics()
+    {
+        return keyspace.metric;
+    }
+
+    @Override
     public Descriptor newSSTableDescriptor(File directory)
     {
         return newSSTableDescriptor(directory, DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion());
@@ -1046,11 +1258,40 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void switchMemtableOrNotify(FlushReason reason, TableMetadata metadata, Consumer<Memtable> elseNotify)
     {
-        Memtable currentMemtable = data.getView().getCurrentMemtable();
-        if (currentMemtable.shouldSwitch(reason, metadata))
-            switchMemtableIfCurrent(currentMemtable, reason);
-        else
-            elseNotify.accept(currentMemtable);
+        if (!data.getView().liveMemtables.isEmpty())
+        {
+            Memtable currentMemtable = data.getView().getCurrentMemtable();
+            if (currentMemtable.shouldSwitch(reason, metadata))
+                switchMemtableIfCurrent(currentMemtable, reason);
+            else
+                elseNotify.accept(currentMemtable);
+        }
+    }
+
+    /**
+     * Switches the memtable that a write started with the given operation group would be applied to, if it predates
+     * columns of the update (see {@link Memtable#predatesColumnsOf}), as {@link #reload} is about to do. Must be called
+     * before the commit log append: a write with a commit log position has to go to the memtable that owns it.
+     *
+     * @return true if the write has to be started again with a new operation group, which is after the switch's barrier
+     */
+    public boolean switchMemtableIfOutdatedFor(PartitionUpdate update, OpOrder.Group opGroup)
+    {
+        if (data.getView().liveMemtables.isEmpty())
+            return false;
+
+        Memtable memtable = data.getMemtableFor(opGroup, null);
+        if (!memtable.predatesColumnsOf(update))
+            return false;
+
+        // If the memtable has been switched already, this only waits for that switch to have issued its barrier.
+        // Unlike switchMemtableIfCurrent, nothing waits for the flushes.
+        synchronized (data)
+        {
+            if (data.getView().getCurrentMemtable() == memtable)
+                switchMemtable(FlushReason.SCHEMA_CHANGE);
+        }
+        return true;
     }
 
     /**
@@ -1099,7 +1340,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         for (ColumnFamilyStore indexCfs : indexManager.getAllIndexColumnFamilyStores())
             indexCfs.getTracker().getView().getCurrentMemtable().addMemoryUsageTo(usage);
 
-        logger.info("Enqueuing flush of {}.{}, Reason: {}, Usage: {}", getKeyspaceName(), name, reason, usage);
+        logger.debug("Enqueuing flush of {}.{}, Reason: {}, Usage: {}", getKeyspaceName(), name, reason, usage);
     }
 
 
@@ -1113,11 +1354,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         synchronized (data)
         {
-            Memtable current = data.getView().getCurrentMemtable();
-            for (ColumnFamilyStore cfs : concatWithIndexes())
-                if (!cfs.data.getView().getCurrentMemtable().isClean())
-                    return flushMemtable(current, reason);
-            return waitForFlushes();
+            if (!data.getView().liveMemtables.isEmpty())
+            {
+                Memtable current = data.getView().getCurrentMemtable();
+                for (ColumnFamilyStore cfs : concatWithIndexes())
+                    if (!cfs.data.getView().getCurrentMemtable().isClean())
+                        return flushMemtable(current, reason);
+                return waitForFlushes();
+            }
+            else
+            {
+                return ImmediateFuture.success(CommitLogPosition.NONE);
+            }
         }
     }
 
@@ -1183,6 +1431,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             this.mainMemtable = mainMemtable;
         }
 
+        @Override
         public CommitLogPosition call()
         {
             try
@@ -1278,6 +1527,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             postFlushTask = new FutureTask<>(postFlush);
         }
 
+        @Override
         public void run()
         {
             if (logger.isTraceEnabled())
@@ -1293,14 +1543,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             if (logger.isTraceEnabled())
                 logger.trace("Flush task for task {}@{} waited {} ms at the barrier", hashCode(), name, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
 
-            // mark all memtables as flushing, removing them from the live memtable list
-            for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
-                entry.getKey().data.markFlushing(entry.getValue());
-
-            metric.memtableSwitchCount.inc();
-
             try
             {
+                // mark all memtables as flushing, removing them from the live memtable list, and let them know that all
+                // writes to them have completed
+                for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
+                {
+                    entry.getKey().data.markFlushing(entry.getValue());
+                    entry.getValue().writeComplete();
+                }
+
+                metric.memtableSwitchCount.inc();
+
                 boolean first = true;
                 // Flush "data" memtable with non-cf 2i first;
                 for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
@@ -1311,18 +1565,25 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
             catch (Throwable t)
             {
-                JVMStabilityInspector.inspectThrowable(t);
                 postFlush.flushFailure = t;
+                JVMStabilityInspector.inspectThrowable(t);
             }
+            finally
+            {
+                if (logger.isTraceEnabled())
+                    logger.trace("Flush task {}@{} signaling post flush task", hashCode(), name);
 
-            if (logger.isTraceEnabled())
-                logger.trace("Flush task {}@{} signaling post flush task", hashCode(), name);
+                // signal the post-flush we've done our work
+                postFlush.latch.decrement();
 
-            // signal the post-flush we've done our work
-            postFlush.latch.decrement();
-
-            if (logger.isTraceEnabled())
-                logger.trace("Flush task task {}@{} finished", hashCode(), name);
+                if (logger.isTraceEnabled())
+                {
+                    if (postFlush.flushFailure != null)
+                        logger.trace("Flush task task {}@{} failed", hashCode(), name);
+                    else
+                        logger.trace("Flush task task {}@{} finished successfully", hashCode(), name);
+                }
+            }
         }
 
         public Collection<SSTableReader> flushMemtable(ColumnFamilyStore cfs, Memtable memtable, boolean flushNonCf2i)
@@ -1332,17 +1593,24 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
             if (memtable.isClean() || truncate)
             {
-                cfs.replaceFlushed(memtable, Collections.emptyList());
-                reclaim(memtable);
-                return Collections.emptyList();
+                try
+                {
+                    cfs.replaceFlushed(memtable, Collections.emptyList(), Optional.empty());
+                    return Collections.emptyList();
+                }
+                finally
+                {
+                    if (!cfs.getTracker().getView().flushingMemtables.contains(memtable))
+                        reclaim(memtable);
+                }
             }
-
+            long start = Clock.Global.nanoTime();
             List<Future<SSTableMultiWriter>> futures = new ArrayList<>();
             long totalBytesOnDisk = 0;
             long maxBytesOnDisk = 0;
             long minBytesOnDisk = Long.MAX_VALUE;
             List<SSTableReader> sstables = new ArrayList<>();
-            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.FLUSH))
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.FLUSH, metadata))
             {
                 List<Flushing.FlushRunnable> flushRunnables = null;
                 List<SSTableMultiWriter> flushResults = null;
@@ -1365,12 +1633,25 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                     if (flushNonCf2i)
                         indexManager.flushAllNonCFSBackedIndexesBlocking(memtable);
 
+                    // It may be worthwhile to add an early abort mechanism here if one of the futures throws.
+                    // In such a case this code will run the other threads to completion and only then abort the operation.
                     flushResults = Lists.newArrayList(FBUtilities.waitOnFutures(futures));
                 }
                 catch (Throwable t)
                 {
+                    logger.error("Flushing {} failed with error", memtable.toString(), t);
                     t = Flushing.abortRunnables(flushRunnables, t);
+
+                    // wait for any flush runnables that were submitted (after aborting they should complete immediately)
+                    // this ensures that the writers are aborted by FlushRunnable.writeSortedContents(), in the worst
+                    // case we'll repeat the same exception twice if the initial exception was thrown whilst waiting
+                    // on a future
+                    t = perform(t, () -> FBUtilities.waitOnFutures(futures));
+
+                    //finally abort the transaction
                     t = txn.abort(t);
+
+                    // and re-throw
                     Throwables.throwIfUnchecked(t);
                     throw new RuntimeException(t);
                 }
@@ -1383,7 +1664,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                         SSTableMultiWriter writer = writerIterator.next();
                         if (writer.getBytesWritten() > 0)
                         {
-                            writer.setOpenResult(true).prepareToCommit();
+                            writer.prepareToCommit();
                         }
                         else
                         {
@@ -1391,6 +1672,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                             writerIterator.remove();
                         }
                     }
+
+                    // This can throw on remote storage, e.g. if a file cannot be uploaded
+                    txn.prepareToCommit();
+
+                    // Open the underlying readers, the one that will be returned below by `finished()`.
+                    // Currently needs to be called before commit, because committing will close a certain number
+                    // of resources used by the writers which are accessed to open the readers.
+                    for (SSTableMultiWriter writer : flushResults)
+                        writer.openResult(storageHandler);
                 }
                 catch (Throwable t)
                 {
@@ -1401,13 +1691,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                     throw new RuntimeException(t);
                 }
 
-                txn.prepareToCommit();
-
                 Throwable accumulate = null;
+
                 for (SSTableMultiWriter writer : flushResults)
                 {
                     accumulate = writer.commit(accumulate);
-                    metric.flushSizeOnDisk.update(writer.getOnDiskBytesWritten());
+                    metric.flushSizeOnDisk().update(writer.getOnDiskBytesWritten());
                 }
 
                 maybeFail(txn.commit(accumulate));
@@ -1427,17 +1716,26 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                         }
                     }
                 }
+                metric.memTableFlushCompleted(Clock.Global.nanoTime() - start);
+
+                cfs.replaceFlushed(memtable, sstables, Optional.of(txn.opId()));
+                memtable.notifyFlushed();
             }
-            cfs.replaceFlushed(memtable, sstables);
-            memtable.notifyFlushed();
-            reclaim(memtable);
-            cfs.compactionStrategyManager.compactionLogger.flush(sstables);
-            logger.debug("Flushed to {} ({} sstables, {}), biggest {}, smallest {}",
-                         sstables,
-                         sstables.size(),
-                         FBUtilities.prettyPrintMemory(totalBytesOnDisk),
-                         FBUtilities.prettyPrintMemory(maxBytesOnDisk),
-                         FBUtilities.prettyPrintMemory(minBytesOnDisk));
+            finally
+            {
+                if (!cfs.getTracker().getView().flushingMemtables.contains(memtable))
+                    reclaim(memtable);
+            }
+            cfs.strategyFactory.getCompactionLogger().flush(sstables);
+            if (logger.isTraceEnabled())
+            {
+                logger.trace("Flushed to {} ({} sstables, {}), biggest {}, smallest {}",
+                             sstables,
+                             sstables.size(),
+                             FBUtilities.prettyPrintMemory(totalBytesOnDisk),
+                             FBUtilities.prettyPrintMemory(maxBytesOnDisk),
+                             FBUtilities.prettyPrintMemory(minBytesOnDisk));
+            }
             return sstables;
         }
 
@@ -1448,12 +1746,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             readBarrier.issue();
             postFlushTask.addListener(new WrappedRunnable()
             {
+                @Override
                 public void runMayThrow()
                 {
                     readBarrier.await();
                     memtable.discard();
                 }
-            }, reclaimExecutor);
+            }, reclaimExecutor());
         }
 
         @Override
@@ -1461,6 +1760,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             return "Flush " + keyspace + '.' + name;
         }
+    }
+
+    /**
+     * Choose a reclaim executor, based on the table id's hash code. Each CFS is served by an assigned thread (i.e.
+     * its individual reclamations are still performed in order) as flushes on the same CFS wait on the same read order
+     * and would block multiple threads if spread among the executors.
+     */
+    public ExecutorService reclaimExecutor()
+    {
+        return reclaimExecutors[Math.floorMod(metadata.id.hashCode(), reclaimExecutors.length)];
     }
 
     public Memtable createMemtable(AtomicReference<CommitLogPosition> commitLogUpperBound)
@@ -1510,6 +1819,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                                    cfs -> cfs.getTracker().getView().getCurrentMemtable());
     }
 
+    @Override
+    public SecondaryIndexManager getIndexManager()
+    {
+        return indexManager;
+    }
+
     /**
      * Insert/Update the column family for this key.
      * Caller is responsible for acquiring Keyspace.switchLock
@@ -1521,6 +1836,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     {
         long start = nanoTime();
+        metric.writeRequests.inc();
         OpOrder.Group opGroup = context.getGroup();
         CommitLogPosition commitLogPosition = context.getPosition();
         try
@@ -1528,27 +1844,37 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
             UpdateTransaction indexer = newUpdateTransaction(update, context, updateIndexes, mt);
             long timeDelta;
-            // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
-            if (context.enterMemtableWrite())
-            {
-                try
-                {
-                    timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
-                }
-                finally
-                {
-                    context.exitMemtableWrite();
-                }
-            }
-            else
-            {
-                timeDelta = mt.put(update, indexer, opGroup);
-            }
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            try
+            {
+                // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
+                if (context.enterMemtableWrite())
+                {
+                    try
+                    {
+                        timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
+                    }
+                    finally
+                    {
+                        context.exitMemtableWrite();
+                    }
+                }
+                else
+                {
+                    timeDelta = mt.put(update, indexer, opGroup);
+                }
+            }
+            finally
+            {
+                // Also when the put throws: an index transaction can fail after the memtable applied the update, and
+                // the cached partition would then miss it. Invalidating after a write that wasn't applied is harmless.
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
+            int dataSize = update.dataSize();
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
-                metric.topWritePartitionSize.addSample(key.getKey(), update.dataSize());
+                metric.topWritePartitionSize.addSample(key.getKey(), dataSize);
+            metric.bytesInserted.inc(dataSize);
             StorageHook.instance.reportWrite(metadata.id, update);
             metric.writeLatency.addNano(nanoTime() - start);
             int affectedRows = update.affectedRowCount();
@@ -1561,18 +1887,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             // to update.
             if(timeDelta < Long.MAX_VALUE)
                 metric.colUpdateTimeDeltaHistogram.update(Math.min(18165375903306L, timeDelta));
+
+            if (!isIndex())
+            {
+                RequestSensors sensors = requestTracker.get();
+                if (sensors != null)
+                    sensors.incrementSensor(Context.from(this.metadata.get()), Type.WRITE_BYTES, dataSize);
+            }
         }
         catch (RuntimeException e)
         {
-            String message = e.getMessage() + " for ks: " + keyspace.getName() + ", table: " + name;
-
             if (e instanceof InvalidRequestException)
-                throw new InvalidRequestException(message, e);
-
-            throw new RuntimeException(message, e);
+            {
+                throw new InvalidRequestException(e.getMessage()
+                                                  + " for ks: "
+                                                  + keyspace.getName() + ", table: " + name, e);
+            }
+            throw new RuntimeException(e.getMessage()
+                                       + " for ks: "
+                                       + getKeyspaceName() + ", table: " + name, e);
         }
     }
-    
+
     private UpdateTransaction newUpdateTransaction(PartitionUpdate update, CassandraWriteContext context, boolean updateIndexes, Memtable memtable)
     {
         return updateIndexes
@@ -1640,13 +1976,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             shardBoundaries.shardCount() != shardCount ||
             (!shardBoundaries.epoch.equals(Epoch.EMPTY) && !shardBoundaries.epoch.equals(metadata.epoch)))
         {
-            VersionedLocalRanges weightedRanges = localRangesWeighted();
-
-            List<Token> boundaries = getPartitioner().splitter().get().splitOwnedRanges(shardCount, weightedRanges, false);
-            shardBoundaries = new ShardBoundaries(boundaries.subList(0, boundaries.size() - 1),
-                                                  weightedRanges.ringVersion);
+            SortedLocalRanges localRanges = getLocalRanges();
+            List<Token> positions = localRanges.split(shardCount);
+            shardBoundaries = new ShardBoundaries(positions.subList(0, positions.size() - 1),
+                                                  localRanges.getRingVersion());
             cachedShardBoundaries = shardBoundaries;
-            logger.debug("Memtable shard boundaries for {}.{}: {}", getKeyspaceName(), getTableName(), boundaries);
+            logger.debug("Memtable shard boundaries for {}.{}: {}", keyspace.getName(), getTableName(), positions);
         }
         return shardBoundaries;
     }
@@ -1664,9 +1999,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @return sstables whose key range overlaps with that of the given sstables, not including itself.
      * (The given sstables may or may not overlap with each other.)
      */
-    public Collection<SSTableReader> getOverlappingLiveSSTables(Iterable<SSTableReader> sstables)
+    @Override
+    public Set<SSTableReader> getOverlappingLiveSSTables(Iterable<? extends CompactionSSTable> sstables)
     {
-        logger.trace("Checking for sstables overlapping {}", sstables);
+        if (logger.isTraceEnabled())
+            logger.trace("Checking for sstables overlapping {}", sstables);
 
         // a normal compaction won't ever have an empty sstables list, but we create a skeleton
         // compaction controller for streaming, and that passes an empty list.
@@ -1675,11 +2012,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         View view = data.getView();
 
-        List<SSTableReader> sortedByFirst = Lists.newArrayList(sstables);
-        sortedByFirst.sort(SSTableReader.firstKeyComparator);
+        List<CompactionSSTable> sortedByFirst = Lists.newArrayList(sstables);
+        sortedByFirst.sort(CompactionSSTable.firstKeyComparator);
 
         List<AbstractBounds<PartitionPosition>> bounds = new ArrayList<>();
-        DecoratedKey first = null, last = null;
+        PartitionPosition first = null, last = null;
         /*
         normalize the intervals covered by the sstables
         assume we have sstables like this (brackets representing first/last key in the sstable);
@@ -1689,7 +2026,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         only query the tree 2 times, for these intervals;
         [         ]    [          ]
          */
-        for (SSTableReader sstable : sortedByFirst)
+        for (CompactionSSTable sstable : sortedByFirst)
         {
             if (first == null)
             {
@@ -1712,12 +2049,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
         }
         bounds.add(AbstractBounds.bounds(first, true, last, true));
-        Set<SSTableReader> results = new HashSet<>();
+        Set<SSTableReader> overlaps = new HashSet<>();
 
         for (AbstractBounds<PartitionPosition> bound : bounds)
-            Iterables.addAll(results, view.liveSSTablesInBounds(bound.left, bound.right));
+            Iterables.addAll(overlaps, view.liveSSTablesInBounds(bound.left, bound.right));
 
-        return Sets.difference(results, ImmutableSet.copyOf(sstables));
+        for (CompactionSSTable sstable : sstables)
+            overlaps.remove(sstable);
+        return overlaps;
     }
 
     /**
@@ -1727,7 +2066,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         while (true)
         {
-            Iterable<SSTableReader> overlapped = getOverlappingLiveSSTables(sstables);
+            Set<SSTableReader> overlapped = getOverlappingLiveSSTables(sstables);
             Refs<SSTableReader> refs = Refs.tryRef(overlapped);
             if (refs != null)
                 return refs;
@@ -1743,15 +2082,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      *
      * param @ filename - filename just flushed to disk
      */
+    @VisibleForTesting
     public void addSSTable(SSTableReader sstable)
     {
         assert sstable.getColumnFamilyName().equals(name);
-        addSSTables(Collections.singletonList(sstable));
+        addSSTables(Collections.singletonList(sstable), OperationType.UNKNOWN);
     }
 
+    @VisibleForTesting
     public void addSSTables(Collection<SSTableReader> sstables)
     {
-        data.addSSTables(sstables);
+        addSSTables(sstables, OperationType.UNKNOWN);
+    }
+
+    public void addSSTables(Collection<SSTableReader> sstables, OperationType operationType)
+    {
+        data.addSSTables(sstables, operationType);
         CompactionManager.instance.submitBackground(this);
     }
 
@@ -1768,11 +2114,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @param operation Operation type
      * @return Expected file size of SSTable after compaction
      */
+    @Override
     public long getExpectedCompactedFileSize(Iterable<SSTableReader> sstables, OperationType operation)
     {
         if (operation != OperationType.CLEANUP || isIndex())
         {
-            return SSTableReader.getTotalBytes(sstables);
+            return CompactionSSTable.getTotalDataBytes(sstables);
         }
 
         // cleanup size estimation only counts bytes for keys local to this node
@@ -1792,24 +2139,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return expectedFileSize;
     }
 
-    /*
-     *  Find the maximum size file in the list .
-     */
-    public SSTableReader getMaxSizeFile(Iterable<SSTableReader> sstables)
-    {
-        long maxSize = 0L;
-        SSTableReader maxFile = null;
-        for (SSTableReader sstable : sstables)
-        {
-            if (sstable.onDiskLength() > maxSize)
-            {
-                maxSize = sstable.onDiskLength();
-                maxFile = sstable;
-            }
-        }
-        return maxFile;
-    }
-
     public CompactionManager.AllSSTableOpStatus forceCleanup(int jobs) throws ExecutionException, InterruptedException
     {
         return CompactionManager.instance.performCleanup(ColumnFamilyStore.this, jobs);
@@ -1818,6 +2147,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public CompactionManager.AllSSTableOpStatus scrub(boolean disableSnapshot, IScrubber.Options options, int jobs) throws ExecutionException, InterruptedException
     {
         return scrub(disableSnapshot, false, options, jobs);
+    }
+
+    public CompactionManager.AllSSTableOpStatus scrub(boolean disableSnapshot, boolean skipCorrupted, IScrubber.OverwriteTTLMode overwriteTTLMode, boolean checkData, int jobs) throws ExecutionException, InterruptedException
+    {
+        return scrub(disableSnapshot, skipCorrupted, overwriteTTLMode, false, checkData, jobs);
+    }
+
+    @VisibleForTesting
+    public CompactionManager.AllSSTableOpStatus scrub(boolean disableSnapshot, boolean skipCorrupted, IScrubber.OverwriteTTLMode overwriteTTLMode, boolean alwaysFail, boolean checkData, int jobs) throws ExecutionException, InterruptedException
+    {
+        IScrubber.Options options = IScrubber.options()
+                                             .skipCorrupted(skipCorrupted)
+                                             .checkData(checkData)
+                                             .overwriteTTLMode(overwriteTTLMode)
+                                             .build();
+        return scrub(disableSnapshot, alwaysFail, options, jobs);
     }
 
     @VisibleForTesting
@@ -1909,18 +2254,29 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         maybeFail(data.dropSSTables(Predicates.in(sstables), compactionType, null));
     }
 
-    void replaceFlushed(Memtable memtable, Collection<SSTableReader> sstables)
+    /**
+     * Beware, this code doesn't have noexcept guarantees
+     */
+    void replaceFlushed(Memtable memtable, Collection<SSTableReader> sstables, Optional<TimeUUID> operationId)
     {
-        data.replaceFlushed(memtable, sstables);
+        data.replaceFlushed(memtable, sstables, operationId);
         if (sstables != null && !sstables.isEmpty())
             CompactionManager.instance.submitBackground(this);
     }
 
     public boolean isValid()
     {
-        return valid;
+        return status.isValid();
     }
 
+    /**
+     * @return status of the current column family store
+     */
+    public STATUS status()
+    {
+        return status;
+    }
+    
     /**
      * Package protected for access from the CompactionManager.
      */
@@ -1929,19 +2285,74 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return data;
     }
 
+
+    /**
+     * Convenience method for getting the set of live sstables associated with this ColumnFamilyStore. Note that this
+     * will also contain any early-opened sstables.
+     * @return the tracker's current view's {@link SSTableSet#LIVE} sstables
+     */
+    @Override
     public Set<SSTableReader> getLiveSSTables()
     {
-        return data.getView().liveSSTables();
+        return data.getLiveSSTables();
     }
 
+    @Override
     public Iterable<SSTableReader> getSSTables(SSTableSet sstableSet)
     {
         return data.getView().select(sstableSet);
     }
 
-    public Iterable<SSTableReader> getUncompactingSSTables()
+    public Iterable<SSTableReader> getNoncompactingSSTables()
     {
-        return data.getUncompacting();
+        return data.getNoncompacting();
+    }
+
+    @Override
+    public <S extends CompactionSSTable> Iterable<S> getNoncompactingSSTables(Iterable<S> candidates)
+    {
+        return data.getNoncompacting(candidates);
+    }
+
+    @Override
+    public Set<SSTableReader> getCompactingSSTables()
+    {
+        return data.getCompacting();
+    }
+
+    @Override
+    public Iterable<Memtable> getAllMemtables()
+    {
+        return data.getView().getAllMemtables();
+    }
+
+    @Override
+    public OpOrder readOrdering()
+    {
+        return readOrdering;
+    }
+
+    @Override
+    public int getMemtableFlushPeriodInMs()
+    {
+        int flushPeriodInMs = metadata().params.memtableFlushPeriodInMs;
+        flushPeriodInMs = pickSmallerFlushPeriod(flushPeriodInMs, CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.getInt());
+
+        // When creating CFS, indexManager is initialized after memtable, we need to handle null here; Later when SAI
+        // is initialized, SAI will force flush to create new memtable with proper flush period.
+        if (indexManager == null)
+            return flushPeriodInMs;
+
+        for (Index index : indexManager.listIndexes())
+            flushPeriodInMs = pickSmallerFlushPeriod(flushPeriodInMs, index.getFlushPeriodInMs());
+        return flushPeriodInMs;
+    }
+
+    private static int pickSmallerFlushPeriod(int period1, int period2)
+    {
+        if (period1 > 0 && period2 > 0)
+            return Math.min(period1, period2);
+        return period1 > 0 ? period1 : period2;
     }
 
     public Map<TimeUUID, PendingStat> getPendingRepairStats()
@@ -1965,36 +2376,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             stats.put(entry.getKey(), entry.getValue().build());
         }
         return stats;
-    }
-
-    /**
-     * promotes (or demotes) data attached to an incremental repair session that has either completed successfully,
-     * or failed
-     *
-     * @return session ids whose data could not be released
-     */
-    public CleanupSummary releaseRepairData(Collection<TimeUUID> sessions, boolean force)
-    {
-        if (force)
-        {
-            Predicate<SSTableReader> predicate = sst -> {
-                TimeUUID session = sst.getPendingRepair();
-                return session != null && sessions.contains(session);
-            };
-            CleanupSummary summary = runWithCompactionsDisabled(() -> compactionStrategyManager.releaseRepairData(sessions),
-                                                                predicate, OperationType.STREAM, false, true, true);
-            if (summary == null)
-            {
-                logger.warn("Unable to cancel in-progress compactions for {}.{}, could not force release repair data for sessions {}",
-                            getKeyspaceName(), name, sessions);
-                return new CleanupSummary(this, Collections.emptySet(), new HashSet<>(sessions));
-            }
-            return summary;
-        }
-        else
-        {
-            return compactionStrategyManager.releaseRepairData(sessions);
-        }
     }
 
     public boolean isFilterFullyCoveredBy(ClusteringIndexFilter filter,
@@ -2100,16 +2481,19 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     }
 
     // WARNING: this returns the set of LIVE sstables only, which may be only partially written
+    @Override
     public List<String> getSSTablesForKey(String key)
     {
         return getSSTablesForKey(key, false);
     }
 
+    @Override
     public List<String> getSSTablesForKey(String key, boolean hexFormat)
     {
         return withSSTablesForKey(key, hexFormat, SSTableReader::getFilename);
     }
 
+    @Override
     public Map<Integer, Set<String>> getSSTablesForKeyWithLevel(String key, boolean hexFormat)
     {
         List<Pair<Integer, String>> ssts = withSSTablesForKey(key, hexFormat, sstr -> Pair.create(sstr.getSSTableLevel(), sstr.getFilename()));
@@ -2286,6 +2670,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         CacheService.instance.rowCache.remove(key);
     }
 
+    @Override
     public void invalidateCachedPartition(DecoratedKey key)
     {
         if (!isRowCacheEnabled())
@@ -2294,18 +2679,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         invalidateCachedPartition(new RowCacheKey(metadata(), key));
     }
 
-    public ClockAndCount getCachedCounter(ByteBuffer partitionKey, Clustering<?> clustering, ColumnMetadata column, CellPath path)
+    public ClockAndCount getCachedCounter(CounterCacheKey key)
     {
         if (CacheService.instance.counterCache.getCapacity() == 0L) // counter cache disabled.
             return null;
-        return CacheService.instance.counterCache.get(CounterCacheKey.create(metadata(), partitionKey, clustering, column, path));
+        return CacheService.instance.counterCache.get(key);
     }
 
-    public void putCachedCounter(ByteBuffer partitionKey, Clustering<?> clustering, ColumnMetadata column, CellPath path, ClockAndCount clockAndCount)
+    public void putCachedCounter(CounterCacheKey key, ClockAndCount clockAndCount)
     {
         if (CacheService.instance.counterCache.getCapacity() == 0L) // counter cache disabled.
             return;
-        CacheService.instance.counterCache.put(CounterCacheKey.create(metadata(), partitionKey, clustering, column, path), clockAndCount);
+        CacheService.instance.counterCache.put(key, clockAndCount);
     }
 
     public void forceMajorCompaction()
@@ -2313,6 +2698,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         forceMajorCompaction(false, -1);
     }
 
+    @Override
     public void forceMajorCompaction(boolean splitOutput)
     {
         forceMajorCompaction(splitOutput, -1);
@@ -2390,6 +2776,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    @Override
     public boolean shouldIgnoreGcGraceForKey(DecoratedKey dk)
     {
         return partitionKeySetIgnoreGcGrace.contains(dk);
@@ -2444,7 +2831,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             try
             {
-                Collection<SSTableReader> sstables = memtableContent.finish(true);
+                Collection<SSTableReader> sstables = memtableContent.finish(true, storageHandler);
                 try (Refs sstableReferences = Refs.ref(sstables))
                 {
                     // This moves all references to placeIntoRefs, clearing sstableReferences
@@ -2455,10 +2842,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 for (SSTableReader rdr : sstables)
                 {
                     rdr.selfRef().release();
-                    logger.info("Memtable ranges (keys {} size {}) written in {}",
-                                rdr.estimatedKeys(),
-                                rdr.getDataChannel().size(),
-                                rdr);
+                    logger.debug("Memtable ranges (keys {} size {}) written in {}",
+                                 rdr.estimatedKeys(),
+                                 rdr.getDataChannel().size(),
+                                 rdr);
                 }
             }
             catch (Throwable t)
@@ -2481,43 +2868,46 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (current.isClean())
             return null;
 
-        List<Memtable.FlushablePartitionSet<?>> dataSets = new ArrayList<>(ranges.size());
-        IntervalSet.Builder<CommitLogPosition> commitLogIntervals = new IntervalSet.Builder();
-        long keys = 0;
-        for (Range<PartitionPosition> range : ranges)
+        try (OpOrder.Group protectData = readOrdering.start())
         {
-            Memtable.FlushablePartitionSet<?> dataSet = current.getFlushSet(range.left, range.right);
-            dataSets.add(dataSet);
-            commitLogIntervals.add(dataSet.commitLogLowerBound(), dataSet.commitLogUpperBound());
-            keys += dataSet.partitionCount();
-        }
-        if (keys == 0)
-            return null;
+            List<Memtable.FlushablePartitionSet<?>> dataSets = new ArrayList<>(ranges.size());
+            IntervalSet.Builder<CommitLogPosition> commitLogIntervals = new IntervalSet.Builder();
+            long keys = 0;
+            for (Range<PartitionPosition> range : ranges)
+            {
+                Memtable.FlushablePartitionSet<?> dataSet = current.getFlushSet(range.left, range.right);
+                dataSets.add(dataSet);
+                commitLogIntervals.add(dataSet.commitLogLowerBound(), dataSet.commitLogUpperBound());
+                keys += dataSet.partitionCount();
+            }
+            if (keys == 0)
+                return null;
 
-        // TODO: Can we write directly to stream, skipping disk?
-        Memtable.FlushablePartitionSet<?> firstDataSet = dataSets.get(0);
-        SSTableMultiWriter writer = createSSTableMultiWriter(newSSTableDescriptor(directories.getDirectoryForNewSSTables()),
-                                                             keys,
-                                                             0,
-                                                             repairSessionID,
-                                                             false,
-                                                             commitLogIntervals.build(),
-                                                             new SerializationHeader(true,
-                                                                                     firstDataSet.metadata(),
-                                                                                     firstDataSet.columns(),
-                                                                                     firstDataSet.encodingStats()),
-                                                             DO_NOT_TRACK);
-        try
-        {
-            for (Memtable.FlushablePartitionSet<?> dataSet : dataSets)
-                new Flushing.FlushRunnable(dataSet, writer, metric, false).call();  // executes on this thread
+            // TODO: Can we write directly to stream, skipping disk?
+            Memtable.FlushablePartitionSet<?> firstDataSet = dataSets.get(0);
+            SSTableMultiWriter writer = createSSTableMultiWriter(newSSTableDescriptor(directories.getDirectoryForNewSSTables()),
+                                                                 keys,
+                                                                 0,
+                                                                 repairSessionID,
+                                                                 false,
+                                                                 commitLogIntervals.build(),
+                                                                 new SerializationHeader(true,
+                                                                                         firstDataSet.metadata(),
+                                                                                         firstDataSet.columns(),
+                                                                                         firstDataSet.encodingStats()),
+                                                                 DO_NOT_TRACK);
+            try
+            {
+                for (Memtable.FlushablePartitionSet<?> dataSet : dataSets)
+                    new Flushing.FlushRunnable(dataSet, writer, metric, false).call();  // executes on this thread
 
-            return writer;
-        }
-        catch (Error | RuntimeException t)
-        {
-            writer.abort(t);
-            throw t;
+                return writer;
+            }
+            catch (Error | RuntimeException t)
+            {
+                writer.abort(t);
+                throw t;
+            }
         }
     }
 
@@ -2536,10 +2926,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
 
         @Override
-        public OperationType opType() {return null;}
+        public OperationType opType()
+        {
+            return OperationType.FLUSH;
+        }
 
         @Override
         public void checkpoint() {}
+
+        @Override
+        public Throwable abortCheckpoint(Throwable accumulate) {return accumulate;}
 
         @Override
         public void update(SSTableReader reader, boolean original) {}
@@ -2584,10 +2980,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         public void close() {}
     };
 
-    /**
+    /*
      * For testing.  No effort is made to clear historical or even the current memtables, nor for
      * thread safety.  All we do is wipe the sstable containers clean, while leaving the actual
      * data files present on disk.  (This allows tests to easily call loadNewSSTables on them.)
+     *
+     * This will release references to current SSTableReader instances. Test that wishes to keep
+     * references to these sstables must reference then prior to calling this method via
+     * {@link SSTableReader#selfRef().ref()}.
      */
     @VisibleForTesting
     public void clearUnsafe()
@@ -2596,8 +2996,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             cfs.runWithCompactionsDisabled((Callable<Void>) () -> {
                 cfs.data.reset(memtableFactory.create(new AtomicReference<>(CommitLogPosition.NONE), cfs.metadata, cfs));
+                cfs.reloadCompactionStrategy(metadata().params.compaction, CompactionStrategyContainer.ReloadReason.FULL);
                 return null;
-            }, OperationType.P0, true, false);
+            }, OperationType.P0, true, false, TableOperation.StopTrigger.UNIT_TESTS);
         }
     }
 
@@ -2609,6 +3010,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public void truncateBlockingWithoutSnapshot()
     {
         truncateBlocking(true);
+    }
+
+    @FunctionalInterface
+    interface AdaptiveLogger
+    {
+        void log(String template, Object... args);
     }
 
     /**
@@ -2629,12 +3036,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         // beginning if we restart before they [the CL segments] are discarded for
         // normal reasons post-truncate.  To prevent this, we store truncation
         // position in the System keyspace.
-        logger.info("Truncating {}.{}", getKeyspaceName(), name);
+        AdaptiveLogger log = truncateLogger();
+
+        log.log("Truncating {}.{}", getKeyspaceName(), name);
 
         viewManager.stopBuild();
 
         final long truncatedAt;
         final CommitLogPosition replayAfter;
+
+        // This is a no-op on local storage, but on remote storage where compaction runs offline, this
+        // ensures that any live sstables created by the compaction process before it was interrupted,
+        // will actually be obsoleted by one of the writers - since all writers must be running for
+        // a truncate to run, then at least one writer per token range will load sstables created by compaction
+        storageHandler.reloadSSTables(StorageHandler.ReloadReason.TRUNCATION);
 
         if (!noSnapshot &&
                ((keyspace.getMetadata().params.durableWrites && !memtableWritesAreDurable())  // need to clear dirty regions
@@ -2661,7 +3076,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         Throwable failure = null;
         try
         {
-            Boolean succeeded = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true);
+            // run with sstable reloading disabled so that remote storage does not reload sstables we are discarding
+            Boolean[] result = new Boolean[1];
+            storageHandler.runWithReloadingDisabled(() -> {
+                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
+            });
+            Boolean succeeded = result[0];
             // null means compactions couldn't be disabled, not failure of the truncate work itself
             if (succeeded == null)
                 failure = new TruncateException("Unable to stop in-progress compactions. Please retry when current compaction tasks have completed or overall system load has decreased.");
@@ -2684,25 +3104,33 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         maybeFail(failure);
 
-        logger.info("Truncate of {}.{} is complete", getKeyspaceName(), name);
+        log.log("Truncate of {}.{} is complete", getKeyspaceName(), name);
+    }
+
+    private AdaptiveLogger truncateLogger()
+    {
+        if (keyspace.getName().equals(SchemaConstants.SYSTEM_KEYSPACE_NAME))
+            return logger::debug;
+        else
+            return logger::info;
     }
 
     private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter)
     {
-        logger.info("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
+        truncateLogger().log("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
         // since truncation can happen at different times on different nodes, we need to make sure
         // that any repairs are aborted, otherwise we might clear the data on one node and then
         // stream in data that is actually supposed to have been deleted
         ActiveRepairService.instance().abort((prs) -> prs.getTableIds().contains(metadata.id),
                                              "Stopping parent sessions {} due to truncation of tableId=" + metadata.id);
-        data.notifyTruncated(noSnapshot, truncatedAt, DatabaseDescriptor.getAutoSnapshotTtl());
+        data.notifyTruncated(replayAfter, noSnapshot, truncatedAt, DatabaseDescriptor.getAutoSnapshotTtl());
 
         discardSSTables(truncatedAt);
 
         indexManager.truncateAllIndexesBlocking(truncatedAt);
         viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
+        SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
         logger.trace("cleaning out row cache");
         invalidateCaches();
         return true;
@@ -2732,9 +3160,19 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             FBUtilities.waitOnFuture(dumpMemtable());
     }
 
-    public <V> V runWithCompactionsDisabled(Callable<V> callable, OperationType operationType, boolean interruptValidation, boolean interruptViews)
+    /**
+     * @return whether an operation is running with compactions disabled on this table (see
+     * {@link #runWithCompactionsDisabled}), such as a truncate; false only once that operation is done
+     */
+    public boolean isRunningWithCompactionsDisabled()
     {
-        return runWithCompactionsDisabled(callable, (sstable) -> true, operationType, interruptValidation, interruptViews, true);
+        return longRunningSerializedOperationsLock.isLocked();
+    }
+
+    @Override
+    public <V> V runWithCompactionsDisabled(Callable<V> callable, OperationType operationType, boolean interruptValidation, boolean interruptViews, TableOperation.StopTrigger trigger)
+    {
+        return runWithCompactionsDisabled(callable, (sstable) -> true, operationType, interruptValidation, interruptViews, true, trigger);
     }
 
     /**
@@ -2746,20 +3184,23 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @param interruptViews if we should interrupt view compactions
      * @param interruptIndexes if we should interrupt compactions on indexes. NOTE: if you set this to true your sstablePredicate
      *                         must be able to handle LocalPartitioner sstables!
+     * @param trigger the cause for interrupting compactions
      */
-    public <V> V runWithCompactionsDisabled(Callable<V> callable, Predicate<SSTableReader> sstablesPredicate, OperationType operationType, boolean interruptValidation, boolean interruptViews, boolean interruptIndexes)
+    public <V> V runWithCompactionsDisabled(Callable<V> callable,
+                                            Predicate<SSTableReader> sstablesPredicate,
+                                            OperationType operationType,
+                                            boolean interruptValidation,
+                                            boolean interruptViews,
+                                            boolean interruptIndexes,
+                                            TableOperation.StopTrigger trigger)
     {
         // synchronize so that concurrent invocations don't re-enable compactions partway through unexpectedly,
         // and so we only run one major compaction at a time
-        synchronized (this)
+        longRunningSerializedOperationsLock.lock();
+        try
         {
-            Iterable<ColumnFamilyStore> toInterruptFor = interruptIndexes
-                                                         ? concatWithIndexes()
-                                                         : Collections.singleton(this);
-
-            toInterruptFor = interruptViews
-                             ? Iterables.concat(toInterruptFor, viewManager.allViewsCfs())
-                             : toInterruptFor;
+            logger.debug("Started cancelling in-progress compactions for {}", metadata.name);
+            Iterable<ColumnFamilyStore> toInterruptFor = concatWith(interruptIndexes, interruptViews);
 
             Iterable<TableMetadata> toInterruptForMetadata = Iterables.transform(toInterruptFor, ColumnFamilyStore::metadata);
 
@@ -2769,33 +3210,49 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             try (CompactionManager.CompactionPauser pause = CompactionManager.instance.pauseGlobalCompaction();
                  CompactionManager.CompactionPauser pausedStrategies = pauseCompactionStrategies(toInterruptFor))
             {
-                List<CompactionInfo.Holder> uninterruptibleTasks = CompactionManager.instance.getCompactionsMatching(toInterruptForMetadata,
-                                                                                                                     (info) -> info.getTaskType().priority <= operationType.priority);
-                if (!uninterruptibleTasks.isEmpty())
+                List<TableOperation> uninterruptibleOps = CompactionManager.instance.getCompactionsMatching(toInterruptForMetadata,
+                                                                                                              sstablesPredicate,
+                                                                                                              (progress) -> progress.operationType().priority <= operationType.priority);
+                if (!uninterruptibleOps.isEmpty())
                 {
                     logger.info("Unable to cancel in-progress compactions, since they're running with higher or same priority: {}. You can abort these operations using `nodetool stop`.",
-                                uninterruptibleTasks.stream().map((compaction) -> String.format("%s@%s (%s)",
-                                                                                                compaction.getCompactionInfo().getTaskType(),
-                                                                                                compaction.getCompactionInfo().getTable(),
-                                                                                                compaction.getCompactionInfo().getTaskId()))
+                                uninterruptibleOps.stream().map((compaction) -> String.format("%s@%s (%s)",
+                                                                                                compaction.getProgress().operationType(),
+                                                                                                compaction.getProgress().metadata().name,
+                                                                                                compaction.getProgress().operationId()))
                                                     .collect(Collectors.joining(",")));
                     return null;
                 }
 
+                Collection<AbstractCompactionTask> uninterruptibleTasks = CompactionManager.instance.active.getScheduledTasksMatching(toInterruptFor,
+                                                                                                                                      sstablesPredicate,
+                                                                                                                                      task -> task.getCompactionType().priority <= operationType.priority);
+                if (!uninterruptibleTasks.isEmpty())
+                {
+                    logger.info("Unable to cancel {} scheduled compactions with higher or same priority. You can abort these operations using `nodetool stop`.", uninterruptibleTasks.size());
+                    return null;
+                }
+
+                // We have checked that there are no operations with overriding priority and can now stop all the tasks
+                // we find satisfying the sstables predicate. If new higher-priority tasks happen to appear in-between,
+                // we will still stop them; any task that appears at this point is in violation of the compaction pause
+                // we are operating under and is okay to cancel.
+
+                // Cancel scheduled compactions matching predicate. This must be done first because tasks progress from
+                // scheduled to active.
+                CompactionManager.instance.active.cancelScheduledTasksAffecting(toInterruptFor, sstablesPredicate, trigger);
+
                 // interrupt in-progress compactions
-                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation);
-                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
+                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
+
+                // keep interrupting until done, as operations holding matching sstables may start new tasks meanwhile
+                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
 
                 // doublecheck that we finished, instead of timing out
-                for (ColumnFamilyStore cfs : toInterruptFor)
-                {
-                    if (cfs.getTracker().getCompacting().stream().anyMatch(sstablesPredicate))
-                    {
-                        logger.warn("Unable to cancel in-progress compactions for {}.{}.  Perhaps there is an unusually large row in progress somewhere, or the system is simply overloaded.", metadata.keyspace, metadata.name);
-                        return null;
-                    }
-                }
-                logger.debug("Compactions successfully cancelled for {}.{}", metadata.keyspace, metadata.name);
+                if (!allCompactionsFinished(toInterruptFor, sstablesPredicate))
+                    return null;
+
+                logger.trace("Compactions successfully cancelled");
 
                 // run our task
                 try
@@ -2809,9 +3266,31 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
             finally
             {
-                logger.debug("Resuming compactions for {}", metadata.name);
+                logger.debug("Finished cancelling in-progress compactions for {}", metadata.name);
             }
         }
+        finally
+        {
+            longRunningSerializedOperationsLock.unlock();
+        }
+    }
+
+    private boolean allCompactionsFinished( Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablesPredicate)
+    {
+        for (ColumnFamilyStore cfs : cfss)
+        {
+            List<SSTableReader> compactingSatisfyingPredicate = cfs.getCompactingSSTables().stream().filter(sstablesPredicate).collect(Collectors.toList());
+            if (!compactingSatisfyingPredicate.isEmpty())
+            {
+                logger.warn("Unable to cancel in-progress compactions for {}.{}.  Perhaps there is an unusually " +
+                            "large row in progress somewhere, or the system is simply overloaded.", metadata.keyspace, metadata.name);
+                logger.debug("SSTables in in-flight operations: {}", compactingSatisfyingPredicate);
+                logger.debug("Operations involving these sstables: {}", CompactionManager.instance.getOperationsInvolving(List.of(cfs.metadata()), sstablesPredicate));
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static CompactionManager.CompactionPauser pauseCompactionStrategies(Iterable<ColumnFamilyStore> toPause)
@@ -2822,7 +3301,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             for (ColumnFamilyStore cfs : toPause)
             {
                 successfullyPaused.ensureCapacity(successfullyPaused.size() + 1); // to avoid OOM:ing after pausing the strategies
-                cfs.getCompactionStrategyManager().pause();
+                cfs.getCompactionStrategy().pause();
                 successfullyPaused.add(cfs);
             }
             return () -> maybeFail(resumeAll(null, toPause));
@@ -2840,7 +3319,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             try
             {
-                cfs.getCompactionStrategyManager().resume();
+                cfs.getCompactionStrategy().resume();
             }
             catch (Throwable t)
             {
@@ -2869,18 +3348,17 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             .replaceAll(" +", " ");
      }
 
-public <T> T withAllSSTables(final OperationType operationType, Function<LifecycleTransaction, T> op)
+    public <T> T withAllSSTables(final OperationType operationType, TableOperation.StopTrigger trigger, Function<LifecycleTransaction, T> op)
     {
         Callable<LifecycleTransaction> callable = () -> {
             assert data.getCompacting().isEmpty() : data.getCompacting();
-            Iterable<SSTableReader> sstables = getLiveSSTables();
-            sstables = AbstractCompactionStrategy.filterSuspectSSTables(sstables);
+            Iterable<SSTableReader> sstables = Iterables.filter(getLiveSSTables(), sstable -> !sstable.isMarkedSuspect());
             LifecycleTransaction modifier = data.tryModify(sstables, operationType);
             assert modifier != null: "something marked things compacting while compactions are disabled";
             return modifier;
         };
 
-        try (LifecycleTransaction compacting = runWithCompactionsDisabled(callable, operationType, false, false))
+        try (LifecycleTransaction compacting = runWithCompactionsDisabled(callable, operationType, false, false, trigger))
         {
             return op.apply(compacting);
         }
@@ -2889,17 +3367,32 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     @Override
     public String toString()
     {
-        return "CFS(" +
-               "Keyspace='" + getKeyspaceName() + '\'' +
-               ", ColumnFamily='" + name + '\'' +
-               ')';
+        return String.format("%s.%s", getKeyspaceName(), getTableName());
+    }
+
+    /**
+     * Do not use outside of tests / benchmarks.
+     * Ensures no flushing will run while the given runnable is executing.
+     */
+    @VisibleForTesting
+    public void unsafeRunWithoutFlushing(Runnable r)
+    {
+        synchronized (data)
+        {
+            r.run();
+        }
     }
 
     public void disableAutoCompaction()
     {
         // we don't use CompactionStrategy.pause since we don't want users flipping that on and off
         // during runWithCompactionsDisabled
-        compactionStrategyManager.disable();
+        strategyContainer.disable();
+    }
+
+    public boolean compactionShouldBeEnabled()
+    {
+        return strategyContainer.getCompactionParams().isEnabled();
     }
 
     public void enableAutoCompaction()
@@ -2909,41 +3402,106 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
 
     /**
      * used for tests - to be able to check things after a minor compaction
-     * @param waitForFutures if we should block until autocompaction is done
+     * @param waitForFuture if we should block until autocompaction is done
      */
     @VisibleForTesting
-    public void enableAutoCompaction(boolean waitForFutures)
+    public void enableAutoCompaction(boolean waitForFuture)
     {
-        compactionStrategyManager.enable();
-        List<Future<?>> futures = CompactionManager.instance.submitBackground(this);
-        if (waitForFutures)
-            FBUtilities.waitOnFutures(futures);
+        strategyContainer.enable();
+        Future<?> future = CompactionManager.instance.submitBackground(this);
+        if (waitForFuture)
+            FBUtilities.waitOnFuture(future);
     }
 
+    @Override
     public boolean isAutoCompactionDisabled()
     {
-        return !this.compactionStrategyManager.isEnabled();
+        return !this.strategyContainer.isEnabled();
     }
 
-    /*
-     JMX getters and setters for the Default<T>s.
-       - get/set minCompactionThreshold
-       - get/set maxCompactionThreshold
-       - get     memsize
-       - get     memops
-       - get/set memtime
-     */
-
-    public CompactionStrategyManager getCompactionStrategyManager()
+    public List<SSTableReader> getCandidatesForUpgrade()
     {
-        return compactionStrategyManager;
+        Set<SSTableReader> compacting = getTracker().getCompacting();
+        return getLiveSSTables().stream()
+                                .filter(s -> !compacting.contains(s) && !s.descriptor.version.isLatestVersion())
+                                .sorted((o1, o2) -> {
+                                    File f1 = o1.descriptor.fileFor(Components.DATA);
+                                    File f2 = o2.descriptor.fileFor(Components.DATA);
+                                    return Longs.compare(f1.lastModified(), f2.lastModified());
+                                }).collect(Collectors.toList());
     }
 
+    public SortedLocalRanges getLocalRanges()
+    {
+        synchronized (this)
+        {
+            if (localRanges != null && !localRanges.isOutOfDate())
+                return localRanges;
+
+            localRanges = SortedLocalRanges.create(this);
+            return localRanges;
+        }
+    }
+
+    /**
+     * Return the compaction strategy for this CFS. Even though internally the strategy container
+     * implements the strategy, we would like to just expose {@link CompactionStrategy} externally.
+     * This is not currently possible for the reasons explained in {@link this#getCompactionStrategyContainer()},
+     * so we expose the container as well, but using a separate method, marked as deprecated.
+     *
+     * @return the compaction strategy for this CFS
+     */
+    public CompactionStrategy getCompactionStrategy()
+    {
+        return strategyContainer;
+    }
+
+    /**
+     * The reasons for exposing the compaction strategy container are the following:
+     *
+     * - Unit tests
+     * - Repair
+     *
+     * Eventually we would like to only expose the {@link CompactionStrategy}, so for new code call
+     * {@link this#getCompactionStrategy()} instead.
+     *
+     * @return the compaction strategy container
+     */
+    /** @deprecated See STAR-13 */
+    @Deprecated(since = "unknown")
+    @VisibleForTesting
+    public CompactionStrategyContainer getCompactionStrategyContainer()
+    {
+        return strategyContainer;
+    }
+
+    /**
+     * This option determines if tombstones should only be removed when the sstable has been repaired.
+     * Because this option was introduced in patch releases (I'm guessing), the compaction parameters were
+     * abused. Eventually this option should be moved out of the compaction parameters. TODO: move it
+     * to the new compaction strategy interface.
+     *
+     * @return true if tombstones can only be removed if the sstable has been repaired
+     */
+    @Override
+    public boolean onlyPurgeRepairedTombstones()
+    {
+        // index sstables are never repaired
+        if (isIndex())
+            return false;
+
+        // Here we need to ask the CSM for the parameters in case they were changed over JMX without changing the schema,
+        // for now the CSM has the up-to-date copy of the params
+        CompactionParams params = strategyContainer.getCompactionParams();
+        return Boolean.parseBoolean(params.options().get(CompactionStrategyOptions.ONLY_PURGE_REPAIRED_TOMBSTONES));
+    }
+
+    @Override
     public void setCrcCheckChance(double crcCheckChance)
     {
         try
         {
-            TableParams.builder().crcCheckChance(crcCheckChance).build().validate();
+            TableParams.builder(getKeyspaceName()).crcCheckChance(crcCheckChance).build().validate();
             for (ColumnFamilyStore cfs : concatWithIndexes())
             {
                 cfs.crcCheckChance.set(crcCheckChance);
@@ -2965,6 +3523,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return crcCheckChance.value();
     }
 
+    @Override
     public void setCompactionThresholds(int minThreshold, int maxThreshold)
     {
         validateCompactionThresholds(minThreshold, maxThreshold);
@@ -2974,22 +3533,26 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         CompactionManager.instance.submitBackground(this);
     }
 
+    @Override
     public int getMinimumCompactionThreshold()
     {
         return minCompactionThreshold.value();
     }
 
+    @Override
     public void setMinimumCompactionThreshold(int minCompactionThreshold)
     {
         validateCompactionThresholds(minCompactionThreshold, maxCompactionThreshold.value());
         this.minCompactionThreshold.set(minCompactionThreshold);
     }
 
+    @Override
     public int getMaximumCompactionThreshold()
     {
         return maxCompactionThreshold.value();
     }
 
+    @Override
     public void setMaximumCompactionThreshold(int maxCompactionThreshold)
     {
         validateCompactionThresholds(minCompactionThreshold.value(), maxCompactionThreshold);
@@ -3008,6 +3571,17 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     }
 
     // End JMX get/set.
+
+    @Override
+    public boolean isCompactionActive()
+    {
+        return getCompactionStrategyContainer().isActive();
+    }
+
+    public long getMaxSSTableBytes()
+    {
+        return getCompactionStrategy().getMaxSSTableBytes();
+    }
 
     public int getMeanEstimatedCellPerPartitionCount()
     {
@@ -3035,7 +3609,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return count > 0 ? sum * 1.0 / count : 0;
     }
 
-    public int getMeanRowCount()
+    public int getMeanRowsPerPartition()
     {
         long totalRows = 0;
         long totalPartitions = 0;
@@ -3048,6 +3622,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return totalPartitions > 0 ? (int) (totalRows / totalPartitions) : 0;
     }
 
+    @Override
     public long estimateKeys()
     {
         long n = 0;
@@ -3056,6 +3631,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return n;
     }
 
+    @Override
     public IPartitioner getPartitioner()
     {
         return metadata().partitioner;
@@ -3066,6 +3642,67 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return getPartitioner().decorateKey(key);
     }
 
+    @Override
+    public BloomFilterTracker getBloomFilterTracker()
+    {
+        return bloomFilterTracker;
+    }
+
+    public long getBloomFilterFalsePositiveCount()
+    {
+        return bloomFilterTracker.getFalsePositiveCount();
+    }
+
+    public long getBloomFilterTruePositiveCount()
+    {
+        return bloomFilterTracker.getTruePositiveCount();
+    }
+
+    public long getBloomFilterTrueNegativeCount()
+    {
+        return bloomFilterTracker.getTrueNegativeCount();
+    }
+
+    public double getRecentBloomFilterFalsePositiveRate()
+    {
+        return bloomFilterTracker.getRecentFalsePositiveRate();
+    }
+
+    public double getRecentBloomFilterTruePositiveRate()
+    {
+        return bloomFilterTracker.getRecentTruePositiveRate();
+    }
+
+    public double getRecentBloomFilterTrueNegativeRate()
+    {
+        return bloomFilterTracker.getRecentTrueNegativeRate();
+    }
+
+    public long getLazyBloomFilterHitCount()
+    {
+        return bloomFilterTracker.getLazyBloomFilterHitCount();
+    }
+
+    public long getLoadedBloomFilterHitCount()
+    {
+        return bloomFilterTracker.getLoadedBloomFilterHitCount();
+    }
+
+    public long getPassThroughBloomFilterHitCount()
+    {
+        return bloomFilterTracker.getPassThroughBloomFilterHitCount();
+    }
+
+    public long getReadRequests()
+    {
+        return metric == null ? 0 : metric.readRequests.getCount();
+    }
+
+    public long getBytesInserted()
+    {
+        return metric == null ? 0 : metric.bytesInserted.getCount();
+    }
+
     /** true if this CFS contains secondary index data */
     public boolean isIndex()
     {
@@ -3074,11 +3711,26 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
 
     public Iterable<ColumnFamilyStore> concatWithIndexes()
     {
-        // we return the main CFS first, which we rely on for simplicity in switchMemtable(), for getting the
-        // latest commit log segment position
-        return Iterables.concat(Collections.singleton(this), indexManager.getAllIndexColumnFamilyStores());
+        return concatWith(true, false);
     }
 
+    public Iterable<ColumnFamilyStore> concatWith(boolean includeIndexes, boolean includeViews)
+    {
+        // we return the main CFS first, which we rely on for simplicity in switchMemtable(), for getting the
+        // latest commit log segment position
+        Set<ColumnFamilyStore> mainCFS = Collections.singleton(this);
+        if (includeIndexes && includeViews)
+            return Iterables.concat(mainCFS,
+                                    indexManager.getAllIndexColumnFamilyStores(),
+                                    viewManager.allViewsCfs());
+        if (includeIndexes)
+            return Iterables.concat(mainCFS, indexManager.getAllIndexColumnFamilyStores());
+        if (includeViews)
+            return Iterables.concat(mainCFS, viewManager.allViewsCfs());
+        return mainCFS;
+    }
+
+    @Override
     public List<String> getBuiltIndexes()
     {
         return indexManager.getBuiltIndexNames();
@@ -3087,19 +3739,22 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     @Override
     public int getUnleveledSSTables()
     {
-        return compactionStrategyManager.getUnleveledSSTables();
+        if (strategyContainer instanceof CompactionStrategyManager)
+            return ((CompactionStrategyManager) strategyContainer).getUnleveledSSTables();
+        else
+            return 0;
     }
 
     @Override
     public int[] getSSTableCountPerLevel()
     {
-        return compactionStrategyManager.getSSTableCountPerLevel();
+        return strategyContainer.getSSTableCountPerLevel();
     }
 
     @Override
     public long[] getPerLevelSizeBytes()
     {
-        return compactionStrategyManager.getPerLevelSizeBytes();
+        return strategyContainer.getPerLevelSizeBytes();
     }
 
     @Override
@@ -3141,19 +3796,19 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     @Override
     public boolean isLeveledCompaction()
     {
-        return compactionStrategyManager.isLeveledCompaction();
+        return strategyContainer.isLeveledCompaction();
     }
 
     @Override
     public int[] getSSTableCountPerTWCSBucket()
     {
-        return compactionStrategyManager.getSSTableCountPerTWCSBucket();
+        return strategyContainer.getSSTableCountPerTWCSBucket();
     }
 
     @Override
     public int getLevelFanoutSize()
     {
-        return compactionStrategyManager.getLevelFanoutSize();
+        return strategyContainer.getLevelFanoutSize();
     }
 
     public static class ViewFragment
@@ -3183,6 +3838,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
             refs.release();
         }
 
+        @Override
         public void close()
         {
             refs.release();
@@ -3233,6 +3889,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     public void discardSSTables(long truncatedAt)
     {
         assert data.getCompacting().isEmpty() : data.getCompacting();
+        AdaptiveLogger log = truncateLogger();
 
         List<SSTableReader> truncatedSSTables = new ArrayList<>();
         int keptSSTables = 0;
@@ -3245,15 +3902,31 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
             else
             {
                 keptSSTables++;
-                logger.info("Truncation is keeping {} maxDataAge={} truncatedAt={}", sstable, sstable.maxDataAge, truncatedAt);
+                log.log("Truncation is keeping {} maxDataAge={} truncatedAt={}", sstable, sstable.maxDataAge, truncatedAt);
             }
         }
 
         if (!truncatedSSTables.isEmpty())
         {
-            logger.info("Truncation is dropping {} sstables and keeping {} due to sstable.maxDataAge > truncatedAt", truncatedSSTables.size(), keptSSTables);
-            markObsolete(truncatedSSTables, OperationType.UNKNOWN);
+            log.log("Truncation is dropping {} sstables and keeping {} due to sstable.maxDataAge > truncatedAt", truncatedSSTables.size(), keptSSTables);
+            markObsolete(truncatedSSTables, OperationType.TRUNCATE_TABLE);
         }
+    }
+
+    /**
+     * Discard sstables that matches given filter with provided operation type
+     */
+    public void discardSSTables(Iterable<SSTableReader> sstables, Predicate<SSTableReader> filter, OperationType operationType)
+    {
+        List<SSTableReader> discarded = new ArrayList<>();
+        for (SSTableReader sstable : sstables)
+        {
+            if (filter.apply(sstable))
+                discarded.add(sstable);
+        }
+
+        if (!discarded.isEmpty())
+            markObsolete(discarded, operationType);
     }
 
     @Override
@@ -3334,11 +4007,23 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return Objects.requireNonNull(getIfExists(tableId)).metric;
     }
 
-    /**
-     * Grabs the global first/last tokens among sstables and returns the range of data directories that start/end with those tokens.
-     *
-     * This is done to avoid grabbing the disk boundaries for every sstable in case of huge compactions.
-     */
+    @Nullable
+    public static TableMetrics metricsForIfPresent(TableId tableId)
+    {
+        ColumnFamilyStore cfs = getIfExists(tableId);
+        return cfs == null ? null : cfs.metric;
+    }
+
+    // Used by CNDB
+    public long getMemtablesLiveSize()
+    {
+        long liveSize = 0L;
+        for (Memtable memtable : data.getView().getAllMemtables())
+            liveSize += memtable.getLiveDataSize();
+        return liveSize;
+    }
+
+    @Override
     public List<File> getDirectoriesForFiles(Set<SSTableReader> sstables)
     {
         Directories.DataDirectory[] writeableLocations = directories.getWriteableLocations();
@@ -3364,6 +4049,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return diskBoundaries.getDisksInBounds(first, last).stream().map(directories::getLocationForDisk).collect(Collectors.toList());
     }
 
+    @Override
     public DiskBoundaries getDiskBoundaries()
     {
         return diskBoundaryManager.getDiskBoundaries(this, metadata.get());
@@ -3374,8 +4060,14 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return diskBoundaryManager.getDiskBoundaries(this, initialMetadata);
     }
 
-    public void invalidateLocalRanges()
+    public void invalidateLocalRangesAndDiskBoundaries()
     {
+        synchronized (this)
+        {
+            if (localRanges != null)
+                localRanges.invalidate();
+        }
+
         diskBoundaryManager.invalidate();
 
         switchMemtableOrNotify(FlushReason.OWNED_RANGES_CHANGE, metadata(), Memtable::localRangesUpdated);
@@ -3401,17 +4093,25 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     void onTableDroppedPreCommitlogSegmentRecycling()
     {
         indexManager.markAllIndexesRemoved();
+        if (logger.isTraceEnabled())
+            logger.trace("CFS {} is being dropped: indexes removed", name);
 
-        CompactionManager.instance.interruptCompactionForCFs(concatWithIndexes(), (sstable) -> true, true);
+        CompactionManager.instance.interruptCompactionForCFs(concatWithIndexes(), (sstable) -> true, true, TableOperation.StopTrigger.DROP_TABLE);
+        if (logger.isTraceEnabled())
+            logger.trace("CFS {} is being dropped: compactions stopped", name);
 
         data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
     }
 
     void onTableDroppedPostCommitlogSegmentRecycling()
     {
-        compactionStrategyManager.shutdown();
+        if (logger.isTraceEnabled())
+            logger.trace("Dropping CFS {}: shutting down compaction strategy", name);
+        strategyContainer.shutdown();
 
         // wait for any outstanding reads/writes that might affect the CFS
+        if (logger.isTraceEnabled())
+            logger.trace("Dropping CFS {}: waiting for read and write barriers", name);
         Keyspace.writeOrder.awaitNewBarrier();
         readOrdering.awaitNewBarrier();
     }
@@ -3443,7 +4143,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         private final boolean useSpecificExecutorForSystemKeyspaces;
 
         public PerDiskFlushExecutors(int flushWriters,
-                                     String[] locationsForNonSystemKeyspaces,
+                                     File[] locationsForNonSystemKeyspaces,
                                      boolean useSpecificLocationForSystemKeyspaces)
         {
             ExecutorPlus[] flushExecutors = createPerDiskFlushWriters(locationsForNonSystemKeyspaces.length, flushWriters);
@@ -3486,7 +4186,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
          *
          * @param collection the collection to append to.
          */
-        public void appendAllExecutors(Collection<ExecutorService> collection)
+        public void appendAllExecutors(Collection<? super ExecutorService> collection)
         {
             Collections.addAll(collection, nonLocalSystemflushExecutors);
             if (useSpecificExecutorForSystemKeyspaces)
@@ -3580,5 +4280,187 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
     public TableId getTableId()
     {
         return metadata().id;
+    }
+
+    private static void verifyMetadata(SSTableReader sstable, long repairedAt, TimeUUID pendingRepair, boolean isTransient)
+    {
+        if (!Objects.equals(pendingRepair, sstable.getPendingRepair()))
+            throw new IllegalStateException(String.format("Failed setting pending repair to %s on %s (pending repair is %s)", pendingRepair, sstable, sstable.getPendingRepair()));
+        if (repairedAt != sstable.getRepairedAt())
+            throw new IllegalStateException(String.format("Failed setting repairedAt to %d on %s (repairedAt is %d)", repairedAt, sstable, sstable.getRepairedAt()));
+        if (isTransient != sstable.isTransient())
+            throw new IllegalStateException(String.format("Failed setting isTransient to %b on %s (isTransient is %b)", isTransient, sstable, sstable.isTransient()));
+    }
+
+    /**
+     * This method is exposed for testing only
+     * NotThreadSafe
+     */
+    @VisibleForTesting
+    public int mutateRepaired(Collection<SSTableReader> sstables, long repairedAt, TimeUUID pendingRepair, boolean isTransient) throws IOException
+    {
+        Set<SSTableReader> changed = new HashSet<>();
+        try
+        {
+            for (SSTableReader sstable: sstables)
+            {
+                sstable.mutateRepairedAndReload(repairedAt, pendingRepair, isTransient);
+                verifyMetadata(sstable, repairedAt, pendingRepair, isTransient);
+                changed.add(sstable);
+            }
+        }
+        finally
+        {
+            // if there was an exception mutating repairedAt, we should still notify for the
+            // sstables that we were able to modify successfully before releasing the lock
+            getTracker().notifySSTableRepairedStatusChanged(changed);
+        }
+        return changed.size();
+    }
+
+    /**
+     * Mutates sstable repairedAt times and notifies listeners of the change with the writeLock held. Prevents races
+     * with other processes between when the metadata is changed and when sstables are moved between strategies.
+     */
+    public int mutateRepaired(@Nullable final ReentrantReadWriteLock.WriteLock writeLock,
+                              Collection<SSTableReader> sstables,
+                              long repairedAt,
+                              TimeUUID pendingRepair,
+                              boolean isTransient) throws IOException
+    {
+        if (writeLock == null)
+            return mutateRepaired(sstables, repairedAt, pendingRepair, isTransient);
+
+        writeLock.lock();
+        try
+        {
+            return mutateRepaired(sstables, repairedAt, pendingRepair, isTransient);
+        }
+        finally
+        {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public int mutateRepairedWithLock(Collection<SSTableReader> sstables, long repairedAt, TimeUUID pendingRepair, boolean isTransient) throws IOException
+    {
+        return mutateRepaired(getCompactionStrategyContainer().getWriteLock(), sstables, repairedAt, pendingRepair, isTransient);
+    }
+
+    @Override
+    public void repairSessionCompleted(TimeUUID sessionID)
+    {
+        getCompactionStrategyContainer().repairSessionCompleted(sessionID);
+    }
+
+    public boolean hasPendingRepairSSTables(TimeUUID sessionID)
+    {
+        return Iterables.any(data.getLiveSSTables(), pendingRepairPredicate(sessionID));
+    }
+
+    public Set<SSTableReader> getPendingRepairSSTables(TimeUUID sessionID)
+    {
+        return ImmutableSet.copyOf(Iterables.filter(data.getLiveSSTables(), pendingRepairPredicate(sessionID)));
+    }
+
+    public static Predicate<SSTableReader> pendingRepairPredicate(@Nonnull TimeUUID sessionID)
+    {
+        return sstable -> sstable.getPendingRepair() != null && sessionID.equals(sstable.getPendingRepair());
+    }
+
+    @Override
+    public LifecycleTransaction tryModify(Iterable<? extends CompactionSSTable> ssTableReaders,
+                                          OperationType operationType,
+                                          TimeUUID id)
+    {
+        return data.tryModify(Iterables.transform(ssTableReaders, SSTableReader.class::cast), operationType, id);
+    }
+
+    @Override
+    public CompactionRealm.OverlapTracker getOverlapTracker(Iterable<SSTableReader> sources)
+    {
+        return new OverlapTracker(sources);
+    }
+
+    class OverlapTracker implements CompactionRealm.OverlapTracker
+    {
+        final Iterable<SSTableReader> compacting;
+        private Refs<SSTableReader> overlappingSSTables;
+        private OverlapIterator<PartitionPosition, SSTableReader> overlapIterator;
+
+        OverlapTracker(Iterable<SSTableReader> compacting)
+        {
+            this.compacting = compacting;
+            collectOverlaps();
+        }
+
+        @Override
+        public Collection<? extends CompactionSSTable> overlaps()
+        {
+            return overlappingSSTables;
+        }
+
+        @Override
+        public Collection<? extends CompactionSSTable> overlaps(DecoratedKey key)
+        {
+            overlapIterator.update(key);
+            return overlapIterator.overlaps();
+        }
+
+        @Override
+        public <V> Iterable<V> openSelectedOverlappingSSTables(DecoratedKey key,
+                                                               Predicate<CompactionSSTable> filter,
+                                                               Function<SSTableReader, V> transformation)
+        {
+            overlapIterator.update(key);
+
+            Iterable<SSTableReader> overlaps = overlapIterator.overlaps();
+            Iterable<V> transformed = Iterables.transform(overlaps, sstable -> filter.apply(sstable)
+                                                                               ? transformation.apply(sstable)
+                                                                               : null);
+            return Iterables.filter(transformed, Predicates.notNull());
+        }
+
+        @Override
+        public void close()
+        {
+            overlapIterator = null;
+            overlappingSSTables.release();
+        }
+
+        @Override
+        public boolean maybeRefresh()
+        {
+            for (CompactionSSTable reader : overlappingSSTables)
+            {
+                if (reader.isMarkedCompacted())
+                {
+                    close();
+                    collectOverlaps();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void refreshOverlaps()
+        {
+            if (this.overlappingSSTables != null)
+                close();
+            collectOverlaps();
+        }
+        
+        private void collectOverlaps()
+        {
+            if (compacting == null)
+                overlappingSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
+            else
+                overlappingSSTables = getAndReferenceOverlappingLiveSSTables(compacting);
+            this.overlapIterator = new OverlapIterator<>(SSTableIntervalTree.buildIntervals(overlappingSSTables));
+
+            if (logger.isTraceEnabled())
+                logger.trace("Refreshed overlaps: {}", overlappingSSTables);
+        }
     }
 }

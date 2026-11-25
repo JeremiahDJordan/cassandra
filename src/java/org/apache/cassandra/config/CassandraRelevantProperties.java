@@ -29,9 +29,19 @@ import com.google.common.primitives.Ints;
 
 import accord.utils.Invariants;
 
+import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.db.compaction.unified.Reservations;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.virtual.LogMessagesTable;
 import org.apache.cassandra.db.virtual.SlowQueriesTable;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.DefaultCompressionSelector;
+import org.apache.cassandra.sensors.NoOpCostCalculator;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.service.context.OperationContext;
+import org.apache.cassandra.service.reads.range.EndpointGroupingRangeCommandIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -60,8 +70,17 @@ public enum CassandraRelevantProperties
     ACQUIRE_SLEEP_MS("cassandra.acquire_sleep_ms", "1000"),
     ALLOCATE_TOKENS_FOR_KEYSPACE("cassandra.allocate_tokens_for_keyspace"),
     ALLOW_ALTER_RF_DURING_RANGE_MOVEMENT("cassandra.allow_alter_rf_during_range_movement"),
+    ALLOW_CURSOR_COMPACTION("cassandra.allow_cursor_compaction", "true"),
     /** If we should allow having duplicate keys in the config file, default to true for legacy reasons */
     ALLOW_DUPLICATE_CONFIG_KEYS("cassandra.allow_duplicate_config_keys", "true"),
+
+    /**
+     * Allow repair in mixed major version clusters. When false (default), repair operations
+     * will fail in clusters with mixed major versions unless explicitly allowed.
+     * Set to true to allow repair during rolling upgrades.
+     */
+    ALLOW_MIXED_REPAIR("cassandra.allow_mixed_repair", "false"),
+
     /** If we should allow having both new (post CASSANDRA-15234) and old config keys for the same config item in the yaml */
     ALLOW_NEW_OLD_CONFIG_KEYS("cassandra.allow_new_old_config_keys"),
     ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS("cassandra.allow_unlimited_concurrent_validations"),
@@ -88,6 +107,46 @@ public enum CassandraRelevantProperties
     BATCHLOG_REPLAY_TIMEOUT_IN_MS("cassandra.batchlog.replay_timeout_in_ms"),
     BATCH_COMMIT_LOG_SYNC_INTERVAL("cassandra.batch_commitlog_sync_interval_millis", "1000"),
     /**
+     * A minimal relative change of the fase-positive chance so that it is considered as a reason to recreate the bloom
+     * filter. If the change is smaller than this, it will be ignored.
+     */
+    BF_FP_CHANCE_TOLERANCE("cassandra.bf.fp_chance_tolerance", "0.000001"),
+    /**
+     * If true, Bloom filters ignore the memory limit during flush.
+     */
+    BF_IGNORE_MEMORY_LIMIT_ON_FLUSH("cassandra.bf.ignore_memory_limit_on_flush", "false"),
+    /**
+     * The maximum memory to be used by all loaded bloom filters. If the limit is exceeded, pass-through filter will be
+     * used until some filters get unloaded.
+     */
+    BF_MAX_MEMORY_MB("cassandra.bf.max_memory_mb", "0"),
+    /**
+     * If the false-positive chance has changed since the last compaction (for example by alter table statement), and
+     * the node is restarted - the bloom filter can get rebuilt if this property jest set to true.
+     */
+    BF_RECREATE_ON_FP_CHANCE_CHANGE("cassandra.bf.recreate_on_fp_chance_change", "false"),
+
+    // bloom filter lazy loading
+    /**
+     * true if non-local table's bloom filter should be deserialized on read instead of when opening sstable
+     */
+    BLOOM_FILTER_LAZY_LOADING("cassandra.bloom_filter_lazy_loading", "false"),
+
+    /**
+     * sstable primary index hits per second to determine if a sstable is hot. 0 means BF should be loaded immediately on read.
+     *
+     * Note that when WINDOW <= 0, this is used as absolute primary index access count.
+     */
+    BLOOM_FILTER_LAZY_LOADING_THRESHOLD("cassandra.bloom_filter_lazy_loading.threshold", "0"),
+
+    /**
+     * Window of time by minute, available: 1 (default), 5, 15, 120.
+     *
+     * Note that if <= 0 then we use threshold as the absolute count
+     */
+    BLOOM_FILTER_LAZY_LOADING_WINDOW("cassandra.bloom_filter_lazy_loading.window", "1"),
+
+    /**
      * When bootstraping how long to wait for schema versions to be seen.
      */
     BOOTSTRAP_SCHEMA_DELAY_MS("cassandra.schema_delay_ms"),
@@ -101,6 +160,7 @@ public enum CassandraRelevantProperties
     BTI_PARTITION_INDEX_PRELOAD_SIZE("cassandra.bti.partition_index_preload_size", "-1B"),
     BTREE_BRANCH_SHIFT("cassandra.btree.branchshift", "5"),
     BTREE_FAN_FACTOR("cassandra.btree.fanfactor"),
+    BUFFERPOOL_DISABLE_COMBINED_ALLOCATION("cassandra.bufferpool.disable_combined_allocation"),
     BUILD_DATE("cassandra.buildDate"),
     /** Represents the maximum size (in bytes) of a serialized mutation that can be cached **/
     CACHEABLE_MUTATION_SIZE_LIMIT("cassandra.cacheable_mutation_size_limit_bytes", convertToString(1_000_000)),
@@ -135,17 +195,46 @@ public enum CassandraRelevantProperties
     CASSANDRA_STREAMING_DEBUG_STACKTRACE_LIMIT("cassandra.streaming.debug_stacktrace_limit", "2"),
     CASSANDRA_UNSAFE_TIME_UUID_NODE("cassandra.unsafe.timeuuidnode"),
     CASSANDRA_VERSION("cassandra.version"),
+    CDC_STREAMING_ENABLED("cassandra.cdc.enable_streaming", "true"),
+    /** The length of time to wait for task cessation when we want to run something with compactions disabled. */
+    CESSATION_WAIT_SECONDS("cassandra.task_cessation_wait_seconds"),
     /** default heartbeating period is 1 minute */
     CHECK_DATA_RESURRECTION_HEARTBEAT_PERIOD("check_data_resurrection_heartbeat_period_milli", "60000"),
     CHRONICLE_ANALYTICS_DISABLE("chronicle.analytics.disable"),
     CHRONICLE_ANNOUNCER_DISABLE("chronicle.announcer.disable"),
+    CHUNKCACHE_ASYNC_CLEANUP("cassandra.chunkcache.async_cleanup", "true"),
+    CHUNKCACHE_CLEANER_THREADS("dse.chunk.cache.cleaner.threads","1"),
+    CHUNKCACHE_INITIAL_CAPACITY("cassandra.chunkcache_initialcapacity", "16"),
+    /**
+     * This property allows configuring the maximum time that CachingRebufferer.rebuffer will wait when waiting for a
+     * CompletableFuture fetched from the cache to complete. This is part of a migitation for DBPE-13261.
+     */
+    CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS("cassandra.chunk_cache_rebuffer_wait_timeout_ms", "30000"),
     CLOCK_GLOBAL("cassandra.clock"),
     CLOCK_MONOTONIC_APPROX("cassandra.monotonic_clock.approx"),
     CLOCK_MONOTONIC_PRECISE("cassandra.monotonic_clock.precise"),
+    /**
+     * The class name of the custom cluster version provider to use.
+     */
+    CLUSTER_VERSION_PROVIDER_CLASS_NAME("cassandra.cluster_version_provider.class_name"),
+
+    /**
+     * Minimum time that needs to pass after the cluster is detected as fully upgraded to report that there is
+     * no upgrade in progress (when using the default cluster version provider).
+     */
+    CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION("cassandra.cluster_version_provider.min_stable_duration_ms", "60000"),
+
+    /**
+     * Do not wait for gossip to be enabled before starting stabilisation period. This is required especially for tests
+     * which do not enable gossip at all.
+     */
+    CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP("cassandra.test.cluster_version_provider.skip_wait_for_gossip"),
     COMMITLOG_ALLOW_IGNORE_SYNC_CRC("cassandra.commitlog.allow_ignore_sync_crc"),
     COMMITLOG_IGNORE_REPLAY_ERRORS("cassandra.commitlog.ignorereplayerrors"),
     COMMITLOG_MAX_OUTSTANDING_REPLAY_BYTES("cassandra.commitlog_max_outstanding_replay_bytes", convertToString(1024 * 1024 * 64)),
     COMMITLOG_MAX_OUTSTANDING_REPLAY_COUNT("cassandra.commitlog_max_outstanding_replay_count", "1024"),
+    // Allows skipping advising the OS to free cached pages associated with commitlog flushing
+    COMMITLOG_SKIP_FILE_ADVICE("cassandra.commitlog.skip_file_advice"),
     COMMITLOG_STOP_ON_ERRORS("cassandra.commitlog.stop_on_errors"),
     /**
      * Entities to replay mutations for upon commit log replay, property is meant to contain
@@ -161,6 +250,60 @@ public enum CassandraRelevantProperties
      * If only keyspaces are specified, mutations for all tables in such keyspace will be replayed
      * */
     COMMIT_LOG_REPLAY_LIST("cassandra.replayList"),
+    COMPACTION_HISTORY_ENABLED("cassandra.compaction_history_enabled", "true"),
+    COMPACTION_RATE_LIMIT_GRANULARITY_IN_KB("compaction_rate_limit_granularity_in_kb"),
+
+    /**
+     * If this is true, compaction will not verify that sstables selected for compaction are marked compacted.
+     */
+    COMPACTION_SKIP_COMPACTING_STATE_CHECKING("cassandra.compaction.skip_compacting_state_checking", "false"),
+
+    /**
+     * If this is true, compaction will not verify that sstables selected for compaction are in the same repair
+     * state. This check is done to ensure that incremental repair is not improperly carried out (potentially causing
+     * data loss) if a node has somehow entered an invalid state. The flag should only be used to recover from
+     * situations where sstables are brought in from outside and carry over stale and unapplicable repair state.
+     */
+    COMPACTION_SKIP_REPAIR_STATE_CHECKING("cassandra.compaction.skip_repair_state_checking", "false"),
+
+    /**
+     * Compaction validation mode to determine whether to skip validation or warn on data loss or abort on data loss;
+     *
+     * Available options: NONE, WARN, ABORT. Default is NONE
+     */
+    COMPACTION_VALIDATION_MODE("cassandra.compaction_validation_mode", "NONE"),
+
+    /**
+     * Cache size for compression chunk offsets if BLOCK_CACHE is configured. By default, it uses 15% of max direct
+     * memory.
+     *
+     * Alternatively, an absolute cache size can be configured, e.g. "10GiB".
+     */
+    COMPRESSION_CHUNK_OFFSETS_BLOCK_CACHE_SIZE("cassandra.compression_chunk_offsets_block_cache_size",
+                                               "auto@0.15"),
+    /**
+     * Number of bytes per compression chunk offsets cache block. The value divided by {@link Long#BYTES} determines
+     * how many chunk offsets are loaded from the compression info file on each cache miss. Values that are not
+     * divisible by {@link Long#BYTES} are rounded down to a whole offset and floored at one offset.
+     */
+    COMPRESSION_CHUNK_OFFSETS_CACHE_BLOCK_SIZE("cassandra.compression_chunk_offsets_cache_block_size_bytes", "65536"),
+    /**
+     * Factory for initializing {@link org.apache.cassandra.io.compress.CompressionChunkOffsets} instances.
+     */
+    COMPRESSION_CHUNK_OFFSETS_FACTORY("cassandra.compression_chunk_offsets_factory"),
+    /**
+     * Maximum size in bytes of a single memory-mapped segment used by the {@code mmap}
+     * {@link org.apache.cassandra.io.compress.CompressionChunkOffsets} implementation. A {@code MappedByteBuffer} can
+     * map at most {@link Integer#MAX_VALUE} bytes, so larger offset sections are split into multiple segments. The
+     * effective value is rounded down to a whole number of 8-byte offsets.
+     */
+    COMPRESSION_CHUNK_OFFSETS_MMAP_SEGMENT_SIZE("cassandra.compression_chunk_offsets.mmapped_max_segment_size", String.valueOf(Integer.MAX_VALUE)),
+    /**
+     * Selects the {@link org.apache.cassandra.io.compress.CompressionChunkOffsets} implementation. One of
+     * {@code in_memory}, {@code mmap}, or {@code block_cache}.
+     */
+    COMPRESSION_CHUNK_OFFSETS_TYPE("cassandra.compression_chunk_offsets_type", "in_memory"),
+
     /**
      * This property indicates the location for the access file. If com.sun.management.jmxremote.authenticate is false,
      * then this property and the password and access files, are ignored. Otherwise, the access file must exist and
@@ -210,13 +353,100 @@ public enum CassandraRelevantProperties
     CONSISTENT_DIRECTORY_LISTINGS("cassandra.consistent_directory_listings"),
     CONSISTENT_RANGE_MOVEMENT("cassandra.consistent.rangemovement", "true"),
     CONSISTENT_SIMULTANEOUS_MOVES_ALLOW("cassandra.consistent.simultaneousmoves.allow"),
+    COUNTER_LOCK_FAIR_LOCK("cassandra.counter_lock.fair_lock", "false"),
+    COUNTER_LOCK_NUM_STRIPES_PER_THREAD("cassandra.counter_lock.num_stripes_per_thread", "1024"),
     CRYPTO_PROVIDER_CLASS_NAME("cassandra.crypto_provider_class_name"),
     /** Experimental. */
     CURSOR_COMPACTION_ENABLED("cassandra.cursor_compaction_enabled", "false"),
+    /**
+     * Name of a custom implementation of {@link org.apache.cassandra.batchlog.BatchlogManagerInterceptor}
+     * that observes every mutation replayed by batchlog recovery.
+     */
+    CUSTOM_BATCHLOG_MANAGER_INTERCEPTOR_CLASS("cassandra.custom_batchlog_manager_interceptor_class"),
+    /** Which class to use for coordinator client request metrics */
+    CUSTOM_CLIENT_REQUEST_METRICS_PROVIDER_PROPERTY("cassandra.custom_client_request_metrics_provider_class"),
     CUSTOM_DISK_ERROR_HANDLER("cassandra.custom_disk_error_handler"),
+    /** Which class to use for failure detection */
+    CUSTOM_FAILURE_DETECTOR_PROPERTY("cassandra.custom_failure_detector_class"),
     CUSTOM_GUARDRAILS_CONFIG_PROVIDER_CLASS("cassandra.custom_guardrails_config_provider_class"),
+    CUSTOM_HINTS_ENDPOINT_PROVIDER("cassandra.custom_hints_endpoint_provider"),
+    CUSTOM_HINTS_HANDLER("cassandra.custom_hints_handler"),
+    CUSTOM_HINTS_RATE_LIMITER_FACTORY("cassandra.custom_hints_rate_limiter_factory"),
+    CUSTOM_INDEX_BUILD_DECIDER("cassandra.custom_index_build_decider"),
+
+    /**
+     * Which class to use for internode metrics for inbound connections.
+     * The provided class name must point to an implementation of {@link org.apache.cassandra.metrics.InternodeInboundMetrics}.
+     */
+    CUSTOM_INTERNODE_INBOUND_METRICS_PROVIDER_PROPERTY("cassandra.custom_internode_inbound_metrics_provider_class"),
+    /**
+     * Which class to use for internode metrics for {@link org.apache.cassandra.net.InboundConnections}.
+     * The provided class name must point to an implementation of {@link org.apache.cassandra.metrics.InternodeOutboundMetrics}.
+     */
+    CUSTOM_INTERNODE_OUTBOUND_METRICS_PROVIDER_PROPERTY("cassandra.custom_internode_outbound_metrics_provider_class"),
+
+    CUSTOM_KEYSPACES_FILTER_PROVIDER("cassandra.custom_keyspaces_filter_provider_class"),
+    /**
+     * Which class to use for messaging metrics for {@link org.apache.cassandra.net.MessagingService}.
+     * The provided class name must point to an implementation of {@link org.apache.cassandra.metrics.MessagingMetrics}.
+     */
+    CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY("cassandra.custom_messaging_metrics_provider_class"),
+    /**
+     * Name of a custom implementation of {@link org.apache.cassandra.service.Mutator}.
+     */
+    CUSTOM_MUTATOR_CLASS("cassandra.custom_mutator_class"),
+    /**
+     * custom native library for os access
+     */
+    CUSTOM_NATIVE_LIBRARY("cassandra.custom_native_library"),
+    /**
+     * Comma-separated list of {@link org.apache.cassandra.tools.NodeToolExtension} implementations that add their
+     * own commands to nodetool. Read by the nodetool JVM.
+     */
+    CUSTOM_NODETOOL_EXTENSION_CLASSES("cassandra.custom_nodetool_extension_classes"),
+    /**
+     * Comma-separated list of {@link org.apache.cassandra.service.NodeToolServerExtension} implementations that the
+     * node sets up at startup: the server-side half of the nodetool extensions, typically registering the MBeans
+     * their commands talk to. Read by the server JVM.
+     */
+    CUSTOM_NODETOOL_SERVER_EXTENSION_CLASSES("cassandra.custom_nodetool_server_extension_classes"),
     CUSTOM_QUERY_HANDLER_CLASS("cassandra.custom_query_handler_class"),
+    CUSTOM_READ_OBSERVER_FACTORY("cassandra.custom_read_observer_factory_class"),
+    CUSTOM_REPLAY_FILTER_CLASS("cassandra.custom_replay_filter_class"),
+    /**
+     * Allows to set a custom response messages handler for verbs {@link org.apache.cassandra.net.Verb#REQUEST_RSP} and
+     * {@link org.apache.cassandra.net.Verb#FAILURE_RSP}.
+     */
+    CUSTOM_RESPONSE_VERB_HANDLER_PROVIDER("cassandra.custom_response_verb_handler_provider_class"),
+    /** Watcher used when opening sstables to discover extra components, eg. archive component */
+    CUSTOM_SSTABLE_WATCHER("cassandra.custom_sstable_watcher"),
+
+    /**
+     * If provided, this custom factory class will be used to create stage executor for a couple of stages.
+     * @see Stage for details
+     */
+    CUSTOM_STAGE_EXECUTOR_FACTORY_PROPERTY("cassandra.custom_stage_executor_factory_class"),
+    /**
+     * Used to support directory creation for different file system and remote/local conversion
+     */
+    CUSTOM_STORAGE_PROVIDER("cassandra.custom_storage_provider"),
+
+    /**
+     * Which class to use when notifying about stage task execution
+     */
+    CUSTOM_TASK_EXECUTION_CALLBACK_CLASS("cassandra.custom_task_execution_callback_class"),
+
+    /** Which class to use for token metadata provider */
+    CUSTOM_TMD_PROVIDER_PROPERTY("cassandra.custom_token_metadata_provider_class"),
+
     CUSTOM_TRACING_CLASS("cassandra.custom_tracing_class"),
+
+    /**
+     * If true, while creating or altering schema, NetworkTopologyStrategy won't check if the DC exists.
+     * This is to remain compatible with older workflows that first change the replication before adding the nodes.
+     * Otherwise, it will validate that the names match existing DCs before allowing replication change.
+     */
+    DATACENTER_SKIP_NAME_VALIDATION("cassandra.dc_skip_name_validation", "false"),
     /** Controls the type of bufffer (heap/direct) used for shared scratch buffers */
     DATA_OUTPUT_BUFFER_ALLOCATE_TYPE("cassandra.dob.allocate_type"),
     DATA_OUTPUT_STREAM_PLUS_TEMP_BUFFER_SIZE("cassandra.data_output_stream_plus_temp_buffer_size", "8192"),
@@ -231,11 +461,21 @@ public enum CassandraRelevantProperties
     DATA_RESPONSE_IN_MEMORY_MAX_SIZE("cassandra.data_response_in_memory_max_size", "16KiB"),
     DATA_RESPONSE_IN_MEMORY_MAX_SIZE_CL_ONE("cassandra.data_response_in_memory_max_size_cl_one", "64KiB"),
     DECAYING_ESTIMATED_HISTOGRAM_RESERVOIR_STRIPE_COUNT("cassandra.dehr_stripe_count", "2"),
+    DEFAULT_COMPACTION_COSTS_READ_MULTIPLIER("default.compaction.costs_read_multiplier"),
+    DEFAULT_COMPACTION_LOGS("default.compaction.logs"),
+    DEFAULT_COMPACTION_LOG_MINUTES("default.compaction.log_minutes"),
+    DEFAULT_INDEX_CLASS("cassandra.default_index_implementation_class"),
     DEFAULT_PROVIDE_OVERLAPPING_TOMBSTONES("default.provide.overlapping.tombstones"),
+    // Allow disabling deletions of corrupt index components for troubleshooting
+    DELETE_CORRUPT_SAI_COMPONENTS("cassandra.sai.delete_corrupt_components", "true"),
     /** determinism properties for testing */
     DETERMINISM_SSTABLE_COMPRESSION_DEFAULT("cassandra.sstable_compression_default", "true"),
     DETERMINISM_UNSAFE_UUID_NODE("cassandra.unsafe.deterministicuuidnode"),
     DIAGNOSTIC_SNAPSHOT_INTERVAL_NANOS("cassandra.diagnostic_snapshot_interval_nanos", "60000000000"),
+    /**
+     * Whether to disable auto-compaction
+     */
+    DISABLED_AUTO_COMPACTION_PROPERTY("cassandra.disabled_auto_compaction"),
     DISABLE_AUTH_CACHES_REMOTE_CONFIGURATION("cassandra.disable_auth_caches_remote_configuration"),
     /** properties to disable certain behaviours for testing */
     DISABLE_GOSSIP_ENDPOINT_REMOVAL("cassandra.gossip.disable_endpoint_removal"),
@@ -244,6 +484,13 @@ public enum CassandraRelevantProperties
     DISABLE_SSTABLE_ACTIVITY_TRACKING("cassandra.sstable_activity_tracking", "true"),
     DISABLE_STCS_IN_L0("cassandra.disable_stcs_in_l0"),
     DISABLE_TCACTIVE_OPENSSL("cassandra.disable_tcactive_openssl"),
+    DISABLE_UNUSED_CONNECTION_MONITORING("cassandra.messagingService.disableUnusedConnectionMonitoring"),
+    /**
+     * Disables user-defined functions (UDFs). When set to true, UDF creation and execution are blocked.
+     * This property can be used to forcibly disable UDFs for security reasons, or when running on JDK
+     * versions where SecurityManager-based sandboxing may not be reliable or available.
+     */
+    DISABLE_USER_DEFINED_FUNCTIONS("cassandra.disable_user_defined_functions", "false"),
     /** property for the rate of the scheduled task that monitors disk usage */
     DISK_USAGE_MONITOR_INTERVAL_MS("cassandra.disk_usage.monitor_interval_ms", convertToString(TimeUnit.SECONDS.toMillis(30))),
     /** property for the interval on which the repeated client warnings and diagnostic events about disk usage are ignored */
@@ -255,6 +502,11 @@ public enum CassandraRelevantProperties
      */
     DRAIN_EXECUTOR_TIMEOUT_MS("cassandra.drain_executor_timeout_ms", convertToString(TimeUnit.MINUTES.toMillis(5))),
     DROP_OVERSIZED_READ_REPAIR_MUTATIONS("cassandra.drop_oversized_readrepair_mutations"),
+    /**
+     * The current messaging version. A node can speak an earlier version than its default, such as DS 20 (110)
+     * during an upgrade from an earlier 5.0 release (see NEWS.txt), or for testing.
+     */
+    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_21)),
     DTEST_ACCORD_ENABLED("jvm_dtest.accord.enabled", "true"),
     DTEST_ACCORD_JOURNAL_SANITY_CHECK_ENABLED("jvm_dtest.accord.journal_sanity_check_enabled", "false"),
     DTEST_API_LOG_TOPOLOGY("cassandra.dtest.api.log.topology"),
@@ -264,7 +516,16 @@ public enum CassandraRelevantProperties
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
     /** In_JVM dtest property indicating that the test should use "latest" configuration */
     DTEST_JVM_DTESTS_USE_LATEST("jvm_dtests.latest"),
+    // The quantile used by the dynamic endpoint snitch to compute the score for a replica.
+    DYNAMIC_ENDPOINT_SNITCH_QUANTILE("cassandra.dynamic_endpoint_snitch_quantile", "0.5"),
+
+    // whether to quantize the dynamic endpoint snitch score to milliseconds; if set to false the nanosecond measurement
+    // is used
+    DYNAMIC_ENDPOINT_SNITCH_QUANTIZE_TO_MILLIS("cassandra.dynamic_endpoint_snitch_quantize_to_millis", "true"),
+    /** Which class to use for dynamic snitch severity values */
+    DYNAMIC_SNITCH_SEVERITY_PROVIDER("cassandra.dynamic_snitch_severity_provider"),
     ENABLE_DC_LOCAL_COMMIT("cassandra.enable_dc_local_commit", "true"),
+    ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER("cassandra.enable_guardrails_for_anonymous_user", "true"),
     /**
      * Whether {@link org.apache.cassandra.db.ConsistencyLevel#NODE_LOCAL} should be allowed.
      */
@@ -273,9 +534,11 @@ public enum CassandraRelevantProperties
     EXPIRATION_OVERFLOW_WARNING_INTERVAL_MINUTES("cassandra.expiration_overflow_warning_interval_minutes", "5"),
     FAILURE_LOGGING_INTERVAL_SECONDS("cassandra.request_failure_log_interval_seconds", "60"),
     FAIL_ON_MISSING_CRYPTO_PROVIDER("cassandra.fail_on_missing_crypto_provider", "false"),
+
     FD_INITIAL_VALUE_MS("cassandra.fd_initial_value_ms"),
     FD_MAX_INTERVAL_MS("cassandra.fd_max_interval_ms"),
     FILE_CACHE_ENABLED("cassandra.file_cache_enabled"),
+    FILE_CACHE_SIZE_IN_MB("cassandra.file_cache_size_in_mb", "2048"),
     /** @deprecated should be removed in favor of enable flag of relevant startup check (FileSystemOwnershipCheck) */
     /** @deprecated See CASSANDRA-17797 */
     @Deprecated(since = "4.1")
@@ -288,6 +551,8 @@ public enum CassandraRelevantProperties
     /** @deprecated See CASSANDRA-17797 */
     @Deprecated(since = "4.1")
     FILE_SYSTEM_CHECK_OWNERSHIP_TOKEN("CassandraOwnershipToken"),
+    // Use non-positive value to disable it. Period in millis to trigger a flush for memtable
+    FLUSH_PERIOD_IN_MILLIS("cassandra.flush_period_in_millis", "-1"),
     FORCE_DEFAULT_INDEXING_PAGE_SIZE("cassandra.force_default_indexing_page_size"),
     /** Used when running in Client mode and the system and schema keyspaces need to be initialized outside of their normal initialization path **/
     FORCE_LOAD_LOCAL_KEYSPACES("cassandra.schema.force_load_local_keyspaces"),
@@ -333,7 +598,23 @@ public enum CassandraRelevantProperties
     /** @deprecated See CASSANDRA-17797 */
     @Deprecated(since = "4.1")
     IGNORE_RACK("cassandra.ignore_rack"),
+    /** Allows to force the creation of new component files when rebuilding SAI indexes. By default (when this is `false`),
+     * when a SAI index is rebuilt, the newly created component files overwrite the old ones, which implies a rebuild
+     * cannot be done without first stopping reads on that index. Enabling this option will instead keep the old
+     * files untouched, and create new files (with a different file name) instead.
+     */
+    IMMUTABLE_SAI_COMPONENTS("cassandra.sai.immutable_components", "false"),
+    /** Minimum SAI index version to which immutable components can apply. If the SAI version used is strictly lower
+     * that the version configured here, then immutable components will _not_ be used even if the previous flag is set
+     * to `true`. You can set this to `aa` to enable immutable components on every version.
+     */
+    IMMUTABLE_SAI_COMPONENTS_MIN_VERSION("cassandra.sai.immutable_components.min_version", "ca"),
+    INDEX_GUARDRAILS_TABLE_FAILURE_THRESHOLD("cassandra.index.guardrails.table_failure_threshold"),
+    INDEX_GUARDRAILS_TOTAL_FAILURE_THRESHOLD("cassandra.index.guardrails.total_failure_threshold"),
     INDEX_SUMMARY_EXPECTED_KEY_SIZE("cassandra.index_summary_expected_key_size", "64"),
+    /** Set to true for `create custom index` cql statements on unknown index classes to be ignored rather than error,
+     * and for existing entries in `system_schema.index` of unknown index classes to silently use the NoopIndex. */
+    INDEX_UNKNOWN_IGNORE("cassandra.index.unknown_custom_class.ignore"),
     INITIAL_TOKEN("cassandra.initial_token"),
     INTERNODE_EVENT_THREADS("cassandra.internode-event-threads"),
     IO_NETTY_EVENTLOOP_THREADS("io.netty.eventLoopThreads"),
@@ -414,8 +695,15 @@ public enum CassandraRelevantProperties
      * will set it automatically to {@link CassandraRelevantProperties#LOG_DIR} + "/audit".
      */
     LOG_DIR_AUDIT("cassandra.logdir.audit"),
+
+    /**
+     * Factory to create instances used during log transaction processing
+     */
+    LOG_TRANSACTIONS_FACTORY("cassandra.log_transactions_factory"),
     /** Loosen the definition of "empty" for gossip state, for use during host replacements if things go awry */
     LOOSE_DEF_OF_EMPTY_ENABLED(Config.PROPERTY_PREFIX + "gossiper.loose_empty_enabled"),
+    LWT_MAX_BACKOFF_MS("cassandra.lwt_max_backoff_ms", "50"),
+    LWT_MIN_BACKOFF_MS("cassandra.lwt_min_backoff_ms", "5"),
     MAX_CONCURRENT_RANGE_REQUESTS("cassandra.max_concurrent_range_requests"),
     MAX_HINT_BUFFERS("cassandra.MAX_HINT_BUFFERS", "3"),
     MAX_LOCAL_PAUSE_IN_MS("cassandra.max_local_pause_in_ms", "5000"),
@@ -423,10 +711,22 @@ public enum CassandraRelevantProperties
     MBEAN_REGISTRATION_CLASS("org.apache.cassandra.mbean_registration_class"),
     MEMTABLE_OVERHEAD_COMPUTE_STEPS("cassandra.memtable_row_overhead_computation_step", "100000"),
     MEMTABLE_OVERHEAD_SIZE("cassandra.memtable.row_overhead_size", "-1"),
+    /**
+     * Number of memtable reclaim threads to use. To be able to make progress when one ColumnFamilyStore's read order
+     * is blocked, each CFS is served by an assigned thread, chosen pseudo randomly (based on
+     * the table id's hash code).
+     */
+    MEMTABLE_RECLAIM_THREADS("cassandra.memtable_reclaim_threads", "1"),
     MEMTABLE_SHARD_COUNT("cassandra.memtable.shard.count"),
     MEMTABLE_TRIE_SIZE_LIMIT("cassandra.trie_size_limit_mb"),
 
     METRICS_REPORTER_CONFIG_FILE("cassandra.metricsReporterConfigFile"),
+    MMAPPED_MAX_SEGMENT_SIZE_IN_MB("cassandra.mmapped_max_segment_size"),
+    /**
+     * Whether to log detailed execution info when logging slow non-SAI queries.
+     * For SAI queries, see {@link #SAI_MONITORING_EXECUTION_INFO_ENABLED}.
+     */
+    MONITORING_EXECUTION_INFO_ENABLED("cassandra.monitoring_execution_info_enabled", "true"),
     /** Defines the maximum number of unique timed out queries that will be reported in the logs. Use a negative number to remove any limit. */
     MONITORING_MAX_OPERATIONS("cassandra.monitoring_max_operations", "50"),
     /** Defines the interval for reporting any operations that have timed out. */
@@ -439,20 +739,35 @@ public enum CassandraRelevantProperties
     MX4JPORT("mx4jport"),
     NANOTIMETOMILLIS_TIMESTAMP_UPDATE_INTERVAL("cassandra.NANOTIMETOMILLIS_TIMESTAMP_UPDATE_INTERVAL", "10000"),
     NATIVE_EPOLL_ENABLED("cassandra.native.epoll.enabled", "true"),
+    /**
+     * If true, makes read and write CQL statements async, splitting them from the {@link org.apache.cassandra.concurrent.Stage#NATIVE_TRANSPORT_REQUESTS}
+     * stage and into the {@link org.apache.cassandra.concurrent.Stage#COORDINATE_READ} and {@link org.apache.cassandra.concurrent.Stage#COORDINATE_MUTATION}
+     * stages respectively; in other words, the native transport stage will not block, offloading request processing
+     * (and any related blocking behaviour) to the specific read and write stages.
+     */
+    NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED("cassandra.transport.async.read_write", "false"),
     /** This is the port used with RPC address for the native protocol to communicate with clients. Now that thrift RPC is no longer in use there is no RPC port. */
     NATIVE_TRANSPORT_PORT("cassandra.native_transport_port"),
     NEVER_PURGE_TOMBSTONES("cassandra.never_purge_tombstones"),
     NIO_DATA_OUTPUT_STREAM_PLUS_BUFFER_SIZE("cassandra.nio_data_output_stream_plus_buffer_size", convertToString(32 * 1024)),
+    NODES_DISABLE_PERSISTING_TO_SYSTEM_KEYSPACE("cassandra.nodes.disablePersitingToSystemKeyspace", "false"),
+    NODES_PERSISTENCE_CLASS("cassandra.nodes.persistence_class"),
     NODETOOL_JMX_NOTIFICATION_POLL_INTERVAL_SECONDS("cassandra.nodetool.jmx_notification_poll_interval_seconds", convertToString(TimeUnit.SECONDS.convert(5, TimeUnit.MINUTES))),
     /** If set, {@link org.apache.cassandra.net.MessagingService} is shutdown abrtuptly without waiting for anything.
      * This is an optimization used in unit tests becuase we never restart a node there. The only node is stopoped
      * when the JVM terminates. Therefore, we can use such optimization and not wait unnecessarily. */
+    NON_GRACEFUL_CLOSE("cassandra.messagingService.nonGracefulClose"),
     NON_GRACEFUL_SHUTDOWN("cassandra.test.messagingService.nonGracefulShutdown"),
     /**
      * Maximum number of log statements cached per NoSpamLogger instance.
      * This prevents unbounded memory growth when log messages contain dynamic content.
      */
     NOSPAM_LOGGER_MAX_STATEMENTS_PER_LOGGER("cassandra.nospam_logger.max_statements_per_logger", String.valueOf(1024)),
+    /**
+     * Allows custom implementation of {@link OperationContext.Factory} to optionally create and configure custom
+     * {@link OperationContext} instances.
+     */
+    OPERATION_CONTEXT_FACTORY("cassandra.operation_context_factory_class"),
     /** for specific tests */
     /** This property indicates whether disable_mbean_registration is true */
     ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION("org.apache.cassandra.disable_mbean_registration"),
@@ -478,13 +793,54 @@ public enum CassandraRelevantProperties
     PAXOS_REPAIR_ON_TOPOLOGY_CHANGE_RETRY_DELAY_SECONDS("cassandra.paxos_repair_on_topology_change_retry_delay_seconds", "10"),
     PAXOS_REPAIR_RETRY_TIMEOUT_IN_MS("cassandra.paxos_repair_retry_timeout_millis", "60000"),
     PAXOS_USE_SELF_EXECUTION("cassandra.paxos.use_self_execution", "true"),
+    /**
+     * whether to persist prepared statements in the system table
+     */
+    PERSIST_PREPARED_STATEMENTS("cassandra.persist_prepared_statements", "true"),
     PRINT_HEAP_HISTOGRAM_ON_OUT_OF_MEMORY_ERROR("cassandra.printHeapHistogramOnOutOfMemoryError"),
+    /**
+     * Whether to enable the use of {@link EndpointGroupingRangeCommandIterator}
+     */
+    RANGE_READ_ENDPOINT_GROUPING_ENABLED("cassandra.range_read_endpoint_grouping_enabled", "true"),
     READS_THRESHOLDS_COORDINATOR_DEFENSIVE_CHECKS_ENABLED("cassandra.reads.thresholds.coordinator.defensive_checks_enabled"),
+    /**
+     * For reads that use prefetching (sequential ones), how much data is prefetced in kilobytes. If the value set is <= 0, then
+     * prefetching is disabled. Also see {@link #READ_PREFETCHING_WINDOW}.
+     * <p>
+     * This is disabled by default because read prefectching is already provided by the OS when working with local disks.
+     * But this is meant for tiered storage extensions, where prefetching may not be provided by the underlying
+     * (custom) "filesystem".
+     */
+    READ_PREFETCHING_SIZE_KB("cassandra.read_prefetching_size_kb", "-1"),
+    /**
+     * Number of threads used for read prefetching (when enabled). If unsed, a default based on the number of processors
+     * is used.
+     */
+    READ_PREFETCHING_THREADS("cassandra.read_prefetching_threads"),
+    /**
+     * The window (on the prefetching size) used to triggered prefetching. The prefetching algorithm ensures that at least
+     * {@link #READ_PREFETCHING_WINDOW} * {@link #READ_PREFETCHING_SIZE_KB} prefetching has been requested, and if that's
+     * not the case it requests up to {@link #READ_PREFETCHING_SIZE_KB}.
+     */
+    READ_PREFETCHING_WINDOW("cassandra.read_prefetching_window", "0.5"),
     RELEASE_VERSION("cassandra.releaseVersion"),
+    /**
+     * The factory for handler of the storage of sstables
+     */
+    REMOTE_STORAGE_HANDLER_FACTORY("cassandra.remote_storage_handler_factory"),
+    REPAIR_ALWAYS_CONSIDER_TIMEOUTS_SUPPORTED("cassandra.repair.always_consider_timeouts_supported", "false"),
     REPAIR_CLEANUP_INTERVAL_SECONDS("cassandra.repair_cleanup_interval_seconds", convertToString(Ints.checkedCast(TimeUnit.MINUTES.toSeconds(10)))),
     REPAIR_DELETE_TIMEOUT_SECONDS("cassandra.repair_delete_timeout_seconds", convertToString(Ints.checkedCast(TimeUnit.DAYS.toSeconds(1)))),
     REPAIR_FAIL_TIMEOUT_SECONDS("cassandra.repair_fail_timeout_seconds", convertToString(Ints.checkedCast(TimeUnit.DAYS.toSeconds(1)))),
     REPAIR_MUTATION_REPAIR_ROWS_PER_BATCH("cassandra.repair.mutation_repair_rows_per_batch", "100"),
+    /**
+     * Listen to repair parent session lifecycle
+     */
+    REPAIR_PARENT_SESSION_LISTENER("cassandra.custom_parent_repair_session_listener_class"),
+    /**
+     * Repair progress reporter, default using system distributed keyspace
+     */
+    REPAIR_PROGRESS_REPORTER("cassandra.custom_repair_progress_reporter_class"),
     REPAIR_STATUS_CHECK_TIMEOUT_SECONDS("cassandra.repair_status_check_timeout_seconds", convertToString(Ints.checkedCast(TimeUnit.HOURS.toSeconds(1)))),
     /**
      * When doing a host replacement its possible that the gossip state is "empty" meaning that the endpoint is known
@@ -496,6 +852,8 @@ public enum CassandraRelevantProperties
     REPLACE_ADDRESS_FIRST_BOOT("cassandra.replace_address_first_boot"),
     REPLACE_NODE("cassandra.replace_node"),
     REPLACE_TOKEN("cassandra.replace_token"),
+    // Enable/disable replica response size metrics collection
+    REPLICA_RESPONSE_SIZE_METRICS_ENABLED("cassandra.replica_response_size_metrics_enabled", "true"),
     /**
      * Number of replicas required to store batchlog for atomicity, only accepts values of 1 or 2.
      */
@@ -510,36 +868,203 @@ public enum CassandraRelevantProperties
 
     // SAI specific properties
 
-    /** Controls the maximum number of index query intersections that will take part in a query */
+    /**
+     * Whether to enable the SAI histogram for the latency of queries of any kind if {@link #SAI_HISTOGRAMS_ENABLED}
+     * is not true. Enabled by default.
+     */
+    SAI_ALL_QUERIES_LATENCY_HISTOGRAM_ENABLED("cassandra.sai.metrics.histograms.all_queries.enabled", "true"),
+
+    /** Class used to discover/load the proper SAI index components file for a given sstable. */
+    SAI_ANN_USE_SYNTHETIC_SCORE("cassandra.sai.ann_use_synthetic_score", "false"),
+
+    /** The current version of the SAI on-disk index format. */
+    SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ec"),
+
+    SAI_CUSTOM_COMPONENTS_DISCOVERY_CLASS("cassandra.sai.custom_components_discovery_class"),
+    SAI_ENABLE_EDGES_CACHE("cassandra.sai.enable_edges_cache", "false"),
+    SAI_ENABLE_GENERAL_ORDER_BY("cassandra.sai.general_order_by", "true"),
+    SAI_ENABLE_JVECTOR_DELETES("cassandra.sai.enable_jvector_deletes", "true"),
+    SAI_ENABLE_LTM_CONSTRUCTION("cassandra.sai.ltm_construction", "true"),
+    SAI_ENABLE_RERANK_FLOOR("cassandra.sai.rerank_floor", "true"),
+    // When building a compaction graph, encode layer 0 nodes in parallel and subsequently use async io for writes.
+    // This feature is experimental, so defaults to false.
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled", "false"),
+    // When parallel graph encoding is enabled, the number of threads to use for encoding. Defaults to 0, meaning
+    // use all available processors as reported by the JVM.
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads", "0"),
+    // When parallel graph encoding is enabled, whether to use director buffers. Defaults to false, meaning heap
+    // buffers are used. A buffer will be allocated per encoding thread. The size of each buffer is the size
+    // of the encoded graph node at layer 0, which varies based on graph feature settings.
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
+
+    /**
+     * Whether to enable SAI histogram metrics added after May 2025 release, including
+     * {@link org.apache.cassandra.index.sai.metrics.IndexMetrics#memtableIndexWriteLatency},
+     * {@link org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics.TrieIndexMetrics#termsTraversalTotalTime},
+     * {@link org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics.BKDIndexMetrics#intersectionLatency}, and
+     * {@link org.apache.cassandra.index.sai.metrics.TableQueryMetrics.PerQuery#queryLatency}.
+     * Enabled by default.
+     *  </p>
+     * Even if this is false, {@link #SAI_ALL_QUERIES_LATENCY_HISTOGRAM_ENABLED} can still enable the generic histogram
+     * for the latency of queries of any kind.
+     */
+    SAI_HISTOGRAMS_ENABLED("cassandra.sai.metrics.histograms.enabled", "true"),
+
+    /** Controls the hnsw vector cache size, in bytes, per index segment. 0 to disable */
+    SAI_HNSW_VECTOR_CACHE_BYTES("cassandra.sai.vector_search.vector_cache_bytes", String.valueOf(4 * 1024 * 1024)),
+
+    /**
+     * Whether to enable SAI index metrics such as memtable flush metrics, compaction metrics, and disk usage metrics.
+     * These metrics include timers, histograms, counters, and gauges for index operations.
+     */
+    SAI_INDEX_METRICS_ENABLED("cassandra.sai.metrics.index.enabled", "true"),
+
+    /**
+     * If true, the searcher object created when opening a SAI index will be replaced by a dummy object and index
+     * are never marked queriable (querying one will fail). This is obviously usually undesirable, but can be used if
+     * the node only compact sstables to avoid loading heavy index data structures in memory that are not used.
+     */
+    SAI_INDEX_READS_DISABLED("cassandra.sai.disabled_reads", "false"),
+
+    /**
+     * Controls the maximum number of index query intersections that will take part in a query.
+     * <p>
+     * This property is read on every query execution and is therefore dynamically updatable at runtime
+     * without a JVM restart. It can also be overridden per-query via the {@code intersection_clause_limit}
+     * key in the CQL {@code WITH optimizer_options = {...}} clause.
+     */
     SAI_INTERSECTION_CLAUSE_LIMIT("cassandra.sai.intersection_clause_limit", "2"),
+
+    SAI_JVECTOR_VERSION("cassandra.sai.jvector_version", "2"),
+
     /** Latest version to be used for SAI index writing */
-    SAI_LATEST_VERSION("cassandra.sai.latest_version", "aa"),
+    SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
-    /** Minimum number of reachable leaves for a given node to be eligible for an auxiliary posting list */
-    SAI_MINIMUM_POSTINGS_LEAVES("cassandra.sai.minimum_postings_leaves", "64"),
-
-    /**
-     * Skip, or the sampling interval, for selecting a balanced tree level that is eligible for an auxiliary posting list.
-     * Sampling starts from 0, but balanced tree root node is at level 1. For skip = 4, eligible levels are 4, 8, 12, etc. (no
-     * level 0, because there is no node at level 0).
-     */
-    SAI_POSTINGS_SKIP("cassandra.sai.postings_skip", "3"),
+    SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
+    SAI_MAX_FROZEN_TERM_SIZE("cassandra.sai.max_frozen_term_size_kb", "8"),
+    SAI_MAX_STRING_TERM_SIZE("cassandra.sai.max_string_term_size_kb", "8"),
+    SAI_MAX_VECTOR_TERM_SIZE("cassandra.sai.max_vector_term_size_kb", "16"),
 
     /**
-     * Used to determine the block size and block mask for the clustering sorted terms.
+     * Whether to log SAI-specific detailed execution info when logging slow SAI queries.
+     * This execution info includes the query metrics and the query plan of the slow queries.
+     * For non-SAI queries, see {@link #MONITORING_EXECUTION_INFO_ENABLED}.
      */
-    SAI_SORTED_TERMS_CLUSTERING_BLOCK_SHIFT("cassandra.sai.sorted_terms_clustering_block_shift", "4"),
+    SAI_MONITORING_EXECUTION_INFO_ENABLED("cassandra.sai.monitoring_execution_info_enabled", "true"),
+
+    // Use non-positive value to disable it. Period in millis to trigger a flush for SAI non-vector memtable index.
+    SAI_NON_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.non_vector_flush_period_in_millis", "-1"),
+    // Use non-positive value to disable it. When num of rows in SAI non-vector memtable index reaches the threshold, it triggers flush
+    SAI_NON_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.non_vector_flush_threshold_max_rows", "-1"),
+
+    SAI_NUMERIC_VALUES_BLOCK_SIZE("dse.sai.numeric_values.block_size", "128"),
+    SAI_NUMERIC_VALUES_MONOTONIC_BLOCK_SIZE("dse.sai.numeric_values.monotonic_block_size", "16384"),
+    /** Controls the number of rows read in a single batch when fetching rows for a partition key */
+    SAI_PARTITION_ROW_BATCH_SIZE("cassandra.sai.partition_row_batch_size", "100"),
 
     /**
-     * Used to determine the block size and block mask for the partition sorted terms.
+     * Whether to enable SAI per-query metrics for different kinds of query, such as filter-only queries, top-k-only
+     * queries, hybrid queries, single-partition queries, and multipartition queries. These metrics are histograms and
+     * timers.
      */
-    SAI_SORTED_TERMS_PARTITION_BLOCK_SHIFT("cassandra.sai.sorted_terms_partition_block_shift", "4"),
+    SAI_QUERY_KIND_PER_QUERY_METRICS_ENABLED("cassandra.sai.metrics.query_kind.per_query.enabled", "false"),
 
-    SAI_TEST_BALANCED_TREE_DEBUG_ENABLED("cassandra.sai.test.balanced_tree_debug_enabled", "false"),
+    /**
+     * Whether to enable SAI per-table metrics for different kinds of query, such as filter-only queries, top-k-only
+     * queries, hybrid queries, single-partition queries, and multipartition queries. These metrics are always counters.
+     */
+    SAI_QUERY_KIND_PER_TABLE_METRICS_ENABLED("cassandra.sai.metrics.query_kind.per_table.enabled", "true"),
+
+    /**
+     * If disabled, the query optimizer runs index search to estimate the number of matching keys.
+     * If enabled, the query optimizer uses, if present, the term statistics stored
+     * with the help of histograms in the metadata component of each SSTable index.
+     * Using terms statistics is significantly less costly but less precise.
+     * <p>
+     * This property is read on every query execution and is therefore dynamically updatable at runtime
+     * without a JVM restart. It can also be overridden per-query via the {@code use_term_statistics}
+     * key in the CQL {@code WITH optimizer_options = {...}} clause.
+     */
+    SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS("cassandra.sai.query_optimization.use_term_statistics", "false"),
+
+    /**
+     * Controls the SAI query optimizer level: 0 disables the optimizer, 1 enables it.
+     * <p>
+     * This property is read on every query execution and is therefore dynamically updatable at runtime
+     * without a JVM restart. It can also be overridden per-query via the {@code query_optimization_level}
+     * key in the CQL {@code WITH optimizer_options = {...}} clause.
+     */
+    SAI_QUERY_OPT_LEVEL("cassandra.sai.query.optimization.level", "1"),
+
+    /**
+     * Whether to enable SAI query plan metrics such as the estimated cost, estimated number of rows,
+     * number of indexes used in the original and optimized query plan, etc.
+     * These metrics are counters and histograms.
+     */
+    SAI_QUERY_PLAN_METRICS_ENABLED("cassandra.sai.metrics.query_plan.enabled", "true"),
+
+    /**
+     * Whether to read the SAI indexes Apache Cassandra 5.0 wrote (its on-disk version "aa", files named
+     * {@code SAI+aa+...}), which an SSTable carries after an upgrade from Apache Cassandra 5.0, an import, or
+     * entire-SSTable streaming. If false, those files are ignored, and the indexes of such SSTables are rebuilt in the
+     * current format (which then removes the Apache files).
+     */
+    SAI_READ_APACHE_FORMAT("cassandra.sai.read_apache_format", "true"),
+
+    SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
+
+    /**
+     * Whether to enable SAI table state metrics such as disk usage, queryable index count, and index build progress.
+     * These metrics include gauges for table-level SAI state information.
+     */
+    SAI_TABLE_STATE_METRICS_ENABLED("cassandra.sai.metrics.table_state.enabled", "true"),
+
     SAI_TEST_DISABLE_TIMEOUT("cassandra.sai.test.timeout_disabled", "false"),
+    SAI_TEST_LAST_VALID_SEGMENTS("cassandra.sai.test_last_valid_segments", "-1"),
+    SAI_TEST_SEGMENT_BUILD_MEMORY_LIMIT("cassandra.test.sai.segment_build_memory_limit"),
 
-    /** Whether to allow the user to specify custom options to the hnsw index */
-    SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
+    /** Whether to validate terms that will be SAI indexed at the coordinator */
+    SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR("cassandra.sai.validate_max_term_size_at_coordinator"),
+
+    /**
+     * Whether a partial SAI index build (one that doesn't rebuild every index of the table, e.g. the initial build of an
+     * index created on an existing table, or the build of the indexes missing on streamed or imported SSTables)
+     * validates the checksums of the complete per-SSTable components it would otherwise reuse, and if they fail,
+     * rewrites them and rebuilds every index of the SSTable, as Apache Cassandra does (CASSANDRA-18490). On by
+     * default; it reads all the per-SSTable components of every SSTable built.
+     */
+    SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD("cassandra.sai.validate_per_sstable_checksum_on_partial_build", "true"),
+
+    /** Whether to validate terms that will be SAI indexed at the coordinator */
+    SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),
+
+    /**
+     * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors
+     * are stored inline with the graph nodes (FusedPQ). This is an experimental feature that significantly increases
+     * disk usage and should only be enabled where it makes sense.
+     * See: <a href="https://github.com/riptano/cndb/issues/17471">CNDB-17471</a>
+     * <p>
+     * Note: for indexes using version FA (jvector file format version 6), FusedPQ is always enabled regardless
+     * of this property. For version FB and later, this property controls whether FusedPQ is used.
+     */
+    SAI_VECTOR_ENABLE_FUSED("cassandra.sai.vector.enable_fused", "false"),
+
+    // Use nvq when building graphs in compaction. Disabled by default for now. Enabling will reduce recall slightly
+    // while also reducing the storage footprint.
+    SAI_VECTOR_ENABLE_NVQ("cassandra.sai.vector.enable_nvq", "false"),
+
+    // Use non-positive value to disable it. Period in millis to trigger a flush for SAI vector memtable index.
+    SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.vector_flush_period_in_millis", "-1"),
+    // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
+    SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
+
+    // NVQ number of subvectors. This isn't really expected to change much so we're only exposing
+    // it as a global variable in case it's needed.
+    SAI_VECTOR_NVQ_NUM_SUB_VECTORS("cassandra.sai.vector.nvq_num_sub_vectors", "2"),
+    // The allowed ratio of extra rows (that map to "holes" in the ordinal space) to total rows indexed in the graph
+    // Higher percentages will result in more memory utilized to store the extra postings mappings and larger graph
+    // file sizes to store the empty nodes.
+    SAI_VECTOR_ORDINAL_HOLE_DENSITY_LIMIT("cassandra.sai.vector.ordinal_hole_density_limit", "0.01"),
 
     /**
      * The maximum number of primary keys that a WHERE clause may materialize before the query planner switches
@@ -551,20 +1076,41 @@ public enum CassandraRelevantProperties
      * build a potential result set for search-then-sort query execution.
      */
     SAI_VECTOR_SEARCH_MAX_MATERIALIZE_KEYS("cassandra.sai.vector_search.max_materialized_keys", "16000"),
-
     /** Controls the maximum top-k limit for vector search */
     SAI_VECTOR_SEARCH_MAX_TOP_K("cassandra.sai.vector_search.max_top_k", "1000"),
+    SAI_VECTOR_USE_PRUNING_DEFAULT("cassandra.sai.jvector.use_pruning_default", "false"),
+
+    /** The class to use for selecting the current version of the SAI on-disk index format on a per-keyspace basis. */
+    SAI_VERSION_SELECTOR_CLASS("cassandra.sai.version.selector.class", ""),
+
+    SAI_WRITE_JVECTOR3_FORMAT("cassandra.sai.write_jv3_format", "false"),
 
     SCHEMA_PULL_INTERVAL_MS("cassandra.schema_pull_interval_ms", "60000"),
     SCHEMA_UPDATE_HANDLER_FACTORY_CLASS("cassandra.schema.update_handler_factory.class"),
     SEARCH_CONCURRENCY_FACTOR("cassandra.search_concurrency_factor", "1"),
 
-    /**
+     /**
      * The maximum number of seeds returned by a seed provider before emmitting a warning.
      * A large seed list may impact effectiveness of the third gossip round.
      * The default used in SimpleSeedProvider is 20.
      */
     SEED_COUNT_WARN_THRESHOLD("cassandra.seed_count_warn_threshold"),
+    /**
+     * Allows plugging a custom {@link org.apache.cassandra.sensors.CostCalculator} implementation
+     * without having to subclass {@link SensorsFactory}.
+     * When set, the named class is instantiated directly via {@link org.apache.cassandra.utils.FBUtilities#construct}.
+     * When absent, {@link NoOpCostCalculator} is used.
+     */
+    SENSORS_COST_CALCULATOR("cassandra.cost_calculator_class"),
+    /**
+     * Allows custom implementation of {@link SensorsFactory} to optionally create
+     * and configure {@link org.apache.cassandra.sensors.RequestSensors} instances.
+     */
+    SENSORS_FACTORY("cassandra.sensors_factory_class"),
+    /**
+     * If true, the coordinator will propagate sensors via the native protocol custom payload bytes map.
+     */
+    SENSORS_VIA_NATIVE_PROTOCOL("cassandra.sensors_via_native_protocol", "false"),
     SERIALIZATION_EMPTY_TYPE_NONEMPTY_BEHAVIOR("cassandra.serialization.emptytype.nonempty_behavior"),
     SET_SEP_THREAD_NAME("cassandra.set_sep_thread_name", "false"),
     SHUTDOWN_ANNOUNCE_DELAY_IN_MS("cassandra.shutdown_announce_in_ms", "2000"),
@@ -573,19 +1119,28 @@ public enum CassandraRelevantProperties
     SIMULATOR_STARTED("cassandra.simulator.started"),
     SIZE_RECORDER_INTERVAL("cassandra.size_recorder_interval", "300"),
     SKIP_AUTH_SETUP("cassandra.skip_auth_setup", "false"),
+    SKIP_DEFAULT_ROLE_SETUP("cassandra.skip_default_role_setup"),
     SKIP_GC_INSPECTOR("cassandra.skip_gc_inspector", "false"),
-
+    /**
+     * Whether to skip secondary indexes when the query specifies full primary keys.
+     * In principle, there is no reason to prefer using the indexes in such queries,
+     * and this exists just as a feature gate.
+     */
+    SKIP_INDEXES_ON_FULL_PRIMARY_KEYS("cassandra.index.skip_on_full_primary_keys", "true"),
+    SKIP_MUTATING_STATS_AFTER_ZCS("cassandra.skip_mutating_stats_after_zcs"),
     /**
      * Do not try to calculate optimal streaming candidates. This can take a lot of time in some configs specially
      * with vnodes.
      */
     SKIP_OPTIMAL_STREAMING_CANDIDATES_CALCULATION("cassandra.skip_optimal_streaming_candidates_calculation", "false"),
-
     SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE("cassandra.skip_paxos_repair_on_topology_change"),
     /** If necessary for operational purposes, permit certain keyspaces to be ignored for paxos topology repairs. */
     SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE_KEYSPACES("cassandra.skip_paxos_repair_on_topology_change_keyspaces"),
     SKIP_PAXOS_REPAIR_VERSION_VALIDATION("cassandra.skip_paxos_repair_version_validation"),
     SKIP_PAXOS_STATE_REBUILD("cassandra.skip_paxos_state_rebuild"),
+    /** Whether to skip rewriting hints when original host id left the cluster */
+    SKIP_REWRITING_HINTS_ON_HOST_LEFT("cassandra.hinted_handoff.skip_rewriting_hints_on_host_left"),
+
     /** snapshots ttl cleanup initial delay in seconds */
     SNAPSHOT_CLEANUP_INITIAL_DELAY_SECONDS("cassandra.snapshot.ttl_cleanup_initial_delay_seconds", "5"),
     /** snapshots ttl cleanup period in seconds */
@@ -604,6 +1159,24 @@ public enum CassandraRelevantProperties
     SNAPSHOT_NAME_VALIDATION("cassandra.snapshot.validation", "false"),
     SSL_ENABLE("ssl.enable"),
     SSL_STORAGE_PORT("cassandra.ssl_storage_port"),
+    SSTABLE_CHECKSUM_AWS_CRT_DETECTION_ENABLED("cassandra.sstable.checksums.aws_crt_detection_enabled", "true"),
+    SSTABLE_CHECKSUM_TYPE("cassandra.sstable.checksums.type", "CRC32"),
+    /**
+     * Fully-qualified class name of a {@link org.apache.cassandra.schema.CompressionParams.Selector} implementation
+     * to use for selecting the default SSTable compression per keyspace.
+     * If not set, {@link org.apache.cassandra.schema.DefaultCompressionSelector} is used.
+     * <p>
+     * This property is read once at startup and cannot be changed dynamically, but the selector implementation
+     * can select the compressor dynamically.
+     */
+    SSTABLE_COMPRESSION_SELECTOR_CLASS("cassandra.sstable.compression.selector.class", DefaultCompressionSelector.class.getName()),
+    SSTABLE_FORMAT_DEFAULT("cassandra.sstable.format.default"),
+    SSTABLE_FORMAT_STREAM_NEW_CHECKSUMS("cassandra.sstable.format.stream_new_checksums", "false"),
+
+    // in OSS, when UUID based SSTable generation identifiers are enabled, they use TimeUUID
+    // though, for CNDB we want to use ULID - this property allows for that
+    // valid values for this property are: uuid, ulid
+    SSTABLE_UUID_IMPL("cassandra.sstable.id.uuid_impl", "uuid"),
     /** Maximum UTF-8 byte length allowed for a client option key in a STARTUP message. */
     STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH("cassandra.startup_client_option.key_max_length", "256"),
     /** Maximum number of client options allowed in a STARTUP message. */
@@ -621,6 +1194,7 @@ public enum CassandraRelevantProperties
     /** Platform word size sun.arch.data.model. Examples: "32", "64", "unknown"*/
     SUN_ARCH_DATA_MODEL("sun.arch.data.model"),
     SUN_JAVA_COMMAND("sun.java.command", ""),
+    SUN_NIO_PAGE_ALIGN_DIRECT_MEMORY("sun.nio.PageAlignDirectMemory"),
     /**
      * Controls the JMX server threadpool keap-alive time.
      * Should only be set by in-jvm dtests.
@@ -629,10 +1203,25 @@ public enum CassandraRelevantProperties
     SUN_STDERR_ENCODING("sun.stderr.encoding"),
     SUN_STDOUT_ENCODING("sun.stdout.encoding"),
     SUPERUSER_SETUP_DELAY_MS("cassandra.superuser_setup_delay_ms", "10000"),
+    SYNC_LAG_FACTOR("cassandra.commitlog_sync_block_lag_factor", "1.5"),
     SYNC_SYSTEM_PEERS_TABLES_AT_STARTUP("cassandra.sync_system_peers_tables_at_startup", "true"),
     SYSTEM_AUTH_DEFAULT_RF("cassandra.system_auth.default_rf", "1"),
     SYSTEM_DISTRIBUTED_DEFAULT_RF("cassandra.system_distributed.default_rf", "3"),
+    SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY("cassandra.system_distributed_replication_dc_names"),
+    SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY("cassandra.system_distributed_replication_per_dc"),
+    /**
+     * A directory to the default system key location - used by transparent data encryption
+     */
+    SYSTEM_KEY_DIRECTORY("cassandra.system_key_directory", "/etc/cassandra/conf"),
     SYSTEM_TRACES_DEFAULT_RF("cassandra.system_traces.default_rf", "2"),
+    // Allows admin to include only some system views (see two below)
+    SYSTEM_VIEWS_INCLUDE_ALL("cassandra.system_view.include_all", "true"),
+    //This only applies if include all is false
+    SYSTEM_VIEWS_INCLUDE_INDEXES("cassandra.system_view.include_indexes"),
+    // Default metric aggegration strategy for tables without aggregation explicitly set.
+    TABLE_METRICS_DEFAULT_HISTOGRAMS_AGGREGATION("cassandra.table_metrics_default_histograms_aggregation", TableMetrics.MetricsAggregation.INDIVIDUAL.name()),
+    // Determines if table metrics should be also exported to shared global metric
+    TABLE_METRICS_EXPORT_GLOBALS("cassandra.table_metrics_export_globals", "true"),
 
     // transactional cluster metadata relevant properties
     // TODO: not a fan of being forced to prefix these to satisfy the alphabetic ordering constraint
@@ -651,6 +1240,7 @@ public enum CassandraRelevantProperties
     TCM_USE_ATOMIC_LONG_PROCESSOR("cassandra.test.use_atomic_long_processor", "false"),
     TCM_USE_TEST_NO_OP_REPLICATOR("cassandra.test.use_no_op_replicator", "false"),
     TEST_ACCORD_STORE_THREAD_CHECKS_ENABLED("cassandra.test.accord.store.thread_checks_enabled", "true"),
+    TEST_ALLOW_LOCAL_STRATEGY("test.allow.local_strategy"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed", "42"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),
@@ -693,6 +1283,7 @@ public enum CassandraRelevantProperties
     TEST_DRIVER_READ_TIMEOUT_MS("cassandra.test.driver.read_timeout_ms", "12000"),
     TEST_ENCRYPTION("cassandra.test.encryption", "false"),
     TEST_FAIL_MV_LOCKS_COUNT("cassandra.test.fail_mv_locks_count", "0"),
+    TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES("cassandra.test.fail_on_forbidden_log_entries", "false"),
     TEST_FAIL_WRITES_KS("cassandra.test.fail_writes_ks", ""),
     /** Flush changes of {@link org.apache.cassandra.schema.SchemaKeyspace} after each schema modification. In production,
      * we always do that. However, tests which do not restart nodes may disable this functionality in order to run
@@ -714,6 +1305,7 @@ public enum CassandraRelevantProperties
     TEST_READ_ITERATION_DELAY_MS("cassandra.test.read_iteration_delay_ms", "0"),
     TEST_REUSE_PREPARED("cassandra.test.reuse_prepared", "true"),
     TEST_ROW_CACHE_SIZE("cassandra.test.row_cache_size"),
+    TEST_SAI_DISABLE_TIMEOUT("cassandra.sai.test.disable.timeout", "false"),
     TEST_SEED("cassandra.test.seed"),
     TEST_SERIALIZATION_WRITES("cassandra.test-serialization-writes"),
     TEST_SIMULATOR_DEBUG("cassandra.test.simulator.debug"),
@@ -743,27 +1335,126 @@ public enum CassandraRelevantProperties
     TEST_UTIL_ALLOW_TOOL_REINIT_FOR_TEST("org.apache.cassandra.tools.UtilALLOW_TOOL_REINIT_FOR_TEST"),
     /** Activate write survey mode. The node not becoming an active ring member, and you must use JMX StorageService->joinRing() to finalize the ring joining. */
     TEST_WRITE_SURVEY("cassandra.write_survey"),
+    THREAD_MONITOR_AUTO_CALIBRATE("dse.thread_monitor_auto_calibrate", "true"),
+    THREAD_MONITOR_ENABLED("dse.thread_monitor_enabled", "true"),
+    THREAD_MONITOR_SLEEP_INTERVAL_NS("dse.thread_monitor_sleep_nanos", "50000"),
+    // Changes the semantic of the "THREE" consistency level to mean "all but one"
+    // i.e. that all replicas except for at most one in the cluster (across all DCs) must accept the write for it to be successful.
+    THREE_MEANS_ALL_BUT_ONE("dse.consistency_level.three_means_all_but_one", "false"),
     TOLERATE_SSTABLE_SIZE("cassandra.tolerate_sstable_size"),
+    /** To be used for tests: whether trie cursors should be verified for correctness. */
+    TRIE_DEBUG("cassandra.debug_tries"),
+    /**
+     * Allows to set custom current trie index format. This node will produce sstables in this format. By default, it
+     * is "cc" in storage compatibility mode HCD_1 and "da", as in Apache Cassandra, in the others (see BtiFormat).
+     */
+    TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version"),
+
+    /**
+     * Number of shards for TrieMemtable. If not specified, defaults to {@link TrieMemtable#autoShardCount}
+     */
+    TRIE_MEMTABLE_SHARD_COUNT("cassandra.trie.memtable.shard.count"),
+
+    /**
+     * Whether to use fair locking for TrieMemtable shard locks. Defaults to false.
+     */
+    TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS("cassandra.trie.memtable.shard.lock.fairness", "false"),
+
     TRIGGERS_DIR("cassandra.triggers_dir"),
     TRUNCATE_BALLOT_METADATA("cassandra.truncate_ballot_metadata"),
+    /**
+     * To provide a provider to a different implementation of the truncate statement.
+     */
+    TRUNCATE_STATEMENT_PROVIDER("cassandra.truncate_statement_provider"),
+    /**
+     * Comma-separated list of fully qualified class names of custom index implementations that are trusted by the
+     * operator. Each listed class can be referenced in {@code CREATE CUSTOM INDEX ... USING} by its simple class
+     * name (case-insensitively), like it is possible for {@code StorageAttachedIndex}, and is limited by the
+     * {@code trusted_indexes_per_table} guardrail.
+     */
+    TRUSTED_INDEX_IMPLEMENTATIONS("cassandra.trusted_index_implementations"),
     TYPE_UDT_CONFLICT_BEHAVIOR("cassandra.type.udt.conflict_behavior"),
     // See org.apache.cassandra.db.compaction.unified.Controller for the definition of the UCS parameters
+    UCS_ADAPTIVE_COSTS_READ_MULTIPLIER("unified_compaction.costs_read_multiplier", "0.1"),
+    UCS_ADAPTIVE_COSTS_WRITE_MULTIPLIER("unified_compaction.costs_write_multiplier", "1"),
+    UCS_ADAPTIVE_ENABLED("unified_compaction.adaptive", "false"),
+    UCS_ADAPTIVE_INTERVAL_SEC("unified_compaction.adaptive_interval_sec", "300"),
+    UCS_ADAPTIVE_MAX_SCALING_PARAMETER("unified_compaction.adaptive_max_scaling_parameter", "36"),
+    UCS_ADAPTIVE_MIN_COST("unified_compaction.adaptive_min_cost", "1000"),
+    UCS_ADAPTIVE_MIN_SCALING_PARAMETER("unified_compaction.adaptive_min_scaling_parameter", "-10"),
+    UCS_ADAPTIVE_SAMPLE_TIME_MS("unified_compaction.sample_time_ms", "5000"),
+    UCS_ADAPTIVE_STARTING_SCALING_PARAMETER("unified_compaction.adaptive_starting_scaling_parameter", "0"),
+    UCS_ADAPTIVE_THRESHOLD("unified_compaction.adaptive_threshold", "0.15"),
     UCS_BASE_SHARD_COUNT("unified_compaction.base_shard_count", "4"),
+
+    /**
+     * To provide custom implementation to prioritize compaction tasks in UCS
+     */
+    UCS_COMPACTION_AGGREGATE_PRIORITIZER("unified_compaction.custom_compaction_aggregate_prioritizer"),
+    /**
+     * whether to include non-data files size into compaction space estimaton in UCS
+     */
+    UCS_COMPACTION_INCLUDE_NON_DATA_FILES_SIZE("unified_compaction.include_non_data_files_size", "true"),
+    UCS_DATASET_SIZE("unified_compaction.dataset_size"),
+    UCS_IS_REPLICA_AWARE("unified_compaction.is_replica_aware"),
+    UCS_L0_SHARDS_ENABLED("unified_compaction.l0_shards_enabled", "true"),
+    UCS_MAX_ADAPTIVE_COMPACTIONS("unified_compaction.max_adaptive_compactions", "5"),
+    UCS_MAX_SPACE_OVERHEAD("unified_compaction.max_space_overhead", "0.2"),
     UCS_MAX_SSTABLES_PER_SHARD_FACTOR("unified_compaction.max_sstables_per_shard_factor", "10"),
     UCS_MIN_SSTABLE_SIZE("unified_compaction.min_sstable_size", "100MiB"),
+    UCS_NUM_SHARDS("unified_compaction.num_shards"),
     UCS_OVERLAP_INCLUSION_METHOD("unified_compaction.overlap_inclusion_method"),
+    UCS_OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES("unified_compaction.override_ucs_config_for_vector_tables", "false"),
     UCS_PARALLELIZE_OUTPUT_SHARDS("unified_compaction.parallelize_output_shards", "true"),
-    UCS_SCALING_PARAMETER("unified_compaction.scaling_parameters", "T4"),
+    UCS_RESERVATIONS_TYPE_OPTION("unified_compaction.reservations_type_option", Reservations.Type.LEVEL_OR_BELOW.name()),
+    UCS_RESERVED_THREADS("reserved_threads", "max"),
+    UCS_SCALING_PARAMETER_PERSISTENCE("unified_compaction.scaling_parameter_persistence", "true"),
+    UCS_SHARED_STORAGE("unified_compaction.shared_storage", "false"),
     UCS_SSTABLE_GROWTH("unified_compaction.sstable_growth", "0.333"),
+    UCS_STATIC_SCALING_PARAMETERS("unified_compaction.scaling_parameters", "T4"),
     UCS_SURVIVAL_FACTOR("unified_compaction.survival_factor", "1"),
     UCS_TARGET_SSTABLE_SIZE("unified_compaction.target_sstable_size", "1GiB"),
+    UCS_VECTOR_BASE_SHARD_COUNT("unified_compaction.vector_base_shard_count", "1"),
+    UCS_VECTOR_MIN_SSTABLE_SIZE("unified_compaction.vector_min_sstable_size", "1024MiB"),
+    UCS_VECTOR_RESERVED_THREADS("unified_compaction.vector_reserved_threads", "max"),
+    UCS_VECTOR_SCALING_PARAMETERS("unified_compaction.vector_scaling_parameters", "L10"),
+    UCS_VECTOR_SSTABLE_GROWTH("unified_compaction.vector_sstable_growth", "1.0"),
+    UCS_VECTOR_TARGET_SSTABLE_SIZE("unified_compaction.vector_target_sstable_size", "5GiB"),
     UDF_EXECUTOR_THREAD_KEEPALIVE_MS("cassandra.udf_executor_thread_keepalive_ms", "30000"),
-    UNSAFE_SYSTEM("cassandra.unsafesystem"),
+    /** Disables flush changes to local and schema keyspaces. Also, disables recycling all segments of commitlog after
+     * dropping a table. Tests which do not restart nodes may enable this option in order to run faster. Note that this
+     * is enabled for unit tests but if an individual test requires schema to be flushed, it can be also done manually
+     * for that particular case: {@code flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);}. */
+    UNSAFE_SYSTEM("cassandra.unsafesystem", "false"),
     /** User's home directory. */
     USER_HOME("user.home"),
+    /** Set this property to true in order to use DSE-like histogram bucket boundaries and behaviour */
+    USE_DSE_COMPATIBLE_HISTOGRAM_BOUNDARIES("cassandra.use_dse_compatible_histogram_boundaries", "false"),
+    USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER("cassandra.counter_leader.use_dynamic_snitch", "false"),
+
+    /**
+     * Whether to use factorization-based shard count growth for smoother progression when base_shard_count is not power of 2.
+     * When enabled (default: true), instead of using power-of-two jumps like 1→2→8→1000, the system will
+     * use prime factorization to create smooth sequences like 1→5→25→125→250→500→1000 for num_shards=1000.
+     * This prevents the large jumps that were involved in the data loss incident caused by HCD-130
+     * <p>
+     */
+    USE_FACTORIZATION_SHARD_COUNT_GROWTH("use_factorization_shard_count_growth", "true"),
+
+    /** Set this property to true in order to switch to micrometer metrics */
+    USE_MICROMETER("cassandra.use_micrometer_metrics", "false"),
     /** When enabled, recursive directory deletion will be executed using a unix command `rm -rf` instead of traversing
      * and removing individual files. This is now used only tests, but eventually we will make it true by default.*/
     USE_NIX_RECURSIVE_DELETE("cassandra.use_nix_recursive_delete"),
+    USE_RANDOM_ALLOCATION_IF_NOT_SUPPORTED("cassandra.token_allocation.use_random_if_not_supported"),
+
+    USE_STRIPED_COUNTER_LOCK_MANAGER("cassandra.use_striped_counter_lock_manager"),
+
+    /** Whether vector type only allows float vectors. True by default. **/
+    VECTOR_FLOAT_ONLY("cassandra.float_only_vectors", "true"),
+    /** Enables use of vector type. True by default. **/
+    VECTOR_TYPE_ALLOWED("cassandra.vector_type_allowed", "true"),
+
     /** Gossiper compute expiration timeout. Default value 3 days. */
     VERY_LONG_TIME_MS("cassandra.very_long_time_ms", "259200000"),
     /** Controls whether system_metrics virtual keyspace will be visible or not, by default it is not **/
@@ -783,7 +1474,7 @@ public enum CassandraRelevantProperties
             if (!visited.add(next.getKey()))
                 throw new IllegalStateException("System properties have duplicate key: " + next.getKey());
             if (prev != null && next.name().compareTo(prev.name()) < 0)
-                throw new IllegalStateException("Enum constants are not in alphabetical order: " + prev.name() + " should come before " + next.name());
+                throw new IllegalStateException("Enum constants are not in alphabetical order: " + prev.name() + " should come after " + next.name());
             else
                 prev = next;
         }
@@ -801,12 +1492,26 @@ public enum CassandraRelevantProperties
         this.defaultVal = null;
     }
 
+    public static final String CASSANDRA_PREFIX = "cassandra.";
+    public static final String LEGACY_PREFIX = "dse.";
+
     private final String key;
     private final String defaultVal;
 
     public String getKey()
     {
         return key;
+    }
+
+    /**
+     * Returns the key with the legacy prefix. If the key starts with "cassandra.", it will be replaced with "dse.".
+     * Otherwise, "dse." will be prepended to the key.
+     */
+    public String getKeyWithLegacyPrefix()
+    {
+        if (key.startsWith(CASSANDRA_PREFIX))
+            return LEGACY_PREFIX + key.substring(CASSANDRA_PREFIX.length());
+        return LEGACY_PREFIX + key;
     }
 
     /**
@@ -817,6 +1522,20 @@ public enum CassandraRelevantProperties
     {
         String value = System.getProperty(key);
 
+        return value == null ? defaultVal : STRING_CONVERTER.convert(value);
+    }
+
+    /**
+     * Gets the value of the indicated system property.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return system property value if it exists, defaultValue otherwise.
+     */
+    public String getStringWithLegacyFallback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
         return value == null ? defaultVal : STRING_CONVERTER.convert(value);
     }
 
@@ -848,6 +1567,23 @@ public enum CassandraRelevantProperties
     public String getString(String overrideDefaultValue)
     {
         String value = System.getProperty(key);
+        if (value == null)
+            return overrideDefaultValue;
+
+        return STRING_CONVERTER.convert(value);
+    }
+
+    /**
+     * Gets the value of a system property as a String.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the overrideDefaultValue value.
+     * @return system property String value if it exists, overrideDefaultValue otherwise.
+     */
+    public String getStringWithLegacyFallback(String overrideDefaultValue)
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
         if (value == null)
             return overrideDefaultValue;
 
@@ -904,11 +1640,42 @@ public enum CassandraRelevantProperties
 
     /**
      * Gets the value of a system property as a boolean.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return system property boolean value if it exists, false otherwise().
+     */
+    public boolean getBooleanWithLegacyFallback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        return BOOLEAN_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property as a boolean.
      * @return system property boolean value if it exists, overrideDefaultValue otherwise.
      */
     public boolean getBoolean(boolean overrideDefaultValue)
     {
         String value = System.getProperty(key);
+        if (value == null)
+            return overrideDefaultValue;
+
+        return BOOLEAN_CONVERTER.convert(value);
+    }
+
+    /**
+     * Gets the value of a system property as a boolean.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the overrideDefaultValue value.
+     * @return system property boolean value if it exists, overrideDefaultValue otherwise.
+     */
+    public boolean getBooleanWithLegacyFallback(boolean overrideDefaultValue)
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
         if (value == null)
             return overrideDefaultValue;
 
@@ -935,12 +1702,36 @@ public enum CassandraRelevantProperties
     }
 
     /**
+     * Clears the value set in the system property using the LEGACY_PREFIX.
+     */
+    public void clearValueWithLegacyPrefix()
+    {
+        System.clearProperty(getKeyWithLegacyPrefix());
+    }
+
+    /**
      * Gets the value of a system property as a int.
      * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
      */
     public int getInt()
     {
         String value = System.getProperty(key);
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        return INTEGER_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property as an int.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
+     */
+    public int getIntWithLegacyFalback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
         if (value == null && defaultVal == null)
             throw new ConfigurationException("Missing property value or default value is not set: " + key);
         return INTEGER_CONVERTER.convert(value == null ? defaultVal : value);
@@ -985,6 +1776,22 @@ public enum CassandraRelevantProperties
 
     /**
      * Gets the value of a system property as a double.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
+     */
+    public double getDoubleWithLegacyFallback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        return DOUBLE_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property as a double.
      * @return system property value if it exists, defaultValue otherwise.
      */
     public double getDouble(double overrideDefaultValue)
@@ -994,6 +1801,15 @@ public enum CassandraRelevantProperties
             return overrideDefaultValue;
 
         return DOUBLE_CONVERTER.convert(value);
+    }
+
+    /**
+     * Sets the value into system properties.
+     * @param value to set
+     */
+    public void setDouble(double value)
+    {
+        System.setProperty(key, Double.toString(value));
     }
 
     /**
@@ -1010,6 +1826,22 @@ public enum CassandraRelevantProperties
 
     /**
      * Gets the value of a system property, given as a human-readable size in bytes (e.g. 100MiB, 10GB, 500B).
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
+     */
+    public long getSizeInBytesWithLegacyFallback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        return SIZE_IN_BYTES_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property, given as a human-readable size in bytes (e.g. 100MiB, 10GB, 500B).
      * @return System property value if it exists, defaultValue otherwise.
      */
     public long getSizeInBytes(long overrideDefaultValue)
@@ -1019,6 +1851,64 @@ public enum CassandraRelevantProperties
             return overrideDefaultValue;
 
         return SIZE_IN_BYTES_CONVERTER.convert(value);
+    }
+
+    /**
+     * Gets the value of a system property, given as a human-readable size in bytes (e.g. 100MiB, 10GB, 500B).
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return System property value if it exists, overrideDefaultValue otherwise.
+     */
+    public long getSizeInBytesWithLegacyFallback(long overrideDefaultValue)
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        if (value == null)
+            return overrideDefaultValue;
+
+        return SIZE_IN_BYTES_CONVERTER.convert(value);
+    }
+
+    /**
+     * Gets the value of a system property, given as a human-readable size in bytes (e.g. 100MiB, 10GB, 500B).
+     * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
+     */
+    public double getPercentage()
+    {
+        String value = System.getProperty(key);
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        return PERCENT_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property, given as a human-readable size in bytes (e.g. 100MiB, 10GB, 500B).
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * @return System property value if it exists, defaultValue otherwise. Throws an exception if no default value is set.
+     */
+    public double getPercentageWithLegacyFallback()
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        return PERCENT_CONVERTER.convert(value == null ? defaultVal : value);
+    }
+
+    /**
+     * Gets the value of a system property, given as a percentage (e.g. 50%, 0.5).
+     * @return System property value if it exists, defaultValue otherwise.
+     */
+    public double getPercentage(double overrideDefaultValue)
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            return overrideDefaultValue;
+
+        return PERCENT_CONVERTER.convert(value);
     }
 
     /**
@@ -1109,6 +1999,29 @@ public enum CassandraRelevantProperties
     }
 
     /**
+     * Gets the value of a system property as an enum, optionally calling {@link String#toUpperCase()} first.
+     * If the property is not set, it will try to get the value from the legacy property. If both are missing,
+     * it returns the default value.
+     * If the value is missing, the default value for this property is used
+     *
+     * @param toUppercase before converting to enum
+     * @param enumClass enumeration class
+     * @param <T> type
+     * @return enum value
+     */
+    public <T extends Enum<T>> T getEnumWithLegacyFallback(boolean toUppercase, Class<T> enumClass)
+    {
+        String value = System.getProperty(key);
+        if (value == null)
+            value = System.getProperty(getKeyWithLegacyPrefix());
+        if (value == null && defaultVal == null)
+            throw new ConfigurationException("Missing property value or default value is not set: " + key);
+        if (value == null)
+            value = defaultVal;
+        return Enum.valueOf(enumClass, toUppercase ? value.toUpperCase() : value);
+    }
+
+    /**
      * Sets the value into system properties.
      * @param value to set
      */
@@ -1158,10 +2071,22 @@ public enum CassandraRelevantProperties
         {
             return FBUtilities.parseHumanReadableBytes(value);
         }
-        catch (ConfigurationException e)
+        catch (IllegalArgumentException e)
         {
             throw new ConfigurationException(String.format("Invalid value for system property: " +
                                                            "expected size in bytes with unit but got '%s'\n%s", value, e));
+        }
+    };
+
+    private static final PropertyConverter<Double> PERCENT_CONVERTER = value -> {
+        try
+        {
+            return FBUtilities.parsePercent(value);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new ConfigurationException(String.format("Invalid value for system property: " +
+                                                           "expected percentage but got '%s'\n%s", value, e));
         }
     };
 

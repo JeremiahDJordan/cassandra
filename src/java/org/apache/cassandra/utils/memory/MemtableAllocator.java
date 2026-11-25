@@ -23,11 +23,13 @@ import java.util.concurrent.atomic.LongAdder;
 
 import com.codahale.metrics.Timer;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
+import org.github.jamm.Unmetered;
 
 public abstract class MemtableAllocator
 {
@@ -84,6 +86,11 @@ public abstract class MemtableAllocator
         offHeap.awaitRoom(opGroup);
     }
 
+    public long unusedReservedOnHeapMemory()
+    {
+        return 0; // only slabbed allocators would have non-zero here
+    }
+
     /**
      * Mark this allocator reclaiming; this will permit any outstanding allocations to temporarily
      * overshoot the maximum memory limit so that flushing can begin immediately
@@ -109,10 +116,20 @@ public abstract class MemtableAllocator
         return onHeap.state == LifeCycle.LIVE || offHeap.state == LifeCycle.LIVE;
     }
 
+    /**
+     * For testing only. Overwrite every buffer that this memtable releases on discard.
+     */
+    @VisibleForTesting
+    public void overwriteAllData()
+    {
+        // do nothing in base class, to be overridden by off-heap allocators
+    }
+
     /** Mark the BB as unused, permitting it to be reclaimed */
     public static class SubAllocator
     {
         // the tracker we are owning memory from
+        @Unmetered  // total pool size should not be included in memtable's deep size
         private final MemtablePool.SubPool parent;
 
         // the state of the memtable
@@ -210,7 +227,8 @@ public abstract class MemtableAllocator
                     return;
                 if (opGroup.isBlocking())
                     return;
-                WaitQueue.Signal signal = parent.hasRoom().register(parent.blockedTimerContext(), Timer.Context::stop);
+
+                WaitQueue.Signal signal = parent.hasRoom().register(parent.markMemoryBlockedOnAllocating(), Timer.Context::stop);
                 opGroup.notifyIfBlocking(signal);
                 if (parent.belowLimit())
                 {

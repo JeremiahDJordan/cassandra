@@ -22,25 +22,32 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.stream.StreamSupport;
 
-import com.google.common.base.Strings;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget.Type;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.guardrails.Threshold;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
-import org.apache.cassandra.index.sasi.SASIIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -54,13 +61,16 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.collect.Iterables.transform;
 import static com.google.common.collect.Iterables.tryFind;
+import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 
 public final class CreateIndexStatement extends AlterSchemaStatement
 {
-    public static final String SASI_INDEX_DISABLED = "SASI indexes are disabled. Enable in cassandra.yaml to use.";
+    private static final Logger logger = LoggerFactory.getLogger(CreateIndexStatement.class);
+
     public static final String KEYSPACE_DOES_NOT_EXIST = "Keyspace '%s' doesn't exist";
     public static final String TABLE_DOES_NOT_EXIST = "Table '%s' doesn't exist";
     public static final String COUNTER_TABLES_NOT_SUPPORTED = "Secondary indexes on counter tables aren't supported";
@@ -102,15 +112,31 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     private String expandedCql;
 
     private ClientState state;
+    private static final String DSE_INDEX_WARNING = "Index %s was not created. DSE custom index (%s) is not " +
+                                                    "supported. Consult the docs on alternatives (SAI indexes, " +
+                                                    "Secondary Indexes).";
+    private static final String UNKNOWN_INDEX_WARNING = "Index %s was not created. Unknown custom index (%s) is not " +
+                                                    "supported. Consult the docs on alternatives (SAI indexes, " +
+                                                    "Secondary Indexes).";
 
-    public CreateIndexStatement(String keyspaceName,
+    @VisibleForTesting
+    public static final Set<String> DSE_INDEXES = ImmutableSet.of(
+        "com.datastax.bdp.cassandra.index.solr.SolrSecondaryIndex",
+        "com.datastax.bdp.cassandra.index.solr.ThriftSolrSecondaryIndex",
+        "com.datastax.bdp.cassandra.index.solr.Cql3SolrSecondaryIndex",
+        "com.datastax.bdp.search.solr.ThriftSolrSecondaryIndex",
+        "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex"
+    );
+
+    public CreateIndexStatement(String queryString,
+                                String keyspaceName,
                                 String tableName,
                                 String indexName,
                                 List<IndexTarget.Raw> rawIndexTargets,
                                 IndexAttributes attrs,
                                 boolean ifNotExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.tableName = tableName;
         this.indexName = indexName;
         this.rawIndexTargets = rawIndexTargets;
@@ -131,6 +157,15 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     {
         super.validate(state);
 
+        // Check the length of a valid index name.
+        // Non-valid indexes are validated in IndexMetadata#validate.
+        if (!state.isInternal
+            && SchemaConstants.isValidCharsName(indexName)
+            && indexName.length() > SchemaConstants.INDEX_NAME_LENGTH)
+
+            throw ire("Index name shouldn't be more than %s characters long (got %s chars for %s)",
+                      SchemaConstants.INDEX_NAME_LENGTH, indexName.length(), indexName);
+
         // save the query state to use it for guardrails validation in #apply
         this.state = state;
     }
@@ -144,14 +179,20 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     @Override
     public Keyspaces apply(ClusterMetadata metadata)
     {
+        Keyspaces schema = metadata.schema.getKeyspaces();
+
+        if (isDseIndexCreateStatement())
+        {
+            // DSE indexes are not supported. The index is not created, the attempt is ignored (doesn't cause error),
+            // a meaningful warning is returned instead.
+            return schema;
+        }
+
+        attrs.maybeApplyDefaultIndex();
         attrs.validate();
 
         Guardrails.createSecondaryIndexesEnabled.ensureEnabled("Creating secondary indexes", state);
 
-        if (attrs.isCustom && attrs.customClass.equals(SASIIndex.class.getName()) && !DatabaseDescriptor.getSASIIndexesEnabled())
-            throw new InvalidRequestException(SASI_INDEX_DISABLED);
-
-        Keyspaces schema = metadata.schema.getKeyspaces();
         KeyspaceMetadata keyspace = schema.getNullable(keyspaceName);
         if (null == keyspace)
             throw ire(KEYSPACE_DOES_NOT_EXIST, keyspaceName);
@@ -176,14 +217,6 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         if (keyspace.replicationStrategy.hasTransientReplicas())
             throw new InvalidRequestException(TRANSIENTLY_REPLICATED_KEYSPACE_NOT_SUPPORTED);
-
-        // guardrails to limit number of secondary indexes per table.
-        Guardrails.secondaryIndexesPerTable.guard(table.indexes.size() + 1,
-                                                  Strings.isNullOrEmpty(indexName)
-                                                  ? String.format("on table %s", table.name)
-                                                  : String.format("%s on table %s", indexName, table.name),
-                                                  false,
-                                                  state);
 
         List<IndexTarget> indexTargets = Lists.newArrayList(transform(rawIndexTargets, t -> t.prepare(table)));
 
@@ -211,6 +244,34 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         IndexMetadata index = IndexMetadata.fromIndexTargets(indexTargets, name, kind, options);
 
+        String className = index.getIndexClassName();
+        if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
+        {
+            logger.error("Cannot find index type {}, but '{}' is true so ignoring index {} creation",
+                         className, INDEX_UNKNOWN_IGNORE.getKey(), indexName);
+            return schema;
+        }
+
+        IndexGuardrails guardRails = IndexGuardrails.forClassName(className);
+        String indexDescription = indexName == null ? String.format("on table %s", table.name) : String.format("%s on table %s", indexName, table.name);
+
+        // Guardrail to limit number of secondary indexes (per table)
+        if (guardRails.hasPerTableThreshold())
+        {
+            long indexesOnSameTable = table.indexes.stream().filter(other -> className.equals(other.getIndexClassName())).count();
+            guardRails.perTableThreshold.guard(indexesOnSameTable + 1, indexDescription,false, state);
+        }
+
+        // Guardrail to limit number of secondary indexes (total)
+        if (guardRails.hasTotalThreshold())
+        {
+            long indexesOnAllTables = StreamSupport.stream(Keyspace.all().spliterator(), false).flatMap(ks -> ks.getColumnFamilyStores().stream())
+                                                   .flatMap(ks -> ks.indexManager.listIndexes().stream())
+                                                   .map(i -> i.getIndexMetadata().getIndexClassName())
+                                                   .filter(className::equals).count();
+            guardRails.totalThreshold.guard(indexesOnAllTables + 1, indexDescription, false, state);
+        }
+
         // check to disallow creation of an index which duplicates an existing one in all but name
         IndexMetadata equalIndex = tryFind(table.indexes, i -> i.equalsWithoutName(index)).orNull();
         if (null != equalIndex)
@@ -224,8 +285,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         expandedCql = index.toCqlString(table, ifNotExists);
         verifyExpandedCql(expandedCql);
 
+        // SAI ANN indexes are only created on vectors of floats. That's checked before the table is validated, which
+        // would reject a single-dimension vector with cosine similarity first.
+        if (guardRails == IndexGuardrails.SAI)
+            StorageAttachedIndex.validateVectorElementType(table, index);
+
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
-        newTable.validate();
+        newTable.validate(table);
+
+        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
+        if (guardRails == IndexGuardrails.SAI)
+            StorageAttachedIndex.validateSupportedByAllNodes(table, index);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }
@@ -233,8 +303,10 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     @Override
     Set<String> clientWarnings(KeyspacesDiff diff)
     {
-        if (attrs.isCustom && attrs.customClass.equals(SASIIndex.class.getName()))
-            return ImmutableSet.of(SASIIndex.USAGE_WARNING);
+        if (isDseIndexCreateStatement())
+            return ImmutableSet.of(String.format(DSE_INDEX_WARNING, indexName, attrs.customClass));
+        if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
+            return ImmutableSet.of(String.format(UNKNOWN_INDEX_WARNING, indexName, attrs.customClass));
 
         return ImmutableSet.of();
     }
@@ -247,6 +319,26 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             throw ire(TOO_LONG_CUSTOM_INDEX_TARGET, name, SchemaConstants.NAME_LENGTH);
     }
 
+    private boolean isDseIndexCreateStatement()
+    {
+        return DSE_INDEXES.contains(attrs.customClass);
+    }
+
+    private boolean isUnknownCustomIndexCreateStatement()
+    {
+        try
+        {
+            // only a class that isn't found is unknown; IndexMetadata.validate(..) rejects a class that isn't an Index
+            if (attrs.isCustom)
+                FBUtilities.classForName(IndexMetadata.expandAliases(attrs.customClass), Object.class, "custom indexer");
+            return false;
+        }
+        catch (ConfigurationException ex)
+        {
+            return true;
+        }
+    }
+
     private void validateIndexTarget(TableMetadata table, IndexMetadata.Kind kind, IndexTarget target, IndexAttributes attrs)
     {
         ColumnMetadata column = table.getColumn(target.column);
@@ -257,10 +349,6 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         AbstractType<?> baseType = column.type.unwrap();
 
         boolean isNonSAIIndex = !isSAIIndex(attrs);
-
-        // TODO: this check needs to be removed with CASSANDRA-20235
-        if ((kind == IndexMetadata.Kind.CUSTOM))
-            validateCustomIndexColumnName(target.column.toString());
 
         if (column.type.referencesDuration())
         {
@@ -288,7 +376,10 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1)
             throw ire(ONLY_PARTITION_KEY, column);
 
-        if (target.type == Type.FULL && isNonSAIIndex && (!baseType.isCollection() || column.type.isMultiCell()))
+        if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)
+            throw ire(CREATE_ON_FROZEN_COLUMN, target.type, column, column.name.toCQLString());
+
+        if ((!baseType.isCollection() || baseType.isMultiCell) && target.type == Type.FULL)
             throw ire(FULL_ON_FROZEN_COLLECTIONS);
 
         if (!baseType.isCollection() && target.type != Type.SIMPLE)
@@ -325,9 +416,10 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
     private String generateIndexName(KeyspaceMetadata keyspace, List<IndexTarget> targets)
     {
+        assert keyspace.name.equals(keyspaceName);
         String baseName = targets.size() == 1
-                        ? IndexMetadata.generateDefaultIndexName(tableName, targets.get(0).column)
-                        : IndexMetadata.generateDefaultIndexName(tableName);
+                          ? IndexMetadata.generateDefaultIndexName(tableName, targets.get(0).column)
+                          : IndexMetadata.generateDefaultIndexName(tableName, null);
         return keyspace.findAvailableIndexName(baseName);
     }
 
@@ -352,7 +444,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         return String.format("%s (%s, %s)", getClass().getSimpleName(), keyspaceName, indexName);
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<CreateIndexStatement>
     {
         private final QualifiedName tableName;
         private final QualifiedName indexName;
@@ -373,7 +465,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             this.ifNotExists = ifNotExists;
         }
 
-        public CreateIndexStatement prepare(ClientState state)
+        @Override
+        public CreateIndexStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             String keyspaceName = tableName.hasKeyspace()
                                 ? tableName.getKeyspace()
@@ -384,9 +477,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
             if (indexName.hasKeyspace() && !keyspaceName.equals(indexName.getKeyspace()))
                 throw ire(KEYSPACE_DOES_NOT_MATCH_INDEX, keyspaceName, tableName);
-            
+
             // Set the configured default 2i implementation if one isn't specified with USING:
-            if (attrs.customClass == null)
+            if (attrs.customClass == null && !attrs.isClassSpecified)
             {
                 if (DatabaseDescriptor.getDefaultSecondaryIndexEnabled())
                     attrs.customClass = DatabaseDescriptor.getDefaultSecondaryIndex();
@@ -394,19 +487,66 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                     // However, operators may require an implementation be specified
                     throw ire(MUST_SPECIFY_INDEX_IMPLEMENTATION);
             }
-            
+            else
+            {
+                attrs.isClassSpecified = true;
+            }
+
             // If we explicitly specify the index type "legacy_local_table", we can just clear the custom class, and the
-            // non-custom 2i creation process will begin. Otherwise, if an index type has been specified with 
+            // non-custom 2i creation process will begin. Otherwise, if an index type has been specified with
             // USING, make sure the appropriate custom index is created.
             if (attrs.customClass != null)
             {
-                if (!attrs.isCustom && attrs.customClass.equalsIgnoreCase(CassandraIndex.NAME))
+                boolean isLegacyLocalTable = attrs.customClass.equalsIgnoreCase(CassandraIndex.NAME);
+                if (isLegacyLocalTable)
                     attrs.customClass = null;
                 else
                     attrs.isCustom = true;
             }
 
-            return new CreateIndexStatement(keyspaceName, tableName.getName(), indexName.getName(), rawIndexTargets, attrs, ifNotExists);
+            return new CreateIndexStatement(rawCQLStatement, keyspaceMapper.apply(keyspaceName), tableName.getName(),
+                                            indexName.getName(), rawIndexTargets, attrs, ifNotExists);
         }
+    }
+
+    enum IndexGuardrails
+    {
+        LEGACY(Guardrails.secondaryIndexesPerTable, null),
+        SAI(Guardrails.saiIndexesPerTable, Guardrails.saiIndexesTotal),
+        TRUSTED(Guardrails.trustedIndexesPerTable, null),
+        UNKNOWN(null, null);
+
+        final Threshold perTableThreshold;
+        final Threshold totalThreshold;
+
+        IndexGuardrails(Threshold perTableThreshold, Threshold totalThreshold)
+        {
+            this.perTableThreshold = perTableThreshold;
+            this.totalThreshold = totalThreshold;
+        }
+
+        boolean hasPerTableThreshold()
+        {
+            return perTableThreshold != null;
+        }
+
+        boolean hasTotalThreshold()
+        {
+            return totalThreshold != null;
+        }
+
+        static IndexGuardrails forClassName(String className)
+        {
+            switch (className)
+            {
+                case "org.apache.cassandra.index.internal.CassandraIndex":
+                    return IndexGuardrails.LEGACY;
+                case "org.apache.cassandra.index.sai.StorageAttachedIndex":
+                    return IndexGuardrails.SAI;
+                default:
+                    return IndexMetadata.isTrustedIndexImplementation(className) ? IndexGuardrails.TRUSTED : IndexGuardrails.UNKNOWN;
+            }
+        }
+
     }
 }

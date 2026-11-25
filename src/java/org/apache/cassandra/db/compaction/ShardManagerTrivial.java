@@ -27,7 +27,6 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 public class ShardManagerTrivial implements ShardManager
 {
@@ -38,12 +37,6 @@ public class ShardManagerTrivial implements ShardManager
         this.partitioner = partitioner;
     }
 
-    public boolean isOutOfDate(long ringVersion)
-    {
-        // We don't do any routing, always up to date
-        return false;
-    }
-
     @Override
     public double rangeSpanned(Range<Token> tableRange)
     {
@@ -51,24 +44,21 @@ public class ShardManagerTrivial implements ShardManager
     }
 
     @Override
-    public double rangeSpanned(SSTableReader rdr)
+    public double rangeSpanned(CompactionSSTable rdr)
     {
         return 1;
     }
 
     @Override
-    public double calculateCombinedDensity(Collection<SSTableReader> sstables)
+    public double density(long onDiskLength, PartitionPosition min, PartitionPosition max, long approximatePartitionCount)
     {
-        double totalSize = 0;
-        for (SSTableReader sstable : sstables)
-            totalSize += sstable.onDiskLength();
-        return totalSize;
+        return onDiskLength;
     }
 
     @Override
-    public <T> List<T> splitSSTablesInShards(Collection<SSTableReader> sstables,
-                                             int numShardsForDensity,
-                                             BiFunction<Collection<SSTableReader>, Range<Token>, T> maker)
+    public <T, R extends CompactionSSTable> List<T> splitSSTablesInShards(Collection<R> sstables,
+                                                                          int numShardsForDensity,
+                                                                          BiFunction<Collection<R>, Range<Token>, T> maker)
     {
         return List.of(maker.apply(sstables, new Range<>(partitioner.getMinimumToken(), partitioner.getMinimumToken())));
     }
@@ -101,7 +91,7 @@ public class ShardManagerTrivial implements ShardManager
         @Override
         public Token shardEnd()
         {
-            return partitioner.getMinimumToken();
+            return null;
         }
 
         @Override
@@ -147,10 +137,10 @@ public class ShardManagerTrivial implements ShardManager
         }
 
         @Override
-        public long shardAdjustedKeyCount(Set<SSTableReader> sstables)
+        public long shardAdjustedKeyCount(Set<? extends CompactionSSTable> sstables)
         {
             long shardAdjustedKeyCount = 0;
-            for (SSTableReader sstable : sstables)
+            for (CompactionSSTable sstable : sstables)
                 shardAdjustedKeyCount += sstable.estimatedKeys();
             return shardAdjustedKeyCount;
         }

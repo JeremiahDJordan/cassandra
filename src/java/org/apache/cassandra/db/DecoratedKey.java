@@ -24,6 +24,7 @@ import java.util.StringJoiner;
 import java.util.function.BiFunction;
 
 import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.dht.Token.KeyBound;
@@ -76,6 +77,7 @@ public abstract class DecoratedKey implements PartitionPosition, FilterKey
         return ByteBufferUtil.compareUnsigned(getKey(), other.getKey()) == 0; // we compare faster than BB.equals for array backed BB
     }
 
+    @Override
     public int compareTo(PartitionPosition pos)
     {
         if (this == pos)
@@ -111,7 +113,7 @@ public abstract class DecoratedKey implements PartitionPosition, FilterKey
     {
         // Note: In the legacy version one encoding could be a prefix of another as the escaping is only weakly
         // prefix-free (see ByteSourceTest.testDecoratedKeyPrefixes()).
-        // The OSS50 version avoids this by adding a terminator.
+        // The OSS41 and 50 versions avoids this by adding a terminator.
         return ByteSource.withTerminatorMaybeLegacy(version,
                                                     ByteSource.END_OF_STREAM,
                                                     getToken().asComparableBytes(version),
@@ -175,28 +177,29 @@ public abstract class DecoratedKey implements PartitionPosition, FilterKey
     /**
      * Returns a CQL representation of this key.
      *
-     * @param metadata the metadata of the table that this key belogs to
+     * @param metadata the table metadata
+     * @param redaction whether to redact the key value, as in "k1 = ? AND k2 = ?".
      * @return a CQL representation of this key
      */
-    public String toCQLString(TableMetadata metadata)
+    public String toCQLString(TableMetadata metadata, Redaction redaction)
     {
         List<ColumnMetadata> columns = metadata.partitionKeyColumns();
 
         if (columns.size() == 1)
-            return toCQLString(columns.get(0), getKey());
+            return toCQLString(columns.get(0), getKey(), redaction);
 
         ByteBuffer[] values = ((CompositeType) metadata.partitionKeyType).split(getKey());
         StringJoiner joiner = new StringJoiner(" AND ");
 
         for (int i = 0; i < columns.size(); i++)
-            joiner.add(toCQLString(columns.get(i), values[i]));
+            joiner.add(toCQLString(columns.get(i), values[i], redaction));
 
         return joiner.toString();
     }
 
-    private static String toCQLString(ColumnMetadata metadata, ByteBuffer key)
+    private static String toCQLString(ColumnMetadata metadata, ByteBuffer key, Redaction redaction)
     {
-        return String.format("%s = %s", metadata.name.toCQLString(), metadata.type.toCQLString(key));
+        return String.format("%s = %s", metadata.name.toCQLString(), metadata.type.toCQLString(key, redaction));
     }
 
     public Token getToken()
@@ -243,6 +246,14 @@ public abstract class DecoratedKey implements PartitionPosition, FilterKey
         // Instantiate a decorated key from the decoded token and key bytes, using the provided factory method.
         return decoratedKeyFactory.apply(token, keyBytes);
     }
+
+    public static byte[] keyFromByteComparable(ByteComparable byteComparable,
+                                               Version version,
+                                               IPartitioner partitioner)
+    {
+        return keyFromByteSource(ByteSource.peekable(byteComparable.asComparableBytes(version)), version, partitioner);
+    }
+
 
     public static byte[] keyFromByteSource(ByteSource.Peekable peekableByteSource,
                                            Version version,

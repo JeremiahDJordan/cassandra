@@ -17,8 +17,8 @@
  */
 package org.apache.cassandra.db.virtual;
 
-import org.apache.cassandra.db.compaction.CompactionInfo;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
@@ -67,24 +67,24 @@ final class SSTableTasksTable extends AbstractVirtualTable
     {
         SimpleDataSet result = new SimpleDataSet(metadata());
 
-        for (CompactionInfo task : CompactionManager.instance.getSSTableTasks())
+        for (TableOperation.Progress task : CompactionManager.instance.getSSTableTasks())
         {
-            long completed = task.getCompleted();
-            long total = task.getTotal();
-            long totalCompressed = task.getTotalCompressed();
+            long completed = task.completed();
+            long total = task.total();
+            long totalCompressed = task.totalCompressed();
 
             double completionRatio = total == 0L ? 1.0 : (((double) completed) / total);
 
-            result.row(task.getKeyspace().orElse("*"),
-                       task.getTable().orElse("*"),
-                       task.getTaskId())
+            result.row(task.keyspace().orElse("*"),
+                       task.table().orElse("*"),
+                       task.operationId())
                   .column(COMPLETION_RATIO, completionRatio)
-                  .column(KIND, toLowerCaseLocalized(task.getTaskType().toString()))
+                  .column(KIND, toLowerCaseLocalized(task.operationType().toString()))
                   .column(PROGRESS, completed)
-                  .column(SSTABLES, task.getSSTables().size())
+                  .column(SSTABLES, task.sstables().size())
                   .column(TOTAL, total)
                   .column(TOTAL_COMPRESSED, totalCompressed)
-                  .column(UNIT, toLowerCaseLocalized(task.getUnit().toString()))
+                  .column(UNIT, toLowerCaseLocalized(task.unit().toString()))
                   .column(TARGET_DIRECTORY, task.targetDirectory());
         }
 

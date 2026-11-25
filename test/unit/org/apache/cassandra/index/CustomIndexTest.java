@@ -70,6 +70,11 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
+import org.apache.cassandra.db.compaction.ExpirationTask;
+import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -84,6 +89,7 @@ import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -99,11 +105,16 @@ import static org.apache.cassandra.cql3.statements.schema.IndexTarget.CUSTOM_IND
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class CustomIndexTest extends CQLTester
 {
+    private static final String UCS_WITH_FAST_EXPIRATION_CHECK = "{'class': 'UnifiedCompactionStrategy', " +
+                                                                 " 'expired_sstable_check_frequency_seconds': 1}";
+
     @BeforeClass
     public static void setUpClass() // overrides CQLTester.setUpClass()
     {
@@ -159,11 +170,11 @@ public class CustomIndexTest extends CQLTester
         flush();
 
         SecondaryIndexManager indexManager = getCurrentColumnFamilyStore().indexManager;
-        IndexIncludedInBuild included = (IndexIncludedInBuild)indexManager.getIndexByName(toInclude);
+        IndexIncludedInBuild included = (IndexIncludedInBuild) indexManager.getIndexByName(toInclude);
         included.reset();
         assertTrue(included.rowsInserted.isEmpty());
 
-        IndexExcludedFromBuild excluded = (IndexExcludedFromBuild)indexManager.getIndexByName(toExclude);
+        IndexExcludedFromBuild excluded = (IndexExcludedFromBuild) indexManager.getIndexByName(toExclude);
         excluded.reset();
         assertTrue(excluded.rowsInserted.isEmpty());
 
@@ -187,7 +198,7 @@ public class CustomIndexTest extends CQLTester
         execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 1, 3, 3);
 
         SecondaryIndexManager indexManager = getCurrentColumnFamilyStore().indexManager;
-        StubIndex index = (StubIndex)indexManager.getIndexByName(indexName);
+        StubIndex index = (StubIndex) indexManager.getIndexByName(indexName);
         assertEquals(4, index.rowsInserted.size());
         assertTrue(index.partitionDeletions.isEmpty());
         assertTrue(index.rangeTombstones.isEmpty());
@@ -200,6 +211,7 @@ public class CustomIndexTest extends CQLTester
         assertEquals(1, index.partitionDeletions.size());
         assertEquals(1, index.rangeTombstones.size());
     }
+
     @Test
     public void nonCustomIndexesRequireExactlyOneTargetColumn() throws Throwable
     {
@@ -209,7 +221,7 @@ public class CustomIndexTest extends CQLTester
 
         assertInvalidMessage("Only CUSTOM indexes support multiple columns", "CREATE INDEX multi_idx on %s(v1,v2)");
         assertInvalidMessage("Only CUSTOM indexes can be created without specifying a target column",
-                           "CREATE INDEX no_targets on %s()");
+                             "CREATE INDEX no_targets on %s()");
 
         createIndex(String.format("CREATE CUSTOM INDEX multi_idx ON %%s(v1, v2) USING '%s'", StubIndex.class.getName()));
         assertIndexCreated("multi_idx", "v1", "v2");
@@ -481,7 +493,7 @@ public class CustomIndexTest extends CQLTester
                                   indexName,
                                   NoCustomExpressionsIndex.class.getName()));
         assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
-                                  String.format( IndexRestrictions.CUSTOM_EXPRESSION_NOT_SUPPORTED, indexName),
+                                  String.format(IndexRestrictions.CUSTOM_EXPRESSION_NOT_SUPPORTED, indexName),
                                   QueryValidationException.class,
                                   String.format("SELECT * FROM %%s WHERE expr(%s, 'foo bar baz')", indexName));
     }
@@ -542,9 +554,9 @@ public class CustomIndexTest extends CQLTester
                                   currentTable(),
                                   SettableSelectivityIndex.class.getName()));
         SettableSelectivityIndex moreSelective =
-            (SettableSelectivityIndex)getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_more_selective");
+        (SettableSelectivityIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_more_selective");
         SettableSelectivityIndex lessSelective =
-            (SettableSelectivityIndex)getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_less_selective");
+        (SettableSelectivityIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_less_selective");
         assertEquals(0, moreSelective.searchersProvided);
         assertEquals(0, lessSelective.searchersProvided);
 
@@ -573,9 +585,9 @@ public class CustomIndexTest extends CQLTester
                                   currentTable(),
                                   SettableSelectivityIndex.class.getName()));
         SettableSelectivityIndex moreSelective =
-            (SettableSelectivityIndex)getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_more_selective");
+        (SettableSelectivityIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_more_selective");
         SettableSelectivityIndex lessSelective =
-            (SettableSelectivityIndex)getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_less_selective");
+        (SettableSelectivityIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(currentTable() + "_less_selective");
         assertEquals(0, moreSelective.searchersProvided);
         assertEquals(0, lessSelective.searchersProvided);
 
@@ -624,7 +636,7 @@ public class CustomIndexTest extends CQLTester
         createIndex(String.format("CREATE CUSTOM INDEX reload_counter ON %%s() USING '%s'",
                                   CountMetadataReloadsIndex.class.getName()));
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        CountMetadataReloadsIndex index = (CountMetadataReloadsIndex)cfs.indexManager.getIndexByName("reload_counter");
+        CountMetadataReloadsIndex index = (CountMetadataReloadsIndex) cfs.indexManager.getIndexByName("reload_counter");
         assertEquals(0, index.reloads.get());
 
         // reloading the CFS, even without any metadata changes invokes the index's metadata reload task
@@ -638,7 +650,7 @@ public class CustomIndexTest extends CQLTester
         createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k,c))");
         createIndex(String.format("CREATE CUSTOM INDEX cleanup_index ON %%s() USING '%s'", StubIndex.class.getName()));
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        StubIndex index  = (StubIndex)cfs.indexManager.getIndexByName("cleanup_index");
+        StubIndex index = (StubIndex) cfs.indexManager.getIndexByName("cleanup_index");
 
         execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 0, 0);
         execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 1, 1);
@@ -667,7 +679,7 @@ public class CustomIndexTest extends CQLTester
         createTable("CREATE TABLE %s (k int, c int, PRIMARY KEY (k,c))");
         createIndex(String.format("CREATE CUSTOM INDEX row_ttl_test_index ON %%s() USING '%s'", StubIndex.class.getName()));
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        StubIndex index  = (StubIndex)cfs.indexManager.getIndexByName("row_ttl_test_index");
+        StubIndex index = (StubIndex) cfs.indexManager.getIndexByName("row_ttl_test_index");
 
         execute("INSERT INTO %s (k, c) VALUES (?, ?) USING TTL 1", 0, 0);
         execute("INSERT INTO %s (k, c) VALUES (?, ?)", 0, 1);
@@ -805,6 +817,117 @@ public class CustomIndexTest extends CQLTester
         Assert.assertEquals("Static rows in fully-expired SSTables should be forwarded to the indexer",
                             2, index.rowsDeleted.size());
         Assert.assertTrue(cfs.getLiveSSTables().isEmpty());
+    }
+
+    @Test
+    public void notifyIndexesOfFullyExpiredSSTablesDuringUCSExpiration()
+    {
+        createTable("CREATE TABLE %s (id int primary key, col1 int, col2 int) " +
+                    "WITH compaction = " + UCS_WITH_FAST_EXPIRATION_CHECK + " AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_row_ttl_test_index_1 ON %%s(col1) USING '%s'", StubIndex1.class.getName()));
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_row_ttl_test_index_2 ON %%s(col2) USING '%s'", StubIndex2.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StubIndex index1 = (StubIndex1) cfs.indexManager.getIndexByName("ucs_row_ttl_test_index_1");
+        StubIndex index2 = (StubIndex2) cfs.indexManager.getIndexByName("ucs_row_ttl_test_index_2");
+
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 0, 0);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 1, 1);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 2, 2);
+
+        execute("INSERT INTO %s (id, col2) VALUES (?, ?) USING TTL 2", 0, 0);
+        execute("INSERT INTO %s (id, col2) VALUES (?, ?) USING TTL 2", 1, 1);
+        execute("INSERT INTO %s (id, col2) VALUES (?, ?) USING TTL 2", 2, 2);
+
+        flush();
+        awaitFullyExpired(cfs);
+
+        index1.reset();
+        index2.reset();
+        runUCSExpirationTasks(cfs);
+
+        Assert.assertEquals(3, index1.rowsDeleted.size());
+        Assert.assertEquals(3, index2.rowsDeleted.size());
+        Assert.assertTrue(cfs.getLiveSSTables().isEmpty());
+    }
+
+    @Test
+    public void indexerFailureDoesNotBlockDroppingFullyExpiredSSTablesDuringUCSExpiration()
+    {
+        createTable("CREATE TABLE %s (id int primary key, col1 int) " +
+                    "WITH compaction = " + UCS_WITH_FAST_EXPIRATION_CHECK + " AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_throwing_expired_index ON %%s(col1) USING '%s'", ThrowingStubIndex.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 0, 0);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 1, 1);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 2, 2);
+
+        flush();
+        Assert.assertFalse(cfs.getLiveSSTables().isEmpty());
+        awaitFullyExpired(cfs);
+
+        // The indexer throws while being notified, but the expiration task must still drop the expired SSTables.
+        runUCSExpirationTasks(cfs);
+
+        Assert.assertTrue("Fully expired SSTables should have been dropped despite the indexer throwing",
+                          cfs.getLiveSSTables().isEmpty());
+    }
+
+    @Test
+    public void notifyIndexesOfStaticRowsInFullyExpiredSSTablesDuringUCSExpiration()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH compaction = " + UCS_WITH_FAST_EXPIRATION_CHECK + " AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_static_expired_index ON %%s(s) USING '%s'", StubIndex.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StubIndex index = (StubIndex) cfs.indexManager.getIndexByName("ucs_static_expired_index");
+        Assert.assertNotNull(index);
+
+        execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TTL 2", 0, 100);
+        execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TTL 2", 1, 200);
+
+        flush();
+        Assert.assertFalse(cfs.getLiveSSTables().isEmpty());
+        awaitFullyExpired(cfs);
+
+        index.reset();
+        runUCSExpirationTasks(cfs);
+
+        Assert.assertEquals("Static rows in fully-expired SSTables should be forwarded to the indexer",
+                            2, index.rowsDeleted.size());
+        Assert.assertTrue(cfs.getLiveSSTables().isEmpty());
+    }
+
+    /**
+     * Drops the fully expired SSTables of a UCS table through {@link UnifiedCompactionStrategy#createExpirationTasks},
+     * which creates {@link ExpirationTask}s, as UCS background compaction does, rather than through a
+     * {@link org.apache.cassandra.db.compaction.CompactionTask} like a major compaction.
+     */
+    private void runUCSExpirationTasks(ColumnFamilyStore cfs)
+    {
+        CompactionStrategy strategy = cfs.getCompactionStrategyContainer().getStrategies().get(0);
+        Assert.assertTrue(strategy instanceof UnifiedCompactionStrategy);
+        UnifiedCompactionStrategy ucs = (UnifiedCompactionStrategy) strategy;
+
+        Set<CompactionSSTable> expired = ucs.getFullyExpiredSSTables(FBUtilities.nowInSeconds());
+        Assert.assertEquals(cfs.getLiveSSTables(), expired);
+
+        List<AbstractCompactionTask> tasks = ucs.createExpirationTasks(expired);
+        Assert.assertFalse(tasks.isEmpty());
+        for (AbstractCompactionTask task : tasks)
+        {
+            Assert.assertTrue(task instanceof ExpirationTask);
+            task.execute();
+        }
     }
 
     @Test
@@ -1211,8 +1334,8 @@ public class CustomIndexTest extends CQLTester
 
         public Searcher searcherFor(ReadCommand command)
         {
-                searchersProvided++;
-                return super.searcherFor(command);
+            searchersProvided++;
+            return super.searcherFor(command);
         }
     }
 
@@ -1373,14 +1496,21 @@ public class CustomIndexTest extends CQLTester
                         readOrderingAtFinish = baseCfs.readOrdering.getCurrent();
                 }
 
-                public void partitionDelete(DeletionTime deletionTime) { }
+                public void partitionDelete(DeletionTime deletionTime)
+                {
+                }
 
-                public void rangeTombstone(RangeTombstone tombstone) { }
+                public void rangeTombstone(RangeTombstone tombstone)
+                {
+                }
 
-                public void updateRow(Row oldRowData, Row newRowData) { }
+                public void updateRow(Row oldRowData, Row newRowData)
+                {
+                }
 
-                public void removeRow(Row row) { }
-
+                public void removeRow(Row row)
+                {
+                }
             };
         }
     }
@@ -1460,7 +1590,8 @@ public class CustomIndexTest extends CQLTester
         @Override
         public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn)
         {
-            return new SSTableFlushObserver() {
+            return new SSTableFlushObserver()
+            {
 
                 @Override
                 public void begin()
@@ -1487,7 +1618,7 @@ public class CustomIndexTest extends CQLTester
                 }
 
                 @Override
-                public void complete()
+                public void complete(SSTable sstable)
                 {
                     completeFlushCalls.incrementAndGet();
                 }
@@ -1615,12 +1746,12 @@ public class CustomIndexTest extends CQLTester
         // create two indexes belonging to the same group and verify that only one group is added to the manager
         String idx1 = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v1) USING '%s'", indexClassName));
         String idx2 = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v2) USING '%s'", indexClassName));
-        Supplier<IndexWithSharedGroup.Group> groupSupplier =
-                () -> indexManager.listIndexGroups().stream()
-                                                    .filter(g -> g instanceof IndexWithSharedGroup.Group)
-                                                    .map(g -> (IndexWithSharedGroup.Group) g)
-                                                    .findAny()
-                                                    .orElse(null);
+        Supplier<IndexWithSharedGroup.Group> groupSupplier = () -> indexManager.listIndexGroups()
+                                                                               .stream()
+                                                                               .filter(g -> g instanceof IndexWithSharedGroup.Group)
+                                                                               .map(g -> (IndexWithSharedGroup.Group) g)
+                                                                               .findAny().orElse(null);
+
         IndexWithSharedGroup.Group group = groupSupplier.get();
         // verify that only one group has been added to the manager
         assertEquals(2, indexManager.listIndexes().size());
@@ -1651,25 +1782,22 @@ public class CustomIndexTest extends CQLTester
         assertEquals(2, indexManager.listIndexes().size());
         assertEquals(1, indexManager.listIndexGroups().size());
 
-        // drop the remaining members of the shared group and verify that it no longer exists in the manager
+        // drop the remaining members of the shared group and verify that it is removed manager
         dropIndex("DROP INDEX %s." + idx2);
         dropIndex("DROP INDEX %s." + idx5);
         assertEquals(0, indexManager.listIndexes().size());
         assertEquals(0, indexManager.listIndexGroups().size());
-        assertEquals(0, group.indexes.size());
+        assertNull(groupSupplier.get());
 
-        // create the sharing group members again and verify that they are added to a new group instance
+        // create the sharing group members again and verify that they are added to the new group instance
         createIndex(String.format("CREATE CUSTOM INDEX %s ON %%s(v1) USING '%s'", idx1, indexClassName));
         createIndex(String.format("CREATE CUSTOM INDEX %s ON %%s(v2) USING '%s'", idx2, indexClassName));
         createIndex(String.format("CREATE CUSTOM INDEX %s ON %%s(v3) USING '%s'", idx3, indexClassName));
-        IndexWithSharedGroup.Group newGroup = indexManager.listIndexGroups()
-                                                          .stream()
-                                                          .filter(g -> g instanceof IndexWithSharedGroup.Group)
-                                                          .map(g -> (IndexWithSharedGroup.Group) g)
-                                                          .findAny()
-                                                          .orElseThrow(AssertionError::new);
         assertEquals(3, indexManager.listIndexes().size());
         assertEquals(1, indexManager.listIndexGroups().size());
+
+        IndexWithSharedGroup.Group newGroup = groupSupplier.get();
+        assertNotSame(group, newGroup);
         assertEquals(3, newGroup.indexes.size());
     }
 
@@ -1762,12 +1890,6 @@ public class CustomIndexTest extends CQLTester
             }
 
             @Override
-            public boolean isSingleton()
-            {
-                return false;
-            }
-
-            @Override
             public Index.Indexer indexerFor(Predicate<Index> indexSelector,
                                             DecoratedKey key,
                                             RegularAndStaticColumns columns,
@@ -1783,7 +1905,8 @@ public class CustomIndexTest extends CQLTester
                                                      .filter(Objects::nonNull)
                                                      .collect(Collectors.toSet());
 
-                return indexers.isEmpty() ? null : new Index.Indexer() {
+                return indexers.isEmpty() ? null : new Index.Indexer()
+                {
 
                     @Override
                     public void begin()
@@ -1839,7 +1962,7 @@ public class CustomIndexTest extends CQLTester
             @Override
             public IndexWithSharedGroupQueryPlan queryPlanFor(RowFilter rowFilter)
             {
-                for (RowFilter.Expression e : rowFilter.getExpressions())
+                for (RowFilter.Expression e : rowFilter.withoutDisjunctions().expressions())
                 {
                     for (Index index : indexes.values())
                     {
@@ -1852,7 +1975,7 @@ public class CustomIndexTest extends CQLTester
             }
 
             @Override
-            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata)
+            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount)
             {
                 Set<SSTableFlushObserver> observers = indexes.values()
                                                              .stream()
@@ -1860,7 +1983,8 @@ public class CustomIndexTest extends CQLTester
                                                              .filter(Objects::nonNull)
                                                              .collect(Collectors.toSet());
 
-                return new SSTableFlushObserver() {
+                return new SSTableFlushObserver()
+                {
 
                     @Override
                     public void begin()
@@ -1891,18 +2015,41 @@ public class CustomIndexTest extends CQLTester
                     }
 
                     @Override
-                    public void complete()
+                    public void complete(SSTable sstable)
                     {
                         completeFlushCalls.incrementAndGet();
-                        observers.forEach(SSTableFlushObserver::complete);
+                        observers.forEach(obs -> obs.complete(sstable));
                     }
                 };
             }
 
             @Override
-            public Set<Component> getComponents()
+            public Set<Component> componentsForNewSSTable()
             {
                 return Collections.emptySet();
+            }
+
+            @Override
+            public Set<Component> activeComponents(SSTableReader sstable)
+            {
+                return Collections.emptySet();
+            }
+        }
+
+        private static class IndexWithSharedGroupQueryPlan extends SingletonIndexQueryPlan
+        {
+            private final Set<Index> indexes;
+
+            public <T extends Index> IndexWithSharedGroupQueryPlan(Index index, RowFilter postIndexFilter, Collection<T> indexes)
+            {
+                super(index, postIndexFilter);
+                this.indexes = ImmutableSet.copyOf(indexes);
+            }
+
+            @Override
+            public Set<Index> getIndexes()
+            {
+                return indexes;
             }
         }
     }

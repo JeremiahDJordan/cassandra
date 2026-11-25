@@ -29,8 +29,11 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.Generators;
+import org.apache.cassandra.utils.Pair;
 
 import static accord.utils.Property.qt;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 public class TableIdTest
 {
@@ -86,4 +89,14 @@ public class TableIdTest
         qt().forAll(Generators.toGen(CassandraGenerators.TABLE_ID_GEN))
             .check(input -> Serializers.testSerde(output, TableId.compactComparableSerializer, input));
     }
- }
+ 
+    @Test
+    public void testTableNameAndIdFromFilename()
+    {
+        TableId tableId = TableId.generate();
+        Pair<String, TableId> tableNameAndId = TableId.tableNameAndIdFromFilename("cf-" + tableId.toHexString());
+        assertNotNull(tableNameAndId);
+        assertEquals("cf", tableNameAndId.left);
+        assertEquals(tableId, tableNameAndId.right);
+    }
+}

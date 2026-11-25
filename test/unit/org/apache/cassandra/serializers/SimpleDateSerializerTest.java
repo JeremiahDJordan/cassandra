@@ -27,6 +27,7 @@ import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -156,5 +157,17 @@ public class SimpleDateSerializerTest
     public void testBadDayToMonth()
     {
         Integer days = SimpleDateSerializer.dateStringToDays("1000-09-31");
+    }
+
+    @Test(expected = MarshalException.class)
+    public void testOutOfBoundsHighMillis()
+    {
+        SimpleDateSerializer.timeInMillisToDay(TimeUnit.DAYS.toMillis(Integer.MAX_VALUE) + 1);
+    }
+
+    @Test(expected = MarshalException.class)
+    public void testOutOfBoundsLowMillis()
+    {
+        SimpleDateSerializer.timeInMillisToDay(TimeUnit.DAYS.toMillis(Integer.MIN_VALUE) - 1L);
     }
 }

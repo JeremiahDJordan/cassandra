@@ -21,13 +21,13 @@
     <groupId>org.apache</groupId>
     <version>22</version>
   </parent>
-  <groupId>org.apache.cassandra</groupId>
-  <artifactId>cassandra-parent</artifactId>
+  <groupId>com.datastax.dse</groupId>
+  <artifactId>dse-db-parent</artifactId>
   <version>@version@</version>
   <packaging>pom</packaging>
-  <name>Apache Cassandra</name>
-  <description>The Apache Cassandra Project develops a highly scalable second-generation distributed database, bringing together Dynamo's fully distributed design and Bigtable's ColumnFamily-based data model.</description>
-  <url>https://cassandra.apache.org</url>
+  <name>Datastax DB</name>
+  <description>The Apache Cassandra Project develops a highly scalable second-generation distributed database. DataStax, Inc. provides additional improvements on top of Apache Cassandra</description>
+  <url>https://datastax.com</url>
   <inceptionYear>2009</inceptionYear>
   <licenses>
     <license>
@@ -38,7 +38,7 @@
   <properties>
     <bytebuddy.version>1.17.8</bytebuddy.version>
     <byteman.version>4.0.26</byteman.version>
-    <netty.version>4.1.130.Final</netty.version>
+    <netty.version>4.1.139.Final</netty.version>
     <ohc.version>0.5.1</ohc.version>
     <async-profiler.version>4.5</async-profiler.version>
 
@@ -48,7 +48,6 @@
     <allocation-instrumenter.version>@allocation-instrumenter.version@</allocation-instrumenter.version>
     <ecj.version>@ecj.version@</ecj.version>
     <jacoco.version>@jacoco.version@</jacoco.version>
-    <jflex.version>@jflex.version@</jflex.version>
   </properties>
   <developers>
     <developer>
@@ -241,9 +240,9 @@
     </developer>
   </developers>
   <scm>
-    <connection>scm:https://gitbox.apache.org/repos/asf/cassandra.git</connection>
-    <developerConnection>scm:https://gitbox.apache.org/repos/asf/cassandra.git</developerConnection>
-    <url>https://gitbox.apache.org/repos/asf?p=cassandra.git</url>
+    <connection>scm:git:ssh://git@github.com:datastax/cassandra.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com:datastax/cassandra.git</developerConnection>
+    <url>scm:git:ssh://git@github.com:datastax/cassandra.git</url>
   </scm>
 
   <profiles>
@@ -293,12 +292,12 @@
       <dependency>
         <groupId>org.xerial.snappy</groupId>
         <artifactId>snappy-java</artifactId>
-        <version>1.1.10.4</version>
+        <version>1.1.10.12</version>
       </dependency>
       <dependency>
         <groupId>at.yawk.lz4</groupId>
         <artifactId>lz4-java</artifactId>
-        <version>1.11.2</version>
+        <version>1.11.4</version>
       </dependency>
       <dependency>
         <groupId>com.github.luben</groupId>
@@ -327,7 +326,7 @@
       <dependency>
         <groupId>com.google.guava</groupId>
         <artifactId>guava</artifactId>
-        <version>32.0.1-jre</version>
+        <version>33.7.2-jre</version>
         <exclusions>
           <exclusion>
             <artifactId>jsr305</artifactId>
@@ -371,6 +370,11 @@
         <groupId>org.hdrhistogram</groupId>
         <artifactId>HdrHistogram</artifactId>
         <version>2.1.12</version>
+      </dependency>
+      <dependency>
+        <groupId>com.dynatrace.hash4j</groupId>
+        <artifactId>hash4j</artifactId>
+        <version>0.30.0</version>
       </dependency>
       <dependency>
         <groupId>commons-cli</groupId>
@@ -438,32 +442,42 @@
       <dependency>
         <groupId>ch.qos.logback</groupId>
         <artifactId>logback-core</artifactId>
-        <version>1.5.18</version>
+        <version>1.5.35</version>
       </dependency>
       <dependency>
         <groupId>ch.qos.logback</groupId>
         <artifactId>logback-classic</artifactId>
-        <version>1.5.18</version>
+        <version>1.5.35</version>
       </dependency>
       <dependency>
         <groupId>com.fasterxml.jackson.core</groupId>
         <artifactId>jackson-core</artifactId>
-        <version>2.19.2</version>
+        <version>2.21.8</version>
       </dependency>
       <dependency>
         <groupId>com.fasterxml.jackson.core</groupId>
         <artifactId>jackson-databind</artifactId>
-        <version>2.19.2</version>
+        <version>2.21.8</version>
       </dependency>
       <dependency>
         <groupId>com.fasterxml.jackson.core</groupId>
         <artifactId>jackson-annotations</artifactId>
-        <version>2.19.2</version>
+        <version>2.21</version>
+      </dependency>
+      <dependency>
+        <groupId>com.googlecode.json-simple</groupId>
+        <artifactId>json-simple</artifactId>
+        <version>1.1</version>
       </dependency>
       <dependency>
         <groupId>com.fasterxml.jackson.datatype</groupId>
         <artifactId>jackson-datatype-jsr310</artifactId>
-        <version>2.19.2</version>
+        <version>2.21.8</version>
+      </dependency>
+      <dependency>
+        <groupId>org.msgpack</groupId>
+        <artifactId>jackson-dataformat-msgpack</artifactId>
+        <version>0.9.11</version>
       </dependency>
       <dependency>
         <!-- Keep an eye on this when bumping it as it depends on snakeyaml we use in production as well
@@ -472,7 +486,7 @@
         depends on snakeyaml 2.4. -->
         <groupId>com.fasterxml.jackson.dataformat</groupId>
         <artifactId>jackson-dataformat-yaml</artifactId>
-        <version>2.19.2</version>
+        <version>2.21.8</version>
         <scope>test</scope>
       </dependency>
       <dependency>
@@ -501,7 +515,7 @@
       <dependency>
         <groupId>junit</groupId>
         <artifactId>junit</artifactId>
-        <version>4.12</version>
+        <version>4.13</version>
         <scope>test</scope>
         <exclusions>
           <exclusion>
@@ -813,10 +827,6 @@
           </exclusion>
           <exclusion>
             <groupId>io.netty</groupId>
-            <artifactId>netty-codec-http</artifactId>
-          </exclusion>
-          <exclusion>
-            <groupId>io.netty</groupId>
             <artifactId>netty-codec-memcache</artifactId>
           </exclusion>
           <exclusion>
@@ -868,7 +878,7 @@
       <dependency>
         <groupId>io.netty</groupId>
         <artifactId>netty-tcnative-boringssl-static</artifactId>
-        <version>2.0.70.Final</version>
+        <version>2.0.84.Final</version>
       </dependency>
       <dependency>
         <groupId>org.bouncycastle</groupId>
@@ -987,6 +997,18 @@
         </exclusions>
       </dependency>
       <dependency>
+        <groupId>net.openhft</groupId>
+        <artifactId>chronicle-map</artifactId>
+        <version>3.24ea4</version>
+        <exclusions>
+          <exclusion>
+              <!-- pulls in affinity-3.23ea1 which pulls in third-party-bom-3.22.4-SNAPSHOT -->
+            <groupId>net.openhft</groupId>
+            <artifactId>affinity</artifactId>
+          </exclusion>
+        </exclusions>
+      </dependency>
+      <dependency>
         <!-- transitive to chronicle-queue, declared explicit to use newer version -->
         <groupId>net.openhft</groupId>
         <artifactId>affinity</artifactId>
@@ -1003,7 +1025,7 @@
       <dependency>
         <groupId>com.google.code.findbugs</groupId>
         <artifactId>jsr305</artifactId>
-        <version>2.0.2</version>
+        <version>3.0.0</version>
       </dependency>
       <dependency>
         <groupId>com.clearspring.analytics</groupId>
@@ -1015,6 +1037,11 @@
             <groupId>it.unimi.dsi</groupId>
           </exclusion>
         </exclusions>
+      </dependency>
+      <dependency>
+        <groupId>com.esri.geometry</groupId>
+        <artifactId>esri-geometry-api</artifactId>
+        <version>2.2.4</version>
       </dependency>
       <dependency>
         <groupId>org.apache.cassandra</groupId>
@@ -1106,17 +1133,6 @@
         <groupId>com.carrotsearch</groupId>
         <artifactId>hppc</artifactId>
         <version>0.8.1</version>
-      </dependency>
-      <dependency>
-        <groupId>de.jflex</groupId>
-        <artifactId>jflex</artifactId>
-        <version>${jflex.version}</version>
-        <exclusions>
-          <exclusion>
-            <artifactId>ant</artifactId>
-            <groupId>org.apache.ant</groupId>
-          </exclusion>
-        </exclusions>
       </dependency>
       <dependency>
         <groupId>com.googlecode.concurrent-trees</groupId>
@@ -1286,12 +1302,12 @@
       <dependency>
         <groupId>com.github.seancfoley</groupId>
         <artifactId>ipaddress</artifactId>
-        <version>5.3.3</version>
+        <version>5.6.2</version>
       </dependency>
       <dependency>
         <groupId>org.agrona</groupId>
         <artifactId>agrona</artifactId>
-        <version>1.17.1</version>
+        <version>1.20.0</version>
       </dependency>
       <dependency>
         <groupId>org.apache.lucene</groupId>
@@ -1304,9 +1320,14 @@
         <version>9.12.0</version>
       </dependency>
       <dependency>
+        <groupId>org.apache.lucene</groupId>
+        <artifactId>lucene-backward-codecs</artifactId>
+        <version>9.12.0</version>
+      </dependency>
+      <dependency>
         <groupId>io.github.jbellis</groupId>
         <artifactId>jvector</artifactId>
-        <version>1.0.2</version>
+        <version>4.0.0-rc.8-hf1</version>
       </dependency>
       <dependency>
         <groupId>com.carrotsearch.randomizedtesting</groupId>
@@ -1334,6 +1355,27 @@
         <groupId>org.passay</groupId>
         <artifactId>passay</artifactId>
         <version>1.6.4</version>
+      </dependency>
+      <dependency>
+        <groupId>com.bpodgursky</groupId>
+        <artifactId>jbool_expressions</artifactId>
+        <version>1.24</version>
+        <scope>test</scope>
+      </dependency>
+      <dependency>
+        <groupId>io.micrometer</groupId>
+        <artifactId>micrometer-core</artifactId>
+        <version>1.17.2</version>
+      </dependency>
+      <dependency>
+        <groupId>de.huxhorn.sulky</groupId>
+        <artifactId>de.huxhorn.sulky.ulid</artifactId>
+        <version>8.2.0</version>
+      </dependency>
+      <dependency>
+        <groupId>software.amazon.awssdk.crt</groupId>
+        <artifactId>aws-crt</artifactId>
+        <version>0.45.4</version>
       </dependency>
     </dependencies>
   </dependencyManagement>

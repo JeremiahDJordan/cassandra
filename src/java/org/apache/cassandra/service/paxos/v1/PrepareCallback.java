@@ -54,7 +54,7 @@ public class PrepareCallback extends AbstractPaxosCallback<PrepareResponse>
 
     public PrepareCallback(DecoratedKey key, TableMetadata metadata, int targets, ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
-        super(targets, consistency, requestTime);
+        super(metadata, targets, consistency, requestTime);
         // need to inject the right key in the empty commit so comparing with empty commits in the response works as expected
         mostRecentCommit = Commit.emptyCommit(key, metadata);
         mostRecentInProgressCommit = Commit.emptyCommit(key, metadata);
@@ -64,6 +64,8 @@ public class PrepareCallback extends AbstractPaxosCallback<PrepareResponse>
     {
         PrepareResponse response = message.payload;
         logger.trace("Prepare response {} from {}", response, message.from());
+
+        execTimeAccumulator.onResponse(requestSensors);
 
         // We set the mostRecentInProgressCommit even if we're not promised as, in that case, the ballot of that commit
         // will be used to avoid generating a ballot that has not chance to win on retry (think clock skew).

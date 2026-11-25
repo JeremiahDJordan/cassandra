@@ -19,7 +19,9 @@ package org.apache.cassandra.hints;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 
 import javax.annotation.Nullable;
 
@@ -29,13 +31,16 @@ import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_MAX_HINT_TTL;
@@ -96,7 +101,7 @@ public final class Hint
     /**
      * Applies the contained mutation unless it's expired, filtering out any updates for truncated tables
      */
-    Future<?> applyFuture()
+    public Future<?> applyFuture()
     {
         if (isLive())
         {
@@ -107,7 +112,7 @@ public final class Hint
                     filtered = filtered.without(id);
 
             if (!filtered.isEmpty())
-                return filtered.applyFuture();
+                return filtered.applyFuture(WriteOptions.FOR_HINT_REPLAY);
         }
 
         return ImmediateFuture.success(null);
@@ -124,6 +129,14 @@ public final class Hint
             Throwables.throwIfUnchecked(e.getCause());
             throw new RuntimeException(e.getCause());
         }
+    }
+
+    /**
+     * @return the mutation stored in the hint
+     */
+    public Mutation mutation()
+    {
+        return mutation;
     }
 
     /**
@@ -186,6 +199,35 @@ public final class Hint
         public long getHintCreationTime(ByteBuffer hintBuffer, int version)
         {
             return hintBuffer.getLong(0);
+        }
+
+        @Nullable
+        public String getKeyspaceFromBuffer(ByteBuffer hintBuffer, int version)
+        {
+            // skip creationTime (8 bytes)
+            int offset = sizeof(Long.MAX_VALUE);
+
+            // skip gcgs (unsigned vint)
+            int gcgsSize = VIntCoding.computeUnsignedVIntSize(hintBuffer, offset, hintBuffer.limit());
+            if (gcgsSize < 0)
+                return null;
+            offset += gcgsSize;
+
+            // skip modification count (unsigned vint) — first field of the serialized Mutation
+            int modCountSize = VIntCoding.computeUnsignedVIntSize(hintBuffer, offset, hintBuffer.limit());
+            if (modCountSize < 0)
+                return null;
+            offset += modCountSize;
+
+            // read the first TableId (16 bytes) using absolute get to leave position untouched
+            if (offset + Long.BYTES * 2 > hintBuffer.limit())
+                return null;
+            long msb = hintBuffer.getLong(offset);
+            long lsb = hintBuffer.getLong(offset + Long.BYTES);
+            TableId tableId = TableId.fromUUID(new UUID(msb, lsb));
+
+            TableMetadata metadata = Schema.instance.getTableMetadata(tableId);
+            return metadata == null ? null : metadata.keyspace;
         }
 
         /**

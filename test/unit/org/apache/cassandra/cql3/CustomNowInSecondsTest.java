@@ -33,6 +33,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling.ExpirationDateOverflowPolicy;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -99,7 +100,7 @@ public class CustomNowInSecondsTest extends CQLTester
         // insert a row with an int overflowing timestamp. Behavior will depend on the used sstable version
         String query = format("INSERT INTO %s.%s (id, val) VALUES (0, 0) USING TTL %d", ks, tbl, ttl);
 
-        if (Cell.getVersionedMaxDeletionTime() == Cell.MAX_DELETION_TIME_2038_LEGACY_CAP)
+        if (CellData.getVersionedMaxDeletiontionTime() == Cell.MAX_DELETION_TIME_2038_LEGACY_CAP)
         {
             Assertions.assertThatThrownBy(() -> executeModify(query, Long.MIN_VALUE, prepared))
                       .isInstanceOf(InvalidRequestException.class)
@@ -201,7 +202,7 @@ public class CustomNowInSecondsTest extends CQLTester
             statements.add((ModificationStatement) QueryProcessor.parseStatement(query, cs));
 
         BatchStatement batch =
-            new BatchStatement(BatchStatement.Type.UNLOGGED, VariableSpecifications.empty(), statements, Attributes.none());
+            new BatchStatement(null, BatchStatement.Type.UNLOGGED, VariableSpecifications.empty(), statements, Attributes.none());
 
         // execute an BATCH message with now set to [now + 1 day], with ttl = 1, making its effective ttl = 1 day + 1.
         QueryProcessor.instance.processBatch(batch, qs, batchQueryOptions(now + day), emptyMap(), Dispatcher.RequestTime.forImmediateExecution());

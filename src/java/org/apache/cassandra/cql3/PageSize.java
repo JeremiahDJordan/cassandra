@@ -22,11 +22,15 @@ import java.util.Objects;
 import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.service.ClientState;
 
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 public class PageSize
 {
+    public static final int NO_LIMIT = DataLimits.NO_LIMIT;
+
     public static final PageSize NONE = new PageSize(DataLimits.NO_LIMIT, PageUnit.ROWS);
 
     public enum PageUnit
@@ -118,6 +122,26 @@ public class PageSize
         return unit == PageUnit.BYTES && size != DataLimits.NO_LIMIT
                ? inBytes((int) Math.min(Integer.MAX_VALUE, Math.max(0L, (long) size - (long) bytesCount)))
                : this;
+    }
+
+    /**
+     * Assuming we went through the provided number of rows/bytes, it returns whether the page is completed.
+     * It will always return {@code false} if the page size is undefined (unlimited).
+     */
+    public boolean isCompleted(int count, PageUnit unit)
+    {
+        return this.unit == unit && this.size <= count;
+    }
+
+    /**
+     * Exercise the guardrail for this page size.
+     */
+    public void guard(String what, ClientState state)
+    {
+        if (unit == PageUnit.ROWS)
+            Guardrails.pageSize.guard(size, what, false, state);
+        else if (unit == PageUnit.BYTES)
+            Guardrails.pageWeight.guard(size, what, false, state);
     }
 
     @Override

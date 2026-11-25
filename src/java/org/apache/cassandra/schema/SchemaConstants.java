@@ -73,17 +73,21 @@ public final class SchemaConstants
     public static final Set<String> REPLICATED_SYSTEM_KEYSPACE_NAMES =
         ImmutableSet.of(TRACE_KEYSPACE_NAME, AUTH_KEYSPACE_NAME, DISTRIBUTED_KEYSPACE_NAME, METADATA_KEYSPACE_NAME);
     /**
+     * Longest acceptable file name. Longer names lead to file write or read errors.
+     */
+    public static final int FILENAME_LENGTH = 255;
+
+     /**
      * The longest permissible KS or CF name.
      *
      * Before CASSANDRA-16956, we used to care about not having the entire path longer than 255 characters because of
      * Windows support but this limit is by implementing CASSANDRA-16956 not in effect anymore.
+     *
+     * Note: This extended to 222 for CNDB tenant specific keyspaces.
+     * 222 is maximum filename length of 255 chars minus a separator char and
+     * 32 chars for table UUID.
      */
-    public static final int NAME_LENGTH = 48;
-
-    /**
-     * Longest acceptable file name. Longer names lead to too long file name error.
-     */
-    public static final int FILENAME_LENGTH = 255;
+    public static final int NAME_LENGTH = FILENAME_LENGTH - 32 - 1;
 
     /**
      * Length of a table uuid as a hex string.
@@ -95,6 +99,13 @@ public final class SchemaConstants
      * name constructed with a suffix of a table id and a separator.
      */
     public static final int TABLE_NAME_LENGTH = FILENAME_LENGTH - TABLE_UUID_AS_HEX_LENGTH - TABLE_DIRECTORY_NAME_SEPARATOR.length();
+
+    /** Longest permissible index name, so no index can fail on file name error.
+     * It is based on the most restrictive requirement coming from SAI and calculated by
+     * {@link org.apache.cassandra.index.sai.disk.format.Version#calculateIndexNameAllowedLength}.
+     * The exact number is used here, since it will be in user's documentation.
+     */
+    public static final int INDEX_NAME_LENGTH = 182;
 
     // 59adb24e-f3cd-3e02-97f0-5b395827453f
     public static final UUID emptyVersion;
@@ -199,9 +210,23 @@ public final class SchemaConstants
                            .addAll(SystemKeyspace.TABLE_NAMES)
                            .addAll(SchemaKeyspaceTables.ALL)
                            .addAll(TraceKeyspace.TABLE_NAMES)
-                           .addAll(AuthKeyspace.TABLE_NAMES)
+                           .addAll(AuthKeyspace.tableNames())
                            .addAll(SystemDistributedKeyspace.TABLE_NAMES)
                            .addAll(AccordKeyspace.TABLE_NAMES)
                            .build();
+    }
+    
+    public static boolean isInternalKeyspace(String keyspaceName)
+    {
+        return isLocalSystemKeyspace(keyspaceName)
+               || isReplicatedSystemKeyspace(keyspaceName);
+    }
+    
+    /**
+     * @return whether or not the keyspace is a user keyspace
+     */
+    public static boolean isUserKeyspace(String keyspaceName)
+    {
+        return !isInternalKeyspace(keyspaceName);
     }
 }

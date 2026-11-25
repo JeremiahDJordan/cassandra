@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.memtable;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentNavigableMap;
@@ -32,6 +33,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -42,10 +44,11 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.AtomicBTreePartition;
 import org.apache.cassandra.db.partitions.BTreePartitionData;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdater;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -57,6 +60,7 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ObjectSizes;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.memory.Cloner;
 import org.apache.cassandra.utils.memory.MemtableAllocator;
@@ -88,12 +92,77 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
 
     private final AtomicLong liveDataSize = new AtomicLong(0);
 
-    protected SkipListMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner)
+    /**
+     * Keeps an estimate of the average row size in this memtable, computed from a small sample of rows.
+     * Because computing this estimate is potentially costly, as it requires iterating the rows,
+     * the estimate is updated only whenever the number of operations on the memtable increases significantly from the
+     * last update. This estimate is not very accurate but should be ok for planning or diagnostic purposes.
+     */
+    private volatile MemtableAverageRowSize estimatedAverageRowSize;
+
+    SkipListMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner)
     {
         super(commitLogLowerBound, metadataRef, owner);
     }
 
+    // Only for testing
+    @VisibleForTesting
+    public SkipListMemtable(TableMetadataRef metadataRef)
+    {
+        this(null, metadataRef, new Owner()
+        {
+            @Override
+            public Future<CommitLogPosition> signalFlushRequired(Memtable memtable, ColumnFamilyStore.FlushReason reason)
+            {
+                return null;
+            }
+
+            @Override
+            public Memtable getCurrentMemtable()
+            {
+                return null;
+            }
+
+            @Override
+            public Iterable<Memtable> getIndexMemtables()
+            {
+                return Collections.emptyList();
+            }
+
+            public ShardBoundaries localRangeSplits(int shardCount)
+            {
+                return null; // not implemented
+            }
+
+            public OpOrder readOrdering()
+            {
+                return null;
+            }
+
+            @Override
+            public int getMemtableFlushPeriodInMs()
+            {
+                return -1;
+            }
+        });
+    }
+
+    protected Factory factory()
+    {
+        return FACTORY;
+    }
     @Override
+    public void addMemoryUsageTo(MemoryUsage stats)
+    {
+        super.addMemoryUsageTo(stats);
+    }
+
+    @Override
+    public void signalFlushRequired(ColumnFamilyStore.FlushReason flushReason, boolean skipIfSignaled)
+    {
+        owner.signalFlushRequired(this, flushReason);
+    }
+
     public boolean isClean()
     {
         return partitions.isEmpty();
@@ -137,14 +206,26 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
             }
         }
 
-        BTreePartitionUpdater updater = previous.addAll(update, cloner, opGroup, indexer);
-        updateMin(minTimestamp, update.stats().minTimestamp);
-        updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-        liveDataSize.addAndGet(initialSize + updater.dataSize);
-        columnsCollector.update(update.columns());
-        statsCollector.update(update.stats());
-        currentOperations.addAndGet(update.operationCount());
+        // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update
+        // is visible, for the reads that purge the tombstones older than it
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+        long addedSize = initialSize;
+        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
+            updateMin(minTimestamp, update.stats().minTimestamp);
+            liveDataSize.addAndGet(addedSize + applied.dataSize);
+            columnsCollector.update(update.columns());
+            statsCollector.update(update.stats());
+            currentOperations.addAndGet(update.operationCount());
+        });
         return updater.colUpdateTimeDelta;
+    }
+
+    @Override
+    public boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        // AtomicBTreePartition.addAll merges and applies such an update under the partition's lock.
+        return true;
     }
 
     @Override
@@ -201,7 +282,7 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         }
     }
 
-    Partition getPartition(DecoratedKey key)
+    public Partition getPartition(DecoratedKey key)
     {
         return partitions.get(key);
     }
@@ -221,6 +302,24 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
     {
         Partition p = getPartition(key);
         return p != null ? p.unfilteredIterator() : null;
+    }
+
+    @Override
+    public DecoratedKey minPartitionKey()
+    {
+        Map.Entry<PartitionPosition, AtomicBTreePartition> entry = partitions.firstEntry();
+        return (entry != null)
+               ? entry.getValue().partitionKey()
+               : null;
+    }
+
+    @Override
+    public DecoratedKey maxPartitionKey()
+    {
+        Map.Entry<PartitionPosition, AtomicBTreePartition> entry = partitions.lastEntry();
+        return (entry != null)
+            ? entry.getValue().partitionKey()
+            : null;
     }
 
     private static int estimateRowOverhead(final int count)
@@ -338,21 +437,33 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
     }
 
 
-    private static class MemtableUnfilteredPartitionIterator extends AbstractUnfilteredPartitionIterator implements UnfilteredPartitionIterator
+    public static class MemtableUnfilteredPartitionIterator extends AbstractUnfilteredPartitionIterator implements Memtable.MemtableUnfilteredPartitionIterator
     {
         private final TableMetadata metadata;
         private final Iterator<Map.Entry<PartitionPosition, AtomicBTreePartition>> iter;
+        private final Map<PartitionPosition, AtomicBTreePartition> source;
         private final ColumnFilter columnFilter;
         private final DataRange dataRange;
 
-        MemtableUnfilteredPartitionIterator(TableMetadata metadata, Map<PartitionPosition, AtomicBTreePartition> map, ColumnFilter columnFilter, DataRange dataRange)
+        public MemtableUnfilteredPartitionIterator(TableMetadata metadata, Map<PartitionPosition, AtomicBTreePartition> map, ColumnFilter columnFilter, DataRange dataRange)
         {
             this.metadata = metadata;
+            this.source = map;
             this.iter = map.entrySet().iterator();
             this.columnFilter = columnFilter;
             this.dataRange = dataRange;
         }
 
+        @Override
+        public long getMinLocalDeletionTime()
+        {
+            long minLocalDeletionTime = Long.MAX_VALUE;
+            for (AtomicBTreePartition partition : source.values())
+                minLocalDeletionTime = EncodingStats.mergeMinLocalDeletionTime(minLocalDeletionTime, partition.stats());
+
+            return minLocalDeletionTime;
+        }
+        
         @Override
         public TableMetadata metadata()
         {

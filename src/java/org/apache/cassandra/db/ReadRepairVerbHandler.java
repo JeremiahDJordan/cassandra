@@ -27,12 +27,12 @@ public class ReadRepairVerbHandler extends AbstractMutationVerbHandler<Mutation>
 
     public void applyMutation(Mutation mutation)
     {
-        mutation.apply();
+        mutation.apply(WriteOptions.FOR_READ_REPAIR);
     }
 
     void applyMutation(Message<Mutation> message, InetAddressAndPort respondToAddress)
     {
-        applyMutation(message.payload);
+        applyMutation(message.payload.withOrigin(WriteOrigin.fromMessage(message)));
         MessagingService.instance().send(message.emptyResponse(), respondToAddress);
     }
 }

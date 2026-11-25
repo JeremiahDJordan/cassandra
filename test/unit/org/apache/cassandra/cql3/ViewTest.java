@@ -89,35 +89,17 @@ public class ViewTest extends ViewAbstractTest
                     "val text, " +
                     "PRIMARY KEY(k,c))");
 
-        try
-        {
+        Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
             createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE sval IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (sval,k,c)");
-            Assert.fail("Use of static column in a MV primary key should fail");
-        }
-        catch (Exception e)
-        {
-            Assert.assertTrue(e.getCause() instanceof InvalidRequestException);
-        }
+        });
 
-        try
-        {
+        Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
             createView("CREATE MATERIALIZED VIEW %s AS SELECT val, sval FROM %s WHERE val IS NOT NULL AND  k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (val, k, c)");
-            Assert.fail("Explicit select of static column in MV should fail");
-        }
-        catch (Exception e)
-        {
-            Assert.assertTrue(e.getCause() instanceof InvalidRequestException);
-        }
+        });
 
-        try
-        {
+        Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
             createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE val IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (val,k,c)");
-            Assert.fail("Implicit select of static column in MV should fail");
-        }
-        catch (Exception e)
-        {
-            Assert.assertTrue(e.getCause() instanceof InvalidRequestException);
-        }
+        });
 
         createView("CREATE MATERIALIZED VIEW %s AS SELECT val,k,c FROM %s WHERE val IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (val,k,c)");
 
@@ -176,15 +158,9 @@ public class ViewTest extends ViewAbstractTest
                     "k int PRIMARY KEY, " +
                     "count counter)");
 
-        try
-        {
+        Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
             createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE count IS NOT NULL AND k IS NOT NULL PRIMARY KEY (count,k)");
-            Assert.fail("MV on counter should fail");
-        }
-        catch (Exception e)
-        {
-            Assert.assertTrue(e.getCause() instanceof InvalidRequestException);
-        }
+        });
     }
 
     @Test
@@ -194,16 +170,9 @@ public class ViewTest extends ViewAbstractTest
                     "k int PRIMARY KEY, " +
                     "result duration)");
 
-        try
-        {
+        Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
             createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE result IS NOT NULL AND k IS NOT NULL PRIMARY KEY (result,k)");
-            Assert.fail("MV on duration should fail");
-        }
-        catch (Exception e)
-        {
-            Throwable cause = e.getCause();
-            Assert.assertEquals("duration type is not supported for PRIMARY KEY column 'result'", cause.getMessage());
-        }
+        }).withMessageContaining("duration type is not supported for PRIMARY KEY column 'result'");
     }
 
     @Test
@@ -463,14 +432,14 @@ public class ViewTest extends ViewAbstractTest
                                      "WHERE val IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (val,k,c)");
 
         cfs.enableAutoCompaction();
-        List<? extends Future<?>> futures = CompactionManager.instance.submitBackground(cfs);
+        Future<?> future = CompactionManager.instance.submitBackground(cfs);
 
         //Force a second MV on the same base table, which will restart the first MV builder...
         createView("CREATE MATERIALIZED VIEW %s AS SELECT val, k, c FROM %s " +
                    "WHERE val IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (val,k,c)");
 
         //Compact the base table
-        FBUtilities.waitOnFutures(futures);
+        FBUtilities.waitOnFuture(future);
 
         waitForViewBuild(mv1);
 
@@ -517,15 +486,10 @@ public class ViewTest extends ViewAbstractTest
         boolean enableMaterializedViews = DatabaseDescriptor.getMaterializedViewsEnabled();
         try
         {
-            DatabaseDescriptor.setMaterializedViewsEnabled(false);
-            createView("CREATE MATERIALIZED VIEW %s AS SELECT v FROM %s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
-            Assert.fail("Should not be able to create a materialized view if they are disabled");
-        }
-        catch (RuntimeException e)
-        {
-            Throwable cause = e.getCause();
-            Assertions.assertThat(cause).isInstanceOf(InvalidRequestException.class);
-            Assertions.assertThat(cause.getMessage()).contains("Materialized views are disabled");
+            Assertions.assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() -> {
+                DatabaseDescriptor.setMaterializedViewsEnabled(false);
+                createView("CREATE MATERIALIZED VIEW %s AS SELECT v FROM %s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+            }).withMessageContaining("Materialized views are disabled");
         }
         finally
         {

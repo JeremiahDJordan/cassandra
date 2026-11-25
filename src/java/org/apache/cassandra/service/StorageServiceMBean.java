@@ -447,17 +447,28 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, boolean reinsertOverflowedTTL, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
 
     /**
+     * @param bumpTTLTimestamp only valid with overwriteTTLMode NO_TTL: rewrite cells whose TTL is removed with their
+     *                         original timestamp incremented by one
+     */
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
+
+    /**
      * Verify (checksums of) the given keyspace.
      * If tableNames array is empty, all CFs are verified.
      *
      * The entire sstable will be read to ensure each cell validates if extendedVerify is true
+     * @deprecated See CNDB-10054
      */
+    @Deprecated(since = "CC4.0")
     public int verify(boolean extendedVerify, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException;
 
     /**
      * Kept for backward compatibility with existing clients.
+     * @deprecated See CNDB-10054
      */
+    @Deprecated(since = "CC4.0")
     public int verify(boolean extendedVerify, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException;
+    public int verify(boolean extendedVerify, boolean validateAllRows, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException;
 
     /**
      * Verify checksums of the given keyspace with extended options including SAI index validation.
@@ -894,7 +905,11 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int getSSTablePreemptiveOpenIntervalInMB();
     public void setSSTablePreemptiveOpenIntervalInMB(int intervalInMB);
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public boolean getMigrateKeycacheOnCompaction();
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public void setMigrateKeycacheOnCompaction(boolean invalidateKeyCacheOnCompaction);
     public boolean getInvalidateKeycacheOnSSTableDeletion();
     public void setInvalidateKeycacheOnSSTableDeletion(boolean invalidate);
@@ -1277,19 +1292,6 @@ public interface StorageServiceMBean extends NotificationEmitter
     public void setAutoOptimisePreviewRepairStreams(boolean enabled);
 
     // warning thresholds will be replaced by equivalent guardrails
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    int getTableCountWarnThreshold();
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    void setTableCountWarnThreshold(int value);
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    int getKeyspaceCountWarnThreshold();
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    void setKeyspaceCountWarnThreshold(int value);
-
     /** @deprecated See CASSANDRA-17194 */
     @Deprecated(since = "5.0")
     void setCompactionTombstoneWarningThreshold(int count);
@@ -1396,8 +1398,19 @@ public interface StorageServiceMBean extends NotificationEmitter
     boolean getPrioritizeSAIOverLegacyIndex();
     void setPrioritizeSAIOverLegacyIndex(boolean value);
 
+    /** @see org.apache.cassandra.config.StorageAttachedIndexOptions#non_strict_replica_filtering_enabled */
+    boolean getSAINonStrictReplicaFilteringEnabled();
+    /** Reads that have started keep the setting they started with. */
+    void setSAINonStrictReplicaFilteringEnabled(boolean value);
+
+    /** Has no effect, see {@link org.apache.cassandra.config.Config#force_optimized_index_status_format}. */
     boolean getForceOptimizedIndexStatusFormat();
     void setForceOptimizedIndexStatusFormat(boolean value);
+
+    /** @see org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck */
+    String getNewFeaturePeerVersionCheck();
+    /** @param value {@code messaging} or {@code none}, see {@link org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck} */
+    void setNewFeaturePeerVersionCheck(String value);
 
     void setPaxosRepairRaceWait(boolean paxosRepairCoordinatorWait);
 

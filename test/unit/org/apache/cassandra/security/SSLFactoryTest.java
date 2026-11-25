@@ -51,6 +51,7 @@ import javax.net.ssl.X509KeyManager;
 import org.apache.commons.io.FileUtils;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -69,6 +70,7 @@ import io.netty.handler.ssl.OpenSslSessionContext;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_TCACTIVE_OPENSSL;
 import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.NOT_REQUIRED;
 import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.REQUIRED;
 import static org.apache.cassandra.io.util.FileUtils.createDeletableTempFile;
@@ -96,6 +98,11 @@ public class SSLFactoryTest
 
     private ServerEncryptionOptions encryptionOptions;
 
+    @BeforeClass public static void setupClass()
+    {
+        DISABLE_TCACTIVE_OPENSSL.setBoolean(false);
+    }
+    
     @Before
     public void setup()
     {
@@ -103,7 +110,8 @@ public class SSLFactoryTest
         encryptionOptions = new Builder().withTrustStore(TlsTestUtils.SERVER_TRUSTSTORE_PATH)
                                          .withTrustStorePassword(TlsTestUtils.SERVER_TRUSTSTORE_PASSWORD)
                                          .withRequireClientAuth(NOT_REQUIRED)
-                                         .withCipherSuites("TLS_RSA_WITH_AES_128_CBC_SHA")
+                                         .withProtocol("TLSv1.3")
+                                         .withCipherSuites("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
                                          .withSslContextFactory(new ParameterizedClass(TestFileBasedSSLContextFactory.class.getName(),
                                                                                        new HashMap<>()))
                                          .build();

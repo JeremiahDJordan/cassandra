@@ -33,17 +33,18 @@ import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.concurrent.Transactional;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
+import io.github.jbellis.jvector.disk.IndexWriter;
+
 import static org.apache.cassandra.utils.Throwables.merge;
 
 /**
  * Adds buffering, mark, and fsyncing to OutputStream.  We always fsync on close; we may also
  * fsync incrementally if Config.trickle_fsync is enabled.
  */
-public class SequentialWriter extends BufferedDataOutputStreamPlus implements Transactional
+public class SequentialWriter extends BufferedDataOutputStreamPlus implements Transactional, IndexWriter
 {
     // absolute path to the given file
-    private final String filePath;
-    private final File file;
+    protected final File file;
 
     // Offset for start of buffer relative to underlying file
     protected long bufferOffset;
@@ -113,11 +114,14 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     }
 
     // TODO: we should specify as a parameter if we permit an existing file or not
-    private static FileChannel openChannel(File file, OpenOption... extraOptions)
+    private static FileChannel openChannel(File file, boolean readable, OpenOption... extraOptions)
     {
         try
         {
-            Set<OpenOption> options = new LinkedHashSet<>(Arrays.asList(StandardOpenOption.READ, StandardOpenOption.WRITE));
+            Set<OpenOption> options = new LinkedHashSet<>();
+            if (readable)
+                options.add(StandardOpenOption.READ);
+            options.add(StandardOpenOption.WRITE);
             options.addAll(Arrays.asList(extraOptions));
 
             if (file.exists())
@@ -160,7 +164,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
      */
     public SequentialWriter(File file)
     {
-       this(file, SequentialWriterOption.DEFAULT);
+        this(file, SequentialWriterOption.DEFAULT);
     }
 
     /**
@@ -182,13 +186,23 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
      */
     public SequentialWriter(File file, SequentialWriterOption option, boolean strictFlushing)
     {
-        this(file, option.allocateBuffer(), option, strictFlushing);
+        this(file, false, option, strictFlushing);
     }
 
     protected SequentialWriter(File file, ByteBuffer buffer, SequentialWriterOption option, boolean strictFlushing,
                                OpenOption... extraOpenOptions)
     {
-        super(openChannel(file, extraOpenOptions), buffer);
+        super(openChannel(file, false, extraOpenOptions), buffer);
+        this.strictFlushing = strictFlushing;
+        this.fchannel = (FileChannel) this.channel;
+        this.file = file;
+        this.filePath = file.absolutePath();
+        this.option = option;
+    }
+
+    public SequentialWriter(File file, boolean readable, SequentialWriterOption option, boolean strictFlushing)
+    {
+        super(openChannel(file, readable), option.allocateBuffer());
         this.strictFlushing = strictFlushing;
         this.fchannel = (FileChannel) this.channel;
         this.file = file;
@@ -219,7 +233,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
@@ -237,15 +251,18 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     @Override
     protected void doFlush(int count)
     {
-        flushData();
-
-        if (option.trickleFsync())
+        if (buffer.position() > 0)
         {
-            bytesSinceTrickleFsync += buffer.position();
-            if (bytesSinceTrickleFsync >= option.trickleFsyncByteInterval())
+            flushData();
+
+            if (option.trickleFsync())
             {
-                syncDataOnlyInternal();
-                bytesSinceTrickleFsync = 0;
+                bytesSinceTrickleFsync += buffer.position();
+                if (bytesSinceTrickleFsync >= option.trickleFsyncByteInterval())
+                {
+                    syncDataOnlyInternal();
+                    bytesSinceTrickleFsync = 0;
+                }
             }
         }
 
@@ -273,7 +290,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
         if (runPostFlush != null)
             runPostFlush.accept(getLastFlushOffset());
@@ -290,6 +307,8 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     {
         return current();
     }
+
+    // Page management using on-disk pages
 
     @Override
     public int maxBytesInPage()
@@ -313,6 +332,24 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     public long paddedPosition()
     {
         return PageAware.padded(position());
+    }
+
+    public void updateFileHandle(FileHandle.Builder fhBuilder)
+    {
+        // Set actual length to avoid having to read it off the file system.
+        fhBuilder.withLengthOverride(lastFlushOffset);
+    }
+
+    /**
+     * Some writers cannot feasibly calculate the exact length of a file. If any user needs to be able to store
+     * metadata at the end, they should use this function to ensure the content to be written can be addressed
+     * using `fileLength - bytesNeeded`.
+     *
+     * See PartitionIndexBuilder#complete and PartitionIndex#load for usage example.
+     */
+    public void establishEndAddressablePosition(int bytesNeeded) throws IOException
+    {
+        // Nothing to do when file length can be exactly determined.
     }
 
     /**
@@ -342,13 +379,8 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, getPath());
+            throw new FSReadError(e, getFile());
         }
-    }
-
-    public String getPath()
-    {
-        return filePath;
     }
 
     public File getFile()
@@ -403,7 +435,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, getPath());
+            throw new FSReadError(e, getFile());
         }
 
         bufferOffset = truncateTarget;
@@ -424,7 +456,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
@@ -445,6 +477,13 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         return txnProxy.commit(accumulate);
     }
 
+    /**
+     * Stop the operation after errors, i.e. close and release all held resources.
+     *
+     * Do not use this to interrupt a write operation running in another thread.
+     * This is thread-unsafe, releasing and cleaning the buffer while it is being written can have disastrous
+     * consequences (e.g. SIGSEGV).
+     */
     @Override
     public final Throwable abort(Throwable accumulate)
     {
@@ -452,7 +491,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     }
 
     @Override
-    public final void close()
+    public void close()
     {
         if (option.finishOnClose())
             txnProxy.finish();
@@ -484,7 +523,7 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
      */
     protected static class BufferedFileWriterMark implements DataPosition
     {
-        final long pointer;
+        public final long pointer;
 
         public BufferedFileWriterMark(long pointer)
         {

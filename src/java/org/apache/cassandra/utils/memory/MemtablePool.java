@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
+import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Timer;
 import com.google.common.annotations.VisibleForTesting;
@@ -50,6 +51,11 @@ public abstract class MemtablePool
     public final SubPool offHeap;
 
     public final Timer blockedOnAllocating;
+    /**
+     * Counter metric that registers blocked write immediately in contrast to Timer blockedOnAllocating that waits for
+     * allocation to register wait duration.
+     */
+    public final Counter blockedOnAllocatingCount;
     public final Gauge<Long> numPendingTasks;
 
     final WaitQueue hasRoom = newWaitQueue();
@@ -63,6 +69,7 @@ public abstract class MemtablePool
         this.cleaner = getCleaner(cleaner);
         MetricNameFactory nameFactory = new DefaultNameFactory(TYPE_NAME);
         blockedOnAllocating = CassandraMetricsRegistry.Metrics.timer(nameFactory.createMetricName("BlockedOnAllocation"));
+        blockedOnAllocatingCount = CassandraMetricsRegistry.Metrics.counter(nameFactory.createMetricName("BlockedOnAllocationTotal"));
         numPendingTasks = CassandraMetricsRegistry.Metrics.register(nameFactory.createMetricName("PendingFlushTasks"),
                                                                     () -> (long) this.cleaner.numPendingTasks());
     }
@@ -237,8 +244,9 @@ public abstract class MemtablePool
             return hasRoom;
         }
 
-        public Timer.Context blockedTimerContext()
+        public Timer.Context markMemoryBlockedOnAllocating()
         {
+            blockedOnAllocatingCount.inc();
             return blockedOnAllocating.time();
         }
     }

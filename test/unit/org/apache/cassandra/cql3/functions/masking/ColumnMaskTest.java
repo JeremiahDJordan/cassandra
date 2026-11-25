@@ -29,6 +29,7 @@ import com.datastax.driver.core.Session;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.functions.Arguments;
 import org.apache.cassandra.cql3.functions.FunctionFactory;
@@ -37,10 +38,12 @@ import org.apache.cassandra.cql3.functions.NativeFunction;
 import org.apache.cassandra.cql3.functions.NativeFunctions;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 
 import static java.lang.String.format;
 import static java.util.Collections.emptyList;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.cql3.functions.masking.ColumnMask.DISABLED_ERROR_MESSAGE;
 
 /**
@@ -112,17 +115,20 @@ public class ColumnMaskTest extends ColumnMaskTester
     @Test
     public void testVectors() throws Throwable
     {
-        // Create table with mask
-        String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<int, 3> MASKED WITH DEFAULT)");
-        assertColumnIsMasked(table, "v", "mask_default", emptyList(), emptyList());
+        try (WithProperties properties = new WithProperties().set(VECTOR_FLOAT_ONLY, false))
+        {
+            // Create table with mask
+            String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<int, 3> MASKED WITH DEFAULT)");
+            assertColumnIsMasked(table, "v", "mask_default", emptyList(), emptyList());
 
-        // Alter column mask
-        alterTable("ALTER TABLE %s ALTER v MASKED WITH mask_null()");
-        assertColumnIsMasked(table, "v", "mask_null", emptyList(), emptyList());
+            // Alter column mask
+            alterTable("ALTER TABLE %s ALTER v MASKED WITH mask_null()");
+            assertColumnIsMasked(table, "v", "mask_null", emptyList(), emptyList());
 
-        // Drop mask
-        alterTable("ALTER TABLE %s ALTER v DROP MASKED");
-        assertTableColumnsAreNotMasked("v");
+            // Drop mask
+            alterTable("ALTER TABLE %s ALTER v DROP MASKED");
+            assertTableColumnsAreNotMasked("v");
+        }
     }
 
     @Test
@@ -188,12 +194,12 @@ public class ColumnMaskTest extends ColumnMaskTester
     {
         // create table
         createTableName();
-        assertInvalidMessage("Function system.mask_inner requires an argument of type int, but found argument 'a' of type ascii",
+        assertInvalidMessage("Function system.mask_inner(string, int, int, [text]) requires an argument of type int, but found argument 'b' of type ascii",
                              formatQuery("CREATE TABLE %s (k int PRIMARY KEY, v text MASKED WITH mask_inner('a', 'b'))"));
 
         // alter table
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        assertInvalidMessage("Function system.mask_inner requires an argument of type int, but found argument 'a' of type ascii",
+        assertInvalidMessage("Function system.mask_inner(string, int, int, [text]) requires an argument of type int, but found argument 'b' of type ascii",
                              "ALTER TABLE %s ALTER v MASKED WITH mask_inner('a', 'b')");
         assertTableColumnsAreNotMasked("k", "v");
     }
@@ -575,7 +581,7 @@ public class ColumnMaskTest extends ColumnMaskTester
     private static final FunctionFactory NEGATIVE = new FunctionFactory("mask_negative", FunctionParameter.fixed(CQL3Type.Native.INT))
     {
         @Override
-        protected NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
+        protected NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args, List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
         {
             return new MaskingFunction(name, argTypes.get(0), argTypes.get(0))
             {

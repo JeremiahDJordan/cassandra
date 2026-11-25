@@ -20,6 +20,7 @@ package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,6 +29,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -37,15 +39,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import javax.annotation.Nullable;
 
 import javax.annotation.Nullable;
 
 import com.clearspring.analytics.stream.cardinality.CardinalityMergeException;
+import com.clearspring.analytics.stream.cardinality.ICardinality;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Ordering;
-import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
 
 import org.slf4j.Logger;
@@ -61,6 +63,8 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.apache.cassandra.db.lifecycle.AbstractLogTransaction;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -76,18 +80,20 @@ import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTable;
-import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
 import org.apache.cassandra.io.sstable.metadata.PartitionKeyUnion;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.CheckedFunction;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
@@ -97,21 +103,26 @@ import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.FileUtils.DuplicateHardlinkException;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.ReadPattern;
+import org.apache.cassandra.io.util.SliceDescriptor;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.BloomFilter;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Interval;
+import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.JVMStabilityInspector;
-import org.apache.cassandra.utils.NativeLibrary;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.RefCounted;
 import org.apache.cassandra.utils.concurrent.SelfRefCounted;
 import org.apache.cassandra.utils.concurrent.SharedCloseable;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
@@ -157,9 +168,9 @@ import static org.apache.cassandra.utils.concurrent.SharedCloseable.sharedCopyOr
  * <p>
  * TODO: fill in details about Tracker and lifecycle interactions for tools, and for compaction strategies
  */
-public abstract class SSTableReader extends SSTable implements UnfilteredSource, SelfRefCounted<SSTableReader>, Comparable<SSTableReader>
+public abstract class SSTableReader extends SSTable implements UnfilteredSource, SelfRefCounted<SSTableReader>, Comparable<SSTableReader>, CompactionSSTable
 {
-    private static final Logger logger = LoggerFactory.getLogger(SSTableReader.class);
+    protected static final Logger logger = LoggerFactory.getLogger(SSTableReader.class);
 
     private static final boolean TRACK_ACTIVITY = CassandraRelevantProperties.DISABLE_SSTABLE_ACTIVITY_TRACKING.getBoolean();
 
@@ -205,15 +216,6 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     public final UniqueIdentifier instanceId = TimeUUID.Generator.nextTimeUUID(UNIQUE_IDENTIFIER_FACTORY);
-
-    public static final Comparator<SSTableReader> firstKeyComparator = (o1, o2) -> o1.getFirst().compareTo(o2.getFirst());
-    public static final Ordering<SSTableReader> firstKeyOrdering = Ordering.from(firstKeyComparator);
-    public static final Comparator<SSTableReader> lastKeyComparator = (o1, o2) -> o1.getLast().compareTo(o2.getLast());
-
-    public static final Comparator<SSTableReader> idComparator = Comparator.comparing(t -> t.descriptor.id, SSTableIdFactory.COMPARATOR);
-    public static final Comparator<SSTableReader> idReverseComparator = idComparator.reversed();
-
-    public static final Comparator<SSTableReader> sizeComparator = (o1, o2) -> Longs.compare(o1.onDiskLength(), o2.onDiskLength());
 
     /**
      * maxDataAge is a timestamp in local server time (e.g. Global.currentTimeMilli) which represents an upper bound
@@ -275,6 +277,19 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
     protected final FileHandle dfile;
 
+    // Unlike readMeter, which is global and tracks access to data files, this meter
+    // is incremented as soon as the partition index is accessed with SinglePartitionReadCommand EQ. This includes
+    // the case where the sstable does not contain the partition the query was looking for.
+    // we use a restorable meter to gain access to the moving averages, we don't
+    // really restore it from disk
+    protected final Optional<RestorableMeter> partitionIndexReadMeter = BloomFilter.lazyLoading()
+                                                                      ? Optional.of(BloomFilter.lazyLoadingWindow() > 0
+                                                                                    // when window > 0, use rate at given window
+                                                                                    ? RestorableMeter.builder().withWindow(BloomFilter.lazyLoadingWindow()).build()
+                                                                                    // when window <= 0, it only cares about absolute count
+                                                                                    : RestorableMeter.builder().build())
+                                                                      : Optional.empty();
+
     // technically isCompacted is not necessary since it should never be unreferenced unless it is also compacted,
     // but it seems like a good extra layer of protection against reference counting bugs to not delete data based on that alone
     public final AtomicBoolean isSuspect = new AtomicBoolean(false);
@@ -284,15 +299,15 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
     public final SerializationHeader header;
 
-    private final InstanceTidier tidy;
+    protected final InstanceTidier tidy;
     private final Ref<SSTableReader> selfRef;
 
     private RestorableMeter readMeter;
 
     private volatile double crcCheckChance;
 
-    protected final DecoratedKey first;
-    protected final DecoratedKey last;
+    public final DecoratedKey first;
+    public final DecoratedKey last;
     public final AbstractBounds<Token> bounds;
     private final Interval<PartitionPosition, SSTableReader> interval;
 
@@ -305,7 +320,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * @param sstables SSTables to calculate key count
      * @return estimated key count
      */
-    public static long getApproximateKeyCount(Iterable<SSTableReader> sstables)
+    public static long getApproximateKeyCount(Iterable<? extends SSTableReader> sstables)
     {
         long count = -1;
 
@@ -321,7 +336,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
             try
             {
-                CompactionMetadata metadata = StatsComponent.load(sstable.descriptor).compactionMetadata();
+                CompactionMetadata metadata = sstable.getCompactionMetadata().orElse(null);
                 // If we can't load the CompactionMetadata, we are forced to estimate the keys using the index
                 // summary. (CASSANDRA-10676)
                 if (metadata == null)
@@ -357,6 +372,30 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 count += sstable.estimatedKeys();
         }
         return count;
+    }
+
+    /**
+     * The key cardinality estimator for the sstable, if it can be loaded.
+     *
+     * @return the sstable key cardinality estimator created during flush/compaction, or {@code null} if that estimator
+     * cannot be loaded for any reason.
+     */
+    @VisibleForTesting
+    public ICardinality keyCardinalityEstimator()
+    {
+        if (openReason == OpenReason.EARLY)
+            return null;
+
+        try
+        {
+            CompactionMetadata metadata = getCompactionMetadata().orElse(null);
+            return metadata == null ? null : metadata.cardinalityEstimator;
+        }
+        catch (IOException e)
+        {
+            logger.warn("Reading cardinality from Statistics.db failed for {}.", this, e);
+            return null;
+        }
     }
 
     public static SSTableReader open(SSTable.Owner owner, Descriptor descriptor)
@@ -413,6 +452,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                                      boolean validate,
                                      boolean isOffline)
     {
+        components = SSTableWatcher.instance.discoverComponents(descriptor, components);
         SSTableReaderLoadingBuilder<?, ?> builder = descriptor.getFormat().getReaderFactory().loadingBuilder(descriptor, metadata, components);
         return builder.build(owner, validate, !isOffline);
     }
@@ -476,6 +516,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         this.dfile = builder.getDataFile();
         this.maxDataAge = builder.getMaxDataAge();
         this.openReason = builder.getOpenReason();
+        this.compactionMetadata = builder.getCompactionMetadata();
         this.first = builder.getFirst();
         this.last = builder.getLast();
         this.interval = first == null || last == null ? null : Interval.create(first, last, this);
@@ -500,9 +541,10 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return last;
     }
 
-    public Interval<PartitionPosition, SSTableReader> getInterval()
+    @Override
+    public <S extends CompactionSSTable> Interval<PartitionPosition, S> getInterval()
     {
-        return interval;
+        return (Interval<PartitionPosition, S>) interval;
     }
 
     @Override
@@ -521,10 +563,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
     public DataIntegrityMetadata.FileDigestValidator maybeGetDigestValidator() throws IOException
     {
+        File dataFile = descriptor.fileFor(Components.DATA);
         if (descriptor.fileFor(Components.DIGEST).exists())
-            return new DataIntegrityMetadata.FileDigestValidator(descriptor.fileFor(Components.DATA), descriptor.fileFor(Components.DIGEST));
-        else
-            return null;
+            return new DataIntegrityMetadata.FileDigestValidator(dataFile, descriptor.fileFor(Components.DIGEST), ChecksumType.CRC32);
+        if (descriptor.fileFor(Components.DIGEST_CRC32C).exists())
+            return new DataIntegrityMetadata.FileDigestValidator(dataFile, descriptor.fileFor(Components.DIGEST_CRC32C), ChecksumType.CRC32C);
+        if (descriptor.fileFor(Components.DIGEST_CRC64NVME).exists())
+            return new DataIntegrityMetadata.FileDigestValidator(dataFile, descriptor.fileFor(Components.DIGEST_CRC64NVME), ChecksumType.CRC64NVME);
+        return null;
     }
 
     public static long getTotalBytes(Iterable<SSTableReader> sstables)
@@ -554,9 +600,27 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return this.descriptor.hashCode();
     }
 
+    @Override
     public String getFilename()
     {
         return dfile.path();
+    }
+
+    @Override
+    public Descriptor getDescriptor()
+    {
+        return descriptor;
+    }
+
+    @Override
+    public Path getFile()
+    {
+        return descriptor.pathFor(Components.DATA);
+    }
+
+    public SliceDescriptor getDataFileSliceDescriptor()
+    {
+        return dfile.sliceDescriptor;
     }
 
     public void setupOnline()
@@ -641,6 +705,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             b.setDataFile(sharedCopy ? sharedCopyOrNull(dfile) : dfile);
 
         b.setStatsMetadata(sstableMetadata);
+        b.setCompactionMetadata(compactionMetadata);
         b.setSerializationHeader(header);
         b.setMaxDataAge(maxDataAge);
         b.setOpenReason(openReason);
@@ -657,6 +722,29 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public RestorableMeter getReadMeter()
     {
         return readMeter;
+    }
+
+    @VisibleForTesting
+    @Nullable
+    public RestorableMeter getPartitionIndexReadMeter()
+    {
+        return partitionIndexReadMeter.orElse(null);
+    }
+
+    /**
+     * Called by {@link org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy} and other compaction
+     * strategies to determine the read hotness of this sstables, this method returna a "read hotness" which is
+     * calculated by looking at the last two hours read rate and dividing this number by the estimated number of keys.
+     * <p/>
+     * Note that some system tables do not have read meters, in which case this method will return zero.
+     *
+     * @return the last two hours read rate per estimated key
+     */
+    @Override
+    public double hotness()
+    {
+        // system tables don't have read meters, just use 0.0 for the hotness
+        return readMeter == null ? 0.0 : readMeter.twoHourRate() / estimatedKeys();
     }
 
     /**
@@ -727,12 +815,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         if (!compression)
             return 0;
 
-        return getCompressionMetadata().offHeapSize();
+        CompressionMetadata metadata = dfile.compressionMetadata().orElse(null);
+        return metadata != null ? metadata.offHeapSize() : 0;
     }
 
     /**
      * Calculates an estimate of the number of keys in the sstable represented by this reader.
      */
+    @Override
     public abstract long estimatedKeys();
 
     /**
@@ -772,6 +862,45 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
+     * Similar to {@link #getPositionsForRanges(Collection)}, but this method is allowed to return positions that
+     * cover "more" than strictly the provided ranges.
+     * <p>
+     * By allowing some imprecision, this method may be faster/avoid reads to the data file that are otherwise
+     * necessary. In practice, the positions returned by this method may be up to "one key off" for each bound of
+     * each range. In other words, say we pass range `(t_s, t_e]`, and let's denote by `k_i` the ith key in the
+     * underlying sstable. And suppose that `getPositionsForRanges([(t_s, t_e]])` returns `(k_s, k_e)` (with `s` < `e`),
+     * where `k_i` means the position to i-th key in the sstable. Then this method applied to this same range may return
+     * either one of `(k_s, k_e)` (same result), `(k_s-1, k_e)`, `(k_s, k_e+1)`, or `(k_s-1, k_e+1)`
+     * <p>
+     * Also note that as a consequence of this, the returned list of position bounds may have some strict overlap
+     * (the method could return something along the lines of `[(0, 100), (80, 200)]`). But all the starting positions
+     * and all the ending positions will still be ordered.
+     */
+    public List<PartitionPositionBounds> getApproximatePositionsForRanges(Collection<Range<Token>> ranges)
+    {
+        List<PartitionPositionBounds> positions = new ArrayList<>();
+        for (Range<Token> range : Range.normalize(ranges))
+        {
+            assert !range.isWrapAround() || range.right.isMinimum();
+            AbstractBounds<PartitionPosition> bounds = Range.makeRowRange(range);
+            PartitionPositionBounds pb = getApproximatePositionsForBounds(bounds);
+            if (pb != null)
+                positions.add(pb);
+        }
+        return positions;
+    }
+
+    /**
+     * This is to {@link #getPositionsForBounds(AbstractBounds)} what {@link #getApproximatePositionsForRanges(Collection)}
+     * is to {@link #getPositionsForRanges(Collection)}.
+     */
+    public PartitionPositionBounds getApproximatePositionsForBounds(AbstractBounds<PartitionPosition> bounds)
+    {
+        // Return the exact positions by default; this can be overridden by concrete sstable implementations.
+        return getPositionsForBounds(bounds);
+    }
+
+    /**
      * Get a list of data positions in this SSTable that correspond to the given list of bounds. This method will remove
      * non-covered intervals, but will not correct order or overlap in the supplied list, e.g. if bounds overlap, the
      * result will be sections of the data file that repeat the same positions.
@@ -801,19 +930,26 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public PartitionPositionBounds getPositionsForBounds(AbstractBounds<PartitionPosition> bounds)
     {
-        long left = getPosition(bounds.left, bounds.inclusiveLeft() ? Operator.GE : Operator.GT);
+        long rieLeft = getPosition(bounds.left, bounds.inclusiveLeft() ? Operator.GE : Operator.GT);
         // Note: getPosition will apply a moved start if the sstable is in MOVED_START state.
-        if (left < 0) // empty range
+        if (rieLeft < 0) // empty range
             return null;
+        long left = rieLeft;
 
-        long right = bounds.right.isMinimum() ? -1
-                                              : getPosition(bounds.right, bounds.inclusiveRight() ? Operator.GT
-                                                                                                  : Operator.GE);
-        if (right < 0) // right is beyond end
+        long rieRight = bounds.right.isMinimum() ? -1
+                                                 : getPosition(bounds.right, bounds.inclusiveRight() ? Operator.GT
+                                                                                                     : Operator.GE);
+        long right;
+        if (rieRight != -1)
+            right = rieRight;
+        else // right is beyond end
             right = uncompressedLength();   // this should also be correct for EARLY readers
 
-        if (left >= right) // empty range
+        if (left >= right)
+        {
+            // empty range
             return null;
+        }
 
         return new PartitionPositionBounds(left, right);
     }
@@ -856,6 +992,13 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             long lastEnd = 0;
             for (PartitionPositionBounds position : positionBounds)
             {
+                assert position.lowerPosition >= 0 : "the partition lower cannot be negative";
+                if (position.upperPosition == position.lowerPosition)
+                {
+                    continue;
+                }
+                assert position.upperPosition >= position.lowerPosition : "the partition upper position cannot be lower than lower position";
+
                 // The end of the chunk that contains the last required byte from the range.
                 long upperChunkEnd = compressionMetadata.chunkFor(position.upperPosition - 1).chunkEnd();
                 // The start of the chunk that contains the first required byte from the range.
@@ -901,7 +1044,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * @param op          The Operator defining matching keys: the nearest key to the target matching the operator wins.
      * @param updateStats true if updating stats and cache
      * @param listener    a listener used to handle internal events
-     * @return The index entry corresponding to the key, or null if the key is not present
+     * @return The index entry corresponding to the key, or -1 if the key is not present
      */
     protected long getPosition(PartitionPosition key,
                                Operator op,
@@ -956,6 +1099,16 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public abstract KeyReader keyReader(PartitionPosition key) throws IOException;
 
     /**
+     * Returns a {@link KeyReader} over all keys in the sstable that reads through scan readers, for a pass over the
+     * whole sstable that shouldn't populate the chunk cache. A scan reader of a compressed file holds a read-ahead
+     * buffer, so passes that keep the keys of many sstables open at once should use {@link #keyReader()}.
+     */
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return keyReader();
+    }
+
+    /**
      * Returns a {@link KeyIterator} over all keys in the sstable.
      */
     public KeyIterator keyIterator() throws IOException
@@ -966,6 +1119,15 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public abstract KeyIterator keyIterator(AbstractBounds<PartitionPosition> range) throws IOException;
 
     /**
+     * Returns a {@link KeyIterator} over all keys in the sstable that reads through scan readers, see
+     * {@link #keyReaderForScan()}.
+     */
+    public KeyIterator keyIteratorForScan() throws IOException
+    {
+        return new KeyIterator(keyReaderForScan(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
+    }
+
+    /**
      * Finds and returns the first key beyond a given token in this SSTable or null if no such key exists.
      */
     public abstract DecoratedKey firstKeyBeyond(PartitionPosition token);
@@ -974,6 +1136,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * Returns the length in bytes of the (uncompressed) data for this SSTable. For compressed files, this is not
      * the same thing as the on disk size (see {@link #onDiskLength()}).
      */
+    @Override
     public long uncompressedLength()
     {
         return dfile.dataLength();
@@ -996,9 +1159,21 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * The length in bytes of the on disk size for this SSTable. For compressed files, this is not the same thing
      * as the data length (see {@link #uncompressedLength()}).
      */
+    @Override
     public long onDiskLength()
     {
         return dfile.onDiskLength;
+    }
+
+    public long onDiskComponentsSize()
+    {
+        long total = 0;
+        for (Component component : components())
+        {
+            total += FileUtils.size(descriptor.pathFor(component));
+        }
+
+        return total;
     }
 
     @VisibleForTesting
@@ -1024,7 +1199,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * <p>
      * Calling it multiple times is usually buggy.
      */
-    public void markObsolete(Runnable tidier)
+    public void markObsolete(AbstractLogTransaction.ReaderTidier tidier)
     {
         if (logger.isTraceEnabled())
             logger.trace("Marking {} compacted", getFilename());
@@ -1039,9 +1214,22 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         }
     }
 
+    @Override
     public boolean isMarkedCompacted()
     {
         return tidy.global.obsoletion != null;
+    }
+
+    /**
+     * Used by CNDB to detect sstables marked as obsolete (compacted). Without obtaining the actual
+     * {@link SSTableReader} instance. See {@link #isMarkedCompacted()} that performs the same check for an
+     * exisiting reader instance.
+     * @see #isMarkedCompacted()
+     * @see #markObsolete(AbstractLogTransaction.ReaderTidier)
+     */
+    public static boolean isMarkedCompacted(Descriptor descriptor)
+    {
+        return GlobalTidy.hasTidier(descriptor);
     }
 
     public void markSuspect()
@@ -1058,9 +1246,16 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         isSuspect.getAndSet(false);
     }
 
+    @Override
     public boolean isMarkedSuspect()
     {
         return isSuspect.get();
+    }
+
+    @Override
+    public boolean isSuitableForCompaction()
+    {
+        return !isMarkedSuspect() && openReason != SSTableReader.OpenReason.EARLY;
     }
 
     /**
@@ -1132,7 +1327,6 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return new SSTableSimpleScanner(this, positionBounds == null ? Collections.emptyList() : Collections.singletonList(positionBounds), dfile.diskAccessMode());
     }
 
-
     /**
      * Create a {@link FileDataInput} for the data file of the sstable represented by this reader. This method returns
      * a newly opened resource which must be closed by the caller.
@@ -1141,7 +1335,9 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public FileDataInput getFileDataInput(long position)
     {
-        return dfile.createReader(position);
+        // While `FileDataInput` supports a `seek` method in practive, it's an interface predominently made for
+        // sequential access. If random access on the returned input is desired, caller should use `#openDataReader`
+        return dfile.createReader(position, ReadPattern.SEQUENTIAL);
     }
 
     /**
@@ -1168,7 +1364,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
     public void createLinks(String snapshotDirectoryPath, RateLimiter rateLimiter, boolean ephemeralSnapshot)
     {
-        createLinks(descriptor, components, snapshotDirectoryPath, rateLimiter, ephemeralSnapshot);
+        createLinks(descriptor, components(), snapshotDirectoryPath, rateLimiter, ephemeralSnapshot);
     }
 
     public static void createLinks(Descriptor descriptor, Set<Component> components, String snapshotDirectoryPath)
@@ -1189,7 +1385,8 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     {
         for (Component component : components)
         {
-            File sourceFile = descriptor.fileFor(component);
+            // Convert a potential RemotePath to a local one since RemotePaths don't support hard links.
+            File sourceFile = new File(descriptor.fileFor(component).absolutePath());
             if (!sourceFile.exists())
                 continue;
             if (null != limiter)
@@ -1207,38 +1404,40 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         }
     }
 
+    @Override
     public boolean isRepaired()
     {
         return sstableMetadata.repairedAt != ActiveRepairService.UNREPAIRED_SSTABLE;
     }
 
     /**
-     * Reads the key stored at the position saved in SASI.
-     * <p>
-     * When SASI is created, it uses key locations retrieved from {@link KeyReader#keyPositionForSecondaryIndex()}.
-     * This method is to read the key stored at such position. It is up to the concrete SSTable format implementation
-     * what that position means and which file it refers. The only requirement is that it is consistent with what
-     * {@link KeyReader#keyPositionForSecondaryIndex()} returns.
+     * Returns an instance of {@link IKeyFetcher} that can be used to fetch keys from this SSTable.
      *
-     * @return key if found, {@code null} otherwise
+     * @param isForSASI whether the key fetcher is for SASI index - SASI indexes may use a different source of keys
+     *                  depending on the SSTableFormat (for example index file vs data file). If false, the keys are
+     *                  fetched from the data file.
      */
-    public abstract DecoratedKey keyAtPositionFromSecondaryIndex(long keyPositionFromSecondaryIndex) throws IOException;
+    public abstract IKeyFetcher openKeyFetcher(boolean isForSASI);
 
+    @Override
     public boolean isPendingRepair()
     {
         return sstableMetadata.pendingRepair != ActiveRepairService.NO_PENDING_REPAIR;
     }
 
+    @Override
     public TimeUUID getPendingRepair()
     {
         return sstableMetadata.pendingRepair;
     }
 
+    @Override
     public long getRepairedAt()
     {
         return sstableMetadata.repairedAt;
     }
 
+    @Override
     public boolean isTransient()
     {
         return sstableMetadata.isTransient;
@@ -1267,6 +1466,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
         final static class Equals extends Operator
         {
+            @Override
             public int apply(int comparison)
             {
                 return -comparison;
@@ -1275,6 +1475,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
         final static class GreaterThanOrEqualTo extends Operator
         {
+            @Override
             public int apply(int comparison)
             {
                 return comparison >= 0 ? 0 : 1;
@@ -1283,6 +1484,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
         final static class GreaterThan extends Operator
         {
+            @Override
             public int apply(int comparison)
             {
                 return comparison > 0 ? 0 : 1;
@@ -1300,6 +1502,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return sstableMetadata.estimatedCellPerPartitionCount;
     }
 
+    @Override
     public double getEstimatedDroppableTombstoneRatio(long gcBefore)
     {
         return sstableMetadata.getEstimatedDroppableTombstoneRatio(gcBefore);
@@ -1315,21 +1518,25 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return sstableMetadata.compressionRatio;
     }
 
+    @Override
     public long getMinTimestamp()
     {
         return sstableMetadata.minTimestamp;
     }
 
+    @Override
     public long getMaxTimestamp()
     {
         return sstableMetadata.maxTimestamp;
     }
 
+    @Override
     public long getMinLocalDeletionTime()
     {
         return sstableMetadata.minLocalDeletionTime;
     }
 
+    @Override
     public long getMaxLocalDeletionTime()
     {
         return sstableMetadata.maxLocalDeletionTime;
@@ -1342,6 +1549,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * cell tombstone, no range tombstone maker and no expiring columns), but having it return {@code true} doesn't
      * guarantee it contains any as it may simply have non-expired cells.
      */
+    @Override
     public boolean mayHaveTombstones()
     {
         // A sstable is guaranteed to have no tombstones if minLocalDeletionTime is still set to its default,
@@ -1376,6 +1584,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                : (sstableMetadata.totalRows == 0 ? 0 : (int) (sstableMetadata.totalColumnsSet / sstableMetadata.totalRows));
     }
 
+    @Override
     public int getSSTableLevel()
     {
         return sstableMetadata.sstableLevel;
@@ -1384,12 +1593,21 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     /**
      * Mutate sstable level with a lock to avoid racing with entire-sstable-streaming and then reload sstable metadata
      */
+    @Override
     public void mutateLevelAndReload(int newLevel) throws IOException
     {
-        synchronized (tidy.global)
+        try
         {
-            descriptor.getMetadataSerializer().mutateLevel(descriptor, newLevel);
-            reloadSSTableMetadata();
+            synchronized (tidy.global)
+            {
+                descriptor.getMetadataSerializer().mutateLevel(descriptor, newLevel);
+                reloadSSTableMetadata();
+            }
+        }
+        catch (IOException e)
+        {
+            markSuspect();
+            throw e;
         }
     }
 
@@ -1424,6 +1642,17 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return sstableMetadata;
     }
 
+    /**
+     * This method accesses directly the compactionMetadata field without loading it from disk in case it was not loaded yet.
+     * It is used only by ForwardingSSTableReader in tests.
+     * @return the internal value of the field
+     */
+    @VisibleForTesting
+    Optional<CompactionMetadata> getCompactionMetadataUnsafe()
+    {
+        return compactionMetadata;
+    }
+
     public RandomAccessReader openDataReader()
     {
         return openDataReaderInternal(null, null, false);
@@ -1438,6 +1667,17 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public RandomAccessReader openDataReader(DiskAccessMode diskAccessMode)
     {
         return openDataReaderInternal(diskAccessMode, null, false);
+    }
+
+    public RandomAccessReader openDataReader(RateLimiter limiter, ReadPattern accessPattern)
+    {
+        assert limiter != null;
+        return dfile.createReader(limiter, accessPattern);
+    }
+
+    public RandomAccessReader openDataReader(ReadPattern accessPattern)
+    {
+        return dfile.createReader(accessPattern);
     }
 
     public RandomAccessReader openDataReaderForScan()
@@ -1487,7 +1727,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public void trySkipFileCacheBefore(DecoratedKey key)
     {
         long position = getPosition(key, SSTableReader.Operator.GE);
-        NativeLibrary.trySkipCache(descriptor.fileFor(Components.DATA).absolutePath(), 0, position < 0 ? 0 : position);
+        INativeLibrary.instance.trySkipCache(getDataFile(), 0, position < 0 ? 0 : position);
     }
 
     public ChannelProxy getDataChannel()
@@ -1513,6 +1753,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             readMeter.mark();
     }
 
+    /**
+     * Increment the total read count and read rate for accessing partition index.
+     */
+    public void incrementIndexReadCount()
+    {
+        partitionIndexReadMeter.ifPresent(RestorableMeter::mark);
+    }
+
     public EncodingStats stats()
     {
         // We could return sstable.header.stats(), but this may not be as accurate than the actual sstable stats (see
@@ -1520,16 +1768,19 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return sstableMetadata.encodingStats;
     }
 
+    @Override
     public Ref<SSTableReader> tryRef()
     {
         return selfRef.tryRef();
     }
 
+    @Override
     public Ref<SSTableReader> selfRef()
     {
         return selfRef;
     }
 
+    @Override
     public Ref<SSTableReader> ref()
     {
         return selfRef.ref();
@@ -1565,10 +1816,13 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
-     * The method verifies whether the sstable may contain the provided key. The method does approximation using
-     * Bloom filter if it is present and if it is not, performs accurate check in the index.
+     * @return true if global reference exists for the physical sstable corresponding to the provided descriptor.
      */
-    public abstract boolean mayContainAssumingKeyIsInRange(DecoratedKey key);
+    @VisibleForTesting
+    public static boolean hasGlobalReference(Descriptor descriptor)
+    {
+        return GlobalTidy.exists(descriptor);
+    }
 
     /**
      * One instance per SSTableReader we create.
@@ -1584,7 +1838,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         private final Descriptor descriptor;
         private final WeakReference<Owner> owner;
 
-        private List<? extends AutoCloseable> closeables;
+        private List<AutoCloseable> closeables;
         private Runnable runOnClose;
 
         private boolean isReplaced = false;
@@ -1599,7 +1853,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         public void setup(SSTableReader reader, boolean trackHotness, Collection<? extends AutoCloseable> closeables)
         {
             // get a new reference to the shared descriptor-type tidy
-            this.globalRef = GlobalTidy.get(reader);
+            this.globalRef = GlobalTidy.get(reader.getDescriptor());
             this.global = globalRef.get();
             if (trackHotness)
                 global.ensureReadMeter();
@@ -1612,6 +1866,12 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         {
             this.descriptor = descriptor;
             this.owner = new WeakReference<>(owner);
+        }
+
+        public void addCloseable(AutoCloseable closeable)
+        {
+            if (closeable != null)
+                closeables.add(closeable); // Last added is first to be closed.
         }
 
         @Override
@@ -1635,63 +1895,75 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 barrier = null;
             }
 
-            ScheduledExecutors.nonPeriodicTasks.execute(new Runnable()
-            {
-                public void run()
-                {
-                    logger.trace("Async instance tidier for {}, before barrier", descriptor);
-
-                    if (barrier != null)
-                        barrier.await();
-
-                    logger.trace("Async instance tidier for {}, after barrier", descriptor);
-
-                    Throwable exceptions = null;
-                    if (runOnClose != null) try
-                    {
-                        runOnClose.run();
-                    }
-                    catch (RuntimeException | Error ex)
-                    {
-                        logger.error("Failed to run on-close listeners for sstable " + descriptor.baseFile(), ex);
-                        exceptions = ex;
-                    }
-
-                    Throwable closeExceptions = Throwables.close(null, Iterables.filter(closeables, Objects::nonNull));
-                    if (closeExceptions != null)
-                    {
-                        logger.error("Failed to close some sstable components of " + descriptor.baseFile(), closeExceptions);
-                        exceptions = Throwables.merge(exceptions, closeExceptions);
-                    }
-
-                    try
-                    {
-                        globalRef.release();
-                    }
-                    catch (RuntimeException | Error ex)
-                    {
-                        logger.error("Failed to release the global ref of " + descriptor.baseFile(), ex);
-                        exceptions = Throwables.merge(exceptions, ex);
-                    }
-
-                    if (exceptions != null)
-                        JVMStabilityInspector.inspectThrowable(exceptions);
-
-                    logger.trace("Async instance tidier for {}, completed", descriptor);
-                }
-
-                @Override
-                public String toString()
-                {
-                    return "Tidy " + descriptor.ksname + '.' + descriptor.cfname + '-' + descriptor.id;
-                }
-            });
+            Runnable cleanup = new CleanupTask(barrier);
+            ScheduledExecutors.nonPeriodicTasks.execute(cleanup);
         }
 
-        @Override
         public String name()
         {
             return descriptor.toString();
+        }
+
+        private class CleanupTask implements Runnable
+        {
+            private final OpOrder.Barrier barrier;
+
+            public CleanupTask(OpOrder.Barrier barrier) {
+                this.barrier = barrier;
+            }
+
+            @Override
+            public void run()
+            {
+                if (logger.isTraceEnabled())
+                    logger.trace("Async instance tidier for {}, before barrier", descriptor);
+
+                if (barrier != null)
+                    barrier.await();
+
+                if (logger.isTraceEnabled())
+                    logger.trace("Async instance tidier for {}, after barrier", descriptor);
+
+                Throwable exceptions = null;
+                if (runOnClose != null) try
+                {
+                    runOnClose.run();
+                }
+                catch (RuntimeException | Error ex)
+                {
+                    logger.error("Failed to run on-close listeners for sstable " + descriptor.baseFile(), ex);
+                    exceptions = ex;
+                }
+
+                Throwable closeExceptions = Throwables.close(null, Iterables.filter(closeables, Objects::nonNull));
+                if (closeExceptions != null)
+                {
+                    logger.error("Failed to close some sstable components of " + descriptor.baseFile(), closeExceptions);
+                    exceptions = Throwables.merge(exceptions, closeExceptions);
+                }
+
+                try
+                {
+                    globalRef.release();
+                }
+                catch (RuntimeException | Error ex)
+                {
+                    logger.error("Failed to release the global ref of " + descriptor.baseFile(), ex);
+                    exceptions = Throwables.merge(exceptions, ex);
+                }
+
+                if (exceptions != null)
+                    JVMStabilityInspector.inspectThrowable(exceptions);
+
+                if (logger.isTraceEnabled())
+                    logger.trace("Async instance tidier for {}, completed", descriptor);
+            }
+
+            @Override
+            public String toString()
+            {
+                return "Tidy " + descriptor.ksname + '.' + descriptor.cfname + '-' + descriptor.id;
+            }
         }
     }
 
@@ -1703,7 +1975,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      * and stash a reference to it to be released when they are. Once all such references are
      * released, this shared tidy will be performed.
      */
-    static final class GlobalTidy implements Tidy
+    public static final class GlobalTidy implements RefCounted.Tidy
     {
         static final WeakReference<ScheduledFuture<?>> NULL = new WeakReference<>(null);
         // keyed by descriptor, mapping to the shared GlobalTidy for that descriptor
@@ -1717,13 +1989,13 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         // sstable have been released
         private WeakReference<ScheduledFuture<?>> readMeterSyncFuture = NULL;
         // shared state managing if the logical sstable has been compacted; this is used in cleanup
-        private volatile Runnable obsoletion;
+        private volatile AbstractLogTransaction.ReaderTidier obsoletion;
         // Coordination state for SAI index rebuilds and ZCS for this SSTable.
         final SSTableStreamRebuildState streamRebuildState = new SSTableStreamRebuildState();
 
-        GlobalTidy(final SSTableReader reader)
+        GlobalTidy(Descriptor descriptor)
         {
-            this.desc = reader.descriptor;
+            this.desc = descriptor;
         }
 
         void ensureReadMeter()
@@ -1737,6 +2009,13 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             if (!TRACK_ACTIVITY || SchemaConstants.isLocalSystemKeyspace(desc.ksname) || DatabaseDescriptor.isClientOrToolInitialized())
             {
                 readMeter = null;
+                readMeterSyncFuture = NULL;
+                return;
+            }
+
+            if (!DatabaseDescriptor.supportsSSTableReadMeter())
+            {
+                readMeter = RestorableMeter.createWithDefaultRates();
                 readMeterSyncFuture = NULL;
                 return;
             }
@@ -1765,48 +2044,142 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             }
         }
 
-        public void tidy()
+        /**
+         * Used by CNDB RepairRemoteStorageHandler to abort existing tidier before reloading sstable with orphan reference
+         *
+         * @return sstable reader tidier if exists
+         */
+        @Nullable
+        public AbstractLogTransaction.ReaderTidier getTidier()
         {
-            lookup.remove(desc);
-
-            if (obsoletion != null)
-                obsoletion.run();
-
-            // don't ideally want to dropPageCache for the file until all instances have been released
-            for (Component c : desc.discoverComponents())
-                NativeLibrary.trySkipCache(desc.fileFor(c).absolutePath(), 0, 0);
+            return obsoletion;
         }
 
+        /**
+         * Used by CNDB RepairRemoteStorageHandler to reset reader tidier before reloading sstable with orphan reference
+         * @param tidier new reader tidier for the global tidy. could be null
+         */
+        public void setTidier(@Nullable AbstractLogTransaction.ReaderTidier tidier)
+        {
+            this.obsoletion = tidier;
+        }
+
+        public void tidy()
+        {
+            // Before proceeding with lookup.remove(desc) and with the tidier,
+            // make sure this instance is actually the one stored in the lookup.
+            // If there is no instance stored, or if the referent is not this
+            // instance, then this GlobalTidy instance was created in GlobalTidy.get()
+            // because of a race, and should not remove the real tidy from the lookup,
+            // or perform any cleanup
+            Ref<GlobalTidy> existing = lookup.get(desc);
+            if (existing == null || !existing.refers(this))
+            {
+                return;
+            }
+
+            try
+            {
+                // don't ideally want to dropPageCache for the file until all instances have been released
+                StorageProvider.instance.invalidateFileSystemCache(desc, obsoletion != null);
+
+                if (obsoletion != null)
+                    obsoletion.commit();
+            }
+            finally
+            {
+                // remove reference after deleting local files, to avoid racing with {@link GlobalTidy#exists}
+                boolean removed = lookup.remove(desc, existing);
+                if (!removed)
+                {
+                    throw new IllegalStateException("the reference changed behind our back? existing: " + existing + ", in lookup: " + lookup.get(desc));
+                }
+            }
+        }
+
+        @Override
         public String name()
         {
             return desc.toString();
         }
 
         // get a new reference to the shared GlobalTidy for this sstable
-        public static Ref<GlobalTidy> get(SSTableReader sstable)
+        public static Ref<GlobalTidy> get(Descriptor descriptor)
         {
-            Descriptor descriptor = sstable.descriptor;
-
-            while (true)
+            for (Ref<GlobalTidy> globallySharedTidy = null;;)
             {
-                Ref<GlobalTidy> ref = lookup.get(descriptor);
-                if (ref == null)
+                if (globallySharedTidy == null)
                 {
-                    final GlobalTidy tidy = new GlobalTidy(sstable);
-                    ref = new Ref<>(tidy, tidy);
-                    Ref<GlobalTidy> ex = lookup.putIfAbsent(descriptor, ref);
-                    if (ex == null)
-                        return ref;
-                    ref = ex;
+                    globallySharedTidy = lookup.get(descriptor);
                 }
+                if (globallySharedTidy != null)
+                {
+                    // there's a potentialy alive ref in our lookup table;
+                    // try to bump the counter
+                    Ref<GlobalTidy> newRef = globallySharedTidy.tryRef();
+                    if (newRef != null)
+                    {
+                        // the Ref was alive, bumping ref count succeeded.
+                        // we're ok to return the newRef
+                        return newRef;
+                    }
+                    else
+                    {
+                        // bumping ref count failed => ref count dropped to zero; tidy is in progress
+                        // globallySharedTidy is a dead reference
+                        // active waiting for tidy to complete and remove
+                        // the old entry from the lookup table;
+                        globallySharedTidy = null;
+                        Thread.yield();
+                    }
+                }
+                else
+                {
+                    // there is no entry in the lookup table for this sstable
+                    // let's create one and memoize it (if we're lucky)
 
-                Ref<GlobalTidy> newRef = ref.tryRef();
-                if (newRef != null)
-                    return newRef;
-
-                // raced with tidy
-                lookup.remove(descriptor, ref);
+                    final GlobalTidy tidy = new GlobalTidy(descriptor);
+                    Ref<GlobalTidy> newRef = new Ref<>(tidy, tidy);
+                    globallySharedTidy = lookup.putIfAbsent(descriptor, newRef);
+                    if (globallySharedTidy != null)
+                    {
+                        // we raced with another put; tough luck, lets try again
+                        // we've got to clean up the just-created Ref
+                        // it's OK to close this Ref because GlobalTidy.tidy() is a no-op if
+                        // the ref in lookup is different
+                        newRef.close();
+                    }
+                    else
+                    {
+                        // put succeeded; returning reference
+                        return newRef;
+                    }
+                }
             }
+        }
+
+        public static boolean exists(Descriptor descriptor)
+        {
+            return lookup.containsKey(descriptor);
+        }
+
+        private static boolean hasTidier(Descriptor descriptor)
+        {
+            Ref<GlobalTidy> globalTidyRef = lookup.get(descriptor);
+            if (globalTidyRef != null)
+            {
+                try
+                {
+                    GlobalTidy globalTidy = globalTidyRef.get();
+                    if (globalTidy != null)
+                        return globalTidy.obsoletion != null;
+                }
+                catch (AssertionError e)
+                {
+                    // ignore, we're just checking if the tidier exists
+                }
+            }
+            return false;
         }
     }
 
@@ -1841,6 +2214,12 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 return false;
             PartitionPositionBounds that = (PartitionPositionBounds) o;
             return lowerPosition == that.lowerPosition && upperPosition == that.upperPosition;
+        }
+
+        @Override
+        public String toString()
+        {
+            return String.format("(%d, %d)", lowerPosition, upperPosition);
         }
     }
 
@@ -1956,7 +2335,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     private long bytesOnDisk(boolean logical)
     {
         long bytes = 0;
-        for (Component component : components)
+        for (Component component : components())
         {
             // Only the data file is compressable.
             bytes += logical && component == Components.DATA && compression
@@ -1973,7 +2352,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
-     * Returns a new verifier for this sstable. Note that the reader must match the provided cfs.
+     * Returns a new verifier for this sstable. Note that the reader must match the provided cfs unless cfs is null.
      */
     public abstract IVerifier getVerifier(ColumnFamilyStore cfs,
                                           OutputHandler outputHandler,
@@ -2030,6 +2409,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     {
         private long maxDataAge;
         private StatsMetadata statsMetadata;
+        private Optional<CompactionMetadata> compactionMetadata;
         private OpenReason openReason;
         private SerializationHeader serializationHeader;
         private FileHandle dataFile;
@@ -2053,6 +2433,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         {
             Preconditions.checkNotNull(statsMetadata);
             this.statsMetadata = statsMetadata;
+            return (B) this;
+        }
+
+        public B setCompactionMetadata(Optional<CompactionMetadata> compactionMetadata)
+        {
+            // We can be given null, if a source SSTableReader has not yet read it; in this case we should leave
+            // this builder in the same state.
+            this.compactionMetadata = compactionMetadata;
             return (B) this;
         }
 
@@ -2101,6 +2489,11 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         public StatsMetadata getStatsMetadata()
         {
             return statsMetadata;
+        }
+
+        public Optional<CompactionMetadata> getCompactionMetadata()
+        {
+            return compactionMetadata;
         }
 
         public OpenReason getOpenReason()

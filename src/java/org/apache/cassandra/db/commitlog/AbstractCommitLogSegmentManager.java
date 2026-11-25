@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
@@ -62,6 +63,7 @@ import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.NO
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Interrupts.SYNCHRONIZED;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.SAFE;
 import static org.apache.cassandra.db.commitlog.CommitLogSegment.Allocation;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
 
 /**
@@ -73,8 +75,14 @@ public abstract class AbstractCommitLogSegmentManager
     static final Logger logger = LoggerFactory.getLogger(AbstractCommitLogSegmentManager.class);
 
     /**
+     * The latest id to replay, which is also the base for the next id: kept separate for clarity.
+     */
+    private volatile long replayLimitId = 0;
+    private volatile long idBase = 0;
+
+    /**
      * Segment that is ready to be used. The management thread fills this and blocks until consumed.
-     *
+     * <p>
      * A single management thread produces this, and consumers are already synchronizing to make sure other work is
      * performed atomically with consuming this. Volatile to make sure writes by the management thread become
      * visible (ordered/lazySet would suffice). Consumers (advanceAllocatingFrom and discardAvailableSegment) must
@@ -84,17 +92,19 @@ public abstract class AbstractCommitLogSegmentManager
 
     private final WaitQueue segmentPrepared = newWaitQueue();
 
-    /** Active segments, containing unflushed data. The tail of this queue is the one we allocate writes to */
+    /**
+     * Active segments, containing unflushed data. The tail of this queue is the one we allocate writes to
+     */
     private final ConcurrentLinkedQueue<CommitLogSegment> activeSegments = new ConcurrentLinkedQueue<>();
 
     /**
      * The segment we are currently allocating commit log records to.
-     *
+     * <p>
      * Written by advanceAllocatingFrom which synchronizes on 'this'. Volatile to ensure reads get current value.
      */
     private volatile CommitLogSegment allocatingFrom = null;
 
-    final String storageDirectory;
+    final File storageDirectory;
 
     /**
      * Tracks commitlog size, in multiples of the segment size.  We need to do this so we can "promise" size
@@ -103,6 +113,8 @@ public abstract class AbstractCommitLogSegmentManager
      * on the manager thread, which will take a ms or two).
      */
     private final AtomicLong size = new AtomicLong();
+
+    public static volatile CommitLogSegmentHandler commitLogSegmentHandler = new CommitLogSegmentHandler();
 
     @VisibleForTesting
     Interruptible executor;
@@ -114,10 +126,13 @@ public abstract class AbstractCommitLogSegmentManager
 
     private volatile SimpleCachedBufferPool bufferPool;
 
-    AbstractCommitLogSegmentManager(final CommitLog commitLog, String storageDirectory)
+    private final static AtomicInteger nextId = new AtomicInteger(1);
+
+    AbstractCommitLogSegmentManager(final CommitLog commitLog, File storageDirectory)
     {
         this.commitLog = commitLog;
         this.storageDirectory = storageDirectory;
+        init();
     }
 
     private CommitLogSegment.Builder createSegmentBuilder(CommitLog.Configuration config)
@@ -140,6 +155,10 @@ public abstract class AbstractCommitLogSegmentManager
         {
             return new MemoryMappedSegment.MemoryMappedSegmentBuilder(this);
         }
+        else if (config.diskAccessMode == DiskAccessMode.standard)
+        {
+            return new UncompressedSegment.UncompressedSegmentBuilder(this);
+        }
 
         throw new AssertionError("Unsupported disk access mode: " + config.diskAccessMode);
     }
@@ -149,6 +168,38 @@ public abstract class AbstractCommitLogSegmentManager
         return commitLog.configuration;
     }
 
+    private void init()
+    {
+        AtomicLong id = new AtomicLong();
+        FileUtils.listPaths(storageDirectory.toPath()).forEach(file -> {
+            long maxId = Long.MIN_VALUE;
+            String fileName = file.getFileName().toString();
+            if (CommitLogDescriptor.isValid(fileName))
+                maxId = Math.max(CommitLogDescriptor.fromFileName(fileName).id, maxId);
+
+            id.set(maxId);
+        });
+        replayLimitId = idBase = Math.max(currentTimeMillis(), id.get() + 1);
+    }
+
+    long getNextId()
+    {
+        return idBase + nextId.getAndIncrement();
+    }
+
+    boolean shouldReplay(String name)
+    {
+        return CommitLogDescriptor.fromFileName(name).id < replayLimitId;
+    }
+
+    /**
+     * FOR TESTING PURPOSES.
+     */
+    void resetReplayLimit()
+    {
+        replayLimitId = getNextId();
+    }
+    
     void start()
     {
         assert this.segmentBuilder == null;
@@ -176,7 +227,15 @@ public abstract class AbstractCommitLogSegmentManager
                     case SHUTTING_DOWN:
                         // If shutdown() started and finished during segment creation, we are now left with a
                         // segment that no one will consume. Discard it.
-                        discardAvailableSegment();
+                        // Synchronize on 'this' (the AllocatorRunnable) for the same reason as the NORMAL path:
+                        // the InfiniteLoopExecutor uses SYNCHRONIZED interrupts, meaning thread.interrupt() is
+                        // delivered while holding this monitor. Holding it here prevents a new interrupt from
+                        // arriving mid-IO (channel.force / channel.write) and causing ClosedByInterruptException.
+                        synchronized (this)
+                        {
+                            interrupted = Thread.interrupted();
+                            discardAvailableSegment();
+                        }
                         return;
 
                     case NORMAL:
@@ -207,7 +266,11 @@ public abstract class AbstractCommitLogSegmentManager
             {
                 if (!CommitLog.handleCommitError("Failed managing commit log segments", t))
                 {
-                    discardAvailableSegment();
+                    synchronized (this)
+                    {
+                        Thread.interrupted();
+                        discardAvailableSegment();
+                    }
                     throw new TerminateException();
                 }
 
@@ -234,7 +297,11 @@ public abstract class AbstractCommitLogSegmentManager
 
             if (interrupted)
             {
-                discardAvailableSegment();
+                synchronized (this)
+                {
+                    Thread.interrupted(); // clear any residual interrupt flag before IO
+                    discardAvailableSegment();
+                }
                 throw new InterruptedException();
             }
         }
@@ -359,7 +426,14 @@ public abstract class AbstractCommitLogSegmentManager
     void forceRecycleAll(Collection<TableId> droppedTables)
     {
         List<CommitLogSegment> segmentsToRecycle = new ArrayList<>(activeSegments);
-        CommitLogSegment last = segmentsToRecycle.isEmpty() ? null : segmentsToRecycle.get(segmentsToRecycle.size() - 1);
+
+        if (segmentsToRecycle.isEmpty())
+        {
+            logger.debug("No segments to recycle");
+            return;
+        }
+        
+        CommitLogSegment last = segmentsToRecycle.get(segmentsToRecycle.size() - 1);
         advanceAllocatingFrom(last);
 
         // wait for the commit log modifications
@@ -422,9 +496,12 @@ public abstract class AbstractCommitLogSegmentManager
      */
     void handleReplayedSegment(final File file)
     {
-        // (don't decrease managed size, since this was never a "live" segment)
-        logger.trace("(Unopened) segment {} is no longer needed and will be deleted now", file);
-        FileUtils.deleteWithConfirm(file);
+        handleReplayedSegment(file, false, false);
+    }
+
+    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    {
+        commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
     }
 
     /**
@@ -516,8 +593,10 @@ public abstract class AbstractCommitLogSegmentManager
         shutdown();
         try
         {
-            // On heavily loaded test envs we need a longer wait
-            assert awaitTermination(5L, TimeUnit.MINUTES) : "Assert waiting for termination failed on " + FBUtilities.now().toString();
+            // On heavily loaded test envs we need a longer wait.
+            // Not inside the assert: it is not evaluated with assertions disabled.
+            boolean terminated = awaitTermination(5L, TimeUnit.MINUTES);
+            assert terminated : "Assert waiting for termination failed on " + FBUtilities.now().toString();
         }
         catch (InterruptedException e)
         {
@@ -602,7 +681,7 @@ public abstract class AbstractCommitLogSegmentManager
      */
     CommitLogPosition getCurrentPosition()
     {
-        return allocatingFrom.getCurrentCommitLogPosition();
+        return allocatingFrom != null ? allocatingFrom.getCurrentCommitLogPosition() : CommitLogPosition.NONE;
     }
 
     /**

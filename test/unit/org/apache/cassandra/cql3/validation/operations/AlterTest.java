@@ -18,25 +18,30 @@
 package org.apache.cassandra.cql3.validation.operations;
 
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.memtable.TestMemtable;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.schema.MemtableParams;
-import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_MEMTABLE_SHARD_COUNT;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -45,6 +50,15 @@ import static org.junit.Assert.fail;
 
 public class AlterTest extends CQLTester
 {
+    @BeforeClass
+    public static void setUpClass()
+    {
+        // AlterTest uses Murmur3 partitioner, but injects OrderPreservingPartitioner.StringToken
+        // into TokenMetadata; expect trouble
+        TRIE_MEMTABLE_SHARD_COUNT.setString("1");
+        CQLTester.setUpClass();
+    }
+
     @Test
     public void testNonFrozenCollectionsAreIncompatibleWithBlob() throws Throwable
     {
@@ -514,6 +528,25 @@ public class AlterTest extends CQLTester
                                            "ALTER KEYSPACE %s WITH replication={ 'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2 , 'INVALID_DC': 1}");
     }
 
+    /**
+     * Test that when cassandra.dc_skip_name_validation=true nothing is thrown when altering a keyspace to invalid DC option in replication configuration.
+     */
+    @Test
+    public void testAlterKeyspaceWithNTSAcceptsAnyDataCenterNamesIfValidationIgnored() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION, true))
+        {
+            // Create a keyspace with expected DC name.
+            createKeyspace("CREATE KEYSPACE %s WITH replication = {'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2 }");
+
+            // try modifying the keyspace
+            alterKeyspace("ALTER KEYSPACE %s WITH replication = { 'class' : 'NetworkTopologyStrategy', 'INVALID_DC' : 2 }");
+
+            // Mix valid and invalid
+            alterKeyspace("ALTER KEYSPACE %s WITH replication={ 'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2 , 'INVALID_DC': 1}");
+        }
+    }
+
     @Test
     public void testAlterKeyspaceWithMultipleInstancesOfSameDCThrowsSyntaxException() throws Throwable
     {
@@ -606,6 +639,64 @@ public class AlterTest extends CQLTester
     }
 
     @Test
+    public void testRenameToDroppedColumnName() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c int, PRIMARY KEY (pk, ck))");
+        execute("ALTER TABLE %s DROP c");
+        assertInvalidMessage("Cannot rename column ck to c in table '" + KEYSPACE + '.' + currentTable() + "'; a dropped column with that name exists",
+                             "ALTER TABLE %s RENAME ck TO c");
+        assertInvalidMessage("a dropped column with that name exists", "ALTER TABLE %s RENAME pk TO c");
+    }
+
+    @Test
+    public void testLoadSSTablesWithDroppedColumnNamedLikePrimaryKeyColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c int, v int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, c, v) VALUES (1, 1, 1, 1)");
+        flush();
+        execute("ALTER TABLE %s DROP c");
+
+        // a primary key column renamed to the name of the dropped column (ALTER TABLE rejects this rename)
+        SchemaTestUtil.announceTableUpdate(currentTableMetadata().unbuild()
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("ck", false),
+                                                                                         ColumnIdentifier.getInterned("c", false))
+                                                                 .build());
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.clearUnsafe();
+        assertTrue(cfs.getLiveSSTables().isEmpty());
+        cfs.loadNewSSTables();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertRows(execute("SELECT * FROM %s"), row(1, 1, 1));
+    }
+
+    @Test
+    public void testLoadSSTablesWithDroppedCollectionsNamedLikePrimaryKeyColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c list<int>, s set<int> static, v int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, c, s, v) VALUES (1, 1, [1, 2], {1, 2}, 1)");
+        flush();
+        execute("ALTER TABLE %s DROP c");
+        execute("ALTER TABLE %s DROP s");
+
+        // primary key columns renamed to the names of the dropped non-frozen collections (ALTER TABLE rejects this
+        // rename): the sstable's columns are not read as primary key columns, which can't be non-frozen collections
+        SchemaTestUtil.announceTableUpdate(currentTableMetadata().unbuild()
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("ck", false),
+                                                                                         ColumnIdentifier.getInterned("c", false))
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("pk", false),
+                                                                                         ColumnIdentifier.getInterned("s", false))
+                                                                 .build());
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.clearUnsafe();
+        assertTrue(cfs.getLiveSSTables().isEmpty());
+        cfs.loadNewSSTables();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertRows(execute("SELECT * FROM %s"), row(1, 1, 1));
+    }
+
+    @Test
     // tests CASSANDRA-9565
     public void testDoubleWith() throws Throwable
     {
@@ -620,22 +711,41 @@ public class AlterTest extends CQLTester
     @Test
     public void testAlterTableWithMemtable() throws Throwable
     {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+
         createTable("CREATE TABLE %s (a text, b int, c int, primary key (a, b))");
         assertSame(MemtableParams.DEFAULT.factory(), getCurrentColumnFamilyStore().metadata().params.memtable.factory());
-        assertSchemaOption("memtable", null);
-        Class<? extends Memtable> defaultClass = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable().getClass();
+        Class<? extends Memtable> defaultMemtableClass = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable().getClass();
 
-        testMemtableConfig("skiplist", SkipListMemtable.FACTORY, SkipListMemtable.class);
-        testMemtableConfig("test_fullname", TestMemtable.FACTORY, SkipListMemtable.class);
-        testMemtableConfig("test_shortname", SkipListMemtable.FACTORY, SkipListMemtable.class);
+        if (mode == StorageCompatibilityMode.HCD_1)
+        {
+            assertMemtableOptionVersion4(null, null);
+            testMemtableConfigVersion4("skiplist", map("class", "SkipListMemtable"), SkipListMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfigVersion4("test_fullname", map("class", "TestMemtable"), TestMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfigVersion4("test_shortname", map("class", "TestMemtable", "skiplist", "true"), SkipListMemtable.FACTORY, SkipListMemtable.class);
+        }
+        else
+        {
+            assertMemtableOption(null);
+            testMemtableConfig("skiplist", SkipListMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfig("test_fullname", TestMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfig("test_shortname", SkipListMemtable.FACTORY, SkipListMemtable.class);
+        }
 
         // verify memtable does not change on other ALTER
         alterTable("ALTER TABLE %s"
                    + " WITH compression = {'class': 'LZ4Compressor'};");
-        assertSchemaOption("memtable", "test_shortname");
 
-        testMemtableConfig("default", MemtableParams.DEFAULT.factory(), defaultClass);
-
+        if (mode == StorageCompatibilityMode.HCD_1)
+        {
+            assertMemtableOptionVersion4("test_shortname", map("class", "TestMemtable", "skiplist", "true"));
+            testMemtableConfigVersion4("default", null, MemtableParams.DEFAULT.factory(), defaultMemtableClass);
+        }
+        else
+        {
+            assertMemtableOption("test_shortname");
+            testMemtableConfig("default", MemtableParams.DEFAULT.factory(), defaultMemtableClass);
+        }
 
         assertAlterTableThrowsException(ConfigurationException.class,
                                         "The 'class_name' option must be specified.",
@@ -673,14 +783,12 @@ public class AlterTest extends CQLTester
                                            + " WITH memtable = 'unknown';");
     }
 
-    void assertSchemaOption(String option, Object expected) throws Throwable
+    /**
+     * Assert memtable option where schema stores config key as text.
+     */
+    void assertMemtableOption(String expectedConfigKey) throws Throwable
     {
-        assertRows(execute(format("SELECT " + option + " FROM %s.%s WHERE keyspace_name = ? and table_name = ?;",
-                                  SchemaConstants.SCHEMA_KEYSPACE_NAME,
-                                  SchemaKeyspaceTables.TABLES),
-                           KEYSPACE,
-                           currentTable()),
-                   row(expected));
+        assertSchemaOption("memtable", expectedConfigKey);
     }
 
     private void testMemtableConfig(String memtableConfig, Memtable.Factory factoryInstance, Class<? extends Memtable> memtableClass) throws Throwable
@@ -689,14 +797,24 @@ public class AlterTest extends CQLTester
                    + " WITH memtable = '" + memtableConfig + "';");
         assertSame(factoryInstance, getCurrentColumnFamilyStore().metadata().params.memtable.factory());
         Assert.assertTrue(memtableClass.isInstance(getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable()));
-        assertSchemaOption("memtable", MemtableParams.DEFAULT.configurationKey().equals(memtableConfig) ? null : memtableConfig);
+        assertMemtableOption(MemtableParams.DEFAULT.configurationKey().equals(memtableConfig) ? null : memtableConfig);
+    }
+
+    private void testMemtableConfigVersion4(String memtableConfig, Object expectedSchemaMap, Memtable.Factory factoryInstance, Class<? extends Memtable> memtableClass) throws Throwable
+    {
+        alterTable("ALTER TABLE %s"
+                   + " WITH memtable = '" + memtableConfig + "';");
+        assertSame(factoryInstance, getCurrentColumnFamilyStore().metadata().params.memtable.factory());
+        Assert.assertTrue(memtableClass.isInstance(getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable()));
+        assertMemtableOptionVersion4(MemtableParams.DEFAULT.configurationKey().equals(memtableConfig) ? null : memtableConfig,
+                                     expectedSchemaMap);
     }
 
     @Test
     public void testAlterTableWithCompression() throws Throwable
     {
         createTable("CREATE TABLE %s (a text, b int, c int, primary key (a, b))");
-        assertSchemaOption("compression", map("chunk_length_in_kb", "16", "class", "org.apache.cassandra.io.compress.LZ4Compressor"));
+        assertSchemaOption("compression", map("chunk_length_in_kb", "16", "class", defaultCompressorClassName()));
 
         alterTable("ALTER TABLE %s WITH compression = { 'class' : 'SnappyCompressor', 'chunk_length_in_kb' : 32 };");
         assertSchemaOption("compression", map("chunk_length_in_kb", "32", "class", "org.apache.cassandra.io.compress.SnappyCompressor"));

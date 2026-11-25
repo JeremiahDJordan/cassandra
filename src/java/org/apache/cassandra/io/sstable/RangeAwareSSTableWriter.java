@@ -26,10 +26,12 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
-import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableId;
@@ -38,9 +40,10 @@ import org.apache.cassandra.utils.TimeUUID;
 
 public class RangeAwareSSTableWriter implements SSTableMultiWriter
 {
-    private final List<PartitionPosition> boundaries;
+    private final List<Token> boundaries;
     private final List<Directories.DataDirectory> directories;
     private final int sstableLevel;
+    private final IntervalSet<CommitLogPosition> commitLogIntervals;
     private final long estimatedKeys;
     private final long repairedAt;
     private final TimeUUID pendingRepair;
@@ -53,7 +56,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     private final List<SSTableMultiWriter> finishedWriters = new ArrayList<>();
     private SSTableMultiWriter currentWriter = null;
 
-    public RangeAwareSSTableWriter(ColumnFamilyStore cfs, long estimatedKeys, long repairedAt, TimeUUID pendingRepair, boolean isTransient, SSTableFormat<?, ?> format, int sstableLevel, long totalSize, ILifecycleTransaction txn, SerializationHeader header) throws IOException
+    public RangeAwareSSTableWriter(ColumnFamilyStore cfs, long estimatedKeys, long repairedAt, TimeUUID pendingRepair, boolean isTransient, SSTableFormat<?, ?> format, IntervalSet<CommitLogPosition> commitLogIntervals, int sstableLevel, long totalSize, ILifecycleTransaction txn, SerializationHeader header) throws IOException
     {
         DiskBoundaries db = cfs.getDiskBoundaries();
         directories = db.directories;
@@ -66,7 +69,8 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
         this.format = format;
         this.txn = txn;
         this.header = header;
-        boundaries = db.positions;
+        this.commitLogIntervals = commitLogIntervals;
+        boundaries = db.getPositions();
         if (boundaries == null)
         {
             Directories.DataDirectory localDir = cfs.getDirectories().getWriteableLocation(totalSize);
@@ -74,7 +78,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
                 throw new IOException(String.format("Insufficient disk space to store %s",
                                                     FBUtilities.prettyPrintMemory(totalSize)));
             Descriptor desc = cfs.newSSTableDescriptor(cfs.getDirectories().getLocationForDisk(localDir), format);
-            currentWriter = cfs.createSSTableMultiWriter(desc, estimatedKeys, repairedAt, pendingRepair, isTransient, null, sstableLevel, header, txn);
+            currentWriter = cfs.createSSTableMultiWriter(desc, estimatedKeys, repairedAt, pendingRepair, isTransient, commitLogIntervals, sstableLevel, header, txn);
         }
     }
 
@@ -84,7 +88,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
             return;
 
         boolean switched = false;
-        while (currentIndex < 0 || key.compareTo(boundaries.get(currentIndex)) > 0)
+        while (currentIndex < 0 || key.getToken().compareTo(boundaries.get(currentIndex)) > 0)
         {
             switched = true;
             currentIndex++;
@@ -96,7 +100,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
                 finishedWriters.add(currentWriter);
 
             Descriptor desc = cfs.newSSTableDescriptor(cfs.getDirectories().getLocationForDisk(directories.get(currentIndex)), format);
-            currentWriter = cfs.createSSTableMultiWriter(desc, estimatedKeys, repairedAt, pendingRepair, isTransient, null, sstableLevel, header, txn);
+            currentWriter = cfs.createSSTableMultiWriter(desc, estimatedKeys, repairedAt, pendingRepair, isTransient, commitLogIntervals, sstableLevel, header, txn);
         }
     }
 
@@ -107,7 +111,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     }
 
     @Override
-    public Collection<SSTableReader> finish(boolean openResult)
+    public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
     {
         if (currentWriter != null)
             finishedWriters.add(currentWriter);
@@ -116,7 +120,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
         for (SSTableMultiWriter writer : finishedWriters)
         {
             if (writer.getBytesWritten() > 0)
-                finishedReaders.addAll(writer.finish(openResult));
+                finishedReaders.addAll(writer.finish(openResult, storageHandler));
             else
                 SSTableMultiWriter.abortOrDie(writer);
         }
@@ -136,11 +140,10 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     }
 
     @Override
-    public SSTableMultiWriter setOpenResult(boolean openResult)
+    public void openResult(StorageHandler storageHandler)
     {
-        finishedWriters.forEach((w) -> w.setOpenResult(openResult));
-        currentWriter.setOpenResult(openResult);
-        return this;
+        finishedWriters.forEach(w -> w.openResult(storageHandler));
+        currentWriter.openResult(storageHandler);
     }
 
     public String getFilename()
@@ -151,7 +154,10 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     @Override
     public long getBytesWritten()
     {
-       return currentWriter != null ? currentWriter.getBytesWritten() : 0L;
+        long bytesWritten = currentWriter != null ? currentWriter.getBytesWritten() : 0L;
+        for (SSTableMultiWriter writer : finishedWriters)
+            bytesWritten += writer.getBytesWritten();
+        return bytesWritten;
     }
 
     @Override
@@ -163,7 +169,16 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     @Override
     public long getOnDiskBytesWritten()
     {
-        return currentWriter != null ? currentWriter.getOnDiskBytesWritten() : 0L;
+        long bytesWritten = currentWriter != null ? currentWriter.getOnDiskBytesWritten() : 0L;
+        for (SSTableMultiWriter writer : finishedWriters)
+            bytesWritten += writer.getOnDiskBytesWritten();
+        return bytesWritten;
+    }
+
+    @Override
+    public int getSegmentCount()
+    {
+        return finishedWriters.size() + 1;
     }
 
     @Override

@@ -29,8 +29,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -73,8 +75,9 @@ import org.apache.cassandra.cql3.selection.Selection;
 import org.apache.cassandra.cql3.selection.Selection.Selectors;
 import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.cql3.transactions.ReferenceOperation;
-import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBuilder;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.IMutation;
@@ -102,12 +105,13 @@ import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
-import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
@@ -117,9 +121,9 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.api.PartitionKey;
@@ -157,6 +161,8 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     public static final ColumnIdentifier CAS_RESULT_COLUMN = new ColumnIdentifier("[applied]", false);
 
+    private final String rawCQLStatement;
+
     protected final StatementType type;
 
     protected final VariableSpecifications bindVariables;
@@ -182,7 +188,8 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     public final StatementSource source;
 
-    public ModificationStatement(StatementType type,
+    public ModificationStatement(String queryString,
+                                 StatementType type,
                                  VariableSpecifications bindVariables,
                                  TableMetadata metadata,
                                  Operations operations,
@@ -191,6 +198,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                                  Attributes attrs,
                                  StatementSource source)
     {
+        this.rawCQLStatement = queryString;
         this.type = type;
         this.bindVariables = bindVariables;
         this.metadata = metadata;
@@ -271,6 +279,12 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         this.requiresRead = requiresReadBuilder.build();
         this.functions = findAllFunctions();
         this.isReadRequired = operations.requiresRead();
+    }
+
+    @Override
+    public String getRawCQLStatement()
+    {
+        return rawCQLStatement;
     }
 
     @Override
@@ -399,20 +413,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         if (hasConditions())
             ensureSelectPermission(state, tableAuthorizationState);
 
-        if (tableChanged)
-        {
-            // MV updates need to get the current state from the table, and might update the views
-            // Require Permission.SELECT on the base table, and Permission.MODIFY on the views
-            Iterator<ViewMetadata> views = View.findAll(keyspace(), table()).iterator();
-            if (views.hasNext())
-            {
-                ensureSelectPermission(state, tableAuthorizationState);
-                do
-                {
-                    state.ensureTablePermission(views.next().metadata, Permission.MODIFY);
-                } while (views.hasNext());
-            }
-        }
+        // Modification on base table with MV should skip SELECT access control to base table and WRITE access control to view table.
 
         for (Function function : getFunctions())
             state.ensurePermission(Permission.EXECUTE, function);
@@ -432,6 +433,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         private boolean selectAuthorized;
     }
 
+    @Override
     public void validate(ClientState state) throws InvalidRequestException
     {
         checkFalse(hasConditions() && attrs.isTimestampSet(), "Cannot provide custom timestamp for conditional updates");
@@ -442,8 +444,19 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         checkFalse(isVirtual() && attrs.isTimeToLiveSet(), "Expiring columns are not supported by virtual tables");
         checkFalse(isVirtual() && hasConditions(), "Conditional updates are not supported by virtual tables");
 
-        if (attrs.isTimestampSet())
+        // there are system queries with USING TIMESTAMP, e.g. SchemaKeyspace#saveSystemKeyspacesSchema
+        if (SchemaConstants.isUserKeyspace(metadata.keyspace) && attrs.isTimestampSet())
             Guardrails.userTimestampsEnabled.ensureEnabled(state);
+
+        // Warn but otherwise accept conditions on analyzed columns. The analyzers won't be used (see CNDB-11658).
+        IndexRegistry indexRegistry = IndexRegistry.obtain(metadata);
+        Set<ColumnMetadata> analyzedColumns = conditions.getAnalyzedColumns(indexRegistry, IndexHints.NONE);
+        if (!analyzedColumns.isEmpty())
+        {
+            StringJoiner joiner = new StringJoiner(", ");
+            analyzedColumns.forEach(c -> joiner.add(c.name.toString()));
+            ClientWarn.instance.warn(String.format(AnalyzerEqOperatorSupport.LWT_CONDITION_ON_ANALYZED_WARNING, joiner));
+        }
     }
 
     public enum DiskUsageCheck
@@ -591,7 +604,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     throws InvalidRequestException
     {
         if (appliesOnlyToStaticColumns() && !restrictions.hasClusteringColumnsRestrictions())
-            return FBUtilities.singleton(CBuilder.STATIC_BUILDER.build(), metadata().comparator);
+            return FBUtilities.singleton(ClusteringBuilder.STATIC_BUILDER.build(), metadata().comparator);
 
         return restrictions.getClusteringColumns(options, state);
     }
@@ -630,6 +643,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     private <F> Map<DecoratedKey, Partition> readRequiredLists(Collection<ByteBuffer> partitionKeys,
                                                            java.util.function.Function<F, ClusteringIndexFilter> filterBuilder,
                                                            F filterArg,
+                                                           ClientState state,
                                                            DataLimits limits,
                                                            boolean local,
                                                            ConsistencyLevel cl,
@@ -669,7 +683,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             }
         }
 
-        try (PartitionIterator iter = group.execute(cl, null, requestTime))
+        try (PartitionIterator iter = group.execute(cl, state, requestTime))
         {
             return asMaterializedMap(iter);
         }
@@ -707,7 +721,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             throw new InvalidRequestException("Invalid empty consistency level");
 
         if (Guardrails.writeConsistencyLevels.enabled(queryState.getClientState())) // to avoid EnumSet allocation
-            Guardrails.writeConsistencyLevels.guard(EnumSet.of(options.getConsistency(), options.getSerialConsistency()),
+            Guardrails.writeConsistencyLevels.guard(EnumSet.of(options.getConsistency(), options.getSerialConsistency(queryState)),
                                                     queryState.getClientState());
 
         return hasConditions()
@@ -722,10 +736,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             return executeInternalWithoutCondition(queryState, options, requestTime);
 
         ConsistencyLevel cl = options.getConsistency();
-        if (isCounter())
-            cl.validateCounterForWrite(metadata());
-        else
-            cl.validateForWrite();
+        validateConsistency(cl, queryState.getClientState());
 
         validateDiskUsage(options, queryState.getClientState());
         validateTimestamp(queryState, options);
@@ -740,13 +751,21 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             );
         if (!mutations.isEmpty())
         {
-            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, attrs.isTimestampSet() ? AccordTimestamps.DECLARED : AccordTimestamps.OVERWRITE);
+            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, attrs.isTimestampSet() ? AccordTimestamps.DECLARED : AccordTimestamps.OVERWRITE, queryState.getClientState());
 
             if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
                 ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
         }
 
         return null;
+    }
+
+    public void validateConsistency(ConsistencyLevel cl, ClientState clientState)
+    {
+        if (isCounter())
+            cl.validateCounterForWrite(metadata(), clientState);
+        else
+            cl.validateForWrite(metadata().keyspace, clientState);
     }
 
     private ResultMessage executeWithCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
@@ -757,7 +776,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                                                    table(),
                                                    request.key,
                                                    request,
-                                                   options.getSerialConsistency(),
+                                                   options.getSerialConsistency(queryState),
                                                    options.getConsistency(),
                                                    queryState.getClientState(),
                                                    options.getNowInSeconds(queryState),
@@ -895,6 +914,8 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     public ResultMessage executeLocally(QueryState queryState, QueryOptions options) throws RequestValidationException, RequestExecutionException
     {
+        // Sensors are not tracked for internal execution: RequestSensors is only initialised by StorageProxy and the
+        // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
         return hasConditions()
                ? executeInternalWithCondition(queryState, options, Dispatcher.RequestTime.forImmediateExecution())
                : executeInternalWithoutCondition(queryState, options, Dispatcher.RequestTime.forImmediateExecution());
@@ -927,9 +948,11 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         SinglePartitionReadQuery readCommand = request.readCommand(nowInSeconds);
         FilteredPartition current;
         try (ReadExecutionController executionController = readCommand.executionController();
-             PartitionIterator iter = readCommand.executeInternal(executionController))
+             PartitionIterator iter = readCommand.executeInternal(executionController);
+             RowIterator row = PartitionIterators.getOnlyElement(iter, readCommand);)
         {
-            current = FilteredPartition.create(PartitionIterators.getOnlyElement(iter, readCommand));
+            // FilteredPartition consumes the row but does not close the iterator
+            current = FilteredPartition.create(row);
         }
 
         if (!request.appliesTo(current))
@@ -1166,6 +1189,12 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                             Dispatcher.RequestTime requestTime,
                             boolean tombstonesPrecedeWrites)
     {
+        if (type == StatementType.DELETE && !metadata.isVirtual())
+        {
+            ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
+            cfs.metric.deleteRequests.inc();
+        }
+
         if (hasSlices())
         {
             Slices slices = createSlices(options);
@@ -1315,6 +1344,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             readRequiredLists(keys,
                               filterBuilder,
                               filterArg,
+                              state,
                               limits,
                               local,
                               options.getConsistency(),
@@ -1331,7 +1361,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                                            tombstonesPrecedeWrites);
     }
 
-    public static abstract class Parsed extends QualifiedStatement
+    public static abstract class Parsed extends QualifiedStatement<ModificationStatement>
     {
         protected final StatementType type;
         private final Attributes.Raw attrs;
@@ -1357,16 +1387,19 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             this.source = source;
         }
 
-        public ModificationStatement prepare(ClientState state)
+        @Override
+        public ModificationStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            return prepare(state, bindVariables);
+            setKeyspace(state);
+            return prepare(state, bindVariables, keyspaceMapper);
         }
 
-        public ModificationStatement prepare(ClientState state, VariableSpecifications bindVariables)
+        public ModificationStatement prepare(ClientState state, VariableSpecifications bindVariables, UnaryOperator<String> keyspaceMapper)
         {
-            TableMetadata metadata = Schema.instance.validateTable(keyspace(), name());
+            String ks = keyspaceMapper.apply(keyspace());
+            TableMetadata metadata = Schema.instance.validateTable(ks, name());
 
-            Attributes preparedAttributes = attrs.prepare(keyspace(), name());
+            Attributes preparedAttributes = attrs.prepare(ks, name());
             preparedAttributes.collectMarkerSpecification(bindVariables);
 
             Conditions preparedConditions = prepareConditions(metadata, bindVariables);
@@ -1444,6 +1477,19 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
          * @param conditions the conditions
          * @return the restrictions
          */
+        /**
+         * @deprecated Use the version with ClientState parameter instead
+         */
+        @Deprecated(since = "5.0")
+        protected StatementRestrictions newRestrictions(TableMetadata metadata,
+                                                        VariableSpecifications boundNames,
+                                                        Operations operations,
+                                                        WhereClause where,
+                                                        Conditions conditions)
+        {
+            throw new UnsupportedOperationException("This method is deprecated. Use the version with ClientState parameter.");
+        }
+
         protected StatementRestrictions newRestrictions(ClientState state,
                                                         TableMetadata metadata,
                                                         VariableSpecifications boundNames,

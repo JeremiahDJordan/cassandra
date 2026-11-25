@@ -32,6 +32,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
@@ -41,8 +42,11 @@ import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.IClusterVersionProvider;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -51,17 +55,23 @@ import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
+import org.apache.cassandra.utils.CassandraVersion;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_CLASS_NAME;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.api.TokenSupplier.evenlyDistributedTokens;
 import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.assertRingIs;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingStatus;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCommit;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.replaceHostAndStart;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.singleDcNetworkTopology;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -75,6 +85,80 @@ import static org.junit.Assert.fail;
  */
 public class GossipTest extends TestBaseImpl
 {
+    public static class CustomClusterVersionProvider implements IClusterVersionProvider
+    {
+        public static volatile CassandraVersion version = CassandraVersion.NULL_VERSION;
+        public static volatile boolean initialized = false;
+        public static volatile long lastReset = 0;
+        public static volatile boolean upgradeInProgress = true;
+
+        public CustomClusterVersionProvider()
+        {
+            initialized = true;
+        }
+
+        @Override
+        public CassandraVersion getMinClusterVersion()
+        {
+            return version;
+        }
+
+        @Override
+        public void reset()
+        {
+            lastReset = System.currentTimeMillis();
+        }
+
+        @Override
+        public boolean isUpgradeInProgress()
+        {
+            return upgradeInProgress;
+        }
+    }
+
+    @Test
+    public void testCustomMinClusterVersionProvider() throws IOException
+    {
+        CLUSTER_VERSION_PROVIDER_CLASS_NAME.setString(CustomClusterVersionProvider.class.getName());
+
+        try (Cluster cluster = Cluster.build(1).withConfig(config -> config.with(GOSSIP)).start())
+        {
+            IInvokableInstance i = cluster.get(1);
+            assertThat(i.callOnInstance(() -> CustomClusterVersionProvider.initialized)).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.version = CassandraVersion.NULL_VERSION);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.version = CassandraVersion.CASSANDRA_3_4);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0_RC2))).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.version = CassandraVersion.CASSANDRA_4_0);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0_RC2))).isTrue();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(SystemKeyspace.CURRENT_VERSION))).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.version = CassandraVersion.CASSANDRA_4_0_RC2);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0_RC2))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(SystemKeyspace.CURRENT_VERSION))).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.version = SystemKeyspace.CURRENT_VERSION);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isTrue();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0))).isTrue();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0_RC2))).isTrue();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(SystemKeyspace.CURRENT_VERSION))).isTrue();
+
+            i.runOnInstance(() -> CustomClusterVersionProvider.upgradeInProgress = false);
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_3_4))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0_RC2))).isFalse();
+            assertThat(i.callOnInstance(() -> Gossiper.instance.isUpgradingFromVersionLowerThan(SystemKeyspace.CURRENT_VERSION))).isFalse();
+        }
+    }
+
     @Test
     public void testPreventStoppingGossipDuringBootstrap() throws Exception
     {
@@ -212,6 +296,41 @@ public class GossipTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void removedNodeStaysOutOfRemovalCoordinatorPeers() throws Exception
+    {
+        try (Cluster cluster = Cluster.build(3)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK))
+                                      .start())
+        {
+            IInvokableInstance coordinator = cluster.get(1);
+            IInvokableInstance peer = cluster.get(2);
+            IInvokableInstance removed = cluster.get(3);
+            String removedHostId = removed.callOnInstance(() -> StorageService.instance.getLocalHostId());
+
+            stopUnchecked(removed);
+            awaitRingStatus(coordinator, removed, "Down");
+            coordinator.nodetoolResult("removenode", removedHostId).asserts().success();
+
+            // the removal coordinator excises the removed node, and advertising its removal doesn't bring it back
+            assertRingIs(coordinator, coordinator, peer);
+            assertNotAPeer(coordinator, removed);
+
+            // nor does it come back when the coordinator restarts and loads the ring from its persisted peers; the
+            // other peer is down too, so that it can't tell the coordinator about the removal again
+            stopUnchecked(peer);
+            stopUnchecked(coordinator);
+            coordinator.startup();
+            assertRingIs(coordinator, coordinator, peer);
+            assertNotAPeer(coordinator, removed);
+
+            peer.startup();
+            awaitRingJoin(coordinator, peer);
+            assertRingIs(coordinator, coordinator, peer);
+            assertNotAPeer(coordinator, removed);
+        }
+    }
+
     private static String getLocalToken(IInvokableInstance node)
     {
         Collection<String> tokens = ClusterUtils.getLocalTokens(node);
@@ -238,6 +357,22 @@ public class GossipTest extends TestBaseImpl
                                        movingAddress),
                          hasPending, expectPending);
         }
+    }
+
+    private static void assertNotAPeer(IInvokableInstance inst, IInvokableInstance removed)
+    {
+        InetSocketAddress removedAddress = removed.broadcastAddress();
+        inst.acceptsOnInstance((InetSocketAddress address) -> {
+            InetAddressAndPort endpoint = toCassandraInetAddressAndPort(address);
+            IPeerInfo peerInfo = Nodes.peers().get(endpoint);
+            assertTrue("Removed peer " + endpoint + " exists in Nodes: " + peerInfo,
+                       peerInfo == null || !peerInfo.isExisting());
+            assertFalse("Removed peer " + endpoint + " is a member of the token metadata",
+                        StorageService.instance.getTokenMetadata().isMember(endpoint));
+        }).accept(removedAddress);
+        Object[][] rows = inst.executeInternal("SELECT host_id FROM system.peers_v2 WHERE peer = ? AND peer_port = ?",
+                                               removedAddress.getAddress(), removedAddress.getPort());
+        assertEquals("Removed peer " + removedAddress + " is in system.peers_v2", 0, rows.length);
     }
 
     static void populate(Cluster cluster)

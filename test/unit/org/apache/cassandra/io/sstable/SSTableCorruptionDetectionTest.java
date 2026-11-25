@@ -112,7 +112,7 @@ public class SSTableCorruptionDetectionTest extends SSTableWriterTestBase
 
         truncate(cfs);
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        txn = LifecycleTransaction.offline(OperationType.WRITE);
+        txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
 
         // Setting up/writing large values is an expensive operation, we only want to do it once per run
         writer = getWriter(cfs, dir, txn);
@@ -130,7 +130,7 @@ public class SSTableCorruptionDetectionTest extends SSTableWriterTestBase
         }
         Util.flush(cfs);
 
-        ssTableReader = writer.finish(true);
+        ssTableReader = writer.finish(true, null);
         txn.update(ssTableReader, false);
         LifecycleTransaction.waitForDeletions();
     }
@@ -189,7 +189,7 @@ public class SSTableCorruptionDetectionTest extends SSTableWriterTestBase
             finally
             {
                 if (ChunkCache.instance != null)
-                    ChunkCache.instance.invalidateFile(ssTableReader.getFilename());
+                    ChunkCache.instance.invalidateFileNow(ssTableReader.getDataFile());
 
                 restore(fc, corruptionPosition, backup);
             }

@@ -43,6 +43,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteType;
 import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -65,6 +66,11 @@ import org.apache.cassandra.utils.TimeUUID;
 /** a utility for doing internal cql-based queries */
 public abstract class UntypedResultSet implements Iterable<UntypedResultSet.Row>
 {
+    public Stream<Row> stream()
+    {
+        return StreamSupport.stream(spliterator(), false);
+    }
+
     public static UntypedResultSet create(ResultSet rs)
     {
         return new FromResultSet(rs);
@@ -92,11 +98,6 @@ public abstract class UntypedResultSet implements Iterable<UntypedResultSet.Row>
     public boolean isEmpty()
     {
         return size() == 0;
-    }
-
-    public Stream<Row> stream()
-    {
-        return StreamSupport.stream(spliterator(), false);
     }
 
     public abstract int size();
@@ -343,6 +344,11 @@ public abstract class UntypedResultSet implements Iterable<UntypedResultSet.Row>
         public double getDouble(String column)
         {
             return DoubleType.instance.compose(data.get(column));
+        }
+
+        public float getFloat(String column)
+        {
+            return FloatType.instance.compose(data.get(column));
         }
 
         public ByteBuffer getBytes(String column)

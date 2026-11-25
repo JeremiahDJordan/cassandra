@@ -25,6 +25,8 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import io.netty.buffer.ByteBuf;
 
@@ -69,7 +71,12 @@ public class AuthResponse extends Message.Request
     }
 
     @Override
-    protected Response execute(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest)
+    protected Future<Response> maybeExecuteAsync(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest)
+    {
+        return ImmediateFuture.success(executeSync(queryState, requestTime, traceRequest));
+    }
+
+    private Response executeSync(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest)
     {
         return AuthUtil.handleLogin(connection, queryState, token, (negotiationComplete, challenge) ->
         {

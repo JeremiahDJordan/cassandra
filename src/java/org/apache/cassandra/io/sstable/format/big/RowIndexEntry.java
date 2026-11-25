@@ -37,7 +37,6 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.ISerializer;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
-import org.apache.cassandra.io.sstable.IndexInfo;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -401,7 +400,7 @@ public class RowIndexEntry extends AbstractRowIndexEntry
                 String msg = String.format("Query %s attempted to access a large RowIndexEntry estimated to be %d bytes " +
                                            "in-memory (total entries: %d, total bytes: %d) but the max allowed is %s;" +
                                            " query aborted  (see row_index_read_size_fail_threshold)",
-                                           command.toCQLString(), estimatedMemory, entries, bytes, failThreshold);
+                                           command.toRedactedCQLString(), estimatedMemory, entries, bytes, failThreshold);
                 MessageParams.remove(ParamType.ROW_INDEX_READ_SIZE_WARN);
                 MessageParams.add(ParamType.ROW_INDEX_READ_SIZE_FAIL, estimatedMemory);
 

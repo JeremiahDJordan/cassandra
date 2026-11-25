@@ -28,9 +28,11 @@ import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
 import org.junit.runners.Parameterized.Parameters;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -81,25 +83,38 @@ public class MemtableNegativeReleasedCQLReproTest extends CQLTester
     @Test
     public void repeatedOverwriteAndDeleteChurnKeepsOwnsNonNegative()
     {
-        for (int seed = 0; seed < 50; seed++)
+        StorageCompatibilityMode saved = DatabaseDescriptor.getStorageCompatibilityMode();
+        if ("skiplist_sharded".equals(memtableClass))
         {
-            createTable("CREATE TABLE %s (pk int, ck int, r1 int, c2 set<int>, PRIMARY KEY (pk, ck)) " +
-                        "WITH memtable = '" + memtableClass + "'");
-            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-            cfs.disableAutoCompaction();
-            Random rnd = new Random(seed);
-            for (int i = 0; i < 40; i++)
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
+
+        try
+        {
+            for (int seed = 0; seed < 50; seed++)
             {
-                mutateSamePartition(rnd);
-                assertThat(currentOnHeapOwns(cfs))
-                .as("memtable on-heap owns went NEGATIVE during overwrite/delete churn (memtable=%s, " +
-                    "seed=%d, mutation=%d) — the memtable reported releasing more on-heap memory than it " +
-                    "allocated (CASSANDRA-21469)", memtableClass, seed, i)
-                .isGreaterThanOrEqualTo(0L);
+                createTable("CREATE TABLE %s (pk int, ck int, r1 int, c2 set<int>, PRIMARY KEY (pk, ck)) " +
+                            "WITH memtable = '" + memtableClass + "'");
+                ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+                cfs.disableAutoCompaction();
+                Random rnd = new Random(seed);
+                for (int i = 0; i < 40; i++)
+                {
+                    mutateSamePartition(rnd);
+                    assertThat(currentOnHeapOwns(cfs))
+                    .as("memtable on-heap owns went NEGATIVE during overwrite/delete churn (memtable=%s, " +
+                        "seed=%d, mutation=%d) — the memtable reported releasing more on-heap memory than it " +
+                        "allocated (CASSANDRA-21469)", memtableClass, seed, i)
+                    .isGreaterThanOrEqualTo(0L);
+                }
+                // The real crash path: flush discards the memtable, running releaseAll() -> SubPool.released(owns),
+                // which throws AssertionError("Negative released: ...") under -ea if owns ever went negative.
+                flush();
             }
-            // The real crash path: flush discards the memtable, running releaseAll() -> SubPool.released(owns),
-            // which throws AssertionError("Negative released: ...") under -ea if owns ever went negative.
-            flush();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(saved);
         }
     }
 

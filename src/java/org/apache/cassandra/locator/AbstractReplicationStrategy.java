@@ -28,6 +28,10 @@ import java.util.function.Supplier;
 
 import com.google.common.base.Preconditions;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Mutation;
@@ -54,6 +58,8 @@ import org.apache.cassandra.utils.FBUtilities;
 */
 public abstract class AbstractReplicationStrategy
 {
+    private static final Logger logger = LoggerFactory.getLogger(AbstractReplicationStrategy.class);
+
     public final Map<String, String> configOptions;
     // TODO: remove keyspace name; add a cache that allows going between replication params and replication strategy
     protected final String keyspaceName;
@@ -285,6 +291,14 @@ public abstract class AbstractReplicationStrategy
     }
 
     /**
+     * Whether this strategy partitions data across the ring
+     */
+    public boolean isPartitioned()
+    {
+        return true;
+    }
+
+    /**
      * Before constructing the ARS we first give it a chance to prepare the options map in any way it
      * would like to. For example datacenter auto-expansion or other templating to make the user interface
      * more usable. Note that this may mutate the passed strategyOptions Map.
@@ -391,7 +405,18 @@ public abstract class AbstractReplicationStrategy
         for (String key : configOptions.keySet())
         {
             if (!expectedOptions.contains(key))
-                throw new ConfigurationException(String.format("Unrecognized strategy option {%s} passed to %s for keyspace %s. Expected options: %s", key, getClass().getSimpleName(), keyspaceName, expectedOptions));
+            {
+                String message = String.format("Unrecognized strategy option {%s} passed to %s for keyspace %s. Expected options: %s", key, getClass().getSimpleName(), keyspaceName, expectedOptions);
+
+                if (CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION.getBoolean())
+                {
+                    logger.warn("{}=true. Ignoring: {}", CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION.getKey(), message);
+                }
+                else
+                {
+                    throw new ConfigurationException(message);
+                }
+            }
         }
     }
 }

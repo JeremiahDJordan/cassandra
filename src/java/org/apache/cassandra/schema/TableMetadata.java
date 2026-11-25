@@ -28,10 +28,10 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -71,6 +71,7 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -90,6 +91,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static accord.utils.Invariants.require;
 import static com.google.common.collect.Iterables.any;
 import static com.google.common.collect.Iterables.transform;
+import static com.google.common.collect.Maps.transformValues;
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toSet;
 import static org.apache.cassandra.db.Directories.SECONDARY_INDEX_NAME_SEPARATOR;
@@ -262,6 +264,12 @@ public class TableMetadata implements SchemaElement
             clusteringTypes[i] = column.type;
         }
         columns = ImmutableMap.copyOf(builder.columns);
+
+        assert columns.values().stream().noneMatch(ColumnMetadata::isDropped) :
+                "Invalid columns (contains dropped): " + columns.values()
+                                                                .stream()
+                                                                .map(ColumnMetadata::debugString)
+                                                                .collect(Collectors.joining(", "));
 
         indexes = builder.indexes;
         triggers = builder.triggers;
@@ -585,9 +593,27 @@ public class TableMetadata implements SchemaElement
         return dropped.column;
     }
 
+    /**
+     * Determines whether the table has clustering.
+     */
+    public boolean hasClustering()
+    {
+        return comparator.size() > 0;
+    }
+
     public boolean hasStaticColumns()
     {
         return !staticColumns().isEmpty();
+    }
+
+    public boolean hasVectorType()
+    {
+        for (ColumnMetadata column : columns.values())
+        {
+            if (column.type.isVector())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -614,29 +640,33 @@ public class TableMetadata implements SchemaElement
         return false;
     }
 
-    public void validate()
+    public final void validate()
     {
-        validateKeyspaceName(keyspace, this::prepareConfigurationException);
+        validate(null);
+    }
+
+    /**
+     * Validates this table as the result of a schema change.
+     *
+     * @param previous the table before the schema change (the base table for a new view), or {@code null} for a new
+     *                 table. A column that has a duration where values are sorted in {@code previous} can keep it, so
+     *                 that such a table, its keyspace and its types can still be altered; new columns cannot have one.
+     */
+    public void validate(@Nullable TableMetadata previous)
+    {
+        KeyspaceMetadata.validateKeyspaceName(keyspace, this::prepareConfigurationException);
 
         validateTableName();
 
         params.validate();
 
-        if (partitionKeyColumns.stream().anyMatch(c -> c.type.isCounter()))
-            except("PRIMARY KEY columns cannot contain counters");
-
-        // Mixing counter with non counter columns is not supported (#2614)
-        if (isCounter())
+        for (ColumnMetadata column : columns())
         {
-            for (ColumnMetadata column : regularAndStaticColumns)
-                if (!(column.type.isCounter()) && !isSuperColumnMapColumnName(column.name))
-                    except("Cannot have a non counter column (\"%s\") in a counter table", column.name);
-        }
-        else
-        {
-            for (ColumnMetadata column : regularAndStaticColumns)
-                if (column.type.isCounter())
-                    except("Cannot have a counter column (\"%s\") in a non counter table", column.name);
+            ColumnMetadata before = previous == null ? null : previous.getColumn(column.name);
+            boolean hadSortedDuration = before != null
+                                        && before.isPrimaryKeyColumn() == column.isPrimaryKeyColumn()
+                                        && before.type.hasSortedDuration(before.isPrimaryKeyColumn());
+            column.validate(isCounter(), hadSortedDuration);
         }
 
         // All tables should have a partition key
@@ -664,7 +694,7 @@ public class TableMetadata implements SchemaElement
     private void validateTableName()
     {
         if (!isValidCharsName(name))
-            except("Table name must not be empty or not contain non-alphanumeric-underscore characters (got \"%s\")", name);
+            except("Table name must not be empty or contain non-alphanumeric-underscore characters (got \"%s\")", name);
 
         if (name.length() > TABLE_NAME_LENGTH)
             except("Table name must not be more than %d characters long (got %d characters for \"%s\")", TABLE_NAME_LENGTH, name.length(), name);
@@ -688,9 +718,42 @@ public class TableMetadata implements SchemaElement
      *   table with counters to rename that weirdly name map to something more meaningful (it's not possible today
      *   as after renaming the validation in {@link #validate} would trigger).
      */
-    private static boolean isSuperColumnMapColumnName(ColumnIdentifier columnName)
+    public static boolean isSuperColumnMapColumnName(ByteBuffer columnName)
     {
-        return !columnName.bytes.hasRemaining();
+        return !columnName.hasRemaining();
+    }
+
+    /**
+     * Method that compares two TableMetadata objects. This is a modified version of {@link #validateCompatibility} that is used
+     * when checking the compatibility between the schema metadata from an SSTable against the schema metadata from a
+     * CQL table.
+     * <p>
+     * The serialization header of the SSTable does not contain exactly the same information available in the schema of
+     * a CQL table, so the comparison needs to be adapted to the information available.
+     * <p>
+     * For example, the serialization header does not contain the partition key columns: it only contains the composite
+     * type of the whole partition key. For this reason, the comparison must be between the partition key types contained
+     * in the two metadata objects, rather than comparing the individual column as {@link #validateCompatibility} does.
+     * This comparison is sufficient anyway because the composite types are the same only if their components are of the
+     * same type and in the same order.
+     * <p>
+     * Another difference worth pointing out is that this method compares the table name, but not the keyspace name or table id.
+     * This is to allow the comparison between externally generated SSTables and a CQL schema, in which case the keyspace name
+     * and table id may be different.
+     *
+     * @param other TableMetadata instance to compare against
+     */
+    public void validateTableNameAndStructureCompatibility(TableMetadata other)
+    {
+        if (isIndex())
+            return;
+
+        validateTableName(other);
+        validateTableType(other);
+        // comparing the types of the partition keys rather than the individual columns, as explained in the comment above
+        validatePartitionKeyTypes(other);
+        validateClusteringColumns(other);
+        validateRegularAndStaticColumns(other);
     }
 
     public void validateCompatibility(TableMetadata previous)
@@ -698,18 +761,51 @@ public class TableMetadata implements SchemaElement
         if (isIndex())
             return;
 
+        validateKeyspaceName(previous);
+        validateTableName(previous);
+        validateTableId(previous);
+        validateTableType(previous);
+        validatePartitionKeyColumns(previous);
+        validateClusteringColumns(previous);
+        validateRegularAndStaticColumns(previous);
+    }
+
+    private void validateKeyspaceName(TableMetadata previous)
+    {
         if (!previous.keyspace.equals(keyspace))
             except("Keyspace mismatch (found %s; expected %s)", keyspace, previous.keyspace);
+    }
 
+    private void validateTableName(TableMetadata previous)
+    {
         if (!previous.name.equals(name))
             except("Table mismatch (found %s; expected %s)", name, previous.name);
+    }
 
+    private void validateTableId(TableMetadata previous)
+    {
         if (!previous.id.equals(id))
             except("Table ID mismatch (found %s; expected %s)", id, previous.id);
+    }
 
+    private void validateTableType(TableMetadata previous)
+    {
         if (!previous.flags.equals(flags) && (!Flag.isCQLTable(flags) || Flag.isCQLTable(previous.flags)))
             except("Table type mismatch (found %s; expected %s)", flags, previous.flags);
+    }
 
+    private void validatePartitionKeyTypes(TableMetadata previous)
+    {
+        if (!partitionKeyType.isCompatibleWith(previous.partitionKeyType))
+        {
+            except("Partition keys of different types (found %s; expected %s)",
+                   partitionKeyType,
+                   previous.partitionKeyType);
+        }
+    }
+
+    private void validatePartitionKeyColumns(TableMetadata previous)
+    {
         if (previous.partitionKeyColumns.size() != partitionKeyColumns.size())
         {
             except("Partition keys of different length (found %s; expected %s)",
@@ -726,7 +822,10 @@ public class TableMetadata implements SchemaElement
                        previous.partitionKeyColumns.get(i).type);
             }
         }
+    }
 
+    private void validateClusteringColumns(TableMetadata previous)
+    {
         if (previous.clusteringColumns.size() != clusteringColumns.size())
         {
             except("Clustering columns of different length (found %s; expected %s)",
@@ -743,7 +842,10 @@ public class TableMetadata implements SchemaElement
                        previous.clusteringColumns.get(i).type);
             }
         }
+    }
 
+    private void validateRegularAndStaticColumns(TableMetadata previous)
+    {
         for (ColumnMetadata previousColumn : previous.regularAndStaticColumns)
         {
             ColumnMetadata column = getColumn(previousColumn.name);
@@ -860,6 +962,49 @@ public class TableMetadata implements SchemaElement
         return any(columns(), c -> c.type.referencesUserType(name));
     }
 
+    /**
+     * Create a copy of this {@code TableMetadata} for a new keyspace.
+     * Note that a new table id will be generated for the returned {@link TableMetadata}.
+     *
+     * @param newKeyspace the name of the new keyspace
+     * @param udts the user defined types of the new keyspace
+     * @return a copy of this {@code TableMetadata} for a new keyspace
+     */
+    TableMetadata withNewKeyspace(String newKeyspace,
+                                  Types udts)
+    {
+        return builder(newKeyspace, name).partitioner(partitioner)
+                                         .kind(kind)
+                                         .params(params)
+                                         .flags(flags)
+                                         .addColumns(transform(columns(), c -> c.withNewKeyspace(newKeyspace, udts)))
+                                         .droppedColumns(transformValues(droppedColumns, c -> c.withNewKeyspace(newKeyspace, udts)))
+                                         .indexes(indexes)
+                                         .triggers(triggers)
+                                         .build();
+    }
+
+    /**
+     * Create a copy of this {@code TableMetadata} with new params computed by applying the <code>transformFunction</code>.
+     * Note that the table id will be maintained.
+     *
+     * @param transformFunction The function used to transform the params.
+     * @return a copy of this {@code TableMetadata} containing the transformed params.
+     */
+    TableMetadata withTransformedParams(java.util.function.Function<TableParams, TableParams> transformFunction)
+    {
+        return builder(keyspace, name, id)
+                .partitioner(partitioner)
+                .kind(kind)
+                .params(transformFunction.apply(params))
+                .flags(flags)
+                .addColumns(columns())
+                .droppedColumns(droppedColumns)
+                .indexes(indexes)
+                .triggers(triggers)
+                .build();
+    }
+
     public TableMetadata withUpdatedUserType(UserType udt)
     {
         if (!referencesUserType(udt.name))
@@ -879,6 +1024,11 @@ public class TableMetadata implements SchemaElement
     protected void except(String format, Object... args)
     {
         throw prepareConfigurationException(format, args);
+    }
+
+    public PartitionUpdate.Factory partitionUpdateFactory()
+    {
+        return params.memtable.factory.partitionUpdateFactory();
     }
 
     @Override
@@ -983,7 +1133,7 @@ public class TableMetadata implements SchemaElement
 
         private IPartitioner partitioner;
         private Kind kind = Kind.REGULAR;
-        private TableParams.Builder params = TableParams.builder();
+        private TableParams.Builder params;
 
         // See the comment on Flag.COMPOUND definition for why we (still) inconditionally add this flag.
         private Set<Flag> flags = EnumSet.of(Flag.COMPOUND);
@@ -1005,12 +1155,14 @@ public class TableMetadata implements SchemaElement
             this.keyspace = keyspace;
             this.name = name;
             this.id = id;
+            this.params = TableParams.builder(keyspace);
         }
 
         private Builder(String keyspace, String name)
         {
             this.keyspace = keyspace;
             this.name = name;
+            this.params = TableParams.builder(keyspace);
         }
 
         public TableMetadata build()
@@ -1361,8 +1513,7 @@ public class TableMetadata implements SchemaElement
 
         public Builder addColumn(ColumnMetadata column)
         {
-            if (columns.containsKey(column.name.bytes))
-                throw new IllegalArgumentException();
+            assert !columns.containsKey(column.name.bytes) : column.name + " is already present";
 
             switch (column.kind)
             {
@@ -1417,7 +1568,19 @@ public class TableMetadata implements SchemaElement
 
         public Builder recordColumnDrop(ColumnMetadata column, long timeMicros)
         {
-            droppedColumns.put(column.name.bytes, new DroppedColumn(column.withNewType(column.type.expandUserTypes()), timeMicros));
+            return recordColumnDrop(new DroppedColumn(column.asDropped(), timeMicros));
+        }
+
+        public Builder recordColumnDrop(DroppedColumn dropped)
+        {
+            DroppedColumn previous = droppedColumns.get(dropped.column.name.bytes);
+            if (previous != null && previous.droppedTime > dropped.droppedTime)
+                throw new ConfigurationException(String.format("Invalid dropped column record for column %s in %s at "
+                                                               + "%d: pre-existing record at %d is newer",
+                                                               dropped.column.name, this.name, previous.droppedTime,
+                                                               dropped.droppedTime));
+
+            droppedColumns.put(dropped.column.name.bytes, dropped);
             return this;
         }
 
@@ -1714,7 +1877,7 @@ public class TableMetadata implements SchemaElement
         builder.append(" WITH ")
                .increaseIndent();
 
-        appendTableOptions(builder, withInternals);
+        appendTableOptions(builder, withInternals, includeDroppedColumns);
 
         builder.decreaseIndent();
 
@@ -1723,9 +1886,6 @@ public class TableMetadata implements SchemaElement
             builder.newLine()
                    .append("*/");
         }
-
-        if (includeDroppedColumns)
-            appendDropColumns(builder);
     }
 
     private void appendColumnDefinitions(CqlBuilder builder,
@@ -1736,36 +1896,15 @@ public class TableMetadata implements SchemaElement
         while (iter.hasNext())
         {
             ColumnMetadata column = iter.next();
-            // If the column has been re-added after a drop, we don't include it right away. Instead, we'll add the
-            // dropped one first below, then we'll issue the DROP and then the actual ADD for this column, thus
-            // simulating the proper sequence of events.
-            if (includeDroppedColumns && droppedColumns.containsKey(column.name.bytes))
-                continue;
-
             column.appendCqlTo(builder);
 
             if (hasSingleColumnPrimaryKey && column.isPartitionKey())
                 builder.append(" PRIMARY KEY");
 
-            if (!hasSingleColumnPrimaryKey || (includeDroppedColumns && !droppedColumns.isEmpty()) || iter.hasNext())
+            if (!hasSingleColumnPrimaryKey || iter.hasNext())
                 builder.append(',');
 
             builder.newLine();
-        }
-
-        if (includeDroppedColumns)
-        {
-            Iterator<DroppedColumn> iterDropped = droppedColumns.values().iterator();
-            while (iterDropped.hasNext())
-            {
-                DroppedColumn dropped = iterDropped.next();
-                dropped.column.appendCqlTo(builder);
-
-                if (!hasSingleColumnPrimaryKey || iterDropped.hasNext())
-                    builder.append(',');
-
-                builder.newLine();
-            }
         }
     }
 
@@ -1796,7 +1935,7 @@ public class TableMetadata implements SchemaElement
         builder.append(')').newLine();
     }
 
-    void appendTableOptions(CqlBuilder builder, boolean withInternals)
+    void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns)
     {
         if (withInternals)
             builder.append("ID = ")
@@ -1819,6 +1958,8 @@ public class TableMetadata implements SchemaElement
         }
         else
         {
+            if (includeDroppedColumns)
+                appendDropColumns(builder);
             params.appendCqlTo(builder, isView());
         }
         builder.append(";");
@@ -1826,31 +1967,11 @@ public class TableMetadata implements SchemaElement
 
     private void appendDropColumns(CqlBuilder builder)
     {
-        for (Entry<ByteBuffer, DroppedColumn> entry : droppedColumns.entrySet())
+        for (DroppedColumn dropped : droppedColumns.values())
         {
-            DroppedColumn dropped = entry.getValue();
-
-            builder.newLine()
-                   .append("ALTER TABLE ")
-                   .append(toString())
-                   .append(" DROP ")
-                   .append(dropped.column.name)
-                   .append(" USING TIMESTAMP ")
-                   .append(dropped.droppedTime)
-                   .append(';');
-
-            ColumnMetadata column = getColumn(entry.getKey());
-            if (column != null)
-            {
-                builder.newLine()
-                       .append("ALTER TABLE ")
-                       .append(toString())
-                       .append(" ADD ");
-
-                column.appendCqlTo(builder);
-
-                builder.append(';');
-            }
+            builder.append(dropped.toCQLString())
+                   .newLine()
+                   .append("AND ");
         }
     }
 
@@ -1886,7 +2007,7 @@ public class TableMetadata implements SchemaElement
 
         if (partitionKeyType instanceof CompositeType)
         {
-            List<AbstractType<?>> components = partitionKeyType.getComponents();
+            List<AbstractType<?>> components = partitionKeyType.subTypes();
             int size = components.size();
             literals = new String[size + clusteringSize];
             ByteBuffer[] values = ((CompositeType) partitionKeyType).split(partitionKey);
@@ -2030,9 +2151,10 @@ public class TableMetadata implements SchemaElement
             return compactValueColumn.type instanceof EmptyType;
         }
 
-        public void validate()
+        @Override
+        public void validate(@Nullable TableMetadata previous)
         {
-            super.validate();
+            super.validate(previous);
 
             // A compact table should always have a clustering
             if (!Flag.isCQLTable(flags) && clusteringColumns.isEmpty())
@@ -2084,7 +2206,7 @@ public class TableMetadata implements SchemaElement
         }
 
         @Override
-        void appendTableOptions(CqlBuilder builder, boolean withInternals)
+        void appendTableOptions(CqlBuilder builder, boolean withInternals, boolean includeDroppedColumns)
         {
             builder.append("COMPACT STORAGE")
                    .newLine()
@@ -2118,6 +2240,8 @@ public class TableMetadata implements SchemaElement
             }
             else
             {
+                if (includeDroppedColumns)
+                    super.appendDropColumns(builder);
                 params.appendCqlTo(builder, isView());
             }
             builder.append(";");

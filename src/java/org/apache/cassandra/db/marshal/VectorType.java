@@ -19,15 +19,21 @@
 package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiPredicate;
 
 import javax.annotation.Nullable;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.terms.MultiElements;
 import org.apache.cassandra.cql3.terms.Term;
@@ -76,17 +82,26 @@ public final class VectorType<T> extends MultiElementType<List<T>>
             return Objects.hash(type, dimension);
         }
     }
+
     @SuppressWarnings("rawtypes")
-    private static final ConcurrentHashMap<Key, VectorType> instances = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Key, VectorType<?>> instances = new ConcurrentHashMap<>();
 
     public final AbstractType<T> elementType;
     public final int dimension;
     private final TypeSerializer<T> elementSerializer;
     private final VectorSerializer serializer;
+    private final int hashCode;
+
+    private static final boolean isVectorTypeAllowed = CassandraRelevantProperties.VECTOR_TYPE_ALLOWED.getBoolean();
+    private static final boolean isVectorTypeFloatOnly = CassandraRelevantProperties.VECTOR_FLOAT_ONLY.getBoolean();
 
     private VectorType(AbstractType<T> elementType, int dimension)
     {
-        super(ComparisonType.CUSTOM, valueLengthIfFixed(elementType, dimension));
+        super(ComparisonType.CUSTOM, valueLengthIfFixed(elementType, dimension), false, ImmutableList.of(elementType));
+        if (!isVectorTypeAllowed)
+            throw new InvalidRequestException("vector type is not allowed");
+        if (isVectorTypeFloatOnly && !(elementType instanceof FloatType))
+            throw new InvalidRequestException(String.format("vectors may only use float. given %s", elementType.asCQL3Type()));
         if (dimension <= 0)
             throw new InvalidRequestException(String.format("vectors may only have positive dimensions; given %d", dimension));
         this.elementType = elementType;
@@ -95,19 +110,66 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         this.serializer = elementType.isValueLengthFixed() ?
                           new FixedLengthSerializer() :
                           new VariableLengthSerializer();
+        this.hashCode = Objects.hash(elementType, dimension);
     }
 
     @SuppressWarnings("unchecked")
     public static <T> VectorType<T> getInstance(AbstractType<T> elements, int dimension)
     {
         Key key = new Key(elements, dimension);
-        return instances.computeIfAbsent(key, Key::create);
+        return (VectorType<T>) getInstance(instances, key, key::create);
     }
 
     public static VectorType<?> getInstance(TypeParser parser)
     {
         TypeParser.Vector v = parser.getVectorParameters();
         return getInstance(v.type.freeze(), v.dimension);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public VectorType<T> with(ImmutableList<AbstractType<?>> subTypes, boolean isMultiCell)
+    {
+        Preconditions.checkArgument(subTypes.size() == 1, "Invalid number of subTypes for VectorType (got %s)", subTypes.size());
+        Preconditions.checkArgument(!isMultiCell, "Cannot create a multi-cell VectorType");
+
+        if (subTypes.equals(this.subTypes()))
+            return this;
+
+        return getInstance((AbstractType<T>) subTypes.get(0), dimension);
+    }
+
+    @Override
+    public boolean isCompatibleWith(AbstractType<?> previous)
+    {
+        return isElementCompatibleWith(previous, AbstractType::isCompatibleWith);
+    }
+
+    @Override
+    protected boolean isValueCompatibleWithInternal(AbstractType<?> previous)
+    {
+        return isElementCompatibleWith(previous, AbstractType::isSerializationCompatibleWith);
+    }
+
+    /**
+     * Vectors of the same dimension whose elements hold user types, on either side, follow the compatibility of their
+     * elements, so that {@code ALTER TYPE} reaches vector columns and a dropped column (whose user types are recorded as
+     * tuples) can be added back. Other vectors are only compatible with themselves.
+     */
+    private boolean isElementCompatibleWith(AbstractType<?> previous,
+                                            BiPredicate<AbstractType<?>, AbstractType<?>> elementsCompatible)
+    {
+        if (equals(previous))
+            return true;
+
+        if (!(previous instanceof VectorType))
+            return false;
+
+        VectorType<?> prev = (VectorType<?>) previous;
+        return dimension == prev.dimension &&
+               (elementType.referencesUserTypes() || prev.elementType.referencesUserTypes()) &&
+               elementType.valueLengthIfFixed() == prev.elementType.valueLengthIfFixed() &&
+               elementsCompatible.test(elementType, prev.elementType);
     }
 
     @Override
@@ -153,6 +215,36 @@ public final class VectorType<T> extends MultiElementType<List<T>>
             return null;
 
         return accessor.toFloatArray(input, dimension);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public ByteBuffer decomposeUntyped(Object value)
+    {
+        if (value instanceof List && elementType instanceof NumberType)
+        {
+            List<?> list = (List<?>) value;
+            Class<?> expectedClass = elementSerializer.getType();
+            if (!list.isEmpty() && !expectedClass.isInstance(list.get(0)) && list.get(0) instanceof Number)
+            {
+                List<T> converted = new ArrayList<>(list.size());
+                for (Object e : list)
+                    converted.add((T) convertNumber((Number) e, expectedClass));
+                return decompose(converted);
+            }
+        }
+        return super.decomposeUntyped(value);
+    }
+
+    private static Number convertNumber(Number value, Class<?> targetClass)
+    {
+        if (targetClass == Float.class) return value.floatValue();
+        if (targetClass == Double.class) return value.doubleValue();
+        if (targetClass == Integer.class) return value.intValue();
+        if (targetClass == Long.class) return value.longValue();
+        if (targetClass == Short.class) return value.shortValue();
+        if (targetClass == Byte.class) return value.byteValue();
+        throw new IllegalArgumentException("Unsupported numeric type: " + targetClass);
     }
 
     public ByteBuffer decompose(T... values)
@@ -282,12 +374,6 @@ public final class VectorType<T> extends MultiElementType<List<T>>
     }
 
     @Override
-    public List<AbstractType<?>> subTypes()
-    {
-        return Collections.singletonList(elementType);
-    }
-
-    @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
         return toJSONString(buffer, ByteBufferAccessor.instance, protocolVersion);
@@ -336,28 +422,24 @@ public final class VectorType<T> extends MultiElementType<List<T>>
     @Override
     public boolean equals(Object o)
     {
-        if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
+        if (this == o)
+            return true;
+        if (!super.equals(o))
+            return false;
         VectorType<?> that = (VectorType<?>) o;
-        return dimension == that.dimension && Objects.equals(elementType, that.elementType);
+        return dimension == that.dimension;
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(elementType, dimension);
-    }
-
-    @Override
-    public String toString()
-    {
-        return toString(false);
+        return hashCode;
     }
 
     @Override
     public String toString(boolean ignoreFreezing)
     {
-        return getClass().getName() + TypeParser.stringifyVectorParameters(elementType, ignoreFreezing, dimension);
+        return String.format("%s(%s,%d)", getClass().getName(), elementType, dimension);
     }
 
     private void check(List<?> values)
@@ -399,6 +481,8 @@ public final class VectorType<T> extends MultiElementType<List<T>>
 
         public abstract <V> List<V> unpack(V buffer, ValueAccessor<V> accessor);
         public abstract <V> V pack(List<V> elements, ValueAccessor<V> accessor);
+        public abstract float[] deserializeFloatArray(ByteBuffer input);
+        public abstract ByteBuffer serializeFloatArray(float[] value);
 
         @Override
         public String toString(List<T> value)
@@ -445,6 +529,8 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         {
             if (elementType.isByteOrderComparable)
                 return ValueAccessor.compare(left, accessorL, right, accessorR);
+            if (accessorL.isEmpty(left) || accessorR.isEmpty(right))
+                return Boolean.compare(accessorR.isEmpty(right), accessorL.isEmpty(left));
             int offset = 0;
             int elementLength = elementType.valueLengthIfFixed();
             for (int i = 0; i < dimension; i++)
@@ -535,6 +621,34 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         }
 
         @Override
+        public float[] deserializeFloatArray(ByteBuffer input)
+        {
+            if (input == null || input.remaining() == 0)
+                return null;
+
+            FloatBuffer floatBuffer = input.asFloatBuffer();
+            float[] floatArray = new float[floatBuffer.remaining()];
+            floatBuffer.get(floatArray);
+
+            return floatArray;
+        }
+
+        @Override
+        public ByteBuffer serializeFloatArray(float[] value)
+        {
+            if (elementType != FloatType.instance)
+                throw new UnsupportedOperationException();
+
+            if (value.length != dimension)
+                throw new MarshalException(String.format("Required %d elements, but saw %d", dimension, value.length));
+
+            var fb = FloatBuffer.wrap(value);
+            var bb = ByteBuffer.allocate(fb.capacity() * Float.BYTES);
+            bb.asFloatBuffer().put(fb);
+            return bb;
+        }
+
+        @Override
         public <V> void validate(V input, ValueAccessor<V> accessor) throws MarshalException
         {
             if (accessor.isEmpty(input))
@@ -567,6 +681,9 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL,
                                           VR right, ValueAccessor<VR> accessorR)
         {
+            if (accessorL.isEmpty(left) || accessorR.isEmpty(right))
+                return Boolean.compare(accessorR.isEmpty(right), accessorL.isEmpty(left));
+
             int leftOffset = 0;
             int rightOffset = 0;
             for (int i = 0; i < dimension; i++)
@@ -672,6 +789,17 @@ public final class VectorType<T> extends MultiElementType<List<T>>
             checkConsumedFully(input, accessor, offset);
 
             return result;
+        }
+
+        public float[] deserializeFloatArray(ByteBuffer input)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public ByteBuffer serializeFloatArray(float[] value)
+        {
+            throw new UnsupportedOperationException();
         }
 
         @Override

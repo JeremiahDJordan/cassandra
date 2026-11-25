@@ -68,6 +68,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
 
@@ -89,7 +90,7 @@ public abstract class CommitLogStressTest
     public static int rateLimit = 0;
     public static int runTimeMs = 10000;
 
-    public static String location = DatabaseDescriptor.getCommitLogLocation() + "/stress";
+    public static File location = DatabaseDescriptor.getCommitLogLocation().resolve("stress");
 
     public static int hash(int hash, ByteBuffer bytes)
     {
@@ -140,10 +141,9 @@ public abstract class CommitLogStressTest
     @Before
     public void cleanDir() throws IOException
     {
-        File dir = new File(location);
-        if (dir.isDirectory())
+        if (location.isDirectory())
         {
-            File[] files = dir.tryList();
+            File[] files = location.tryList();
 
             for (File f : files)
                 if (!f.tryDelete())
@@ -151,7 +151,7 @@ public abstract class CommitLogStressTest
         }
         else
         {
-            dir.tryCreateDirectory();
+            location.tryCreateDirectory();
         }
     }
 
@@ -194,11 +194,12 @@ public abstract class CommitLogStressTest
 
     private void testLog() throws IOException, InterruptedException
     {
-        String originalDir = DatabaseDescriptor.getCommitLogLocation();
+        File originalDir = DatabaseDescriptor.getCommitLogLocation();
         try
         {
             DatabaseDescriptor.setCommitLogLocation(location);
             DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            DatabaseDescriptor.getRawConfig().commitlog_directory = location.path();
             CommitLog commitLog = new CommitLog(CommitLogArchiver.disabled()).start();
             testLog(commitLog);
             assert !failed;
@@ -207,6 +208,7 @@ public abstract class CommitLogStressTest
         {
             DatabaseDescriptor.setCommitLogLocation(originalDir);
             DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            DatabaseDescriptor.getRawConfig().commitlog_directory = originalDir.path();
         }
     }
 
@@ -271,7 +273,7 @@ public abstract class CommitLogStressTest
         System.out.println("Stopped. Replaying... ");
         System.out.flush();
         Reader reader = new Reader();
-        File[] files = new File(location).tryList();
+        File[] files = location.tryList();
 
         DummyHandler handler = new DummyHandler();
         reader.readAllFiles(handler, files);
@@ -306,10 +308,10 @@ public abstract class CommitLogStressTest
         // Complete anything that's still left to write.
         commitLog.executor.syncBlocking();
         // Wait for any concurrent segment allocations to complete.
-        commitLog.segmentManager.awaitManagementTasksCompletion();
+        commitLog.getSegmentManager().awaitManagementTasksCompletion();
 
         long combinedSize = 0;
-        for (File f : new File(commitLog.segmentManager.storageDirectory).tryList())
+        for (File f : commitLog.getSegmentManager().storageDirectory.tryList())
         {
             combinedSize += f.length();
         }
@@ -318,7 +320,7 @@ public abstract class CommitLogStressTest
 
         List<String> logFileNames = commitLog.getActiveSegmentNames();
         Map<String, Double> ratios = commitLog.getActiveSegmentCompressionRatios();
-        Collection<CommitLogSegment> segments = commitLog.segmentManager.getActiveSegments();
+        Collection<CommitLogSegment> segments = commitLog.getSegmentManager().getActiveSegments();
 
         for (CommitLogSegment segment : segments)
         {
@@ -508,7 +510,7 @@ public abstract class CommitLogStressTest
             for (PartitionUpdate cf : mutation.getPartitionUpdates())
             {
 
-                Iterator<Row> rowIterator = cf.iterator();
+                Iterator<Row> rowIterator = cf.rowIterator();
 
                 while (rowIterator.hasNext())
                 {
@@ -533,5 +535,7 @@ public abstract class CommitLogStressTest
         public void handleUnrecoverableError(CommitLogReadException exception) throws IOException { }
 
         public void handleMutation(Mutation m, int size, int entryLocation, CommitLogDescriptor desc) { }
+
+        public void handleInvalidMutation(TableId id) {}
     }
 }

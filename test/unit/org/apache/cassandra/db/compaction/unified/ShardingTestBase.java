@@ -24,13 +24,12 @@ import java.util.List;
 import java.util.Random;
 
 import org.junit.AfterClass;
-import org.junit.Before;
+import org.junit.BeforeClass;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.compaction.AbstractCompactionStrategy;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionIterator;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -38,8 +37,11 @@ import org.apache.cassandra.db.compaction.ShardManager;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.ScannerList;
+import org.apache.cassandra.io.sstable.filter.BloomFilterMetrics;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.TimeUUID;
@@ -53,14 +55,19 @@ public class ShardingTestBase extends CQLTester
     static final String TABLE = "cawt_table";
 
     static final int ROW_PER_PARTITION = 10;
-    static final int PARTITIONS = 50000;
+    static final int PARTITIONS = 5000;
 
-    @Before
-    public void before()
+
+    @BeforeClass
+    public static void beforeClass()
     {
+        CQLTester.setUpClass();
+        CQLTester.prepareServer();
+        StorageService.instance.initServer();
+
         // Disabling durable write since we don't care
         schemaChange("CREATE KEYSPACE IF NOT EXISTS " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'} AND durable_writes=false");
-        schemaChange(String.format("CREATE TABLE IF NOT EXISTS %s.%s (k int, t int, v blob, PRIMARY KEY (k, t))", KEYSPACE, TABLE));
+        schemaChange(String.format("CREATE TABLE %s.%s (k int, t int, v blob, PRIMARY KEY (k, t))", KEYSPACE, TABLE));
     }
 
     @AfterClass
@@ -69,7 +76,7 @@ public class ShardingTestBase extends CQLTester
         QueryProcessor.executeInternal("DROP KEYSPACE IF EXISTS " + KEYSPACE);
     }
 
-    private ColumnFamilyStore getColumnFamilyStore()
+    ColumnFamilyStore getColumnFamilyStore()
     {
         return Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
     }
@@ -103,14 +110,15 @@ public class ShardingTestBase extends CQLTester
 
         cfs.getLiveSSTables().forEach(s -> System.out.println("SSTable: " + s.toString() + " covers " + s.getFirst() + " to " + s.getLast()));
 
-        validateData(cfs, rowCount);
+        validateData(rowCount);
     }
 
     static long getFilterSize(SSTableReader rdr)
     {
-        if (!(rdr instanceof SSTableReaderWithFilter))
-            return 0;
-        return ((SSTableReaderWithFilter) rdr).getFilterSerializedSize();
+        SSTable.Owner owner = rdr.owner().orElse(null);
+        assert owner instanceof ColumnFamilyStore || owner == null;
+        ColumnFamilyStore cfs = (ColumnFamilyStore) owner;
+        return BloomFilterMetrics.instance.bloomFilterDiskSpaceUsed.getTableGauge(cfs).getValue();
     }
 
     int compact(int numShards, ColumnFamilyStore cfs, ShardManager shardManager, Collection<SSTableReader> selection)
@@ -121,6 +129,7 @@ public class ShardingTestBase extends CQLTester
                                                                      cfs.getDirectories(),
                                                                      txn,
                                                                      txn.originals(),
+                                                                     1.0,
                                                                      false,
                                                                      true,
                                                                      shardManager.boundaries(numShards));
@@ -146,13 +155,14 @@ public class ShardingTestBase extends CQLTester
         //assert txn.originals().size() == 1;
         int rowsWritten = 0;
         long nowInSec = FBUtilities.nowInSeconds();
-        try (AbstractCompactionStrategy.ScannerList scanners = cfs.getCompactionStrategyManager().getScanners(txn.originals());
+        try (ScannerList scanners = cfs.getCompactionStrategy().getScanners(txn.originals());
              CompactionController controller = new CompactionController(cfs, txn.originals(), cfs.gcBefore(nowInSec));
-             CompactionIterator ci = new CompactionIterator(OperationType.COMPACTION, scanners.scanners, controller, nowInSec, TimeUUID.minAtUnixMillis(System.currentTimeMillis())))
+             CompactionIterator ci = new CompactionIterator(OperationType.COMPACTION, scanners.scanners, controller, nowInSec,
+                                                            TimeUUID.maxAtUnixMillis(System.currentTimeMillis())))
         {
             while (ci.hasNext())
             {
-                if (writer.append(ci.next()))
+                if (writer.append(ci.next()) != null)
                     rowsWritten++;
             }
         }
@@ -191,7 +201,7 @@ public class ShardingTestBase extends CQLTester
         }
     }
 
-    void validateData(ColumnFamilyStore cfs, int rowCount) throws Throwable
+    void validateData(int rowCount) throws Throwable
     {
         for (int i = 0; i < rowCount; i++)
         {

@@ -21,9 +21,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 import javax.annotation.Nullable;
+
+import com.codahale.metrics.Clock;
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,9 +44,25 @@ public class PropertyDefinitions
 
     private static final Pattern POSITIVE_PATTERN = Pattern.compile("(1|true|yes)");
     private static final Pattern NEGATIVE_PATTERN = Pattern.compile("(0|false|no)");
-    private static final Logger logger = LoggerFactory.getLogger(PropertyDefinitions.class);
+    private static final Map<String, Long> OBSOLETE_PROPERTY_LAST_LOG_TIMES = new ConcurrentHashMap<>();
+    private static final long OBSOLETE_PROPERTY_LOG_INTERVAL_MS = 30_000;
+
+    protected static final Logger logger = LoggerFactory.getLogger(PropertyDefinitions.class);
 
     protected final Map<String, Object> properties = new HashMap<>();
+    // Wrapper around System.currentTimeMillis() to simplify unit testing.
+    private final Clock clock;
+
+    @VisibleForTesting
+    PropertyDefinitions(Clock clock)
+    {
+        this.clock = clock;
+    }
+
+    public PropertyDefinitions()
+    {
+        this.clock = Clock.defaultClock();
+    }
 
     public void addProperty(String name, Object value) throws SyntaxException
     {
@@ -58,7 +78,15 @@ public class PropertyDefinitions
                 continue;
 
             if (obsolete.contains(name))
-                logger.warn("Ignoring obsolete property {}", name);
+            {
+                long now = clock.getTime();
+                Long lastLogged = OBSOLETE_PROPERTY_LAST_LOG_TIMES.putIfAbsent(name, now);
+
+                if (lastLogged == null || (now - lastLogged) >= OBSOLETE_PROPERTY_LOG_INTERVAL_MS)
+                {
+                    logger.warn("Ignoring obsolete property {}", name);
+                }
+            }
             else
                 throw new SyntaxException(format("Unknown property '%s'", name));
         }
@@ -90,6 +118,12 @@ public class PropertyDefinitions
     }
 
     @Nullable
+    protected String getSimple(String name) throws SyntaxException
+    {
+        return getString(name);
+    }
+
+    @Nullable
     public Set<QualifiedName> getQualifiedNames(String name) throws SyntaxException
     {
         Object val = properties.get(name);
@@ -103,7 +137,7 @@ public class PropertyDefinitions
     }
 
     @Nullable
-    protected Map<String, String> getMap(String name) throws SyntaxException
+    public Map<String, String> getMap(String name) throws SyntaxException
     {
         Object val = properties.get(name);
         if (val == null)
@@ -143,6 +177,11 @@ public class PropertyDefinitions
     {
         String value = getString(key);
         return value != null ? parseInt(key, value) : defaultValue;
+    }
+
+    public static Integer toInt(String key, String value, Integer defaultValue) throws SyntaxException
+    {
+        return value == null ? defaultValue : Integer.valueOf(parseInt(key, value));
     }
 
     public static int parseInt(String key, String value) throws SyntaxException

@@ -31,11 +31,16 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.IMutation;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.InternodeOutboundMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.utils.Throwables;
 
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -63,6 +68,8 @@ public class RequestCallbacks implements OutboundMessageCallbacks
     private final ScheduledExecutorPlus executor = executorFactory().scheduled("Callback-Map-Reaper", DISCARD);
     private final ConcurrentMap<CallbackKey, CallbackInfo> callbacks = new ConcurrentHashMap<>();
 
+    private volatile boolean shutdown;
+
     RequestCallbacks(MessagingService messagingService)
     {
         this.messagingService = messagingService;
@@ -75,7 +82,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
      * @return the registered {@link CallbackInfo} for this id and peer, or {@code null} if unset or expired.
      */
     @Nullable
-    CallbackInfo get(long id, InetAddressAndPort peer)
+    public CallbackInfo get(long id, InetAddressAndPort peer)
     {
         return callbacks.get(key(id, peer));
     }
@@ -93,10 +100,17 @@ public class RequestCallbacks implements OutboundMessageCallbacks
     /**
      * Register the provided {@link RequestCallback}, inferring expiry and id from the provided {@link Message}.
      */
+    @VisibleForTesting
     public void addWithExpiration(RequestCallback<?> cb, Message<?> message, InetAddressAndPort to)
     {
         // mutations need to call the overload
         assert message.verb() != Verb.MUTATION_REQ && message.verb() != Verb.COUNTER_MUTATION_REQ;
+        if (shutdown)
+        {
+            if (logger.isTraceEnabled())
+                logger.trace("Received request after messaging service shutdown so ignoring it");
+            return;
+        }
         CallbackInfo previous = callbacks.put(key(message.id(), to), new CallbackInfo(message, to, cb));
         assert previous == null : format("Callback already exists for id %d/%s! (%s)", message.id(), to, previous);
     }
@@ -104,7 +118,13 @@ public class RequestCallbacks implements OutboundMessageCallbacks
     public void addWithExpiration(AbstractWriteResponseHandler<?> cb, Message<?> message, Replica to)
     {
         assert message.verb() == Verb.MUTATION_REQ || message.verb() == Verb.COUNTER_MUTATION_REQ || message.verb() == Verb.PAXOS_COMMIT_REQ;
-        CallbackInfo previous = callbacks.put(key(message.id(), to.endpoint()), new CallbackInfo(message, to.endpoint(), cb));
+        if (shutdown)
+        {
+            if (logger.isTraceEnabled())
+                logger.trace("Received request after messaging service shutdown so ignoring it");
+            return;
+        }
+        CallbackInfo previous = callbacks.put(key(message.id(), to.endpoint()), new WriteCallbackInfo(message, to.endpoint(), cb));
         assert previous == null : format("Callback already exists for id %d/%s! (%s)", message.id(), to.endpoint(), previous);
     }
 
@@ -148,7 +168,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
 
     private void onExpired(CallbackInfo info)
     {
-        messagingService.latencySubscribers.maybeAdd(info.callback, info.peer, info.timeout(), NANOSECONDS);
+        messagingService.latencySubscribers.maybeAdd(info.callback, info.requestVerb.responseVerb, info.peer, info.timeout(), NANOSECONDS, true);
 
         InternodeOutboundMetrics.totalExpiredCallbacks.mark();
         messagingService.markExpiredCallback(info.peer);
@@ -159,6 +179,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
 
     void shutdownNow(boolean expireCallbacks)
     {
+        shutdown = true;
         executor.shutdownNow();
         if (expireCallbacks)
             forceExpire();
@@ -166,6 +187,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
 
     void shutdownGracefully()
     {
+        shutdown = true;
         expire();
         if (!callbacks.isEmpty())
             executor.schedule(this::shutdownGracefully, 100L, MILLISECONDS);
@@ -235,13 +257,15 @@ public class RequestCallbacks implements OutboundMessageCallbacks
 
         final InetAddressAndPort peer;
         public final RequestCallback callback;
+        public final Verb requestVerb;
 
-        private CallbackInfo(Message message, InetAddressAndPort peer, RequestCallback callback)
+        public CallbackInfo(Message message, InetAddressAndPort peer, RequestCallback callback)
         {
             this.createdAtNanos = message.createdAtNanos();
             this.expiresAtNanos = message.expiresAtNanos();
             this.peer = peer;
             this.callback = callback;
+            this.requestVerb = message.verb();
         }
 
         public long timeout()
@@ -265,6 +289,36 @@ public class RequestCallbacks implements OutboundMessageCallbacks
         }
     }
 
+    static class WriteCallbackInfo extends CallbackInfo
+    {
+        // either a Mutation, or a Paxos Commit (MessageOut)
+        private final Object mutation;
+        final int sentPayloadSize;
+
+        @VisibleForTesting
+        WriteCallbackInfo(Message message, InetAddressAndPort peer, RequestCallback<?> callback)
+        {
+            super(message, peer, callback);
+            this.mutation = message.payload;
+            this.sentPayloadSize = message.payloadSize(MessagingService.current_version);
+        }
+
+        /**
+         * Used for sensors tracking.
+         */
+        public IMutation iMutation()
+        {
+            return iMutation(mutation);
+        }
+
+        private static IMutation iMutation(Object object)
+        {
+            assert object instanceof Commit || object instanceof IMutation : object;
+            return object instanceof Commit ? ((Commit) object).makeMutation()
+                                            : (IMutation) object;
+        }
+    }
+
     @Override
     public void onOverloaded(Message<?> message, InetAddressAndPort peer)
     {
@@ -280,13 +334,36 @@ public class RequestCallbacks implements OutboundMessageCallbacks
     @Override
     public void onFailedSerialize(Message<?> message, InetAddressAndPort peer, int messagingVersion, int bytesWrittenToNetwork, Throwable failure)
     {
-        removeAndExpire(message, peer);
+        // A message that can't be serialized for the messaging version of the peer is never sent, and won't ever be, so
+        // fail the request right away rather than let it time out. Other failures, including the loss of the connection
+        // while a message is written, are handled like timeouts, as the request may succeed if tried again.
+        if (Throwables.isCausedBy(failure, IncompatibleMessagingVersionException.class))
+            removeAndFail(message, peer, RequestFailureReason.UNKNOWN);
+        else
+            removeAndExpire(message, peer);
     }
 
     @Override
     public void onDiscardOnClose(Message<?> message, InetAddressAndPort peer)
     {
         removeAndExpire(message, peer);
+    }
+
+    private void removeAndFail(Message<?> message, InetAddressAndPort peer, RequestFailureReason reason)
+    {
+        removeAndFail(message.id(), peer, reason);
+
+        /* in case of a write sent to a different DC, also fail all forwarding targets */
+        ForwardingInfo forwardTo = message.forwardTo();
+        if (null != forwardTo)
+            forwardTo.forEach((id, target) -> removeAndFail(id, target, reason));
+    }
+
+    private void removeAndFail(long id, InetAddressAndPort peer, RequestFailureReason reason)
+    {
+        CallbackInfo info = remove(id, peer);
+        if (null != info && info.invokeOnFailure())
+            INTERNAL_RESPONSE.submit(() -> info.callback.onFailure(info.peer, reason));
     }
 
     private void removeAndExpire(Message message, InetAddressAndPort peer)

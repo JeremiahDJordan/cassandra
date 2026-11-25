@@ -17,7 +17,12 @@
  */
 package org.apache.cassandra.db.rows;
 
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.function.Consumer;
+
+import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,11 +38,12 @@ import org.apache.cassandra.db.transform.FilteredRows;
 import org.apache.cassandra.db.transform.MoreRows;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.IMergeIterator;
 import org.apache.cassandra.utils.UnfilteredMergeIterator;
 
 /**
@@ -153,6 +159,116 @@ public abstract class UnfilteredRowIterators
     public static UnfilteredRowIterator noRowsIterator(final TableMetadata metadata, final DecoratedKey partitionKey, final Row staticRow, final DeletionTime partitionDeletion, final boolean isReverseOrder)
     {
         return EmptyIterators.unfilteredRow(metadata, partitionKey, isReverseOrder, staticRow, partitionDeletion);
+    }
+
+    /**
+     * Returns the given partition if it has a row with live data, or {@code null}, after closing it, if it has none:
+     * range tombstone markers and rows without live data are no match for a filter on their own. With
+     * {@code keepDeletions} (a read that needs reconciliation), the markers and rows without live data are kept, and
+     * those before the first live row are held in memory until it is found, each passed to {@code onHeld}; without it,
+     * they are dropped. What isn't returned is passed to {@code onDropped}. The partition is closed if this throws.
+     *
+     * @param onHeld    called with each item held, or {@code null}
+     * @param onDropped called with each marker and row without live data that isn't returned, or {@code null}
+     */
+    @Nullable
+    public static UnfilteredRowIterator withLiveRowsOrNull(UnfilteredRowIterator partition,
+                                                           boolean keepDeletions,
+                                                           long nowInSec,
+                                                           boolean enforceStrictLiveness,
+                                                           @Nullable Consumer<Unfiltered> onHeld,
+                                                           @Nullable Consumer<Unfiltered> onDropped)
+    {
+        try
+        {
+            return withLiveRowsOrNullUnsafe(partition, keepDeletions, nowInSec, enforceStrictLiveness, onHeld, onDropped);
+        }
+        catch (Throwable t)
+        {
+            try
+            {
+                partition.close();
+            }
+            catch (Throwable closing)
+            {
+                t.addSuppressed(closing);
+            }
+            throw t;
+        }
+    }
+
+    private static UnfilteredRowIterator withLiveRowsOrNullUnsafe(UnfilteredRowIterator partition,
+                                                                  boolean keepDeletions,
+                                                                  long nowInSec,
+                                                                  boolean enforceStrictLiveness,
+                                                                  @Nullable Consumer<Unfiltered> onHeld,
+                                                                  @Nullable Consumer<Unfiltered> onDropped)
+    {
+        if (!keepDeletions)
+        {
+            UnfilteredRowIterator live = Transformation.apply(partition, new Transformation<UnfilteredRowIterator>()
+            {
+                @Override
+                protected Row applyToRow(Row row)
+                {
+                    if (row.hasLiveData(nowInSec, enforceStrictLiveness))
+                        return row;
+                    if (onDropped != null)
+                        onDropped.accept(row);
+                    return null;
+                }
+
+                @Override
+                protected RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
+                {
+                    if (onDropped != null)
+                        onDropped.accept(marker);
+                    return null;
+                }
+            });
+            if (live.hasNext())
+                return live;
+            live.close();
+            return null;
+        }
+
+        List<Unfiltered> held = new ArrayList<>();
+        while (partition.hasNext())
+        {
+            Unfiltered next = partition.next();
+            held.add(next);
+            boolean live = next.isRow() && ((Row) next).hasLiveData(nowInSec, enforceStrictLiveness);
+            if (!live && onHeld != null)
+                onHeld.accept(next);
+            if (live)
+            {
+                Iterator<Unfiltered> heldIterator = held.iterator();
+                return new WrappingUnfilteredRowIterator()
+                {
+                    @Override
+                    public UnfilteredRowIterator wrapped()
+                    {
+                        return partition;
+                    }
+
+                    @Override
+                    public boolean hasNext()
+                    {
+                        return heldIterator.hasNext() || partition.hasNext();
+                    }
+
+                    @Override
+                    public Unfiltered next()
+                    {
+                        return heldIterator.hasNext() ? heldIterator.next() : partition.next();
+                    }
+                };
+            }
+        }
+        if (onDropped != null)
+            held.forEach(onDropped);
+        partition.close();
+        return null;
     }
 
     public static UnfilteredRowIterator singleton(Unfiltered unfiltered,
@@ -303,12 +419,12 @@ public abstract class UnfilteredRowIterators
      * This is mainly used by scrubber to detect problems in sstables.
      *
      * @param iterator the partition to check.
-     * @param filename the name of the file the data is comming from.
+     * @param file the data is comming from.
      * @return an iterator that returns the same data than {@code iterator} but that
      * checks said data and throws a {@code CorruptedSSTableException} if it detects
      * invalid data.
      */
-    public static UnfilteredRowIterator withValidation(UnfilteredRowIterator iterator, final String filename)
+    public static UnfilteredRowIterator withValidation(UnfilteredRowIterator iterator, final File file)
     {
         class Validator extends Transformation
         {
@@ -341,7 +457,7 @@ public abstract class UnfilteredRowIterators
                 }
                 catch (MarshalException me)
                 {
-                    throw new CorruptSSTableException(me, filename);
+                    throw new CorruptSSTableException(me, file);
                 }
             }
         }
@@ -397,7 +513,7 @@ public abstract class UnfilteredRowIterators
      */
     private static class UnfilteredRowMergeIterator extends AbstractUnfilteredRowIterator
     {
-        private final IMergeIterator<Unfiltered, Unfiltered> mergeIterator;
+        private final CloseableIterator<Unfiltered> mergeIterator;
         private final MergeListener listener;
 
         private UnfilteredRowMergeIterator(TableMetadata metadata,
@@ -414,6 +530,18 @@ public abstract class UnfilteredRowIterators
                   mergeStaticRows(iterators, columns.statics, listener, partitionDeletion),
                   reversed,
                   EncodingStats.merge(iterators, UnfilteredRowIterator::stats));
+
+            // If merging more than 1 source, ask iterators to provide artificial lower bounds which will help to delay
+            // opening sstables until they are needed. The tomsbtone processing will throw these ineffective bounds away
+            // (they are in the form of range tombstone markers with DeletionTime.LIVE).
+            if (iterators.size() > 1)
+            {
+                for (UnfilteredRowIterator iter : iterators)
+                {
+                    if (iter instanceof UnfilteredRowIteratorWithLowerBound)
+                        ((UnfilteredRowIteratorWithLowerBound) iter).requestLowerBound();
+                }
+            }
 
             this.mergeIterator = UnfilteredMergeIterator.get(iterators,
                                                    reversed ? metadata.comparator.reversed() : metadata.comparator,
@@ -560,7 +688,7 @@ public abstract class UnfilteredRowIterators
             }
 
             @Override
-            public boolean trivialReduceIsTrivial()
+            public boolean singleSourceReduceIsTrivial()
             {
                 // If we have a listener, we must signal it even when we have a single version
                 return listener == null;
@@ -579,7 +707,7 @@ public abstract class UnfilteredRowIterators
                 }
             }
 
-            protected Unfiltered getReduced()
+            public Unfiltered getReduced()
             {
                 if (nextKind == null)
                     return null;
@@ -612,7 +740,7 @@ public abstract class UnfilteredRowIterators
                 }
             }
 
-            protected void onKeyChange()
+            public void onKeyChange()
             {
                 if (nextKind == Unfiltered.Kind.ROW)
                     rowMerger.clear();

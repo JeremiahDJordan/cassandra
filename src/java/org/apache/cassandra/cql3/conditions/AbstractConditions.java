@@ -17,9 +17,13 @@
  */
 package org.apache.cassandra.cql3.conditions;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 
 /**
@@ -32,9 +36,16 @@ abstract class AbstractConditions implements Conditions
     {
     }
 
+    @Override
     public Iterable<ColumnMetadata> getColumns()
     {
         return null;
+    }
+
+    @Override
+    public Set<ColumnMetadata> getAnalyzedColumns(IndexRegistry indexRegistry, IndexHints indexHints)
+    {
+        return Collections.emptySet();
     }
 
     public boolean isEmpty()

@@ -21,10 +21,12 @@ package org.apache.cassandra.db.streaming;
 import java.util.Collections;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -49,6 +51,17 @@ public class CassandraStreamReceiverTest extends CQLTester
     private static final String MV_TABLE = "mv_table";
     private static final String CDC_MV_TABLE = "cdc_mv_table";
     private static final String NO_CDC_MV_TABLE = "no_cdc_mv_table";
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        // CDC tables are streamed through the write path only when CDC is also enabled on the node
+        ServerTestUtils.daemonInitialization();
+        DatabaseDescriptor.setCDCEnabled(true);
+        CQLTester.setUpClass();
+        // dropping the views in CQLTester.afterTest needs system_distributed, which only exists once the node is started
+        requireNetwork();
+    }
 
     @Before
     public void setup()

@@ -17,12 +17,13 @@
  */
 package org.apache.cassandra.hints;
 
+import java.util.Collections;
 import java.util.UUID;
 
 import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.partitions.AbstractBTreePartition;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MockMessagingService;
@@ -41,12 +42,11 @@ import static org.junit.Assert.assertTrue;
 
 final class HintsTestUtil
 {
-    static void assertPartitionsEqual(AbstractBTreePartition expected, AbstractBTreePartition actual)
+    static void assertPartitionsEqual(Partition expected, Partition actual)
     {
         assertEquals(expected.partitionKey(), actual.partitionKey());
-        assertEquals(expected.deletionInfo(), actual.deletionInfo());
         assertEquals(expected.columns(), actual.columns());
-        assertTrue(Iterators.elementsEqual(expected.iterator(), actual.iterator()));
+        assertTrue(Iterators.elementsEqual(expected.unfilteredIterator(), actual.unfilteredIterator()));
     }
 
     static void assertHintsEqual(Hint expected, Hint actual)
@@ -75,8 +75,25 @@ final class HintsTestUtil
             spy = MockMessagingService.when(verb(HINT_REQ)).respond(message);
         }
 
+        writeHints(metadata, StorageService.instance.getLocalHostUUID(), noOfHints);
+        return spy;
+    }
+
+    static HintsStore writeAndFlushHints(TableMetadata metadata, UUID hostId, int noOfHints)
+    {
+        writeHints(metadata, hostId, noOfHints);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
+
+        // close the write so hints are available for dispatching
+        HintsStore store = HintsService.instance.getCatalog().get(hostId);
+        store.closeWriter();
+
+        return store;
+    }
+
+    static void writeHints(TableMetadata metadata, UUID hostId, int noOfHints)
+    {
         // create and write noOfHints using service
-        UUID hostId = StorageService.instance.getLocalHostUUID();
         for (int i = 0; i < noOfHints; i++)
         {
             long now = Clock.Global.currentTimeMillis();
@@ -86,7 +103,6 @@ final class HintsTestUtil
             Hint hint = Hint.create(builder.buildAsMutation(), now);
             HintsService.instance.write(hostId, hint);
         }
-        return spy;
     }
 
     static void sendHintsWithRetryDifferentSystemUUID(TableMetadata metadata)

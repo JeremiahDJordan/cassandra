@@ -36,9 +36,9 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.commitlog.CommitLogSegment;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.virtual.VirtualMutation;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * Utility class to collect updates.
@@ -85,7 +85,7 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
         PartitionUpdate.Builder builder = puBuilders.get(dk.getKey());
         if (builder == null)
         {
-            builder = new PartitionUpdate.Builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
+            builder = PartitionUpdate.builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
             puBuilders.put(dk.getKey(), builder);
         }
         return builder;
@@ -125,7 +125,7 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
             mutation = new Mutation(builder.build(), potentialTxnConflicts);
 
         mutation.validateIndexedColumns(state);
-        mutation.validateSize(MessagingService.current_version, CommitLogSegment.ENTRY_OVERHEAD_SIZE);
+        mutation.validateSize(StorageCompatibilityMode.current().storageMessagingVersion(), CommitLogSegment.ENTRY_OVERHEAD_SIZE);
         return mutation;
     }
 }

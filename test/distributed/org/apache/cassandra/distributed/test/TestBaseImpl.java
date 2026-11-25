@@ -19,19 +19,15 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
-import java.math.BigDecimal;
-import java.math.BigInteger;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
+import java.nio.file.Files;
 import java.util.Arrays;
-import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -43,6 +39,7 @@ import com.google.common.util.concurrent.ListenableFutureTask;
 import net.openhft.chronicle.core.util.SerializablePredicate;
 
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,26 +48,10 @@ import accord.messages.NoWaitRequest;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.cql3.Duration;
-import org.apache.cassandra.db.marshal.AbstractType;
-import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
-import org.apache.cassandra.db.marshal.ByteType;
-import org.apache.cassandra.db.marshal.BytesType;
-import org.apache.cassandra.db.marshal.DecimalType;
-import org.apache.cassandra.db.marshal.DoubleType;
-import org.apache.cassandra.db.marshal.DurationType;
-import org.apache.cassandra.db.marshal.FloatType;
-import org.apache.cassandra.db.marshal.InetAddressType;
-import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.db.marshal.IntegerType;
-import org.apache.cassandra.db.marshal.LongType;
-import org.apache.cassandra.db.marshal.ShortType;
-import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.TupleType;
-import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInstance;
@@ -80,7 +61,13 @@ import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageSink;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
+import org.apache.cassandra.distributed.util.ColumnTypeUtil;
+import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.execution.AccordCache;
@@ -93,6 +80,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_GC_IN
 import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
 import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.assertj.core.api.Assertions.fail;
+import static org.awaitility.Awaitility.await;
 
 // checkstyle: suppress below 'blockSystemPropertyUsage'
 public class TestBaseImpl extends DistributedTestBase
@@ -187,6 +175,7 @@ public class TestBaseImpl extends DistributedTestBase
     public static void beforeClass() throws Throwable
     {
         CassandraRelevantProperties.SIMULATOR_STARTED.setString(Long.toString(MILLISECONDS.toSeconds(currentTimeMillis())));
+        Files.createDirectories(FileUtils.getTempDir().toPath());
         ICluster.setup();
         SKIP_GC_INSPECTOR.setBoolean(true);
         AccordCache.validateLoadOnEvict(true);
@@ -230,16 +219,10 @@ public class TestBaseImpl extends DistributedTestBase
 
     public static ByteBuffer tuple(Object... values)
     {
-        List<AbstractType<?>> types = new ArrayList<>(values.length);
-        List<ByteBuffer> bbs = new ArrayList<>(values.length);
-        for (Object value : values)
-        {
-            AbstractType type = typeFor(value);
-            types.add(type);
-            bbs.add(value == null ? null : type.decompose(value));
-        }
-        TupleType tupleType = new TupleType(types);
-        return tupleType.pack(bbs, ByteBufferAccessor.instance);
+        ByteBuffer[] bbs = new ByteBuffer[values.length];
+        for (int i = 0; i < values.length; i++)
+            bbs[i] = ColumnTypeUtil.makeByteBuffer(values[i]);
+        return TupleType.pack(ByteBufferAccessor.instance, bbs);
     }
 
     public static String unloggedBatch(String... queries)
@@ -261,6 +244,31 @@ public class TestBaseImpl extends DistributedTestBase
 
     protected IInvokableInstance bootstrapAndJoinNode(Cluster cluster)
     {
+        IInvokableInstance newInstance = bootstrapAndJoinNodeNoWait(cluster);
+
+        // Wait until all the other live nodes on the cluster see this node as NORMAL.
+        // The old nodes will update their tokens only after the new node announces its NORMAL state through gossip.
+        // This is to avoid disagreements about ring ownership between nodes and sudden ownership changes
+        // while running the tests.
+        InetAddressAndPort address = nodeAddress(newInstance.broadcastAddress());
+        await()
+            .atMost(90, TimeUnit.SECONDS)
+            .untilAsserted(() -> {
+                assert cluster.stream().allMatch(node -> node.isShutdown() || node.callOnInstance(() -> {
+                    EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(address);
+                    return state != null && state.isNormalState();
+                })) : "New node should be seen in NORMAL state by the other nodes in the cluster";
+        });
+        return newInstance;
+    }
+
+    protected IInvokableInstance bootstrapAndJoinNodeNoWait(Cluster cluster)
+    {
+        cluster.stream().forEach(node -> {
+            assert node.config().has(Feature.NETWORK) : "Network feature must be enabled on the cluster";
+            assert node.config().has(Feature.GOSSIP) : "Gossip feature must be enabled on the cluster";
+        });
+
         IInstanceConfig config = cluster.newInstanceConfig();
         config.set("auto_bootstrap", true);
         IInvokableInstance newInstance = cluster.bootstrap(config);
@@ -272,66 +280,9 @@ public class TestBaseImpl extends DistributedTestBase
         return newInstance;
     }
 
-    @SuppressWarnings("unchecked")
-    private static ByteBuffer makeByteBuffer(Object value)
+    private static InetAddressAndPort nodeAddress(InetSocketAddress address)
     {
-        if (value == null)
-            return null;
-
-        if (value instanceof ByteBuffer)
-            return (ByteBuffer) value;
-
-        return typeFor(value).decompose(value);
-    }
-
-    private static AbstractType typeFor(Object value)
-    {
-        if (value instanceof ByteBuffer || value == null)
-            return BytesType.instance;
-
-        if (value instanceof Byte)
-            return ByteType.instance;
-
-        if (value instanceof Short)
-            return ShortType.instance;
-
-        if (value instanceof Integer)
-            return Int32Type.instance;
-
-        if (value instanceof Long)
-            return LongType.instance;
-
-        if (value instanceof Float)
-            return FloatType.instance;
-
-        if (value instanceof Duration)
-            return DurationType.instance;
-
-        if (value instanceof Double)
-            return DoubleType.instance;
-
-        if (value instanceof BigInteger)
-            return IntegerType.instance;
-
-        if (value instanceof BigDecimal)
-            return DecimalType.instance;
-
-        if (value instanceof String)
-            return UTF8Type.instance;
-
-        if (value instanceof Boolean)
-            return BooleanType.instance;
-
-        if (value instanceof InetAddress)
-            return InetAddressType.instance;
-
-        if (value instanceof Date)
-            return TimestampType.instance;
-
-        if (value instanceof UUID)
-            return UUIDType.instance;
-
-        throw new IllegalArgumentException("Unsupported value type (value is " + value + ')');
+        return InetAddressAndPort.getByAddressOverrideDefaults(address.getAddress(), address.getPort());
     }
 
     public static void fixDistributedSchemas(Cluster cluster)
@@ -417,6 +368,29 @@ public class TestBaseImpl extends DistributedTestBase
         }
         sb.append("COMMIT TRANSACTION");
         return sb.toString();
+    }
+
+    /* Provide the cluster cannot start with the configured options */
+    protected void assertCannotStartDueToConfigurationException(Cluster cluster)
+    {
+        Throwable tr = null;
+        try
+        {
+            cluster.startup();
+        }
+        catch (Throwable maybeConfigException)
+        {
+            tr = maybeConfigException;
+        }
+
+        if (tr == null)
+        {
+            Assert.fail("Expected a ConfigurationException");
+        }
+        else
+        {
+            Assert.assertEquals(ConfigurationException.class.getName(), tr.getClass().getName());
+        }
     }
 
     /**

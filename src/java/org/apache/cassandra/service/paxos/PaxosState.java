@@ -1,5 +1,5 @@
 /*
- * 
+ *
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
  * distributed with this work for additional information
@@ -7,16 +7,16 @@
  * to you under the Apache License, Version 2.0 (the
  * "License"); you may not use this file except in compliance
  * with the License.  You may obtain a copy of the License at
- * 
+ *
  *   http://www.apache.org/licenses/LICENSE-2.0
- * 
+ *
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
  * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
- * 
+ *
  */
 package org.apache.cassandra.service.paxos;
 
@@ -26,9 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
-
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.util.function.Consumer;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
@@ -45,6 +45,14 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteOptions;
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -52,6 +60,12 @@ import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.metrics.PaxosMetrics;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.metrics.PaxosMetrics;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosBallotTracker;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosStateTracker;
@@ -435,7 +449,7 @@ public class PaxosState implements PaxosOperationLock
             throw t;
         }
     }
-    
+
     private static RequestTimeoutException throwTimeout(TableMetadata metadata, ConsistencyLevel consistencyForConsensus, boolean isWrite)
     {
         int blockFor = consistencyForConsensus.blockFor(Keyspace.open(metadata.keyspace).getReplicationStrategy());
@@ -688,14 +702,41 @@ public class PaxosState implements PaxosOperationLock
 
     public void commit(Agreed commit)
     {
-        applyCommit(commit, this, (apply, to) ->
+        commit(commit, WriteOrigin.LOCAL);
+    }
+
+    /**
+     * As {@link #commit(Agreed)}, but recording where the commit came from. The verb handlers that learn
+     * a commit from a peer (a prepare-phase refresh, a commit-and-prepare) pass the origin so the base
+     * table mutation applied here is attributed to the node that delivered it -- the same contract as
+     * every other replica-side apply; see {@link WriteOrigin}.
+     */
+    public void commit(Agreed commit, WriteOrigin origin)
+    {
+        applyCommit(commit, origin, this, c -> {}, (apply, to) ->
             currentUpdater.accumulateAndGet(to, new UnsafeSnapshot(apply), Snapshot::merge)
         );
     }
 
     public static void commitDirect(Commit commit)
     {
-        applyCommit(commit, null, (apply, ignore) -> {
+        commitDirect(commit, c -> {});
+    }
+
+    public static void commitDirect(Commit commit, Consumer<Commit> callback)
+    {
+        commitDirect(commit, WriteOrigin.LOCAL, callback);
+    }
+
+    /**
+     * As {@link #commitDirect(Commit, Consumer)}, but recording where the commit came from.
+     * {@link WriteOrigin#LOCAL} remains correct for the paths with no message behind them -- a
+     * coordinator applying its own commit ({@code PaxosCommit#executeOnSelf},
+     * {@code StorageProxy#commitPaxosLocal}).
+     */
+    public static void commitDirect(Commit commit, WriteOrigin origin, Consumer<Commit> callback)
+    {
+        applyCommit(commit, origin, null, callback, (apply, ignore) -> {
             try (PaxosState state = tryGetUnsafe(apply.update.partitionKey(), apply.update.metadata()))
             {
                 if (state != null)
@@ -704,7 +745,7 @@ public class PaxosState implements PaxosOperationLock
         });
     }
 
-    private static void applyCommit(Commit commit, PaxosState state, BiConsumer<Commit, PaxosState> postCommit)
+    private static void applyCommit(Commit commit, WriteOrigin origin, PaxosState state, Consumer<Commit> callback, BiConsumer<Commit, PaxosState> postCommit)
     {
         if (paxosStatePurging() == legacy && !(commit instanceof CommittedWithTTL))
             commit = CommittedWithTTL.withDefaultTTL(commit);
@@ -718,8 +759,20 @@ public class PaxosState implements PaxosOperationLock
             if (commit.ballot.unixMicros() >= SystemKeyspace.getTruncatedAt(commit.update.metadata().id))
             {
                 Tracing.trace("Committing proposal {}", commit);
-                Mutation mutation = commit.makeMutation();
-                Keyspace.open(mutation.getKeyspaceName()).apply(mutation, true);
+                // The mutation is manufactured here, replica-side, from the commit -- it never travelled
+                // as a Mutation, so MutationVerbHandler's stamping cannot have covered it. The origin is
+                // threaded down from the verb handler instead (never serialized; see WriteOrigin).
+                Mutation mutation = commit.makeMutation().withOrigin(origin);
+                // Track the user-table write execution time directly on the user-table context.
+                // savePaxosCommit (below) separately tracks the system.paxos write time via trackPaxosBytes,
+                // so together they cover the full commit work without double-counting.
+                Context commitContext = Context.from(commit.update.metadata());
+                RequestSensors commitSensors = RequestTracker.instance.get();
+                long userTableWriteStart = nanoTime();
+                Keyspace.open(mutation.getKeyspaceName()).apply(mutation, WriteOptions.FOR_PAXOS_COMMIT);
+                if (commitSensors != null)
+                    commitSensors.incrementSensor(commitContext, Type.WRITE_EXECUTION_TIME, nanoTime() - userTableWriteStart);
+                callback.accept(commit);
             }
             else
             {

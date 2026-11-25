@@ -46,6 +46,7 @@ class RestrictionSetWrapper implements Restrictions
         this.restrictions = restrictions;
     }
 
+    @Override
     public void addToRowFilter(RowFilter filter,
                                IndexRegistry indexRegistry,
                                FunctionContext context,
@@ -79,6 +80,11 @@ class RestrictionSetWrapper implements Restrictions
     public boolean isEmpty()
     {
         return restrictions.isEmpty();
+    }
+
+    public List<SingleRestriction> restrictions()
+    {
+        return restrictions.restrictions();
     }
 
     public int size()
@@ -119,6 +125,7 @@ class RestrictionSetWrapper implements Restrictions
         return restrictions.lastColumn();
     }
 
+    @Override
     public boolean hasSlice()
     {
         return restrictions.hasSlice();

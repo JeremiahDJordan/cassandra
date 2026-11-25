@@ -61,8 +61,8 @@ public class FileSegmentInputStreamTest
         final ByteBuffer buffer = allocateBuffer(size);
         final String path = buffer.toString();
 
-        FileSegmentInputStream reader = new FileSegmentInputStream(buffer.duplicate(), path, offset);
-        assertEquals(path, reader.getPath());
+        FileSegmentInputStream reader = new FileSegmentInputStream(buffer.duplicate(), new File(path), offset);
+        assertEquals(path, reader.getFile().path());
 
         for (int i = offset; i < (size + offset); i += checkInterval)
         {
@@ -90,7 +90,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = UnsupportedOperationException.class)
     public void testMarkNotSupported() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 0))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 0))
         {
             assertFalse(reader.markSupported());
             assertEquals(0, reader.bytesPastMark(null));
@@ -101,7 +101,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = UnsupportedOperationException.class)
     public void testResetNotSupported() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 0))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 0))
         {
             reader.reset(null);
         }
@@ -110,7 +110,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = IllegalArgumentException.class)
     public void testSeekNegative() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 0))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 0))
         {
             reader.seek(-1);
         }
@@ -119,7 +119,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = IllegalArgumentException.class)
     public void testSeekBeforeOffset() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 1024))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 1024))
         {
             reader.seek(1023);
         }
@@ -128,7 +128,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = IllegalArgumentException.class)
     public void testSeekPastLength() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 1024))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 1024))
         {
             reader.seek(2049);
         }
@@ -137,7 +137,7 @@ public class FileSegmentInputStreamTest
     @Test(expected = EOFException.class)
     public void testReadBytesTooMany() throws Exception
     {
-        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), "", 1024))
+        try (FileSegmentInputStream reader = new FileSegmentInputStream(allocateBuffer(1024), new File(""), 1024))
         {
             ByteBufferUtil.read(reader, 2049);
         }

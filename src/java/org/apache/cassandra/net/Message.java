@@ -61,6 +61,12 @@ import static org.apache.cassandra.net.MessageFlag.ARTIFICIAL_LATENCY;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.vint.VIntCoding.computeUnsignedVIntSize;
@@ -312,6 +318,14 @@ public class Message<T> implements ResponseContext
      * Used by the {@code MultiRangeReadCommand} to split multi-range responses from a replica
      * into single-range responses.
      */
+    public static <T> Message<T> remoteResponse(InetAddressAndPort from, Verb verb, Map<ParamType, Object> params, T payload)
+    {
+        assert verb.isManagedResponse();
+        long createdAtNanos = approxTime.now();
+        long expiresAtNanos = verb.expiresAtNanos(createdAtNanos);
+        return new Message<>(new Header(0, epochSupplier.get(), verb, from, createdAtNanos, expiresAtNanos, 0, params), payload);
+    }
+
     @VisibleForTesting
     public static <T> Message<T> remoteResponse(InetAddressAndPort from, Verb verb, T payload)
     {
@@ -357,6 +371,12 @@ public class Message<T> implements ResponseContext
         return msg;
     }
 
+    /** Builds a response Message builder with provided payload, and all the right fields inferred from request Message */
+    public <T> Builder<T> responseWithBuilder(T payload)
+    {
+        return builder(responseWith(payload));
+    }
+
     public static <T> Message<T> responseWith(T payload, ResponseContext respondTo)
     {
         int encodedFlags = respondTo.hasFlag(ARTIFICIAL_LATENCY) ? ARTIFICIAL_LATENCY.addTo(0) : 0;
@@ -367,6 +387,12 @@ public class Message<T> implements ResponseContext
     public Message<NoPayload> emptyResponse()
     {
         return responseWith(NoPayload.noPayload);
+    }
+
+    /** Builds a response Builder with no payload, to allow for adding custom params if needed */
+    public Builder<NoPayload> emptyResponseBuilder()
+    {
+        return responseWithBuilder(NoPayload.noPayload);
     }
 
     /** Builds a failure response Message with an explicit reason, and fields inferred from request Message */
@@ -382,12 +408,17 @@ public class Message<T> implements ResponseContext
 
     public static Message<RequestFailure> failureResponse(RequestFailureReason reason, @Nullable Throwable failure, ResponseContext respondTo)
     {
-        return failureResponse(respondTo.id(), respondTo.expiresAtNanos(), new RequestFailure(reason, failure));
+        return failureResponse(respondTo.id(), respondTo.expiresAtNanos(), new RequestFailure(reason, failure), respondTo.verb());
     }
 
     static Message<RequestFailure> failureResponse(long id, long expiresAtNanos, RequestFailure reason)
     {
         return withParam(id, Verb.FAILURE_RSP, expiresAtNanos, reason, 0, null, null);
+    }
+
+    static Message<RequestFailure> failureResponse(long id, long expiresAtNanos, RequestFailure reason, Verb requestVerb)
+    {
+        return withParam(id, Verb.FAILURE_RSP, expiresAtNanos, reason, 0, ParamType.REQUEST_VERB_NAME, requestVerb.name());
     }
 
     public <V> Message<V> withPayload(V newPayload)
@@ -432,7 +463,7 @@ public class Message<T> implements ResponseContext
         return new Message<>(header.withParams(values), payload);
     }
 
-    private static final EnumMap<ParamType, Object> NO_PARAMS = new EnumMap<>(ParamType.class);
+    public static final EnumMap<ParamType, Object> NO_PARAMS = new EnumMap<>(ParamType.class);
 
     private static Map<ParamType, Object> buildParams(ParamType type, Object value)
     {
@@ -478,7 +509,7 @@ public class Message<T> implements ResponseContext
 
     private static final AtomicInteger nextId = new AtomicInteger(0);
 
-    private static long nextId()
+    public static long nextId()
     {
         long id;
         do
@@ -659,7 +690,21 @@ public class Message<T> implements ResponseContext
         @Nullable
         public Map<String,byte[]> customParams()
         {
-            return (Map<String,byte[]>) params.get(ParamType.CUSTOM_MAP);
+            return (Map<String, byte[]>) params.get(ParamType.CUSTOM_MAP);
+        }
+
+        public int flags()
+        {
+            return flags;
+        }
+
+        /**
+         * Keyspace that is beeing traced by the trace session attached to this message (if any).
+         */
+        @Nullable
+        public String traceKeyspace()
+        {
+            return (String) params.get(ParamType.TRACE_KEYSPACE);
         }
     }
 
@@ -677,6 +722,8 @@ public class Message<T> implements ResponseContext
         private Epoch epoch;
 
         private boolean hasId;
+
+        private Message cachedMessage;
 
         private Builder()
         {
@@ -793,7 +840,42 @@ public class Message<T> implements ResponseContext
             if (epoch == null)
                 epoch = epochSupplier.get();
 
-            return new Message<>(new Header(hasId ? id : nextId(), epoch, verb, from, createdAtNanos, expiresAtNanos, flags, params), payload);
+            return doBuild(hasId ? id : nextId());
+        }
+
+        /**
+         * The serialized size of the message as built so far, for the given version; with the largest id if none is
+         * set yet, as the size depends on it.
+         */
+        public int currentSerializedSize(int version)
+        {
+            return doBuild(hasId ? id : Long.MAX_VALUE).serializedSize(version);
+        }
+
+        public int currentPayloadSize(int version)
+        {
+            // use dummy id just for the sake of computing the serialized size
+            Message<T> tmp = doBuild(0);
+            cachedMessage = tmp;
+            return tmp.payloadSize(version);
+        }
+
+        private Message<T> doBuild(long id)
+        {
+            if (verb == null)
+                throw new IllegalArgumentException();
+            if (from == null)
+                throw new IllegalArgumentException();
+            if (payload == null)
+                throw new IllegalArgumentException();
+            if (epoch == null)
+                epoch = epochSupplier.get();
+
+            Message<T> tmp = new Message<>(new Header(id, epoch, verb, from, createdAtNanos, expiresAtNanos, flags, params), payload);
+            if (cachedMessage != null)
+                tmp.maybeCachePayloadSize(cachedMessage);
+
+            return tmp;
         }
     }
 
@@ -1268,6 +1350,11 @@ public class Message<T> implements ResponseContext
     private int serializedSize40;
     private int serializedSize50;
     private int serializedSize51;
+    private int serializedSizeDS10;
+    private int serializedSizeDS11;
+    private int serializedSizeDS12;
+    private int serializedSizeDS20;
+    private int serializedSizeDSE68;
 
     /**
      * Serialized size of the entire message, for the provided messaging version. Caches the calculated value.
@@ -1288,16 +1375,42 @@ public class Message<T> implements ResponseContext
                 if (serializedSize51 == 0)
                     serializedSize51 = serializer.serializedSize(this, VERSION_60);
                 return serializedSize51;
+            case VERSION_DS_10:
+                if (serializedSizeDS10 == 0)
+                    serializedSizeDS10 = serializer.serializedSize(this, VERSION_DS_10);
+                return serializedSizeDS10;
+            case VERSION_DS_11:
+                if (serializedSizeDS11 == 0)
+                    serializedSizeDS11 = serializer.serializedSize(this, VERSION_DS_11);
+                return serializedSizeDS11;
+            case VERSION_DS_12:
+                if (serializedSizeDS12 == 0)
+                    serializedSizeDS12 = serializer.serializedSize(this, VERSION_DS_12);
+                return serializedSizeDS12;
+            case VERSION_DS_20:
+            case VERSION_DS_21: // serialized as VERSION_DS_20
+                if (serializedSizeDS20 == 0)
+                    serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
+                return serializedSizeDS20;
+            case VERSION_DSE_68:
+                if (serializedSizeDSE68 == 0)
+                    serializedSizeDSE68 = serializer.serializedSize(this, VERSION_DSE_68);
+                return serializedSizeDSE68;
             default:
                 throw new IllegalStateException("Unknown serialization version " + version);
         }
     }
 
-    private int payloadSize40 = -1;
-    private int payloadSize50 = -1;
-    private int payloadSize51 = -1;
+    private int payloadSize40    = -1;
+    private int payloadSize50    = -1;
+    private int payloadSize51    = -1;
+    private int payloadSizeDS10  = -1;
+    private int payloadSizeDS11  = -1;
+    private int payloadSizeDS12  = -1;
+    private int payloadSizeDS20  = -1;
+    private int payloadSizeDSE68 = -1;
 
-    private int payloadSize(int version)
+    public int payloadSize(int version)
     {
         switch (version)
         {
@@ -1314,8 +1427,52 @@ public class Message<T> implements ResponseContext
                     payloadSize51 = serializer.payloadSize(this, VERSION_60);
                 return payloadSize51;
 
+            case VERSION_DS_10:
+                if (payloadSizeDS10 < 0)
+                    payloadSizeDS10 = serializer.payloadSize(this, VERSION_DS_10);
+                return payloadSizeDS10;
+            case VERSION_DS_11:
+                if (payloadSizeDS11 < 0)
+                    payloadSizeDS11 = serializer.payloadSize(this, VERSION_DS_11);
+                return payloadSizeDS11;
+            case VERSION_DS_12:
+                if (payloadSizeDS12 < 0)
+                    payloadSizeDS12 = serializer.payloadSize(this, VERSION_DS_12);
+                return payloadSizeDS12;
+            case VERSION_DS_20:
+            case VERSION_DS_21: // serialized as VERSION_DS_20
+                if (payloadSizeDS20 < 0)
+                    payloadSizeDS20 = serializer.payloadSize(this, VERSION_DS_20);
+                return payloadSizeDS20;
+            case VERSION_DSE_68:
+                if (payloadSizeDSE68 < 0)
+                    payloadSizeDSE68 = serializer.payloadSize(this, VERSION_DSE_68);
+                return payloadSizeDSE68;
             default:
                 throw new IllegalStateException("Unkown serialization version " + version);
+        }
+    }
+
+    protected void maybeCachePayloadSize(Message other)
+    {
+        if (payload == other.payload)
+        {
+            if (other.payloadSize40 > 0)
+                payloadSize40 = other.payloadSize40;
+            if (other.payloadSize50 > 0)
+                payloadSize50 = other.payloadSize50;
+            if (other.payloadSize51 > 0)
+                payloadSize51 = other.payloadSize51;
+            if (other.payloadSizeDS10 > 0)
+                payloadSizeDS10 = other.payloadSizeDS10;
+            if (other.payloadSizeDS11 > 0)
+                payloadSizeDS11 = other.payloadSizeDS11;
+            if (other.payloadSizeDS12 > 0)
+                payloadSizeDS12 = other.payloadSizeDS12;
+            if (other.payloadSizeDS20 > 0)
+                payloadSizeDS20 = other.payloadSizeDS20;
+            if (other.payloadSizeDSE68 > 0)
+                payloadSizeDSE68 = other.payloadSizeDSE68;
         }
     }
 

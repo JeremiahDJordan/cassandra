@@ -21,9 +21,12 @@ package org.apache.cassandra.io.util;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -126,7 +129,7 @@ public class FileTest
         return file.getParent() + File.pathSeparator() + ".." + File.pathSeparator() + file.getParentFile().getName() + File.pathSeparator() + file.getName();
     }
 
-    private void    testEquivalence(String path) throws IOException
+    private void testEquivalence(String path) throws IOException
     {
         java.io.File file = new java.io.File(path); //checkstyle: permit this instantiation
         if (file.exists()) testExists(path);
@@ -388,5 +391,45 @@ public class FileTest
         ByteBuffer buf = ByteBuffer.allocate(buf1.array().length + buf2.array().length);
         buf.put(buf1.array()).put(buf2.array());
         Assertions.assertThat(Files.readAllBytes(f.toPath())).isEqualTo(buf.array());
+    }
+    
+    @Test
+    public void testCopy() throws IOException
+    {
+        File file = new File(dir, "a");
+        file.toJavaIOFile().createNewFile();
+        Assert.assertTrue(file.exists());
+
+        File newFile = new File(dir, "b");
+        Assert.assertFalse(newFile.exists());
+
+        file.copy(newFile, StandardCopyOption.COPY_ATTRIBUTES);
+        Assert.assertTrue(newFile.exists());
+    }
+
+    @Test
+    public void testResolve()
+    {
+        File file = new File("somewhere/a/");
+        Assert.assertEquals(new File("somewhere/a/b"), file.resolve(new File("b")));
+        Assert.assertEquals(new File("somewhere/a/b"), file.resolve("b"));
+
+        Assert.assertEquals(new File("somewhere/b"), file.resolveSibling("b"));
+    }
+
+    @Test
+    public void testRelative()
+    {
+        File file = new File("somewhere/a/");
+        Assert.assertEquals(new File("../b"), file.relativize(new File("somewhere/b")));
+    }
+
+    @Test
+    public void testDeleteFail()
+    {
+        File file = new File(UUID.randomUUID().toString());
+        Assertions.assertThatExceptionOfType(UncheckedIOException.class)
+                  .isThrownBy(file::deleteRecursive)
+                  .withCauseInstanceOf(NoSuchFileException.class);
     }
 }

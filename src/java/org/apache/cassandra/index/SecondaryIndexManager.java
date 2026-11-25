@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -32,9 +33,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -50,9 +56,13 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.collect.MapMaker;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;  //checkstyle: permit this import
+import com.google.common.util.concurrent.ListenableFuture;  //checkstyle: permit this import
+import com.google.common.util.concurrent.SettableFuture;
 
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -62,7 +72,10 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.FutureTask;
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -78,6 +91,8 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.WriteOptions;
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -86,19 +101,20 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.Cells;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowDiffListener;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index.IndexBuildingSupport;
 import org.apache.cassandra.index.internal.CassandraIndex;
@@ -106,11 +122,13 @@ import org.apache.cassandra.index.transactions.CleanupTransaction;
 import org.apache.cassandra.index.transactions.CompactionTransaction;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
+import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
@@ -129,6 +147,7 @@ import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.config.CassandraRelevantProperties.FORCE_DEFAULT_INDEXING_PAGE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.apache.cassandra.utils.ExecutorUtils.awaitTermination;
 import static org.apache.cassandra.utils.ExecutorUtils.shutdown;
 
@@ -184,6 +203,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public static final PageSize DEFAULT_PAGE_SIZE = PageSize.inRows(10000);
     private static final PageSize INDEXING_PAGE_SIZE = PageSize.inBytes(32 * 1024 * 1024);
 
+    // how many times the SSTable-attached indexes missing on SSTables about to be added are built before giving up
+    private static final int MAX_SSTABLE_ATTACHED_INDEX_BUILDS = 3;
+
     /**
      * All registered indexes.
      */
@@ -198,21 +220,41 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * The indexes that are available for querying.
      */
     private final Set<String> queryableIndexes = Sets.newConcurrentHashSet();
-    
+
     /**
      * The indexes that are available for writing.
      */
     private final Map<String, Index> writableIndexes = Maps.newConcurrentMap();
 
     /**
+     * Whether any registered index answers true to {@link Index#preparesWrites()}. Recomputed when an index is
+     * registered or removed, so the write path can skip {@link #prepareWrite} -- no call, no allocation -- for
+     * the tables (nearly all of them) whose indexes do not use the hook.
+     */
+    private volatile boolean preparesWrites;
+
+    /**
      * The groups of all the registered indexes
      */
-    private final Map<Index.Group.Key, Index.Group> indexGroups = Maps.newConcurrentMap();
+    private final ConcurrentMap<Index.Group.Key, Index.Group> indexGroups = Maps.newConcurrentMap();
 
     /**
      * The count of pending index builds for each index.
      */
     private final Map<String, AtomicInteger> inProgressBuilds = Maps.newConcurrentMap();
+
+    /**
+     * The index instances that were removed and unregistered, whose builds no longer count under their name.
+     */
+    private final Set<Index> removedIndexes = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+
+    /**
+     * Read: held by {@link #buildSSTableAttachedIndexesBeforeAdding} until the SSTables are added. Write: held while
+     * the initial build of an SSTable-attached index selects the live SSTables.
+     */
+    private final ReadWriteLock sstableAttachedIndexesAddLock = new ReentrantReadWriteLock();
+
+    private final Set<SSTableBuild> sstableBuildsInProgress = Sets.newConcurrentHashSet();
 
     // executes tasks returned by Indexer#addIndexColumn which may require index(es) to be (re)built
     private static final ExecutorPlus asyncExecutor = executorFactory()
@@ -242,10 +284,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         // figure out what needs to be added and dropped.
         Indexes tableIndexes = baseTable.indexes;
-        indexes.keySet()
-               .stream()
-               .filter(indexName -> !tableIndexes.has(indexName))
-               .forEach(this::removeIndex);
+        // writableIndexes also has the indexes that didn't register themselves
+        Sets.union(indexes.keySet(), writableIndexes.keySet())
+            .immutableCopy()
+            .stream()
+            .filter(indexName -> !tableIndexes.has(indexName))
+            .forEach(this::removeIndex);
 
         // we call add for every index definition in the collection as
         // some may not have been created here yet, only added to schema
@@ -264,7 +308,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     private synchronized Future<Void> createIndex(IndexMetadata indexDef, boolean isNewCF)
     {
+        // an index that didn't register itself isn't dropped first when a schema change replaces it
+        Index unregistered = writableIndexes.get(indexDef.name);
+        if (unregistered != null && !unregistered.getIndexMetadata().equals(indexDef))
+            markIndexRemoved(unregistered);
         final Index index = createInstance(indexDef);
+        // before registering it, so that nothing uses the index before it was told
+        if (!isNewCF)
+            index.onAddedToExistingTable();
         index.register(this);
         if (writableIndexes.put(index.getIndexMetadata().name, index) == null)
             logger.info("Index [{}] registered and writable.", index.getIndexMetadata().name);
@@ -277,28 +328,24 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     @VisibleForTesting
     public Future<Void> buildIndex(final Index index)
     {
-        FutureTask<?> initialBuildTask = null;
+        FutureTask<?> initialBuildTask = new FutureTask<>(() -> null);
         // if the index didn't register itself, we can probably assume that no initialization needs to happen
         if (indexes.containsKey(index.getIndexMetadata().name))
         {
             try
             {
-                Callable<?> call = DatabaseDescriptor.isDaemonInitialized() ? index.getInitializationTask() : null;
-                if (call != null)
-                    initialBuildTask = new FutureTask<>(call);
+                if (!index.shouldSkipInitialization())
+                {
+                    Callable<?> call = index.getInitializationTask();
+                    if (call != null)
+                        initialBuildTask = new FutureTask<>(call);
+                }
             }
             catch (Throwable t)
             {
                 logAndMarkIndexesFailed(Collections.singleton(index), t, true);
                 throw t;
             }
-        }
-
-        // if there's no initialization, just mark as built and return:
-        if (initialBuildTask == null)
-        {
-            markIndexBuilt(index, true);
-            return ImmediateFuture.success(null);
         }
 
         // otherwise run the initialization task asynchronously with a callback to mark it built or failed
@@ -308,12 +355,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // This is because Keyspace.open("system") can transitively attempt to open Keyspace.open("system")
         initialBuildTask.addCallback(
             success -> {
-                markIndexBuilt(index, true);
+                if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
+                    markIndexBuilt(index, true);
                 initialization.trySuccess(null);
             },
             failure -> {
-                logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
-                initialization.tryFailure(failure);
+                try
+                {
+                    logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
+                }
+                finally
+                {
+                    initialization.tryFailure(failure);
+                }
             }
         );
         asyncExecutor.execute(initialBuildTask);
@@ -330,10 +384,18 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF)
     {
-        if (indexes.containsKey(indexDef.name))
-            return reloadIndex(indexDef);
-        else
+        Index registered = indexes.get(indexDef.name);
+        if (registered == null)
             return createIndex(indexDef, isNewCF);
+
+        // the index was dropped and created again with another definition, and this node got both as one schema change
+        if (!registered.getIndexMetadata().equals(indexDef))
+        {
+            removeIndex(indexDef.name);
+            return createIndex(indexDef, isNewCF);
+        }
+
+        return reloadIndex(indexDef);
     }
 
     /**
@@ -344,7 +406,18 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public boolean isIndexQueryable(Index index)
     {
-        return queryableIndexes.contains(index.getIndexMetadata().name);
+        return isIndexQueryable(index.getIndexMetadata().name);
+    }
+
+    /**
+     * Checks if the specified index is queryable.
+     *
+     * @param indexName name of the index
+     * @return <code>true</code> if the specified index is registered, <code>false</code> otherwise
+     */
+    public boolean isIndexQueryable(String indexName)
+    {
+        return queryableIndexes.contains(indexName);
     }
 
     /**
@@ -366,7 +439,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
             if (!isIndexQueryable(index))
             {
-                // isQueryable is always true for non-SAI index implementations,  thus we need to check both not queryable and building
+                // In Astra index can be queryable during index build, thus we need to check both not queryable and building
+                // Plus isQueryable is always true for non-SAI index implementations
                 if (indexStatus == Index.Status.FULL_REBUILD_STARTED)
                     throw new IndexBuildInProgressException(index);
 
@@ -387,6 +461,23 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     }
 
     /**
+     * @return the SSTables given to the builds of the given index in progress that aren't full rebuilds (see
+     * {@link #buildIndexesAsync}), e.g. the asynchronous build of SSTables reloaded from remote storage: from before
+     * their builders are submitted until the index is marked built, or until the build fails (before the index is
+     * marked failed)
+     */
+    public Set<Descriptor> sstablesOfBuildsInProgress(String indexName)
+    {
+        Set<Descriptor> sstables = new HashSet<>();
+        for (SSTableBuild build : sstableBuildsInProgress)
+        {
+            if (build.indexes.contains(indexName))
+                sstables.addAll(build.sstables);
+        }
+        return sstables;
+    }
+
+    /**
      * Checks if the specified index has any running build task.
      *
      * @param indexName the index name
@@ -401,16 +492,26 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public synchronized void removeIndex(String indexName)
     {
-        Index removedIndex = indexes.remove(indexName);
+        Index removed = indexes.remove(indexName);
+        logger.trace(removed == null ? "Index {} was not registered" : "Removed index {} from registry", indexName);
 
-        if (removedIndex != null)
+        if (null != removed)
         {
-            removedIndex.unregister(this);
+            updatePreparesWrites();
+            removed.unregister(this);
 
-            markIndexRemoved(indexName);
-            executeBlocking(removedIndex.getInvalidateTask(), null);
+            markIndexRemoved(removed);
+            executeBlocking(removed.getInvalidateTask(), null);
+        }
+        else
+        {
+            // an index that didn't register itself keeps its build state under its name until its initialization ends
+            Index unregistered = writableIndexes.get(indexName);
+            if (unregistered != null)
+                markIndexRemoved(unregistered);
         }
     }
+
 
     public Set<IndexMetadata> getDependentIndexes(ColumnMetadata column)
     {
@@ -430,11 +531,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public void markAllIndexesRemoved()
     {
-        getBuiltIndexNames().forEach(this::markIndexRemoved);
+        listIndexes().forEach(this::markIndexRemoved);
     }
 
     /**
-     * Does a blocking full rebuild/recovery of the specifed indexes from all the sstables in the base table.
+     * Does a blocking full rebuild/recovery of the specifed indexes from all the sstables in the base table, after
+     * flushing its memtable.
      * Note also that this method of (re)building/recovering indexes:
      * a) takes a set of index *names* rather than Indexers
      * b) marks existing indexes removed prior to rebuilding
@@ -459,20 +561,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         // Optimistically mark the indexes as writable, so we don't miss incoming writes
-        boolean needsFlush = false;
         for (Index index : toRebuild)
         {
             String name = index.getIndexMetadata().name;
             if (writableIndexes.put(name, index) == null)
-            {
                 logger.info("Index [{}] became writable starting recovery.", name);
-                needsFlush = true;
-            }
         }
 
-        // Once we are tracking new writes, flush any memtable contents to not miss them from the sstable-based rebuild
-        if (needsFlush)
-            baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
+        // Once we are tracking new writes, flush the memtable so the sstable-based rebuild covers its contents, even
+        // if the indexes were already writable: a write that failed once applied is in the memtable but not the index.
+        baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
         // index the sstables
@@ -555,14 +653,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     }
 
     /**
-     * Validates all index groups against the specified SSTables. 
+     * Validates all index groups against the specified SSTables.
      *
      * @param sstables SSTables for which indexes in the group should be built
      * @param throwOnIncomplete whether to throw an error if any index in the group is incomplete
      * @param validateChecksum whether to validate checksum or not
      *
      * @return true if all indexes in all groups are complete and valid
-     *         false if an index in any group is incomplete and {@code throwOnIncomplete} is false 
+     *         false if an index in any group is incomplete and {@code throwOnIncomplete} is false
      *
      * @throws IllegalStateException if {@code throwOnIncomplete} is true and an index in any group is incomplete
      * @throws UncheckedIOException if there is a problem validating any on-disk component in any group
@@ -578,6 +676,157 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         return complete;
+    }
+
+    /**
+     * @return the SSTable-attached indexes of the index groups of the table, which are the indexes whose components
+     * the flush observers of a new SSTable writer write
+     */
+    public Set<Index> listSSTableAttachedIndexes()
+    {
+        Set<Index> sstableAttachedIndexes = new HashSet<>();
+        for (Index.Group group : indexGroups.values())
+        {
+            for (Index index : group.getIndexes())
+            {
+                if (index.isSSTableAttached())
+                    sstableAttachedIndexes.add(index);
+            }
+        }
+        return sstableAttachedIndexes;
+    }
+
+    /**
+     * Makes sure that every SSTable-attached index of the table is complete on SSTables that aren't live yet (streamed
+     * or imported) before they are added to the table, validating them and building the missing ones. The indexes
+     * are checked again after each build, as one can be created during it, and the SSTables are refused after
+     * {@link #MAX_SSTABLE_ATTACHED_INDEX_BUILDS} builds.
+     * <p>
+     * This returns holding a lock, which the caller must release once it has added the SSTables to the table, or
+     * failed to. Until then, the initial build of an SSTable-attached index doesn't select the live SSTables it builds
+     * (see {@link #selectSSTablesForInitialBuild}), so an index created after the last check builds the SSTables once
+     * they are added.
+     *
+     * @param sstables SSTables that aren't live yet, and are about to be added to the table
+     * @param complete SSTable-attached indexes known to be complete on the SSTables, e.g. because their writers wrote
+     *                 them, which are not validated
+     * @param throwOnIncomplete whether to throw rather than build an index that is incomplete on the SSTables
+     * @param validateChecksum whether to validate the checksums of the index components
+     *
+     * @return the lock to release once the SSTables are added
+     *
+     * @throws IllegalStateException if an index is incomplete on the SSTables and {@code throwOnIncomplete} is true,
+     * or it is still incomplete after the last build
+     * @throws UncheckedIOException if there is a problem validating any on-disk component
+     */
+    public Lock buildSSTableAttachedIndexesBeforeAdding(Collection<SSTableReader> sstables,
+                                                        Set<Index> complete,
+                                                        boolean throwOnIncomplete,
+                                                        boolean validateChecksum)
+    {
+        Lock lock = sstableAttachedIndexesAddLock.readLock();
+        int builds = 0;
+        while (true)
+        {
+            boolean ready = false;
+            lock.lock();
+            try
+            {
+                ready = complete.containsAll(listSSTableAttachedIndexes());
+            }
+            finally
+            {
+                if (!ready)
+                    lock.unlock();
+            }
+            if (ready)
+                return lock;
+
+            Set<Index> indexes = listSSTableAttachedIndexes();
+            if (validateSSTableAttachedIndexes(sstables, throwOnIncomplete || builds == MAX_SSTABLE_ATTACHED_INDEX_BUILDS, validateChecksum))
+            {
+                complete = indexes;
+            }
+            else
+            {
+                buildMissingSSTableAttachedIndexes(sstables);
+                builds++;
+            }
+        }
+    }
+
+    /**
+     * Selects the live SSTables that the initial build of an SSTable-attached index builds, after the SSTables
+     * prepared by {@link #buildSSTableAttachedIndexesBeforeAdding} are added to the table.
+     *
+     * @param select selects the live SSTables to build
+     *
+     * @return the selected SSTables
+     */
+    public <T> T selectSSTablesForInitialBuild(Supplier<T> select)
+    {
+        Lock lock = sstableAttachedIndexesAddLock.writeLock();
+        lock.lock();
+        try
+        {
+            return select.get();
+        }
+        finally
+        {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * As {@link #selectSSTablesForInitialBuild}, but doesn't wait for SSTables prepared by
+     * {@link #buildSSTableAttachedIndexesBeforeAdding} to be added to the table: if any are, this selects nothing and
+     * returns {@code null}. This is for callers that shouldn't wait for an add, such as the pre-join task, which then
+     * leaves the index to its initial build, which selects the SSTables once they are added.
+     *
+     * @param select selects the live SSTables to build
+     *
+     * @return the selected SSTables, or {@code null} if SSTables are being added
+     */
+    public <T> T trySelectSSTablesForInitialBuild(Supplier<T> select)
+    {
+        Lock lock = sstableAttachedIndexesAddLock.writeLock();
+        if (!lock.tryLock())
+            return null;
+
+        try
+        {
+            return select.get();
+        }
+        finally
+        {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Builds the missing SSTable-attached indexes of each group, see
+     * {@link Index.Group#buildMissingSSTableAttachedIndexes}.
+     */
+    public void buildMissingSSTableAttachedIndexes(Collection<SSTableReader> sstables)
+    {
+        for (Index.Group group : indexGroups.values())
+        {
+            if (group.getIndexes().stream().anyMatch(Index::isSSTableAttached))
+                group.buildMissingSSTableAttachedIndexes(sstables);
+        }
+    }
+
+    /**
+     * Checks the SSTable-attached indexes of each group, see
+     * {@link Index.Group#checkSSTableAttachedIndexesAfterAdding}.
+     */
+    public void checkSSTableAttachedIndexesAfterAdding(Collection<SSTableReader> sstables)
+    {
+        for (Index.Group group : indexGroups.values())
+        {
+            if (group.getIndexes().stream().anyMatch(Index::isSSTableAttached))
+                group.checkSSTableAttachedIndexesAfterAdding(sstables);
+        }
     }
 
     /**
@@ -612,27 +861,28 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         // Schedule all index building tasks with callbacks to handle success and failure
-        List<Future<?>> futures = new ArrayList<>(byType.size());
+        List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
         byType.forEach((buildingSupport, groupedIndexes) ->
         {
-            SecondaryIndexBuilder builder = buildingSupport.getIndexBuildTask(baseCfs, groupedIndexes, sstables, false);
-            AsyncPromise<Object> build = new AsyncPromise<>();
-            CompactionManager.instance.submitIndexBuild(builder).addCallback(new FutureCallback<Object>()
+            List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, false);
+            List<ListenableFuture<?>> builderFutures = builders.stream().map(CompactionManager.instance::submitIndexBuild).collect(Collectors.toList());
+            final SettableFuture<Object> build = SettableFuture.create();
+            Futures.addCallback(Futures.allAsList(builderFutures), new FutureCallback<Object>()
             {
                 @Override
                 public void onFailure(Throwable t)
                 {
-                    logger.warn("Failed to incrementally build indexes {}", getIndexNames(groupedIndexes));
-                    build.tryFailure(t);
+                    logger.warn("Failed to incrementally build indexes {}", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
+                    build.setException(t);
                 }
 
                 @Override
                 public void onSuccess(Object o)
                 {
-                    logger.info("Incremental index build of {} completed", getIndexNames(groupedIndexes));
-                    build.trySuccess(o);
+                    logger.info("Incremental index build of {} completed", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
+                    build.set(o);
                 }
-            });
+            }, ImmediateExecutor.INSTANCE);
             futures.add(build);
         });
 
@@ -645,133 +895,246 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * <p>
      * If the index doesn't support ALL {@link Index.LoadType} it performs a recovery {@link Index#getRecoveryTaskSupport()}
      * instead of a build {@link Index#getBuildTaskSupport()}
-     * 
+     *
      * @param sstables      the SSTables to be (re)indexed
      * @param indexes       the indexes to be (re)built for the specifed SSTables
      * @param isFullRebuild True if this method is invoked as a full index rebuild, false otherwise
      */
     @SuppressWarnings({"unchecked", "RedundantSuppression"})
-    private void buildIndexesBlocking(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
+    public void buildIndexesBlocking(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
     {
-        if (indexes.isEmpty())
-            return;
+        FBUtilities.waitOnFuture(buildIndexesAsync(sstables, indexes, isFullRebuild));
+    }
+
+    /**
+     * Performs an asynchronous (re)indexing of the specified SSTables for the specified indexes.
+     *
+     * @param sstables the SSTables to be (re)indexed
+     * @param allIndexes the indexes to be (re)built for the specified SSTables
+     * @param isFullRebuild True if this method is invoked as a full index rebuild, false otherwise
+     */
+    private java.util.concurrent.Future<?> buildIndexesAsync(Collection<SSTableReader> sstables, Set<Index> allIndexes, boolean isFullRebuild)
+    {
+        if (allIndexes.isEmpty())
+            return ImmediateFuture.success(null);
 
         // Mark all indexes as building: this step must happen first, because if any index can't be marked, the whole
-        // process needs to abort
-        markIndexesBuilding(indexes, isFullRebuild, false);
+        // process needs to abort. Only the marked indexes are built: the others were dropped.
+        Set<Index> indexes = markIndexesBuilding(allIndexes, isFullRebuild, false);
+        if (indexes.isEmpty())
+            return ImmediateFuture.success(null);
+        SSTableBuild sstableBuild = isFullRebuild ? null : new SSTableBuild(indexes, sstables);
+        if (sstableBuild != null)
+            sstableBuildsInProgress.add(sstableBuild);
+        try
+        {
+            return submitIndexBuilds(sstables, indexes, isFullRebuild, sstableBuild);
+        }
+        catch (Throwable t)
+        {
+            // Nothing is going to build these SSTables: the end check of a full rebuild must count them.
+            if (sstableBuild != null)
+                sstableBuildsInProgress.remove(sstableBuild);
+            throw t;
+        }
+    }
 
+    private java.util.concurrent.Future<?> submitIndexBuilds(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild,
+                                                             @Nullable SSTableBuild sstableBuild)
+    {
         // Build indexes in a try/catch, so that any index not marked as either built or failed will be marked as failed:
         final Set<Index> builtIndexes = Sets.newConcurrentHashSet();
         final Set<Index> unbuiltIndexes = Sets.newConcurrentHashSet();
 
-        // Any exception thrown during index building that could be suppressed by the finally block
-        Exception accumulatedFail = null;
+        logger.info("Submitting index {} of {} for data in {}",
+                    isFullRebuild ? "recovery" : "build",
+                    Index.joinNames(indexes),
+                    sstables.stream().map(SSTableReader::toString).collect(Collectors.joining(",")));
 
+        // Group all building tasks
+        Map<Index.IndexBuildingSupport, Set<Index>> byType = new HashMap<>();
+        for (Index index : indexes)
+        {
+            IndexBuildingSupport buildOrRecoveryTask = isFullRebuild
+                                                       ? index.getBuildTaskSupport()
+                                                       : index.getRecoveryTaskSupport();
+            Set<Index> stored = byType.computeIfAbsent(buildOrRecoveryTask, i -> new HashSet<>());
+            stored.add(index);
+        }
+
+        // Schedule all index building tasks with a callback to mark them as built or failed
+        List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
+        byType.forEach((buildingSupport, groupedIndexes) ->
+                       {
+                           List<SecondaryIndexBuilder> builders;
+                           try
+                           {
+                               builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
+                           }
+                           catch (Throwable t)
+                           {
+                               // Creating the build tasks can fail before anything is submitted (e.g. an SAI rebuild
+                               // rejected because a zero-copy stream holds one of its sstables): mark these indexes
+                               // failed, as a failed build would, so they don't stay counted as building forever.
+                               if (sstableBuild != null)
+                                   sstableBuild.removeIndexes(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
+                               unbuiltIndexes.addAll(groupedIndexes);
+                               SettableFuture<Object> failed = SettableFuture.create();
+                               failed.setException(t);
+                               futures.add(failed);
+                               return;
+                           }
+                           List<ListenableFuture<?>> builderFutures = new ArrayList<>(builders.size());
+                           try
+                           {
+                               for (SecondaryIndexBuilder builder : builders)
+                                   builderFutures.add(CompactionManager.instance.submitIndexBuild(builder));
+                           }
+                           catch (Throwable t)
+                           {
+                               // Submitting a builder threw (a rejection gives a cancelled future instead): that
+                               // builder and those after it never run, so release what they reserved and mark
+                               // these indexes failed now; the builders already submitted run on, without a
+                               // callback.
+                               if (sstableBuild != null)
+                                   sstableBuild.removeIndexes(groupedIndexes);
+                               for (SecondaryIndexBuilder notSubmitted : builders.subList(builderFutures.size(), builders.size()))
+                               {
+                                   try
+                                   {
+                                       notSubmitted.onNotExecuted();
+                                   }
+                                   catch (Throwable t2)
+                                   {
+                                       t.addSuppressed(t2);
+                                   }
+                               }
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
+                               unbuiltIndexes.addAll(groupedIndexes);
+                               SettableFuture<Object> failed = SettableFuture.create();
+                               Futures.whenAllComplete(builderFutures).run(() -> failed.setException(t), ImmediateExecutor.INSTANCE);
+                               futures.add(failed);
+                               return;
+                           }
+                           final SettableFuture<Object> build = SettableFuture.create();
+                           // Like allAsList(builderFutures), but done only once every builder is: allAsList fails as
+                           // soon as one builder fails, while the others may still be building.
+                           ListenableFuture<List<Object>> builds = Futures.whenAllComplete(builderFutures)
+                                                                         .callAsync(() -> Futures.allAsList(builderFutures), ImmediateExecutor.INSTANCE);
+                           Futures.addCallback(builds, new FutureCallback<Object>()
+                           {
+                               @Override
+                               public void onFailure(Throwable t)
+                               {
+                                   try
+                                   {
+                                       // These indexes no longer add the SSTables to their views: remove them from
+                                       // the build first, so that the end check of a full rebuild doesn't leave the
+                                       // SSTables to it while they are being marked failed.
+                                       if (sstableBuild != null)
+                                           sstableBuild.removeIndexes(groupedIndexes);
+                                       logAndMarkIndexesFailed(groupedIndexes, t, false);
+                                   }
+                                   finally
+                                   {
+                                       unbuiltIndexes.addAll(groupedIndexes);
+                                       build.setException(t);
+                                   }
+                               }
+
+                               @Override
+                               public void onSuccess(Object o)
+                               {
+                                   try
+                                   {
+                                       for (Index index : groupedIndexes)
+                                       {
+                                           markIndexBuilt(index, isFullRebuild);
+                                           builtIndexes.add(index);
+                                       }
+                                       // the SSTables are in the views of these indexes now
+                                       if (sstableBuild != null)
+                                           sstableBuild.removeIndexes(groupedIndexes);
+                                       logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
+                                       build.set(o);
+                                   }
+                                   catch (Throwable t)
+                                   {
+                                       // the indexes that aren't marked built are marked failed once every group is done
+                                       if (sstableBuild != null)
+                                           sstableBuild.removeIndexes(groupedIndexes);
+                                       build.setException(t);
+                                   }
+                               }
+                           }, ImmediateExecutor.INSTANCE);
+                           futures.add(build);
+                       });
+
+        ListenableFuture<List<Object>> allIndexBuilds = Futures.allAsList(futures);
+        SettableFuture finalResult = SettableFuture.create();
+        // Finish once every group is done: allIndexBuilds fails as soon as one group fails, while the others may
+        // still be building.
+        Futures.whenAllComplete(futures).run(() -> {
+            // (the indexes are marked built or failed by now)
+            if (sstableBuild != null)
+                sstableBuildsInProgress.remove(sstableBuild);
+            try
+            {
+                finalizeIndexBuild(indexes, builtIndexes, unbuiltIndexes);
+                finalResult.setFuture(allIndexBuilds);
+            }
+            catch (Throwable t)
+            {
+                finalResult.setException(t);
+            }
+        }, ImmediateExecutor.INSTANCE);
+        return finalResult;
+    }
+
+    private void finalizeIndexBuild(Set<Index> indexes, Set<Index> builtIndexes, Set<Index> unbuiltIndexes)
+    {
+        Exception accumulatedFail = null;
         try
         {
-            logger.info("Submitting index {} of {} for data in {}",
-                        isFullRebuild ? "recovery" : "build",
-                        commaSeparated(indexes),
-                        sstables.stream().map(SSTableReader::toString).collect(Collectors.joining(",")));
-
-            // Group all building tasks
-            Map<Index.IndexBuildingSupport, Set<Index>> byType = new HashMap<>();
-            for (Index index : indexes)
+            // Fail any indexes that couldn't be marked
+            Set<Index> failedIndexes = Sets.difference(indexes, Sets.union(builtIndexes, unbuiltIndexes));
+            if (!failedIndexes.isEmpty())
             {
-                IndexBuildingSupport buildOrRecoveryTask = isFullRebuild
-                                                           ? index.getBuildTaskSupport()
-                                                           : index.getRecoveryTaskSupport();
-                Set<Index> stored = byType.computeIfAbsent(buildOrRecoveryTask, i -> new HashSet<>());
-                stored.add(index);
+                logAndMarkIndexesFailed(failedIndexes, accumulatedFail, false);
             }
 
-            // Schedule all index building tasks with a callback to mark them as built or failed
-            List<Future<?>> futures = new ArrayList<>(byType.size());
-            byType.forEach((buildingSupport, groupedIndexes) ->
-                           {
-                               SecondaryIndexBuilder builder = buildingSupport.getIndexBuildTask(baseCfs, groupedIndexes, sstables, isFullRebuild);
-                               final AsyncPromise<Object> build = new AsyncPromise<>();
-                               CompactionManager.instance.submitIndexBuild(builder).addCallback(new FutureCallback<Object>()
-                               {
-                                   @Override
-                                   public void onFailure(Throwable t)
-                                   {
-                                       logAndMarkIndexesFailed(groupedIndexes, t, false);
-                                       unbuiltIndexes.addAll(groupedIndexes);
-                                       build.tryFailure(t);
-                                   }
+            // Flush all built indexes with an aynchronous callback to log the success or failure of the flush
+            flushIndexesBlocking(builtIndexes, new FutureCallback()
+            {
+                String indexNames = StringUtils.join(builtIndexes.stream()
+                                                                 .map(i -> i.getIndexMetadata().name)
+                                                                 .collect(Collectors.toList()), ',');
 
-                                   @Override
-                                   public void onSuccess(Object o)
-                                   {
-                                       groupedIndexes.forEach(i -> markIndexBuilt(i, isFullRebuild));
-                                       logger.info("Index build of {} completed", getIndexNames(groupedIndexes));
-                                       builtIndexes.addAll(groupedIndexes);
-                                       build.trySuccess(o);
-                                   }
-                               });
-                               futures.add(build);
-                           });
+                @Override
+                public void onFailure(Throwable ignored)
+                {
+                    logger.info("Index flush of {} failed", indexNames);
+                }
 
-            // Finally wait for the index builds to finish and flush the indexes that built successfully
-            FBUtilities.waitOnFutures(futures);
+                @Override
+                public void onSuccess(Object ignored)
+                {
+                    logger.info("Index flush of {} completed", indexNames);
+                }
+            });
         }
         catch (Exception e)
         {
-            accumulatedFail = e;
-            throw e;
-        }
-        finally
-        {
-            try
+            if (accumulatedFail != null)
             {
-                // Fail any indexes that couldn't be marked
-                Set<Index> failedIndexes = Sets.difference(indexes, Sets.union(builtIndexes, unbuiltIndexes));
-                if (!failedIndexes.isEmpty())
-                {
-                    logAndMarkIndexesFailed(failedIndexes, accumulatedFail, false);
-                }
-
-                // Flush all built indexes with an aynchronous callback to log the success or failure of the flush
-                flushIndexesBlocking(builtIndexes, new FutureCallback<>()
-                {
-                    final String indexNames = StringUtils.join(builtIndexes.stream()
-                                                                           .map(i -> i.getIndexMetadata().name)
-                                                                           .collect(Collectors.toList()), ',');
-
-                    @Override
-                    public void onFailure(Throwable ignored)
-                    {
-                        logger.info("Index flush of {} failed", indexNames);
-                    }
-
-                    @Override
-                    public void onSuccess(Object ignored)
-                    {
-                        logger.info("Index flush of {} completed", indexNames);
-                    }
-                });
+                accumulatedFail.addSuppressed(e);
             }
-            catch (Exception e)
+            else
             {
-                if (accumulatedFail != null)
-                {
-                    accumulatedFail.addSuppressed(e);
-                }
-                else
-                {
-                    throw e;
-                }
+                throw e;
             }
         }
-    }
-
-    private String getIndexNames(Set<Index> indexes)
-    {
-        List<String> indexNames = indexes.stream()
-                                         .map(i -> i.getIndexMetadata().name)
-                                         .collect(Collectors.toList());
-        return StringUtils.join(indexNames, ',');
     }
 
     /**
@@ -796,15 +1159,21 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * {@link #markIndexBuilt(Index, boolean)} or {@link #markIndexFailed(Index, boolean)} should be always called after
      * the rebuilding has finished, so that the index build state can be correctly managed and the index rebuilt.
      *
-     * @param indexes the index to be marked as building
+     * @param allIndexes the index to be marked as building
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
      * @param isNewCF {@code true} if this method is invoked when initializing a new table/columnfamily (i.e. loading a CF at startup),
      * {@code false} for all other cases (i.e. newly added index)
+     * @return the indexes marked as building: those that weren't replaced or removed
      */
     @VisibleForTesting
-    public synchronized void markIndexesBuilding(Set<Index> indexes, boolean isFullRebuild, boolean isNewCF)
+    public synchronized Set<Index> markIndexesBuilding(Set<Index> allIndexes, boolean isFullRebuild, boolean isNewCF)
     {
         String keyspaceName = baseCfs.getKeyspaceName();
+        // markIndexBuilt and markIndexFailed ignore an index that has been replaced by another one with the same name,
+        // so it mustn't be counted as building under that name either: its replacement would look as building forever.
+        Set<Index> indexes = allIndexes.stream().filter(index -> !isReplaced(index)).collect(Collectors.toSet());
+        // The same goes for a removed index, whose builds may end after another index of its name is created
+        indexes.removeIf(removedIndexes::contains);
 
         // First step is to validate against concurrent rebuilds; it would be more optimized to do everything on a single
         // step, but we're not really expecting a very high number of indexes, and this isn't on any hot path, so
@@ -833,6 +1202,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                             if (counter.getAndIncrement() == 0 && DatabaseDescriptor.isDaemonInitialized() && !isNewCF)
                                 SystemKeyspace.setIndexRemoved(keyspaceName, indexName);
                         });
+        return indexes;
     }
 
     /**
@@ -842,12 +1212,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * @param index the index to be marked as built
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
      */
-    private synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
+    public synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
     {
         String indexName = index.getIndexMetadata().name;
+        if (isReplaced(index) || removedIndexes.contains(index))
+            return;
+
         if (isFullRebuild)
             makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
-        
+
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
         {
@@ -871,6 +1244,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private synchronized void markIndexFailed(Index index, boolean isInitialBuild)
     {
         String indexName = index.getIndexMetadata().name;
+        if (isReplaced(index) || removedIndexes.contains(index))
+            return;
 
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
@@ -889,35 +1264,58 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
             if (!index.getSupportedLoadTypeOnFailure(isInitialBuild).supportsReads() && queryableIndexes.remove(indexName))
                 logger.info("Index [{}] became not-queryable because of failed build.", indexName);
+
+            makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
         }
+    }
+
+    /**
+     * Whether the index was dropped and replaced by one of the same name, whose build state (kept by index name) its
+     * builds must not change. An index is not replaced while no index of its name is registered.
+     */
+    private boolean isReplaced(Index index)
+    {
+        Index registered = indexes.get(index.getIndexMetadata().name);
+        return registered != null && registered != index;
     }
 
     private void logAndMarkIndexesFailed(Set<Index> indexes, Throwable indexBuildFailure, boolean isInitialBuild)
     {
-        JVMStabilityInspector.inspectThrowable(indexBuildFailure);
-        if (indexBuildFailure != null)
-            logger.warn("Index build of {} failed. Please run full index rebuild to fix it.", getIndexNames(indexes), indexBuildFailure);
-        else
-            logger.warn("Index build of {} failed. Please run full index rebuild to fix it.", getIndexNames(indexes));
-        indexes.forEach(i -> this.markIndexFailed(i, isInitialBuild));
+        try
+        {
+            // (this rethrows a failure caused by an InterruptedException)
+            JVMStabilityInspector.inspectThrowable(indexBuildFailure);
+        }
+        finally
+        {
+            if (indexBuildFailure != null)
+                logger.warn("Index build of {} failed. Please run full index rebuild to fix it.", Index.joinNames(indexes), indexBuildFailure);
+            else
+                logger.warn("Index build of {} failed. Please run full index rebuild to fix it.", Index.joinNames(indexes));
+            indexes.forEach(i -> this.markIndexFailed(i, isInitialBuild));
+        }
     }
 
     /**
      * Marks the specified index as removed.
      *
-     * @param indexName the index name
+     * @param index the index to be removed
      */
-    private synchronized void markIndexRemoved(String indexName)
+    private synchronized void markIndexRemoved(Index index)
     {
+        String indexName = index.getIndexMetadata().name;
         SystemKeyspace.setIndexRemoved(baseCfs.getKeyspaceName(), indexName);
         queryableIndexes.remove(indexName);
         writableIndexes.remove(indexName);
         needsFullRebuild.remove(indexName);
         inProgressBuilds.remove(indexName);
+        if (indexes.get(indexName) != index)
+            removedIndexes.add(index);
         // remove existing indexing status
         IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexName, Index.Status.DROPPED);
     }
 
+    @Override
     public Index getIndexByName(String indexName)
     {
         return indexes.get(indexName);
@@ -928,19 +1326,40 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return FBUtilities.classForNameWithoutInitialization(className, "Index", Index.class);
     }
 
+    @Nullable
     private Index createInstance(IndexMetadata indexDef)
     {
         Index newIndex;
         if (indexDef.isCustom())
         {
             assert indexDef.options != null;
-            // Get the fully qualified index class name from the index metadata
-            String className = indexDef.getIndexClassName();
+            // Find any aliases to the fully qualified index class name:
+            String className = IndexMetadata.expandAliases(indexDef.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
             assert !Strings.isNullOrEmpty(className);
 
             try
             {
-                Class<? extends Index> indexClass = loadIndexClass(className);
+                Class<? extends Index> indexClass;
+                try
+                {
+                    indexClass = loadIndexClass(className);
+                }
+                catch (ConfigurationException e)
+                {
+                    // ConfigurationException can only be thrown from loadIndexClass(…)
+                    //  anything from the index constructor will get wrapped in an InvocationTargetException
+                    if (INDEX_UNKNOWN_IGNORE.getBoolean())
+                    {
+                        logger.error("Cannot find index type {}, but '{}' is true so creating noop index {}",
+                                     className, INDEX_UNKNOWN_IGNORE.getKey(), indexDef.name);
+
+                        indexClass = NoopIndex.class;
+                    }
+                    else
+                    {
+                        throw e;
+                    }
+                }
                 Constructor<? extends Index> ctor = indexClass.getConstructor(ColumnFamilyStore.class, IndexMetadata.class);
                 newIndex = ctor.newInstance(baseCfs, indexDef);
             }
@@ -977,6 +1396,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         indexGroups.forEach((key, group) -> group.invalidate());
     }
 
+    /**
+     * unload all indexes without removing index data
+     */
+    public void unloadAllIndexes()
+    {
+        executeAllBlocking(indexes.values().stream(), Index::getUnloadTask, null);
+        indexGroups.forEach((key, group) -> group.unload());
+    }
+
     @VisibleForTesting
     public void invalidateAllIndexesBlocking()
     {
@@ -1004,7 +1432,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public void executePreJoinTasksBlocking(boolean hadBootstrap)
     {
-        logger.info("Executing pre-join{} tasks for: {}", hadBootstrap ? " post-bootstrap" : "", this.baseCfs);
+        logger.debug("Executing pre-join{} tasks for: {}", hadBootstrap ? " post-bootstrap" : "", this.baseCfs);
         executeAllBlocking(indexes.values().stream(), (index) ->
         {
             return index.getPreJoinTask(hadBootstrap);
@@ -1257,10 +1685,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * Once we have the filtered set of indexes, one is selected as the best one according to the following rules:
      * <ol>
      *     <li>An index included by the query's index hints is better than an index not included by the hints.</li>
+     *     <li>If it's a contains restriction, then a non-analyzed index is better. See CNDB-13925 for details.</li>
      *     <li>An index more selective according to {@link Index#getEstimatedResultRows()} is better. This is done
      *     accordingly to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
-     *     implementations (SASI and SAI) will always return -1 for that method to prioritize themselves. Third party
-     *     implementations can also return similar fixed values.</li>
+     *     implementations (SAI) will always return -1 for that method to prioritize themselves. Third party
+     *     implementations can also return similar fixed values. See CNDB-14764 for details.</li>
      * </ol>
      * <p>
      * Implementation specific validation of the target expression, either custom or standard, by the selected
@@ -1280,7 +1709,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (indexes.isEmpty() || rowFilter.isEmpty())
             return null;
 
-        for (RowFilter.Expression expression : rowFilter)
+        for (RowFilter.Expression expression : rowFilter.expressions())
         {
             if (expression.isCustom())
             {
@@ -1311,21 +1740,25 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         // Prepare a plan comparator based first on the user-provided hints, which will prefer the plan closest to
-        // satisfying the index hints, then on the index-provided selectivity, which prefers the most selective index.
+        // satisfying the index hints, then on rules about peference of non-analyzed indexes over analyzed indexes for
+        // CONTAINS operators as described by CNDB-13925, and finally on the index-provided selectivity, which will
+        // prefer the most selective index.
         // Selectivity is determined by the Index#getEstimatedResultRows() method. Please note that some index
-        // implementations may return fixed values for that method to prioritize themselves.
+        // implementations (SASI and SAI) will always return -1 for that method to prioritize themselves. Third party
+        // implementations can also return similar fixed values. See CNDB-14764 for details.
         // We let pass plans that don't satisfy the index hints so we can provide a better error message later,
         // at the validation at the end of this method. That validation will be done over the plan that is closest to
         // satisfying the index hints, so the error message will only complain about the missing parts.
-        Comparator<Index.QueryPlan> planComparator =
-            rowFilter.indexHints.comparator().thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
+        Comparator<Index.QueryPlan> planComparator = rowFilter.indexHints.comparator()
+                                                              .thenComparing((Index.QueryPlan plan) -> !hasAnalyzerOnContains(plan, rowFilter))
+                                                              .thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
 
         // find the best plan
         Index.QueryPlan selected = queryPlans.size() == 1
                                    ? Iterables.getOnlyElement(queryPlans)
                                    : queryPlans.stream()
                                                .max(planComparator)
-                                               .orElseThrow(() -> new AssertionError("Could not select most selective index"));
+                                               .orElseThrow(() -> new AssertionError("Could not select an index plan."));
 
         // pay for an additional threadlocal get() rather than build the strings unnecessarily
         if (Tracing.isTracing())
@@ -1342,6 +1775,22 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return selected;
     }
 
+    private static boolean hasAnalyzerOnContains(Index.QueryPlan plan, RowFilter rowFilter)
+    {
+        for (RowFilter.Expression expression : rowFilter.expressions())
+        {
+            if (expression.isAnyContains())
+            {
+                for (Index index : plan.getIndexes())
+                {
+                    if (index.supportsExpression(expression) && index.isAnalyzed())
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static String commaSeparated(Collection<Index> indexes)
     {
         StringJoiner joiner = new StringJoiner(",");
@@ -1352,15 +1801,23 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return joiner.toString();
     }
 
-    @Override
-    public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints hints)
+    public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
     {
-        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(expression.column(), expression.operator()));
+        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
     }
 
-    public <T extends Index> Optional<T> getBestIndexFor(RowFilter.Expression expression, Class<T> indexType, IndexHints hints)
+    @Override
+    public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
     {
-        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(expression.column(), expression.operator()) && indexType.isInstance(i)).map(indexType::cast);
+        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+    }
+
+    public <T extends Index> Optional<T> getBestIndexFor(RowFilter.Expression expression, IndexHints hints, Class<T> indexType)
+    {
+        return hints.getBestIndexFor(indexes.values(),
+                                     i -> i.supportsExpression(expression) && indexType.isInstance(i),
+                                     expression.isAnyContains())
+                         .map(indexType::cast);
     }
 
     /**
@@ -1390,12 +1847,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         String name = index.getIndexMetadata().name;
         indexes.put(name, index);
+        removedIndexes.remove(index);
+        updatePreparesWrites();
         logger.trace("Registered index {}", name);
 
         // instantiate and add the index group if it hasn't been already added
         Index.Group group = indexGroups.computeIfAbsent(groupKey, k -> groupSupplier.get());
 
-        // add the created index to its group if it is not a singleton group
+        // add the created index to its group
         group.addIndex(index);
     }
 
@@ -1408,8 +1867,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             // Remove the index from non-singleton groups...
             group.removeIndex(removed);
 
-            // if the group is a singleton or there are no more indexes left in the group, remove it
-            if (group.isSingleton() || group.getIndexes().isEmpty())
+            // if no more indexes left in the group, remove it
+            if (group.getIndexes().isEmpty())
             {
                 Index.Group removedGroup = indexGroups.remove(groupKey);
                 if (removedGroup != null)
@@ -1426,6 +1885,24 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public Collection<Index> listIndexes()
     {
         return ImmutableSet.copyOf(indexes.values());
+    }
+
+    @Override
+    public Collection<Index> listNotExcludedIndexes(IndexHints hints)
+    {
+        if (indexes.isEmpty())
+            return Collections.emptySet();
+
+        if (hints == IndexHints.NONE || hints.excluded.isEmpty())
+            return listIndexes();
+
+        ImmutableSet.Builder<Index> builder = ImmutableSet.builder();
+        for (Index index : indexes.values())
+        {
+            if (!hints.excludes(index))
+                builder.add(index);
+        }
+        return builder.build();
     }
 
     public Set<Index.Group> listIndexGroups()
@@ -1475,6 +1952,94 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
 
     /**
+     * Whether {@link #prepareWrite} has anything to do for this table: true iff a registered index answers true
+     * to {@link Index#preparesWrites()}. A volatile read, nothing else -- the write path checks it for every
+     * partition update it applies.
+     */
+    public boolean preparesWrites()
+    {
+        return preparesWrites;
+    }
+
+    private void updatePreparesWrites()
+    {
+        boolean any = false;
+        for (Index index : indexes.values())
+            any |= index.preparesWrites();
+        preparesWrites = any;
+    }
+
+    /**
+     * Offers {@code update} to every writable index that {@linkplain Index#preparesWrites prepares writes},
+     * BEFORE the enclosing mutation is appended to the commit log (see {@link Index#prepareWrite}). Called by
+     * the keyspace write handler, and only when {@link #preparesWrites()} is true, with the same writability
+     * test {@link #newUpdateTransaction} will apply, so an index is prepared for exactly the updates it will
+     * later be asked an {@link Index.Indexer} for.
+     * <p>
+     * The handles the indexes return are added to {@code handles}, keyed by index (identity), which the caller
+     * puts in the {@link CassandraWriteContext} of the mutation for {@link CassandraWriteContext#takePreparedWrite}.
+     * The map is created lazily, when the first index actually returns a handle, and only then.
+     * <p>
+     * If an index throws, the handles already collected for this mutation -- including those of other tables,
+     * {@code handles} being per mutation -- are {@linkplain #abortPreparedWrites aborted} and the map emptied
+     * before the exception propagates: the write is failing before anything was persisted.
+     *
+     * @param handles the mutation's handles collected so far, or null if none yet
+     * @return {@code handles}, or the map created for the first handle; null if there is still none
+     */
+    public @Nullable Map<Index, Index.PreparedWrite> prepareWrite(PartitionUpdate update,
+                                                                   WriteOptions options,
+                                                                   WriteOrigin origin,
+                                                                   @Nullable Map<Index, Index.PreparedWrite> handles)
+    {
+        try
+        {
+            for (Index index : indexes.values())
+            {
+                if (!index.preparesWrites() || !writableIndexes.containsKey(index.getIndexMetadata().name))
+                    continue;
+                Index.PreparedWrite handle = index.prepareWrite(update, options, origin);
+                if (handle == null)
+                    continue;
+                if (handles == null)
+                    handles = new IdentityHashMap<>(2);
+                handles.put(index, handle);
+            }
+            return handles;
+        }
+        catch (Throwable t)
+        {
+            if (handles != null)
+            {
+                abortPreparedWrites(handles);
+                handles.clear();
+            }
+            throw t;
+        }
+    }
+
+    /**
+     * Tells each index that the handle it returned from {@link Index#prepareWrite} will not be taken back in
+     * {@link Index#indexerFor} (see {@link Index#abortWrite}). Never throws: an index failing to abort is
+     * logged, and the others are still told.
+     */
+    public static void abortPreparedWrites(Map<Index, Index.PreparedWrite> handles)
+    {
+        for (Map.Entry<Index, Index.PreparedWrite> entry : handles.entrySet())
+        {
+            try
+            {
+                entry.getKey().abortWrite(entry.getValue());
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.error("Index {} failed to abort a prepared write", entry.getKey().getIndexMetadata().name, t);
+            }
+        }
+    }
+
+    /**
      * Transaction for updates on the write path.
      */
     public UpdateTransaction newUpdateTransaction(PartitionUpdate update, WriteContext ctx, long nowInSec, Memtable memtable)
@@ -1497,8 +2062,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 indexers.add(indexer);
         }
 
-        return indexers.isEmpty() ? UpdateTransaction.NO_OP
-                                  : new WriteTimeTransaction(indexers.toArray(Index.Indexer[]::new));
+        if (indexers.isEmpty())
+            return UpdateTransaction.NO_OP;
+        boolean atomicMemtable = memtable != null && memtable.appliesUpdatesAtomically();
+        boolean atomicOnRequest = !atomicMemtable && memtable != null && memtable.appliesUpdatesAtomicallyOnRequest();
+        return new WriteTimeTransaction(baseCfs, atomicMemtable, atomicOnRequest, indexers.toArray(Index.Indexer[]::new));
     }
 
     private Predicate<Index> writableIndexSelector()
@@ -1545,18 +2113,102 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return false;
     }
 
+    /** The indexes and SSTables of a build that isn't a full rebuild (see {@link #sstablesOfBuildsInProgress}). */
+    private static final class SSTableBuild
+    {
+        final Set<String> indexes;
+        final Set<Descriptor> sstables;
+
+        SSTableBuild(Set<Index> indexes, Collection<SSTableReader> sstables)
+        {
+            this.indexes = Sets.newConcurrentHashSet();
+            indexes.forEach(index -> this.indexes.add(index.getIndexMetadata().name));
+            this.sstables = sstables.stream().map(sstable -> sstable.descriptor).collect(Collectors.toSet());
+        }
+
+        /** Removes the indexes of a building-support group whose build is done; the other groups may still be building. */
+        void removeIndexes(Set<Index> done)
+        {
+            done.forEach(index -> indexes.remove(index.getIndexMetadata().name));
+        }
+    }
+
     /**
      * A single use transaction for processing a partition update on the regular write path
      */
     private static final class WriteTimeTransaction implements UpdateTransaction
     {
-        private final Index.Indexer[] indexers;
+        private static final Index.Indexer[] NO_INDEXERS = new Index.Indexer[0];
 
-        private WriteTimeTransaction(Index.Indexer... indexers)
+        private final Index.Indexer[] indexers;
+        /// The indexers that get each event as it arrives.
+        private final Index.Indexer[] immediateIndexers;
+        /// The indexers whose events are held in [#pendingEvents]: all of them on a memtable that applies updates
+        /// atomically ([#commit] delivers the events, [#abort] drops them), and on one that does so on request, those
+        /// that [require atomic updates][Index.Indexer#requiresAtomicUpdates] (see [#onApplied]).
+        private final Index.Indexer[] heldIndexers;
+        /// Whether the memtable applies every update atomically, and [#commit] delivers the held events.
+        private final boolean atomicMemtable;
+        /// Whether events are held for the [#heldIndexers]: on a memtable that applies updates atomically, and on one
+        /// that does so on request once it has asked [#requiresAtomicApply]; until then they get events as they arrive.
+        private boolean holding;
+        /// The held events not yet delivered, or null if there are no [#heldIndexers].
+        @Nullable
+        private final List<Consumer<Index.Indexer>> pendingEvents;
+        /// The failures of the held indexers in [#onApplied], reported by [#commit], or null.
+        @Nullable
+        private IndexerFailures appliedFailures;
+        /// The table whose indexes this transaction updates, for the log.
+        private final ColumnFamilyStore table;
+        final Row.Builder toRemove = BTreeRow.sortedBuilder();
+        final Row.Builder toInsert = BTreeRow.sortedBuilder();
+        boolean rowUpdated = false;
+        boolean rowExisted = true;
+
+        /// @param atomicMemtable whether the memtable applies updates atomically
+        /// @param atomicOnRequest whether the memtable applies updates atomically on request, if it doesn't always
+        private WriteTimeTransaction(ColumnFamilyStore table, boolean atomicMemtable, boolean atomicOnRequest, Index.Indexer... indexers)
         {
+            this.table = table;
+            this.atomicMemtable = atomicMemtable;
             // don't allow null indexers, if we don't need any use a NullUpdater object
             for (Index.Indexer indexer : indexers) assert indexer != null;
             this.indexers = indexers;
+
+            if (atomicMemtable)
+            {
+                this.heldIndexers = indexers;
+                this.immediateIndexers = NO_INDEXERS;
+            }
+            else if (atomicOnRequest)
+            {
+                this.heldIndexers = select(indexers, true);
+                this.immediateIndexers = heldIndexers.length == 0 ? indexers : select(indexers, false);
+            }
+            else
+            {
+                this.heldIndexers = NO_INDEXERS;
+                this.immediateIndexers = indexers;
+            }
+            this.pendingEvents = heldIndexers.length > 0 ? new ArrayList<>() : null;
+            this.holding = atomicMemtable;
+        }
+
+        /// The indexers that do, or don't, [require atomic updates][Index.Indexer#requiresAtomicUpdates].
+        private static Index.Indexer[] select(Index.Indexer[] indexers, boolean requiresAtomicUpdates)
+        {
+            int count = 0;
+            for (Index.Indexer indexer : indexers)
+                if (indexer.requiresAtomicUpdates() == requiresAtomicUpdates)
+                    count++;
+            if (count == indexers.length)
+                return indexers;
+            Index.Indexer[] selected = new Index.Indexer[count];
+            int i = 0;
+            for (Index.Indexer indexer : indexers)
+                if (indexer.requiresAtomicUpdates() == requiresAtomicUpdates)
+                    selected[i++] = indexer;
+            return selected;
         }
 
         public void start()
@@ -1565,69 +2217,258 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 indexer.begin();
         }
 
+        @Override
+        public boolean requiresAtomicApply()
+        {
+            if (atomicMemtable || pendingEvents == null)
+                return false;
+            // The memtable asks before the first event; from now on it must report the merge it applies.
+            assert !rowUpdated && pendingEvents.isEmpty() : "requiresAtomicApply() asked after the first event";
+            holding = true;
+            return true;
+        }
+
+        @Override
+        public void onAttemptLost()
+        {
+            if (!holding)
+                return;
+            // The last row of the attempt goes to the immediate indexers now rather than with the next attempt's first
+            // event. The held indexers never see the attempt.
+            maybeCompleteRow();
+            pendingEvents.clear();
+        }
+
+        @Override
+        public void onApplied()
+        {
+            if (!holding)
+                return;
+            // The memtable has applied the update, so an indexer that fails on one event must not cost the other
+            // events, or the other indexers: deliver everything, and report the failures in commit().
+            IndexerFailures failures = new IndexerFailures(table);
+            try
+            {
+                maybeCompleteRow();
+            }
+            catch (Throwable t)
+            {
+                failures.add(t);
+            }
+            deliverPendingEvents(failures);
+            appliedFailures = failures;
+        }
+
         public void onPartitionDeletion(DeletionTime deletionTime)
         {
-            for (Index.Indexer indexer : indexers)
-                indexer.partitionDelete(deletionTime);
+            maybeCompleteRow();
+            deliver(indexer -> indexer.partitionDelete(deletionTime));
         }
 
         public void onRangeTombstone(RangeTombstone tombstone)
         {
-            for (Index.Indexer indexer : indexers)
-                indexer.rangeTombstone(tombstone);
+            maybeCompleteRow();
+            deliver(indexer -> indexer.rangeTombstone(tombstone));
         }
 
         public void onInserted(Row row)
         {
-            for (Index.Indexer indexer : indexers)
-                indexer.insertRow(row);
+            maybeCompleteRow();
+            deliver(indexer -> indexer.insertRow(row));
         }
 
         public void onUpdated(Row existing, Row updated)
         {
-            final Row.Builder toRemove = BTreeRow.sortedBuilder();
-            toRemove.newRow(existing.clustering());
-            toRemove.addPrimaryKeyLivenessInfo(existing.primaryKeyLivenessInfo());
-            toRemove.addRowDeletion(existing.deletion());
-            final Row.Builder toInsert = BTreeRow.sortedBuilder();
-            toInsert.newRow(updated.clustering());
-            toInsert.addPrimaryKeyLivenessInfo(updated.primaryKeyLivenessInfo());
-            toInsert.addRowDeletion(updated.deletion());
+            startRow(existing.clustering(), existing.primaryKeyLivenessInfo(), existing.deletion(), updated.primaryKeyLivenessInfo(), updated.deletion());
             // diff listener collates the columns to be added & removed from the indexes
             RowDiffListener diffListener = new RowDiffListener()
             {
-                public void onPrimaryKeyLivenessInfo(int i, Clustering<?> clustering, LivenessInfo merged, LivenessInfo original)
+                public void onPrimaryKeyLivenessInfo(int i, Clustering clustering, LivenessInfo merged, LivenessInfo original)
                 {
                 }
 
-                public void onDeletion(int i, Clustering<?> clustering, Row.Deletion merged, Row.Deletion original)
+                public void onDeletion(int i, Clustering clustering, Row.Deletion merged, Row.Deletion original)
                 {
                 }
 
-                public void onComplexDeletion(int i, Clustering<?> clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
+                public void onComplexDeletion(int i, Clustering clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
                 {
                 }
 
-                public void onCell(int i, Clustering<?> clustering, Cell<?> merged, Cell<?> original)
+                public void onCell(int i, Clustering clustering, Cell merged, Cell original)
                 {
-                    if (merged != null && !merged.equals(original))
-                        toInsert.addCell(merged);
-
-                    if (merged == null || (original != null && shouldCleanupOldValue(original, merged)))
-                        toRemove.addCell(original);
+                    onCellUpdate(original, merged);
                 }
             };
             Rows.diff(diffListener, updated, existing);
-            Row oldRow = toRemove.build();
-            Row newRow = toInsert.build();
-            for (Index.Indexer indexer : indexers)
-                indexer.updateRow(oldRow, newRow);
+            maybeCompleteRow();
+        }
+
+        private void deliver(Consumer<Index.Indexer> event)
+        {
+            if (!holding)
+            {
+                for (Index.Indexer indexer : indexers)
+                    event.accept(indexer);
+                return;
+            }
+            // Held first, so that an immediate indexer that fails on the last row in onApplied() doesn't cost the held
+            // indexers the event.
+            pendingEvents.add(event);
+            for (Index.Indexer indexer : immediateIndexers)
+                event.accept(indexer);
+        }
+
+        /// Delivers the held events to every held indexer, even if some fail, and records the failures.
+        private void deliverPendingEvents(IndexerFailures failures)
+        {
+            for (Consumer<Index.Indexer> event : pendingEvents)
+            {
+                for (Index.Indexer indexer : heldIndexers)
+                {
+                    try
+                    {
+                        event.accept(indexer);
+                    }
+                    catch (Throwable t)
+                    {
+                        failures.add(t);
+                    }
+                }
+            }
+            pendingEvents.clear();
+        }
+
+        private void maybeCompleteRow()
+        {
+            if (rowUpdated)
+            {
+                if (rowExisted)
+                {
+                    Row oldRow = toRemove.build();
+                    Row newRow = toInsert.build();
+                    if (newRow != null && !newRow.isEmpty())
+                    {
+                        deliver(indexer -> indexer.updateRow(oldRow, newRow));
+                    }
+                    else if (oldRow != null && oldRow.columnCount() > 0)
+                    {
+                        // The memtable removed data of the row and wrote nothing in its place: not an update of
+                        // the row, indexes only see it if they ask for it (see Index.Indexer#removeRowData).
+                        deliver(indexer -> indexer.removeRowData(oldRow));
+                    }
+                }
+                else
+                {
+                    Row newRow = toInsert.build();
+                    deliver(indexer -> indexer.insertRow(newRow));
+                }
+                rowUpdated = false;
+            }
+        }
+
+        public void startRow(Clustering clustering,
+                             LivenessInfo existingLiveness,
+                             Row.Deletion existingDeletion,
+                             LivenessInfo updatedLiveness,
+                             Row.Deletion updatedDeletion)
+        {
+            maybeCompleteRow();
+            toInsert.newRow(clustering);
+            toInsert.addPrimaryKeyLivenessInfo(updatedLiveness);
+            toInsert.addRowDeletion(updatedDeletion);
+            if (existingLiveness != null)
+            {
+                toRemove.newRow(clustering);
+                toRemove.addPrimaryKeyLivenessInfo(existingLiveness);
+                toRemove.addRowDeletion(existingDeletion);
+                rowExisted = true;
+            }
+            else
+                rowExisted = false;
+            rowUpdated = true;
+        }
+
+        public void onCellUpdate(Cell<?> original, Cell<?> merged)
+        {
+            if (merged != null && !merged.equals(original))
+                toInsert.addCell(merged);
+
+            if (rowExisted && merged == null || (original != null && shouldCleanupOldValue(original, merged)))
+                toRemove.addCell(original);
+        }
+
+        public void onComplexColumnDeletion(ColumnMetadata column, DeletionTime deletionTime)
+        {
+            toInsert.addComplexDeletion(column, deletionTime);
         }
 
         public void commit()
         {
+            IndexerFailures failures = appliedFailures != null ? appliedFailures : new IndexerFailures(table);
+            try
+            {
+                maybeCompleteRow();
+            }
+            catch (Throwable t)
+            {
+                failures.add(t);
+            }
+
+            if (pendingEvents != null)
+            {
+                if (atomicMemtable)
+                {
+                    // The memtable has already applied the update, so an indexer that fails on one event must not cost
+                    // the other events, or the other indexers: deliver everything, then report the first failure.
+                    deliverPendingEvents(failures);
+                }
+                else
+                {
+                    // onApplied() delivered the events of the merge the memtable applied. Anything left belongs to a
+                    // merge it didn't apply, because the update failed.
+                    pendingEvents.clear();
+                }
+            }
+
+            finish(failures);
+            failures.maybeFail();
+        }
+
+        @Override
+        public void abort()
+        {
+            if (!atomicMemtable)
+            {
+                // Only memtables that apply updates atomically call abort(). For others, the events of the immediate
+                // indexers were delivered as they arrived and cannot be taken back.
+                commit();
+                return;
+            }
+
+            // Drop the events, including the row being built. The indexers saw begin(), so end with finish(), as an
+            // update with no events.
+            rowUpdated = false;
+            pendingEvents.clear();
+            IndexerFailures failures = new IndexerFailures(table);
+            finish(failures);
+            failures.maybeFail();
+        }
+
+        /// Calls finish() on every indexer, even if some fail, and records their failures.
+        private void finish(IndexerFailures failures)
+        {
             for (Index.Indexer indexer : indexers)
-                indexer.finish();
+            {
+                try
+                {
+                    indexer.finish();
+                }
+                catch (Throwable t)
+                {
+                    failures.add(t);
+                }
+            }
         }
 
         private <V1, V2> boolean shouldCleanupOldValue(Cell<V1> oldCell, Cell<V2> newCell)
@@ -1641,7 +2482,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             // Completely identical cells (including expiring columns with
             // identical ttl & localExpirationTime) will not get this far due
             // to the oldCell.equals(newCell) in StandardUpdater.update
-            return !Cells.valueEqual(oldCell, newCell) || oldCell.timestamp() != newCell.timestamp();
+            return !ValueAccessor.equals(oldCell.value(), oldCell.accessor(), newCell.value(), newCell.accessor())
+                   || oldCell.timestamp() != newCell.timestamp();
         }
     }
 
@@ -1693,27 +2535,27 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             final Row.Builder[] builders = new Row.Builder[versions.length];
             RowDiffListener diffListener = new RowDiffListener()
             {
-                public void onPrimaryKeyLivenessInfo(int i, Clustering<?> clustering, LivenessInfo merged, LivenessInfo original)
+                public void onPrimaryKeyLivenessInfo(int i, Clustering clustering, LivenessInfo merged, LivenessInfo original)
                 {
                     if (original != null && (merged == null || !merged.isLive(nowInSec)))
                         getBuilder(i, clustering).addPrimaryKeyLivenessInfo(original);
                 }
 
-                public void onDeletion(int i, Clustering<?> clustering, Row.Deletion merged, Row.Deletion original)
+                public void onDeletion(int i, Clustering clustering, Row.Deletion merged, Row.Deletion original)
                 {
                 }
 
-                public void onComplexDeletion(int i, Clustering<?> clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
+                public void onComplexDeletion(int i, Clustering clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
                 {
                 }
 
-                public void onCell(int i, Clustering<?> clustering, Cell<?> merged, Cell<?> original)
+                public void onCell(int i, Clustering clustering, Cell merged, Cell original)
                 {
                     if (original != null && (merged == null || !merged.isLive(nowInSec)))
                         getBuilder(i, clustering).addCell(original);
                 }
 
-                private Row.Builder getBuilder(int index, Clustering<?> clustering)
+                private Row.Builder getBuilder(int index, Clustering clustering)
                 {
                     if (builders[index] == null)
                     {
@@ -1860,21 +2702,45 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         FBUtilities.waitOnFutures(waitFor);
     }
 
+    @Override
     public void handleNotification(INotification notification, Object sender)
     {
-        if (!indexes.isEmpty() && notification instanceof SSTableAddedNotification)
+        if (indexes.isEmpty())
+            return;
+
+        if (notification instanceof SSTableAddedNotification)
         {
             SSTableAddedNotification notice = (SSTableAddedNotification) notification;
 
-            // SSTables asociated to a memtable come from a flush, so their contents have already been indexed
+            // SSTables associated to a memtable come from a flush, so their contents have already been indexed
             if (notice.memtable().isEmpty())
-                buildIndexesBlocking(Lists.newArrayList(notice.added),
-                                     indexes.values()
-                                            .stream()
-                                            .filter(Index::shouldBuildBlocking)
-                                            .filter(i -> !i.isSSTableAttached())
-                                            .collect(Collectors.toSet()),
-                                     false);
+            {
+                IndexBuildDecider.Decision decision = IndexBuildDecider.instance.onSSTableAdded(notice);
+                build(decision, notice.added, i -> i.shouldBuildBlocking() && !i.isSSTableAttached());
+            }
+        }
+        else if (notification instanceof SSTableListChangedNotification)
+        {
+            SSTableListChangedNotification notice = (SSTableListChangedNotification) notification;
+
+            IndexBuildDecider.Decision decision = IndexBuildDecider.instance.onSSTableListChanged(notice);
+            build(decision, notice.added, Index::shouldBuildBlocking);
+        }
+    }
+
+    private void build(IndexBuildDecider.Decision decision, Iterable<SSTableReader> sstables, Predicate<Index> indexFilter)
+    {
+        if (decision == IndexBuildDecider.Decision.ASYNC)
+        {
+            buildIndexesAsync(Lists.newArrayList(sstables),
+                              indexes.values().stream().filter(indexFilter).collect(Collectors.toSet()),
+                              false);
+        }
+        else if (decision == IndexBuildDecider.Decision.SYNC)
+        {
+            buildIndexesBlocking(Lists.newArrayList(sstables),
+                                 indexes.values().stream().filter(indexFilter).collect(Collectors.toSet()),
+                                 false);
         }
     }
 
@@ -1887,9 +2753,6 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public void makeIndexNonQueryable(Index index, Index.Status status)
     {
-        if (status == Index.Status.BUILD_SUCCEEDED)
-            throw new IllegalStateException("Index cannot be marked non-queryable with status " + status);
-
         String name = index.getIndexMetadata().name;
         if (indexes.get(name) == index)
         {
@@ -1901,9 +2764,6 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public void makeIndexQueryable(Index index, Index.Status status)
     {
-        if (status != Index.Status.BUILD_SUCCEEDED)
-            throw new IllegalStateException("Index cannot be marked queryable with status " + status);
-
         String name = index.getIndexMetadata().name;
         if (indexes.get(name) == index)
         {
@@ -1918,4 +2778,5 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 logger.info("Index [{}] became writable after successful build.", name);
         }
     }
+
 }

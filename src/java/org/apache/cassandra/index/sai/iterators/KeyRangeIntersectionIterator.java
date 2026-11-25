@@ -17,248 +17,191 @@
  */
 package org.apache.cassandra.index.sai.iterators;
 
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
-import java.util.stream.Collectors;
-
-import javax.annotation.Nullable;
-
-import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.index.sai.utils.PrimaryKey.Kind;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.tracing.Tracing;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT;
 
 /**
  * A simple intersection iterator that makes no real attempts at optimising the iteration apart from
- * initially sorting the ranges. This implementation also supports an intersection limit via
- * {@code CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT} which limits the number of ranges that will 
- * be included in the intersection. This currently defaults to 2.
- * <p> 
- * Intersection only works for ranges that are compatible according to {@link PrimaryKey.Kind#isIntersectable(Kind)}.
+ * initially sorting the ranges. This implementation also supports an intersection limit which limits
+ * the number of ranges that will be included in the intersection. This currently defaults to 2.
  */
 public class KeyRangeIntersectionIterator extends KeyRangeIterator
 {
-    private static final Logger logger = LoggerFactory.getLogger(KeyRangeIntersectionIterator.class);
+    private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+
+    // The cassandra.sai.intersection_clause_limit (default: 2) controls the maximum number of range iterator that
+    // will be used in the final intersection of a query operation.
+    public static final int INTERSECTION_CLAUSE_LIMIT = SAI_INTERSECTION_CLAUSE_LIMIT.getInt();
 
     static
     {
-        logger.info(String.format("Storage attached index intersection clause limit is %d", CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt()));
+        logger.info(String.format("Storage attached index intersection clause limit is %d",
+                                  CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt()));
     }
 
-    private final List<KeyRangeIterator> ranges;
-    private PrimaryKey highestKey;
+    public final List<KeyRangeIterator> ranges;
+    private final int[] rangeStats;
 
-    private KeyRangeIntersectionIterator(Builder.Statistics statistics, List<KeyRangeIterator> ranges, Runnable onClose)
+    private KeyRangeIntersectionIterator(Builder.Statistics statistics, List<KeyRangeIterator> ranges)
     {
-        super(statistics, onClose);
+        super(statistics);
         this.ranges = ranges;
-        this.highestKey = null;
+        this.rangeStats = new int[ranges.size()];
     }
 
-    @Override
     protected PrimaryKey computeNext()
     {
-        if (highestKey == null)
-            highestKey = computeHighestKey();
+        // The highest primary key seen on any range iterator so far.
+        // It can become null when we reach the end of the iterator.
+        PrimaryKey highestKey = ranges.get(0).hasNext() ? ranges.get(0).peek() : null;
+        // Index of the range iterator that has advanced beyond the others
+        int indexOfHighestKey = 0;
+        rangeStats[0]++;
 
         outer:
-        // After advancing one iterator, we must try to advance all the other iterators that got behind,
-        // so they catch up to it. Note that we will not advance the iterators for static columns
-        // as long as they point to the partition of the highest key. (This is because STATIC primary keys 
-        // compare to other keys only by partition.) This loop continues until all iterators point to the same key,
-        // or if we run out of keys on any of them, or if we exceed the maximum key.
-        // There is no point in iterating after maximum, because no keys will match beyond that point.
-        while (highestKey != null && highestKey.compareTo(getMaximum(), false) <= 0)
+        while (highestKey != null)
         {
-            // Try to advance all iterators to the highest key seen so far.
+            // Try advance all iterators to the highest key seen so far.
             // Once this inner loop finishes normally, all iterators are guaranteed to be at the same value.
-            for (KeyRangeIterator range : ranges)
+            for (int index = 0; index < ranges.size(); index++)
             {
-                if (!range.hasNext())
-                    return endOfData();
-
-                if (range.peek().compareTo(highestKey, false) < 0)
+                if (index != indexOfHighestKey)
                 {
-                    PrimaryKey nextKey = skipToHighestKey(range);
+                    KeyRangeIterator range = ranges.get(index);
 
-                    // We use strict comparison here, since it orders WIDE primary keys after STATIC primary keys
-                    // in the same partition. When WIDE keys are present, we want to return them rather than STATIC
-                    // keys to avoid retrieving and post-filtering entire partitions.
-                    if (nextKey == null || nextKey.compareTo(highestKey, true) > 0)
+                    range.skipTo(highestKey);
+                    PrimaryKey nextKey = range.hasNext() ? range.peek() : null;
+
+                    rangeStats[index]++;
+                    int comparisonResult;
+                    if (nextKey == null || (comparisonResult = nextKey.compareTo(highestKey)) > 0)
                     {
                         // We jumped over the highest key seen so far, so make it the new highest key.
                         highestKey = nextKey;
-
-                        // This iterator jumped over, so the other iterators might be lagging behind now,
+                        // Remember this iterator to avoid advancing it again, because it is already at the highest key
+                        indexOfHighestKey = index;
+                        // This iterator jumped over, so the other iterators are lagging behind now,
                         // including the ones already advanced in the earlier cycles of the inner loop.
-                        // Therefore, restart the inner loop in order to advance the lagging iterators.
+                        // Therefore, restart the inner loop in order to advance
+                        // the other iterators except this one to match the new highest key.
                         continue outer;
                     }
-                    assert nextKey.compareTo(highestKey, false) == 0 :
-                        String.format("Skipped to a key smaller than the target! " +
-                                      "iterator: %s, target key: %s, returned key: %s", range, highestKey, nextKey);
+
+                    assert comparisonResult == 0 :
+                           String.format("skipTo skipped to an item smaller than the target; " +
+                                         "iterator: %s, target key: %s, returned key: %s", range, highestKey, nextKey);
+
+                    // More specific keys should win over full partitions,
+                    // because they match a single row instead of the whole partition.
+                    // However, because this key matches with the earlier keys, we can continue the inner loop.
+                    if (nextKey.hasClustering())
+                    {
+                        highestKey = nextKey;
+                        indexOfHighestKey = index;
+                    }
                 }
             }
+            // If we reached here, we have a match - all iterators are at the same key == highestKey.
 
-            // If we get here, all iterators have been advanced to the same key. When STATIC and WIDE keys are
-            // mixed, this means WIDE keys point to exactly the same row, and STATIC keys the same partition.
-            PrimaryKey result = highestKey;
+            // Now we need to advance the iterators to avoid returning the same key again.
+            // This is tricky because of empty clustering keys that match the whole partition.
+            // We must not advance ranges at keys with no clustering because they
+            // may still match the next keys returned by other iterators in the next cycles.
+            // However, if all ranges are at the same partition with no clustering (!highestKey.hasClustering()),
+            // we must advance all of them, because we return the key for the whole partition and that partition is done.
+            for (var range : ranges)
+            {
+                if (!highestKey.hasClustering() || range.peek().hasClustering())
+                    range.next();
+            }
 
-            // Advance one iterator to the next key and remember the key as the highest seen so far.
-            // It can become null when we reach the end of the iterator.
-            // If there are both static and non-static keys being iterated here, we advance a non-static one,
-            // regardless of the order of ranges in the ranges list.
-            highestKey = advanceOneRange();
+            // Move the iterator that was called the least times to the start of the list.
+            // This is an optimisation assuming that iterator is likely a more selective one.
+            // E.g.if the first range produces (1, 2, 3, ... 100) and the second one (10, 20, 30, .. 100)
+            // we'd want to start with the second.
+            int idxOfSmallest = getIdxOfSmallest(rangeStats);
 
-            // If we get here, all iterators have been advanced to the same key. When STATIC and WIDE keys are
-            // mixed, this means WIDE keys point to exactly the same row, and STATIC keys the same partition.
-            return result;
+            if (idxOfSmallest != 0)
+            {
+                Collections.swap(ranges, 0, idxOfSmallest);
+                // swap stats as well
+                int a = rangeStats[0];
+                int b = rangeStats[idxOfSmallest];
+                rangeStats[0] = b;
+                rangeStats[idxOfSmallest] = a;
+            }
+
+            return highestKey;
         }
-
         return endOfData();
     }
 
-    private PrimaryKey skipToHighestKey(KeyRangeIterator range)
+    private static int getIdxOfSmallest(int[] rangeStats)
     {
-        if (range.peek().kind() == highestKey.kind())
-            return skipAndPeek(range, highestKey);
-
-        if (range.peek().kind() == Kind.STATIC)
+        int idxOfSmallest = 0;
+        for (int i = 1; i < rangeStats.length; i++)
         {
-            // If we advance a STATIC key, then we must advance it to the same partition as the highestKey.
-            // Advancing a STATIC key to a WIDE key directly (without throwing away the clustering) would
-            // go too far, as WIDE keys are stored after STATIC in the posting list.
-            PrimaryKey nextKey = skipAndPeek(range, highestKey.toStatic());
-
-            if (nextKey != null && nextKey.compareTo(highestKey, true) < 0 && nextKey.kind() == Kind.WIDE)
-                // This iterator may have mixed STATIC and non-STATIC postings. Advance again if we've 
-                // landed on a WIDE key that sorts lower in the same partition. 
-                nextKey = skipAndPeek(range, highestKey);
-
-            return nextKey;
+            if (rangeStats[i] < rangeStats[idxOfSmallest])
+                idxOfSmallest = i;
         }
-
-        return skipAndPeek(range, highestKey);
+        return idxOfSmallest;
     }
 
-    /**
-     * Advances the iterator of one range to the next item, which becomes the highest seen so far.
-     * Iterators pointing to STATIC keys are advanced only if no non-STATIC keys have been advanced.
-     *
-     * @return the next highest key or null if the iterator has reached the end
-     */
-    private @Nullable PrimaryKey advanceOneRange()
-    {
-        for (KeyRangeIterator range : ranges)
-            if (range.peek().kind() != Kind.STATIC)
-            {
-                range.next();
-                return range.hasNext() ? range.peek() : null;
-            }
-        
-        for (KeyRangeIterator range : ranges)
-            if (range.peek().kind() == Kind.STATIC)
-            {
-                range.next();
-                return range.hasNext() ? range.peek() : null;
-            }
-
-        throw new IllegalStateException("There should be at least one range to advance!");
-    }
-
-    private @Nullable PrimaryKey computeHighestKey()
-    {
-        PrimaryKey max = getMinimum();
-        for (KeyRangeIterator range : ranges)
-        {
-            if (!range.hasNext())
-                return null;
-            if (range.peek().compareTo(max, true) > 0)
-                max = range.peek();
-        }
-        return max;
-    }
-
-    @Override
-    protected void performSkipTo(PrimaryKey nextKey)
+    protected void performSkipTo(PrimaryKey nextToken)
     {
         // Resist the temptation to call range.hasNext before skipTo: this is a pessimisation, hasNext will invoke
         // computeNext under the hood, which is an expensive operation to produce a value that we plan to throw away.
         // Instead, it is the responsibility of the child iterators to make skipTo fast when the iterator is exhausted.
         for (KeyRangeIterator range : ranges)
-            range.skipTo(nextKey);
-
-        // Force recomputing the highest key on the next call to computeNext()
-        highestKey = null;
+            range.skipTo(nextToken);
     }
 
-    @Override
-    public void close()
+    public void close() throws IOException
     {
-        super.close();
-        FileUtils.closeQuietly(ranges);
+        ranges.forEach(FileUtils::closeQuietly);
     }
 
-    /**
-     * Fetches the next available item from the iterator, such that the item is not lower than the given key.
-     * If no such items are available, returns null.
-     */
-    private PrimaryKey skipAndPeek(KeyRangeIterator iterator, PrimaryKey minKey)
+    public static Builder builder(List<KeyRangeIterator> ranges)
     {
-        iterator.skipTo(minKey);
-        return iterator.hasNext() ? iterator.peek() : null;
+        var builder = new Builder(ranges.size());
+        for (var range : ranges)
+            builder.add(range);
+        return builder;
     }
 
-    public static Builder builder(int size, int limit)
+    public static Builder builder(int size)
     {
-        return builder(size, limit, () -> {});
+        return new Builder(size);
     }
 
-    public static Builder builder(int size, Runnable onClose)
+    public static Builder builder()
     {
-        return new Builder(size, onClose);
+        return builder(4);
     }
 
-    @VisibleForTesting
-    public static Builder builder(int size, int limit, Runnable onClose)
-    {
-        return new Builder(size, limit, onClose);
-    }
-
-    @VisibleForTesting
     public static class Builder extends KeyRangeIterator.Builder
     {
-        // This controls the maximum number of range iterators that will be used in the final
-        // intersection of a query operation. It is set from cassandra.sai.intersection_clause_limit
-        // and defaults to 2
-        private final int limit;
-        // tracks if any of the added ranges are disjoint with the other ranges, which is useful
-        // in case of intersection, as it gives a direct answer whether the iterator is going
-        // to produce any results.
-        private boolean isDisjoint;
+        protected List<KeyRangeIterator> rangeIterators;
 
-        protected final List<KeyRangeIterator> rangeIterators;
-
-        Builder(int size, Runnable onClose)
+        private Builder(int size)
         {
-            this(size, CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt(), onClose);
-        }
-
-        Builder(int size, int limit, Runnable onClose)
-        {
-            super(new IntersectionStatistics(), onClose);
+            super(IteratorType.INTERSECTION);
             rangeIterators = new ArrayList<>(size);
-            this.limit = limit;
         }
 
-        @Override
         public KeyRangeIterator.Builder add(KeyRangeIterator range)
         {
             if (range == null)
@@ -268,156 +211,46 @@ public class KeyRangeIntersectionIterator extends KeyRangeIterator
                 rangeIterators.add(range);
             else
                 FileUtils.closeQuietly(range);
-
-            updateStatistics(statistics, range);
+            statistics.update(range);
 
             return this;
         }
 
-        @Override
+        public KeyRangeIterator.Builder add(List<KeyRangeIterator> ranges)
+        {
+            if (ranges == null || ranges.isEmpty())
+                return this;
+
+            ranges.forEach(this::add);
+            return this;
+        }
+
         public int rangeCount()
         {
             return rangeIterators.size();
         }
 
         @Override
-        public void cleanup()
+        public Collection<KeyRangeIterator> ranges()
         {
-            super.cleanup();
-            FileUtils.closeQuietly(rangeIterators);
+            return rangeIterators;
         }
 
-        @Override
         protected KeyRangeIterator buildIterator()
         {
-            rangeIterators.sort(Comparator.comparingLong(KeyRangeIterator::getMaxKeys));
-            int initialSize = rangeIterators.size();
-            // all ranges will be included
-            if (limit >= rangeIterators.size() || limit <= 0)
-                return buildIterator(statistics, rangeIterators);
-
-            // Apply most selective iterators during intersection, because larger number of iterators will result lots of disk seek.
-            Statistics selectiveStatistics = new IntersectionStatistics();
-            isDisjoint = false;
-            for (int i = rangeIterators.size() - 1; i >= 0 && i >= limit; i--)
-                FileUtils.closeQuietly(rangeIterators.remove(i));
-
-            rangeIterators.forEach(range -> updateStatistics(selectiveStatistics, range));
-
-            if (Tracing.isTracing())
-                Tracing.trace("Selecting {} {} of {} out of {} indexes",
-                              rangeIterators.size(),
-                              rangeIterators.size() > 1 ? "indexes with cardinalities" : "index with cardinality",
-                              rangeIterators.stream().map(KeyRangeIterator::getMaxKeys).map(Object::toString).collect(Collectors.joining(", ")),
-                              initialSize);
-
-            return buildIterator(selectiveStatistics, rangeIterators);
-        }
-
-        public boolean isDisjoint()
-        {
-            return isDisjoint;
-        }
-
-        private KeyRangeIterator buildIterator(Statistics statistics, List<KeyRangeIterator> ranges)
-        {
-            // if the ranges are disjoint, or we have an intersection with an empty set,
+            // if the range is disjoint or we have an intersection with an empty set,
             // we can simply return an empty iterator, because it's not going to produce any results.
-            if (isDisjoint)
+            if (statistics.isEmptyOrDisjoint())
             {
-                FileUtils.closeQuietly(ranges);
-                onClose.run();
+                // release posting lists
+                FileUtils.closeQuietly(rangeIterators);
                 return KeyRangeIterator.empty();
             }
 
-            if (ranges.size() == 1)
-            {
-                KeyRangeIterator single = ranges.get(0);
-                single.setOnClose(onClose);
-                return single;
-            }
+            if (rangeCount() == 1)
+                return rangeIterators.get(0);
 
-            // Make sure intersection is supported on the ranges provided:
-            PrimaryKey.Kind firstKind = null;
-            
-            for (KeyRangeIterator range : ranges)
-            {
-                PrimaryKey key;
-                if(range.hasNext())
-                    key = range.peek();
-                else
-                    key = range.getMaximum();
-
-                if (key != null)
-                    if (firstKind == null)
-                        firstKind = key.kind();
-                    else if (!firstKind.isIntersectable(key.kind()))
-                        throw new IllegalArgumentException("Cannot intersect " + firstKind + " and " + key.kind() + " ranges!");
-            }
-
-            return new KeyRangeIntersectionIterator(statistics, ranges, onClose);
+            return new KeyRangeIntersectionIterator(statistics, rangeIterators);
         }
-
-        private void updateStatistics(Statistics statistics, KeyRangeIterator range)
-        {
-            statistics.update(range);
-            isDisjoint |= isDisjointInternal(statistics.min, statistics.max, range);
-        }
-    }
-
-    private static class IntersectionStatistics extends KeyRangeIterator.Builder.Statistics
-    {
-        private boolean empty = true;
-
-        @Override
-        public void update(KeyRangeIterator range)
-        {
-            // minimum of the intersection is the biggest minimum of individual iterators
-            min = nullSafeMax(min, range.getMinimum());
-            // maximum of the intersection is the smallest maximum of individual iterators
-            max = nullSafeMin(max, range.getMaximum());
-
-            // With STATIC keys, it is possible for the min to overtake the max, which must be corrected. 
-            min = nullSafeMin(min, max);
-
-            if (empty)
-            {
-                empty = false;
-                count = range.getMaxKeys();
-            }
-            else
-            {
-                count = Math.min(count, range.getMaxKeys());
-            }
-        }
-    }
-
-    @VisibleForTesting
-    protected static boolean isDisjoint(KeyRangeIterator a, KeyRangeIterator b)
-    {
-        return isDisjointInternal(a.peek(), a.getMaximum(), b);
-    }
-
-    /**
-     * Ranges are overlapping the following cases:
-     * <p>
-     *   * When they have a common subrange:
-     * <p>
-     *   min       b.current      max          b.max
-     *   +---------|--------------+------------|
-     * <p>
-     *   b.current      min       max          b.max
-     *   |--------------+---------+------------|
-     * <p>
-     *   min        b.current     b.max        max
-     *   +----------|-------------|------------+
-     * <p>
-     *
-     *  If either range is empty, they're disjoint.
-     */
-    private static boolean isDisjointInternal(PrimaryKey min, PrimaryKey max, KeyRangeIterator b)
-    {
-        return min == null || max == null || b.getMaxKeys() == 0
-               || min.compareTo(b.getMaximum(), false) > 0 || (b.hasNext() && b.peek().compareTo(max, false) > 0);
     }
 }

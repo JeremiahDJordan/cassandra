@@ -17,20 +17,39 @@
  */
 package org.apache.cassandra.index.sai.disk.format;
 
-import java.util.Comparator;
-import java.util.SortedSet;
-import java.util.TreeSet;
-import java.util.stream.Collectors;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
+import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.collect.Lists;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.disk.apache.ApacheOnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v1.V1OnDiskFormat;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.index.sai.disk.v2.V2OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v4.V4OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v6.V6OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v7.V7OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v8.V8OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+
+import static com.google.common.base.Preconditions.checkArgument;
 
 /**
  * Format version of indexing component, denoted as [major][minor]. Same forward-compatibility rules apply as to
@@ -38,53 +57,159 @@ import org.apache.cassandra.io.sstable.Descriptor;
  */
 public class Version implements Comparable<Version>
 {
-    public static final String SAI_DESCRIPTOR = "SAI";
-    public static final String SAI_SEPARATOR = "+";
+    private static final Logger LOGGER = LoggerFactory.getLogger(Version.class);
+    // 6.8 formats
+    public static final Version AA = new Version("aa", V1OnDiskFormat.instance, Version::aaFileNameFormat);
+    // Stargazer
+    public static final Version BA = new Version("ba", V2OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ba"));
+    // Converged Cassandra with JVector with file format version 2
+    // Note: the footer of each segment of a vector graph (TERMS) file has the checksum of the segment's graph, or, in
+    // files written by earlier releases, of the file up to the footer (see V1OnDiskFormat#validateGraphChecksums).
+    public static final Version CA = new Version("ca", V3OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ca"));
+    // NOTE: use DB to prevent collisions with upstream file formats
+    // Encode trie entries using their AbstractType to ensure trie entries are sorted for range queries and are prefix free.
+    public static final Version DB = new Version("db", V4OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "db"));
+    // revamps vector postings lists to cause fewer reads from disk
+    public static final Version DC = new Version("dc", V5OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "dc"));
+    // histograms in index metadata
+    public static final Version EB = new Version("eb", V6OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "eb"));
+    // term frequencies index component (support for BM25); bump jvector file format version to 4
+    // The footers of vector graph (TERMS) files only have the checksum of the segment's graph.
+    public static final Version EC = new Version("ec", V7OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ec"));
+    // total terms count serialization in index metadata, enables ANN_USE_SYNTHETIC_SCORE by default
+    public static final Version ED = new Version("ed", V7OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ed"));
+    // jvector file format version 6 (skipped 5). FusedPQ is always enabled regardless of cassandra.sai.vector.enable_fused. cassandra.sai.vector.enable_fused is ignored
+    public static final Version FA = new Version("fa", V8OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "fa"));
+    // FB format: same jvector file format version 6 as FA, but FusedPQ is opt-in via cassandra.sai.vector.enable_fused
+    public static final Version FB = new Version("fb", V8OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "fb"));
+    // Replaces primary key components with partition key and clustering key components and
+    // uses key lookup store instead of sorted terms.
+    public static final Version GA = new Version("ga", V9OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ga"));
 
-    // Current version
-    public static final Version AA = new Version("aa", V1OnDiskFormat.instance, (c, i) -> defaultFileNameFormat(c, i, "aa"));
+    /**
+     * The format Apache Cassandra 5.0 writes, read-only. Not in {@link #ALL} ("aa" parses as DSE 6.8's {@link #AA}),
+     * and ordered before every DataStax version, so a DataStax build of a group of components is always preferred.
+     */
+    public static final Version APACHE_AA = new Version("aa", ApacheOnDiskFormat.instance, ApacheOnDiskFormat::fileNameFormat, true);
 
-    // These should be added in reverse order so that the latest version is used first. Version matching tests
+    // These are in reverse-chronological order so that the latest version is first. Version matching tests
     // are more likely to match the latest version, so we want to test that one first.
-    public static final SortedSet<Version> ALL = new TreeSet<>(Comparator.reverseOrder()) {{
-        add(AA);
-    }};
+    public static final List<Version> ALL = Lists.newArrayList(GA, FB, FA, ED, EC, EB, DC, DB, CA, BA, AA);
 
     public static final Version EARLIEST = AA;
-    // The latest version can be configured to be an earlier version to support partial upgrades that don't
-    // write newer versions of the on-disk formats.
-    public static final Version LATEST = CassandraRelevantProperties.SAI_LATEST_VERSION.convert(Version::parse);
+    public static final Version VECTOR_EARLIEST = BA;
+    // Indexes before this version map terms to partitions rather than rows (see IndexFeatureSet#isRowAware)
+    public static final Version ROW_AWARE_EARLIEST = BA;
+    public static final Version JVECTOR_EARLIEST = CA;
+    public static final Version BM25_EARLIEST = EC;
+    public static final Version LATEST = ALL.get(0);
+
+    // This is volatile rather than final so that tests may use reflection to change it and safely publish across threads,
+    // but it should not be changed outside of tests.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static volatile Selector SELECTOR = Selector.fromProperty();
+
+    private static final Pattern GENERATION_PATTERN = Pattern.compile("\\d+");
 
     private final String version;
     private final OnDiskFormat onDiskFormat;
     private final FileNameFormatter fileNameFormatter;
+    private final boolean apache;
 
     private Version(String version, OnDiskFormat onDiskFormat, FileNameFormatter fileNameFormatter)
+    {
+        this(version, onDiskFormat, fileNameFormatter, false);
+    }
+
+    private Version(String version, OnDiskFormat onDiskFormat, FileNameFormatter fileNameFormatter, boolean apache)
     {
         this.version = version;
         this.onDiskFormat = onDiskFormat;
         this.fileNameFormatter = fileNameFormatter;
+        this.apache = apache;
     }
 
-    public static Version parse(String versionString)
+    public static Version parse(String input)
     {
-        for (Version version : ALL)
-            if (version.version.equals(versionString))
-                return version;
-        throw new IllegalArgumentException("The version string " + versionString + " does not represent a valid SAI version. " +
-                                           "It should be one of " + ALL.stream().map(Version::toString).collect(Collectors.joining(", ")));
+        checkArgument(input != null);
+        checkArgument(input.length() == 2);
+        for (Version v : ALL) {
+            if (input.equals(v.version))
+                return v;
+        }
+        throw new IllegalArgumentException("Unrecognized SAI version string " + input);
     }
 
-    @Override
-    public int compareTo(Version other)
+    /**
+     * @param keyspace the keyspace for which to select a version, assumed to belong to an existing keyspace.
+     * @return the version to use on new SSTables for the provided keyspace.
+     */
+    public static Version current(String keyspace)
     {
-        return version.compareTo(other.version);
+        assert keyspace != null : "Keyspace name must not be null";
+        Version version = SELECTOR.select(keyspace);
+        if (version.isApache())
+            throw new IllegalStateException("The SAI version selector selected " + version + " for keyspace " + keyspace + ", which is read-only");
+        return version;
+    }
+
+    /**
+     * Calculates the maximum allowed length for SAI index names to ensure generated filenames
+     * do not exceed the system's filename length limit (defined in {@link SchemaConstants#FILENAME_LENGTH}).
+     * This accounts for all additional components in the filename.
+     * It is only used to validate that {@link SchemaConstants#INDEX_NAME_LENGTH}
+     * is not bigger than the actual acceptable length.
+     */
+    @VisibleForTesting
+    public static int calculateIndexNameAllowedLength(String keyspace)
+    {
+        int addedLength = getAddedLengthFromDescriptorAndVersion(keyspace);
+        assert addedLength < SchemaConstants.FILENAME_LENGTH;
+        return SchemaConstants.FILENAME_LENGTH - addedLength;
+    }
+
+    /**
+     * Calculates the length of the added prefixes and suffixes from Descriptor constructor
+     * and {@link Version#stargazerFileNameFormat}.
+     *
+     * @return the length of the added prefixes and suffixes
+     */
+    private static int getAddedLengthFromDescriptorAndVersion(String keyspace)
+    {
+        // Prefixes and suffixes constructed by Version.stargazerFileNameFormat
+        int versionNameLength = current(keyspace).toString().length();
+        // room for up to 999 generations
+        int generationLength = 3 + SAI_SEPARATOR.length();
+        int addedLength = SAI_DESCRIPTOR.length()
+                          + versionNameLength
+                          + generationLength
+                          + calculateMaxComponentRepresentationLength()
+                          + SAI_SEPARATOR.length() * 3
+                          + EXTENSION.length();
+
+        // Prefixes from Descriptor constructor
+        int separatorLength = 1;
+        int indexVersionLength = 2;
+        int tableIdLength = 28;
+        addedLength += indexVersionLength
+                       + BtiFormat.NAME.length()
+                       + tableIdLength
+                       + separatorLength * 3;
+        return addedLength;
+    }
+
+    private static int calculateMaxComponentRepresentationLength()
+    {
+        int maxLength = 0;
+        for (IndexComponentType component : IndexComponentType.values())
+            maxLength = Math.max(maxLength, component.representation.length());
+        return maxLength;
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hashCode(version);
+        return Objects.hashCode(version, apache);
     }
 
     @Override
@@ -92,19 +217,37 @@ public class Version implements Comparable<Version>
     {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
-        Version other = (Version)o;
-        return Objects.equal(version, other.version);
+        Version other = (Version) o;
+        return Objects.equal(version, other.version) && apache == other.apache;
+    }
+
+    /** @return the version string as written in file headers ("aa" for both {@link #AA} and {@link #APACHE_AA}) */
+    public String versionString()
+    {
+        return version;
     }
 
     @Override
     public String toString()
     {
-        return version;
+        return apache ? version + "(apache)" : version;
+    }
+
+    // Useful for handling features that need a two phase rollout.
+    public boolean after(Version other)
+    {
+        return compareTo(other) > 0;
     }
 
     public boolean onOrAfter(Version other)
     {
-        return version.compareTo(other.version) >= 0;
+        return compareTo(other) >= 0;
+    }
+
+    /** @return whether this is {@link #APACHE_AA}, which is never used to write components */
+    public boolean isApache()
+    {
+        return apache;
     }
 
     public OnDiskFormat onDiskFormat()
@@ -112,46 +255,284 @@ public class Version implements Comparable<Version>
         return onDiskFormat;
     }
 
-    public Component makePerSSTableComponent(IndexComponent indexComponent)
-    {
-        return indexComponent.type.createComponent(fileNameFormatter.format(indexComponent, null));
-    }
-
-    public Component makePerIndexComponent(IndexComponent indexComponent, IndexIdentifier indexIdentifier)
-    {
-        return indexComponent.type.createComponent(fileNameFormatter.format(indexComponent, indexIdentifier));
-    }
-
     public FileNameFormatter fileNameFormatter()
     {
         return fileNameFormatter;
     }
 
+    public boolean useImmutableComponentFiles()
+    {
+        return CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS.getBoolean()
+               && onOrAfter(parse(CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS_MIN_VERSION.getString()));
+    }
+
+    @Override
+    public int compareTo(Version other)
+    {
+        if (this.apache != other.apache)
+            return this.apache ? -1 : 1;
+        return this.version.compareTo(other.version);
+    }
+
     public interface FileNameFormatter
     {
-        String format(IndexComponent indexComponent, IndexIdentifier indexIdentifier);
+        /**
+         * Format filename for given index component, context and generation.  Only the "component" part of the
+         * filename is returned (so the suffix of the full filename), not a full path.
+         */
+        default String format(IndexComponentType indexComponentType, IndexContext indexContext, int generation)
+        {
+            return format(indexComponentType, indexContext == null ? null : indexContext.getIndexName(), generation);
+        }
+
+        /**
+         * Format filename for given index component, index and generation.  Only the "component" part of the
+         * filename is returned (so the suffix of the full filename), not a full path.
+         *
+         * @param indexComponentType the type of the index component.
+         * @param indexName          the name of the index, or {@code null} for a per-sstable component.
+         * @param generation         the generation of the build of the component.
+         */
+        String format(IndexComponentType indexComponentType, @Nullable String indexName, int generation);
     }
 
     /**
-     * SAI default filename formatter. This is the current SAI on-disk filename format
-     * <p>
-     * Format: {@code <sstable descriptor>-SAI+<version>(+<index name>)+<component name>.db}
-     * Note: The index name is excluded for per-SSTable index files that are shared
-     * across all the per-column indexes for the SSTable.
+     * Try to parse the provided file name as a SAI component file name.
+     *
+     * @param filename the file name to try to parse.
+     * @return the information parsed from the provided file name if it can be successfully parsed, or an empty optional
+     * if the file name is not recognized as a SAI component file name for a supported version.
      */
-    private static String defaultFileNameFormat(IndexComponent indexComponent,
-                                                @Nullable IndexIdentifier indexIdentifier,
-                                                String version)
+    public static Optional<ParsedFileName> tryParseFileName(String filename)
+    {
+        if (!filename.endsWith(EXTENSION))
+            return Optional.empty();
+
+        // For flexibility, we handle both "full" filename, of the form "<descriptor>-SAI+....db", or just the component
+        // part, that is "SAI+....db". In the former, the following `lastIndexOf` will match, and we'll set
+        // `startOfComponent` at the beginning of "SAI", and in the later it will not match and return -1, which, with
+        // the +1 will also be set at the beginning of "SAI".
+        int startOfComponent = filename.lastIndexOf('-') + 1;
+
+        String componentStr = filename.substring(startOfComponent);
+        if (componentStr.startsWith("SAI_"))
+            return tryParseAAFileName(componentStr);
+        else if (componentStr.startsWith(APACHE_COMPONENT_PREFIX))
+            return CassandraRelevantProperties.SAI_READ_APACHE_FORMAT.getBoolean()
+                   ? tryParseApacheFileName(componentStr)
+                   : Optional.empty(); // ignored: see SAI_READ_APACHE_FORMAT
+        else if (componentStr.startsWith("SAI" + SAI_SEPARATOR))
+            return tryParseStargazerFileName(componentStr);
+        else
+            return Optional.empty();
+    }
+
+    /**
+     * Whether the file name (full, or its component part) is that of an SAI component written by Apache Cassandra 5.0.
+     */
+    public static boolean isApacheComponentFileName(String filename)
+    {
+        return filename.endsWith(EXTENSION)
+               && filename.substring(filename.lastIndexOf('-') + 1).startsWith(APACHE_COMPONENT_PREFIX);
+    }
+
+    public static class ParsedFileName
+    {
+        public final ComponentsBuildId buildId;
+        public final IndexComponentType component;
+        public final @Nullable String indexName;
+
+        private ParsedFileName(ComponentsBuildId buildId, IndexComponentType component, @Nullable String indexName)
+        {
+            this.buildId = buildId;
+            this.component = component;
+            this.indexName = indexName;
+        }
+    }
+
+    //
+    // Version.AA filename formatter. This is the old DSE 6.8 SAI on-disk filename format
+    //
+    // Format: <sstable descriptor>-SAI(_<index name>)_<component name>.db
+    //
+    private static final String VERSION_AA_PER_SSTABLE_FORMAT = "SAI_%s.db";
+    private static final String VERSION_AA_PER_SSTABLE_WITH_GENERATION_FORMAT = "SAI_%s_%d.db";
+    private static final String VERSION_AA_PER_INDEX_FORMAT = "SAI_%s_%s.db";
+    private static final String VERSION_AA_PER_INDEX_WITH_GENERATION_FORMAT = "SAI_%s_%s_%d.db";
+
+    private static String aaFileNameFormat(IndexComponentType indexComponentType, @Nullable String indexName, int generation)
+    {
+        if (generation > 0)
+            return (indexName == null ? String.format(VERSION_AA_PER_SSTABLE_WITH_GENERATION_FORMAT, indexComponentType.representation, generation)
+                                  : String.format(VERSION_AA_PER_INDEX_WITH_GENERATION_FORMAT, indexName, indexComponentType.representation, generation));
+
+        return (indexName == null ? String.format(VERSION_AA_PER_SSTABLE_FORMAT, indexComponentType.representation)
+                                  : String.format(VERSION_AA_PER_INDEX_FORMAT, indexName, indexComponentType.representation));
+    }
+
+    private static Optional<ParsedFileName> tryParseAAFileName(String componentStr)
+    {
+        int lastSepIdx = componentStr.lastIndexOf('_');
+        if (lastSepIdx == -1)
+            return Optional.empty();
+
+        int generation = 0;
+        // This method is only called by `tryParseFileName` which ensures the `componentStr` ends with ".db", so
+        // `length() - 3` below is safe.
+        assert lastSepIdx + 1 <= componentStr.length() - 3;
+        String maybeGenerationStr = componentStr.substring(lastSepIdx + 1, componentStr.length() - 3);
+        String indexComponentStr = maybeGenerationStr;
+        if (GENERATION_PATTERN.matcher(maybeGenerationStr).matches())
+        {
+            generation = Integer.parseInt(maybeGenerationStr);
+            int prevSepIdx = componentStr.substring(0, lastSepIdx).lastIndexOf('_');
+            if (prevSepIdx == -1)
+                return Optional.empty();
+            indexComponentStr = componentStr.substring(prevSepIdx + 1, lastSepIdx);
+            lastSepIdx = prevSepIdx;
+        }
+
+        IndexComponentType indexComponentType = IndexComponentType.fromRepresentation(indexComponentStr);
+        if (indexComponentType == null)
+            return Optional.empty();
+
+        String indexName = null;
+        int firstSepIdx = componentStr.indexOf('_');
+        if (firstSepIdx != -1 && firstSepIdx != lastSepIdx)
+            indexName = componentStr.substring(firstSepIdx + 1, lastSepIdx);
+
+        return Optional.of(new ParsedFileName(ComponentsBuildId.of(AA, generation), indexComponentType, indexName));
+    }
+
+    /**
+     * This is an interface for selecting the appropriate version of the on-disk format to use.
+     * This is going to be used by CNDB to inject the version of SAI to use for a given tenant
+     */
+    public interface Selector
+    {
+        /**
+         * Default version used by {@link #DEFAULT}.
+         */
+        Version DEFAULT_VERSION = Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString());
+
+        /**
+         * Default version selector that uses the same version for all keyspaces.
+         */
+        Selector DEFAULT = keyspace -> DEFAULT_VERSION;
+
+        /**
+         * @param keyspace the keyspace for which to select a version, assumed to belong to an existing keyspace.
+         * @return the version of the on-disk format to use for the provided keyspace, it should not be null.
+         */
+        @Nonnull
+        Version select(@Nonnull String keyspace);
+
+        static Selector fromProperty()
+        {
+            try
+            {
+                String selectorClass = CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS.getString();
+                if (selectorClass.isEmpty())
+                {
+                    return Selector.DEFAULT;
+                }
+                else
+                {
+                    LOGGER.info("Using SAI version selector: {}", selectorClass);
+                    return FBUtilities.construct(selectorClass, "SAI version selector");
+                }
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+
+    //
+    // Stargazer filename formatter. This is the current SAI on-disk filename format
+    //
+    // Format: <sstable descriptor>-SAI+<version>(+<generation>)(+<index name>)+<component name>.db
+    //
+    public static final String SAI_DESCRIPTOR = "SAI";
+    public static final String SAI_SEPARATOR = "+";
+    public static final String EXTENSION = ".db";
+
+    /**
+     * Prefix of the component part of the file names written by Apache Cassandra 5.0. Our {@link #AA} (DSE 6.8)
+     * files use {@code SAI_} names (see {@link #aaFileNameFormat}), so these are always {@link #APACHE_AA} components.
+     */
+    public static final String APACHE_COMPONENT_PREFIX = "SAI+aa+";
+
+    private static String stargazerFileNameFormat(IndexComponentType indexComponentType, @Nullable String indexName, int generation, String version)
     {
         StringBuilder stringBuilder = new StringBuilder();
 
         stringBuilder.append(SAI_DESCRIPTOR);
         stringBuilder.append(SAI_SEPARATOR).append(version);
-        if (indexIdentifier != null)
-            stringBuilder.append(SAI_SEPARATOR).append(indexIdentifier.indexName);
-        stringBuilder.append(SAI_SEPARATOR).append(indexComponent.name);
-        stringBuilder.append(Descriptor.EXTENSION);
+        if (generation > 0)
+            stringBuilder.append(SAI_SEPARATOR).append(generation);
+        if (indexName != null)
+            stringBuilder.append(SAI_SEPARATOR).append(indexName);
+        stringBuilder.append(SAI_SEPARATOR).append(indexComponentType.representation);
+        stringBuilder.append(EXTENSION);
 
         return stringBuilder.toString();
+    }
+
+    public ByteComparable.Version byteComparableVersionFor(IndexComponentType component, org.apache.cassandra.io.sstable.format.Version sstableFormatVersion)
+    {
+        // Apache Cassandra 5.0 encodes its keys and terms in OSS50.
+        if (apache)
+            return ByteComparable.Version.OSS50;
+        return this == AA && component == IndexComponentType.TERMS_DATA
+               ? sstableFormatVersion.getByteComparableVersion()
+               : TypeUtil.BYTE_COMPARABLE_VERSION;
+    }
+
+    /**
+     * Parses the component part of the name of a file written by Apache Cassandra 5.0:
+     * {@code SAI+aa(+<index name>)+<component name>.db}. There is no generation.
+     */
+    private static Optional<ParsedFileName> tryParseApacheFileName(String componentStr)
+    {
+        String[] splits = componentStr.substring(APACHE_COMPONENT_PREFIX.length(), componentStr.length() - EXTENSION.length()).split("\\+");
+        if (splits.length < 1 || splits.length > 2)
+            return Optional.empty();
+
+        IndexComponentType indexComponentType = ApacheOnDiskFormat.componentTypeFor(splits[splits.length - 1]);
+        if (indexComponentType == null)
+            return Optional.empty();
+
+        String indexName = splits.length == 2 ? splits[0] : null;
+        return Optional.of(new ParsedFileName(ComponentsBuildId.of(APACHE_AA, 0), indexComponentType, indexName));
+    }
+
+    private static Optional<ParsedFileName> tryParseStargazerFileName(String componentStr)
+    {
+        // We skip the beginning `SAI+` and ending `.db` parts.
+        String[] splits = componentStr.substring(4, componentStr.length() - 3).split("\\+");
+        if (splits.length < 2 || splits.length > 4)
+            return Optional.empty();
+
+        Version version = parse(splits[0]);
+        IndexComponentType indexComponentType = IndexComponentType.fromRepresentation(splits[splits.length - 1]);
+
+        int generation = 0;
+        String indexName = null;
+        if (splits.length > 2)
+        {
+            // If we have 4 parts, then we know we have both the generation and index name. If we have 3
+            // however, it means we have either one, but we don't know which, so we check if the additional
+            // part is a number or not to distinguish.
+            boolean hasGeneration = splits.length == 4 || GENERATION_PATTERN.matcher(splits[1]).matches();
+            boolean hasIndexName = splits.length == 4 || !hasGeneration;
+            if (hasGeneration)
+                generation = Integer.parseInt(splits[1]);
+            if (hasIndexName)
+                indexName = splits[splits.length - 2];
+        }
+
+        return Optional.of(new ParsedFileName(ComponentsBuildId.of(version, generation), indexComponentType, indexName));
     }
 }

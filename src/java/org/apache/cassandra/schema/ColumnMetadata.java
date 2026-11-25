@@ -50,7 +50,9 @@ import org.apache.cassandra.cql3.selection.Selector;
 import org.apache.cassandra.cql3.selection.SimpleSelector;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.rows.Cell;
@@ -68,12 +70,20 @@ import static org.apache.cassandra.db.TypeSizes.BOOL_SIZE;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.db.TypeSizes.sizeofVInt;
 
+import static java.lang.String.format;
+
 @Unmetered
 public final class ColumnMetadata extends ColumnSpecification implements Selectable, Comparable<ColumnMetadata>
 {
     public static final Serializer serializer = new Serializer();
-    public static final Comparator<Object> asymmetricColumnDataComparator =
-        (a, b) -> ((ColumnData) a).column().compareTo((ColumnMetadata) b);
+    public static final Comparator<Object> asymmetricColumnDataComparator = new Comparator<Object>()
+    {
+        @Override
+        public int compare(Object a, Object b)
+        {
+            return ((ColumnData) a).column().compareTo((ColumnMetadata) b);
+        }
+    };
 
     public static final int NO_POSITION = -1;
     public static final int NO_UNIQUE_ID = Integer.MIN_VALUE;
@@ -87,9 +97,9 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
 
     /**
      * The type of CQL3 column this definition represents.
-     * There is 4 main type of CQL3 columns: those parts of the partition key,
-     * those parts of the clustering columns and amongst the others, regular and
-     * static ones.
+     * There are 5 types of columns: those parts of the partition key,
+     * those parts of the clustering columns and amongst the others, regular,
+     * static, and synthetic ones.
      *
      * IMPORTANT: this enum is serialized as toString() and deserialized by calling
      * Kind.valueOf(), so do not override toString() or rename existing values.
@@ -97,17 +107,26 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     public enum Kind
     {
         // NOTE: if adding a new type, must modify comparisonOrder
+        SYNTHETIC,
         PARTITION_KEY,
         CLUSTERING,
         REGULAR,
         STATIC;
+        // it is not possible to add new Kinds after Synthetic without invasive changes to BTreeRow, which
+        // assumes that complex regulr/static columns are the last ones
 
         public boolean isPrimaryKeyKind()
         {
             return this == PARTITION_KEY || this == CLUSTERING;
         }
-
     }
+
+    public static final ColumnIdentifier SYNTHETIC_SCORE_ID = ColumnIdentifier.getInterned("+:!score", true);
+
+    /**
+     * Whether this is a dropped column.
+     */
+    private final boolean isDropped;
 
     public final Kind kind;
 
@@ -128,6 +147,9 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     private final Comparator<Object> asymmetricCellPathComparator;
     private final Comparator<? super Cell<?>> cellComparator;
 
+    // When the kind is SYNTHETIC, this is the column from which the synthetic column is derived
+    public final ColumnIdentifier sythenticSourceColumn;
+
     private int hash;
 
     /**
@@ -147,10 +169,18 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     @Nonnull
     private final ColumnConstraints columnConstraints;
 
+    /**
+     * The type of CQL3 column this definition represents.
+     * Bit layout (from most to least significant):
+     * - Bits 61-63: Kind ordinal (3 bits, supporting up to 8 Kind values)
+     * - Bit 60: isComplex flag
+     * - Bits 48-59: position (12 bits, see assert)
+     * - Bits 0-47: name.prefixComparison (shifted right by 16)
+     */
     private static long comparisonOrder(Kind kind, boolean isComplex, long position, ColumnIdentifier name)
     {
         assert position >= 0 && position < 1 << 12;
-        return   (((long) kind.ordinal()) << 61)
+        return (((long) kind.ordinal()) << 61)
                | (isComplex ? 1L << 60 : 0)
                | (position << 48)
                | (name.prefixComparison >>> 16);
@@ -216,6 +246,34 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
              columnConstraints);
     }
 
+    /**
+     * Creates a new synthetic column metadata instance.
+     */
+    public static ColumnMetadata syntheticScoreColumn(ColumnMetadata sourceColumn, AbstractType<?> type)
+    {
+        return new ColumnMetadata(sourceColumn.ksName, sourceColumn.cfName, SYNTHETIC_SCORE_ID, type, NO_POSITION, Kind.SYNTHETIC, null, false, sourceColumn.name);
+    }
+
+    /**
+     * Rebuild the metadata for a dropped column from its recorded data.
+     *
+     * <p>Please note that this method expect that the provided arguments are those of a dropped column, and in
+     * particular that the type uses no UDT (any should have been expanded). If a column is being dropped, prefer
+     * {@link #asDropped()} to transform the existing column to a dropped one as this deal with type expansion directly.
+     */
+    public static ColumnMetadata droppedColumn(String keyspace,
+                                               String table,
+                                               ColumnIdentifier name,
+                                               AbstractType<?> type,
+                                               Kind kind,
+                                               @Nullable ColumnMask mask)
+    {
+        assert !kind.isPrimaryKeyKind();
+        assert !type.referencesUserTypes()
+        : format("In %s.%s, dropped column %s type should not contain UDT; got %s" , keyspace, table, name, type);
+        return new ColumnMetadata(keyspace, table, name, type, NO_POSITION, kind, mask, true);
+    }
+
     public ColumnMetadata(TableMetadata table,
                           ByteBuffer name,
                           AbstractType<?> type,
@@ -274,6 +332,48 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                           String comment,
                           String securityLabel)
     {
+        this(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, false, null);
+    }
+
+    public ColumnMetadata(String ksName,
+                          String cfName,
+                          ColumnIdentifier name,
+                          AbstractType<?> type,
+                          int position,
+                          Kind kind,
+                          @Nullable ColumnMask mask,
+                          boolean isDropped)
+    {
+        this(ksName, cfName, name, type, position, kind, mask, isDropped, null);
+    }
+
+    public ColumnMetadata(String ksName,
+                          String cfName,
+                          ColumnIdentifier name,
+                          AbstractType<?> type,
+                          int position,
+                          Kind kind,
+                          @Nullable ColumnMask mask,
+                          boolean isDropped,
+                          ColumnIdentifier sythenticSourceColumnName)
+    {
+        this(ksName, cfName, name, type, NO_UNIQUE_ID, position, kind, mask, ColumnConstraints.NO_OP, EMPTY_COMMENT, EMPTY_SECURITY_LABEL, isDropped, sythenticSourceColumnName);
+    }
+
+    public ColumnMetadata(String ksName,
+                          String cfName,
+                          ColumnIdentifier name,
+                          AbstractType<?> type,
+                          int uniqueId,
+                          int position,
+                          Kind kind,
+                          @Nullable ColumnMask mask,
+                          @Nonnull ColumnConstraints columnConstraints,
+                          String comment,
+                          String securityLabel,
+                          boolean isDropped,
+                          ColumnIdentifier sythenticSourceColumnName)
+    {
         super(ksName, cfName, name, type);
         this.uniqueId = uniqueId;
         assert name != null && type != null && kind != null;
@@ -288,8 +388,23 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
         this.kind = kind;
         this.position = position;
         this.cellPathComparator = makeCellPathComparator(kind, type);
-        this.cellComparator = cellPathComparator == null ? ColumnData.comparator : (a, b) -> cellPathComparator.compare(a.path(), b.path());
-        this.asymmetricCellPathComparator = cellPathComparator == null ? null : (a, b) -> cellPathComparator.compare(((Cell<?>)a).path(), (CellPath) b);
+        assert kind != Kind.SYNTHETIC || cellPathComparator == null;
+        this.cellComparator = cellPathComparator == null ? ColumnData.comparator : new Comparator<Cell<?>>()
+        {
+            @Override
+            public int compare(Cell<?> a, Cell<?> b)
+            {
+                return cellPathComparator.compare(a.path(), b.path());
+            }
+        };
+        this.asymmetricCellPathComparator = cellPathComparator == null ? null : new Comparator<Object>()
+        {
+            @Override
+            public int compare(Object a, Object b)
+            {
+                return cellPathComparator.compare(((Cell<?>) a).path(), (CellPath) b);
+            }
+        };
         this.comparisonOrder = comparisonOrder(kind, isComplex(), Math.max(0, position), name);
         this.isCounterColumn = isCounterColumn(type);
         this.mask = mask;
@@ -298,29 +413,40 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
         this.columnConstraints.prepare(type);
         this.comment = comment;
         this.securityLabel = securityLabel;
+        this.isDropped = isDropped;
+
+        // Synthetic columns are the only ones that can have a source column
+        assert kind == Kind.SYNTHETIC || sythenticSourceColumnName == null;
+        this.sythenticSourceColumn = sythenticSourceColumnName;
     }
 
     private static Comparator<CellPath> makeCellPathComparator(Kind kind, AbstractType<?> type)
     {
         if (kind.isPrimaryKeyKind() || !type.isMultiCell())
             return null;
+        assert !type.isReversed() : "This should not happen because reversed types can be only constructed for " +
+                                    "clustering columns which are part of primary keys and should be excluded by the above condition";
 
         AbstractType<?> nameComparator = pathNameComparator(type);
 
-        return (path1, path2) ->
+        return new Comparator<CellPath>()
         {
-            if (path1.size() == 0 || path2.size() == 0)
+            @Override
+            public int compare(CellPath path1, CellPath path2)
             {
-                if (path1 == CellPath.BOTTOM)
-                    return path2 == CellPath.BOTTOM ? 0 : -1;
-                if (path1 == CellPath.TOP)
-                    return path2 == CellPath.TOP ? 0 : 1;
-                return path2 == CellPath.BOTTOM ? 1 : -1;
-            }
+                if (path1.size() == 0 || path2.size() == 0)
+                {
+                    if (path1 == CellPath.BOTTOM)
+                        return path2 == CellPath.BOTTOM ? 0 : -1;
+                    if (path1 == CellPath.TOP)
+                        return path2 == CellPath.TOP ? 0 : 1;
+                    return path2 == CellPath.BOTTOM ? 1 : -1;
+                }
 
-            // This will get more complicated once we have non-frozen UDT and nested collections
-            assert path1.size() == 1 && path2.size() == 1;
-            return nameComparator.compare(path1.get(0), path2.get(0));
+                // This will get more complicated once we have non-frozen UDT and nested collections
+                assert path1.size() == 1 && path2.size() == 1;
+                return nameComparator.compare(path1.get(0), path2.get(0));
+            }
         };
     }
 
@@ -353,38 +479,78 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
         return a == b || (a != null && b != null && a.name.equals(b.name));
     }
 
+    /**
+     * Whether that is the column metadata of a dropped column.
+     */
+    public boolean isDropped()
+    {
+        return isDropped;
+    }
+
     public ColumnMetadata copy()
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, isDropped, sythenticSourceColumn);
+    }
+
+    public ColumnMetadata withNewKeyspace(String newKeyspace, Types udts)
+    {
+        return new ColumnMetadata(newKeyspace, cfName, name, type.withUpdatedUserTypes(udts), uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     public ColumnMetadata withNewName(ColumnIdentifier newName)
     {
         // The constructor sets the name on the constraints it is given, so constraints shared with this column would
         // be renamed in this column as well.
-        return new ColumnMetadata(ksName, cfName, newName, type, uniqueId, position, kind, mask, columnConstraints.copy(), comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, newName, type, uniqueId, position, kind, mask, columnConstraints.copy(), comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     public ColumnMetadata withNewType(AbstractType<?> newType)
     {
         // The constructor prepares the constraints it is given for the type, so constraints shared with this column
         // would be prepared for the new type in this column as well.
-        return new ColumnMetadata(ksName, cfName, name, newType, uniqueId, position, kind, mask, columnConstraints.copy(), comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, newType, uniqueId, position, kind, mask, columnConstraints.copy(), comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     public ColumnMetadata withNewMask(@Nullable ColumnMask newMask)
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, newMask, columnConstraints, comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, newMask, columnConstraints, comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     public ColumnMetadata withNewComment(String newComment)
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, newComment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, newComment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     public ColumnMetadata withNewSecurityLabel(String newSecurityLabel)
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, newSecurityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, newSecurityLabel, isDropped, sythenticSourceColumn);
+    }
+
+    /**
+     * Transforms this (non-dropped) column metadata into one suitable when the column is dropped.
+     *
+     * <p>This should be used when a column is dropped to create the relevant {@link DroppedColumn} record.
+     *
+     * @return the transformed metadata. It will be equivalent to {@code this} except that 1) its {@link #isDropped}
+     * method will return {@code true} and 2) any UDT within the column type will have been expanded to tuples (see
+     * {@link AbstractType#expandUserTypes()}).
+     */
+    ColumnMetadata asDropped()
+    {
+        assert !isDropped : this + " was already dropped";
+        return new ColumnMetadata(ksName,
+                                  cfName,
+                                  name,
+                                  type.expandUserTypes(),
+                                  uniqueId,
+                                  position,
+                                  kind,
+                                  mask,
+                                  ColumnConstraints.NO_OP,
+                                  EMPTY_COMMENT,
+                                  EMPTY_SECURITY_LABEL,
+                                  true,
+                                  null);
     }
 
     public boolean isPartitionKey()
@@ -459,13 +625,13 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     public ColumnMetadata withNewColumnConstraints(ColumnConstraints constraints)
     {
         constraints.validate(this);
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, constraints, comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, constraints, comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
 
     public ColumnMetadata withSecurityLabel(String securityLabel)
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, isDropped, sythenticSourceColumn);
     }
 
     @Override
@@ -613,7 +779,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
             return 0;
 
         if (comparisonOrder != other.comparisonOrder)
-            return Long.compare(comparisonOrder, other.comparisonOrder);
+            return Long.compareUnsigned(comparisonOrder, other.comparisonOrder);
 
         return this.name.compareTo(other.name);
     }
@@ -658,11 +824,13 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
             if (cell.path() != null)
                 validateCellPath(cell.path());
         }
-        else if(type.isUDT())
+        else if (type instanceof TupleType)
         {
             // To validate a non-frozen UDT field, both the path and the value
             // are needed, the path being an index into an array of value types.
-            ((UserType)type).validateCell(cell);
+            // A dropped non-frozen UDT column has a multi-cell tuple type, which
+            // needs the same.
+            ((TupleType)type).validateCell(cell);
         }
         else
         {
@@ -678,10 +846,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
             throw new MarshalException("Only complex cells should have a cell path");
 
         assert type.isMultiCell();
-        if (type.isCollection())
-            ((CollectionType)type).nameComparator().validate(path.get(0));
-        else
-            ((UserType)type).nameComparator().validate(path.get(0));
+        ((MultiCellCapableType<?>)type).nameComparator().validate(path.get(0));
     }
 
     public void appendCqlTo(CqlBuilder builder)
@@ -739,12 +904,12 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
      *
      * This is the same than the column type, except for non-frozen collections where it's the 'valueComparator'
      * of the collection.
-     * 
-     * This method should not be used to get value type of non-frozon UDT.
+     *
+     * This method should not be used to get value type of non-frozon UDT, nor of the multi-cell tuple of a dropped one.
      */
     public AbstractType<?> cellValueType()
     {
-        assert !(type instanceof UserType && type.isMultiCell());
+        assert !(type instanceof TupleType && type.isMultiCell());
         return type instanceof CollectionType && type.isMultiCell()
                 ? ((CollectionType)type).valueComparator()
                 : type;
@@ -763,6 +928,11 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
         if (type instanceof CollectionType) // Possible with, for example, supercolumns
             return ((CollectionType) type).valueComparator().isCounter();
         return type.isCounter();
+    }
+
+    public boolean isSynthetic()
+    {
+        return kind == Kind.SYNTHETIC;
     }
 
     public Selector.Factory newSelectorFactory(TableMetadata table, AbstractType<?> expectedType, List<ColumnMetadata> defs, VariableSpecifications boundNames) throws InvalidRequestException
@@ -885,5 +1055,16 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                    (version.isAtLeast(Version.V7) ? sizeofVInt(t.uniqueId) : 0) +
                    commentsAndSecurityLabelSize;
         }
+    }
+
+    /**
+     * Validate whether the column definition is valid (mostly, that the type is valid for the type of column this is).
+     *
+     * @param isCounterTable whether the table the column is part of is a counter table.
+     * @param allowSortedDuration see {@link AbstractType#validateForColumn}.
+     */
+    public void validate(boolean isCounterTable, boolean allowSortedDuration)
+    {
+        type.validateForColumn(name.bytes, isPrimaryKeyColumn(), isCounterTable, isDropped, false, allowSortedDuration);
     }
 }

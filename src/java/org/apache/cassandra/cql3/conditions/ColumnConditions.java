@@ -20,9 +20,14 @@ package org.apache.cassandra.cql3.conditions;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import com.google.common.collect.Iterators;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
@@ -31,13 +36,15 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.statements.CQL3CasRequest;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 
 /**
  * A set of <code>ColumnCondition</code>s.
  *
  */
-public final class ColumnConditions extends AbstractConditions
+public final class ColumnConditions extends AbstractConditions implements Iterable<ColumnCondition>
 {
     /**
      * The conditions on regular columns.
@@ -79,9 +86,37 @@ public final class ColumnConditions extends AbstractConditions
     }
 
     @Override
+    public Set<ColumnMetadata> getAnalyzedColumns(IndexRegistry indexRegistry, IndexHints indexHints)
+    {
+        Set<ColumnMetadata> analyzedColumns = new HashSet<>();
+
+        for (ColumnCondition condition : this)
+        {
+            ColumnMetadata column = condition.columnsExpression.firstColumn();
+            if (indexRegistry.getAnalyzerFor(column, condition.operator, null, indexHints).isPresent())
+            {
+                analyzedColumns.add(column);
+            }
+        }
+
+        return analyzedColumns;
+    }
+
+    @Override
     public boolean isEmpty()
     {
         return columnConditions.isEmpty() && staticConditions.isEmpty();
+    }
+
+    @Override
+    public Iterator<ColumnCondition> iterator()
+    {
+        return Iterators.concat(columnConditions.iterator(), staticConditions.iterator());
+    }
+
+    public int size()
+    {
+        return columnConditions.size() + staticConditions.size();
     }
 
     /**
@@ -104,8 +139,7 @@ public final class ColumnConditions extends AbstractConditions
     @Override
     public void addFunctionsTo(List<Function> functions)
     {
-        columnConditions.forEach(p -> p.addFunctionsTo(functions));
-        staticConditions.forEach(p -> p.addFunctionsTo(functions));
+        iterator().forEachRemaining(p -> p.addFunctionsTo(functions));
     }
 
     /**

@@ -31,17 +31,19 @@ import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.BloomFilterSerializer;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_FP_CHANCE_TOLERANCE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE;
+
 public class FilterComponent
 {
     private static final Logger logger = LoggerFactory.getLogger(FilterComponent.class);
-
-    final static boolean rebuildFilterOnFPChanceChange = false;
-    final static double filterFPChanceTolerance = 0d;
 
     private FilterComponent()
     {
@@ -72,6 +74,12 @@ public class FilterComponent
 
     public static void save(IFilter filter, Descriptor descriptor, boolean deleteOnFailure) throws IOException
     {
+        if (!filter.isSerializable())
+        {
+            logger.info("Skipped saving non-serializable bloom filter {} for {} to disk", filter, descriptor);
+            return;
+        }
+
         File filterFile = descriptor.fileFor(Components.FILTER);
         try (FileOutputStreamPlus stream = filterFile.newOutputStream(File.WriteMode.OVERWRITE))
         {
@@ -112,12 +120,17 @@ public class FilterComponent
             logger.trace("Bloom filter for {} will not be loaded because the filter component is missing or sstable lacks validation metadata", descriptor);
             return null;
         }
-        else if (!isFPChanceDiffNegligible(desiredFPChance, currentFPChance) && rebuildFilterOnFPChanceChange)
+        else if (!isFPChanceDiffNegligible(desiredFPChance, currentFPChance) && BF_RECREATE_ON_FP_CHANCE_CHANGE.getBoolean())
         {
             if (logger.isTraceEnabled())
                 logger.trace("Bloom filter for {} will not be loaded because fpChance has changed from {} to {} and the filter should be recreated", descriptor, currentFPChance, desiredFPChance);
 
             return null;
+        }
+        else if (BloomFilter.lazyLoading() && !SchemaConstants.isLocalSystemKeyspace(metadata.keyspace))
+        {
+            logger.debug("postponing bloom filter deserialization for {}", descriptor.fileFor(Components.FILTER));
+            return FilterFactory.AlwaysPresentForLazyLoading;
         }
 
         try
@@ -136,11 +149,11 @@ public class FilterComponent
 
     static boolean shouldUseBloomFilter(double fpChance)
     {
-        return !(Math.abs(1 - fpChance) <= filterFPChanceTolerance);
+        return !(Math.abs(1 - fpChance) <= BF_FP_CHANCE_TOLERANCE.getDouble());
     }
 
     static boolean isFPChanceDiffNegligible(double fpChance1, double fpChance2)
     {
-        return Math.abs(fpChance1 - fpChance2) <= filterFPChanceTolerance;
+        return Math.abs(fpChance1 - fpChance2) <= BF_FP_CHANCE_TOLERANCE.getDouble();
     }
 }

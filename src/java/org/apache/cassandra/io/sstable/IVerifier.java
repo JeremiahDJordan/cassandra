@@ -22,7 +22,7 @@ import java.io.Closeable;
 import java.util.Collection;
 import java.util.function.Function;
 
-import org.apache.cassandra.db.compaction.CompactionInfo;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.service.StorageService;
@@ -39,7 +39,7 @@ public interface IVerifier extends Closeable
     @Override
     void close();
 
-    CompactionInfo.Holder getVerifyInfo();
+    AbstractTableOperation getVerifyInfo();
 
     class Options
     {
@@ -50,6 +50,7 @@ public interface IVerifier extends Closeable
          * if there is no digest present. Setting it along with quick makes no sense.
          */
         public final boolean extendedVerification;
+        public final boolean validateAllRows;
 
         public final boolean checkVersion;
         public final boolean mutateRepairStatus;
@@ -74,6 +75,7 @@ public interface IVerifier extends Closeable
 
         private Options(boolean invokeDiskFailurePolicy,
                         boolean extendedVerification,
+                        boolean validateAllRows,
                         boolean checkVersion,
                         boolean mutateRepairStatus,
                         boolean checkOwnsTokens,
@@ -87,6 +89,7 @@ public interface IVerifier extends Closeable
 
             this.invokeDiskFailurePolicy = invokeDiskFailurePolicy;
             this.extendedVerification = extendedVerification;
+            this.validateAllRows = validateAllRows;
             this.checkVersion = checkVersion;
             this.mutateRepairStatus = mutateRepairStatus;
             this.checkOwnsTokens = checkOwnsTokens;
@@ -94,6 +97,9 @@ public interface IVerifier extends Closeable
             this.onlySai = onlySai;
             this.includeSai = includeSai;
             this.tokenLookup = tokenLookup;
+
+            if (validateAllRows && !extendedVerification)
+                throw new IllegalArgumentException("validateAllRows must be enabled with extended verification");
         }
 
         @Override
@@ -102,6 +108,7 @@ public interface IVerifier extends Closeable
             return "Options{" +
                    "invokeDiskFailurePolicy=" + invokeDiskFailurePolicy +
                    ", extendedVerification=" + extendedVerification +
+                   ", validateAllRows=" + validateAllRows +
                    ", checkVersion=" + checkVersion +
                    ", mutateRepairStatus=" + mutateRepairStatus +
                    ", checkOwnsTokens=" + checkOwnsTokens +
@@ -115,6 +122,7 @@ public interface IVerifier extends Closeable
         {
             private boolean invokeDiskFailurePolicy = false; // invoking disk failure policy can stop the node if we find a corrupt stable
             private boolean extendedVerification = false;
+            private boolean validateAllRows = false; // whether to validate all rows in each partition in extended verification mode
             private boolean checkVersion = false;
             private boolean mutateRepairStatus = false; // mutating repair status can be dangerous
             private boolean checkOwnsTokens = false;
@@ -132,6 +140,12 @@ public interface IVerifier extends Closeable
             public Builder extendedVerification(boolean param)
             {
                 this.extendedVerification = param;
+                return this;
+            }
+
+            public Builder validateAllRows(boolean param)
+            {
+                this.validateAllRows = param;
                 return this;
             }
 
@@ -179,7 +193,7 @@ public interface IVerifier extends Closeable
 
             public Options build()
             {
-                return new Options(invokeDiskFailurePolicy, extendedVerification, checkVersion, mutateRepairStatus, checkOwnsTokens, quick, onlySai, includeSai, tokenLookup);
+                return new Options(invokeDiskFailurePolicy, extendedVerification, validateAllRows, checkVersion, mutateRepairStatus, checkOwnsTokens, quick, onlySai, includeSai, tokenLookup);
             }
         }
     }

@@ -74,9 +74,9 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     static EstimatedHistogram defaultPartitionSizeHistogram()
     {
-        // EH of 155 can track a max value of 3520571548412 i.e. 3.5TB
-        return new EstimatedHistogram(155);
-
+        // EH of 150 can track a max value of 1414838745986, i.e., ~ 1.5PB
+        // see {@link MetadataCollectorTest#testFindMaxSampleWithoutOverflow} for details
+        return new EstimatedHistogram(150);
     }
 
     static TombstoneHistogram defaultTombstoneDropTimeHistogram()
@@ -110,7 +110,9 @@ public class MetadataCollector implements PartitionStatisticsCollector
                                  false,
                                  true,
                                  ByteBufferUtil.EMPTY_BYTE_BUFFER,
-                                 ByteBufferUtil.EMPTY_BYTE_BUFFER);
+                                 ByteBufferUtil.EMPTY_BYTE_BUFFER,
+                                 Collections.emptyMap(),
+                                 ZeroCopyMetadata.EMPTY);
     }
 
     protected EstimatedHistogram estimatedPartitionSize = defaultPartitionSizeHistogram();
@@ -192,6 +194,12 @@ public class MetadataCollector implements PartitionStatisticsCollector
             }
         }
         commitLogIntervals(intervals.build());
+    }
+
+    public MetadataCollector(Iterable<SSTableReader> sstables, ClusteringComparator comparator, int level)
+    {
+        this(sstables, comparator);
+        sstableLevel(level);
     }
 
     public MetadataCollector addKey(ByteBuffer key)
@@ -476,7 +484,7 @@ public class MetadataCollector implements PartitionStatisticsCollector
         coveredClustering = Slice.make(minClustering.retainable().asStartBound(), maxClustering.retainable().asEndBound());
         components.put(MetadataType.STATS, new StatsMetadata(estimatedPartitionSize,
                                                              estimatedCellPerPartitionCount,
-                                                             commitLogIntervals,
+                                                             commitLogIntervals != null ? commitLogIntervals : IntervalSet.empty(),
                                                              timestampTracker.min(),
                                                              timestampTracker.max(),
                                                              localDeletionTimeTracker.min(),
@@ -498,7 +506,9 @@ public class MetadataCollector implements PartitionStatisticsCollector
                                                              isTransient,
                                                              hasPartitionLevelDeletions,
                                                              firstKey,
-                                                             lastKey));
+                                                             lastKey,
+                                                             Collections.emptyMap(),
+                                                             ZeroCopyMetadata.EMPTY));
         components.put(MetadataType.COMPACTION, new CompactionMetadata(cardinality));
         components.put(MetadataType.HEADER, header.toComponent());
         return components;

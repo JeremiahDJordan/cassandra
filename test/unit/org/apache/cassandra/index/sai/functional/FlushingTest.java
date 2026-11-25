@@ -24,22 +24,30 @@ import com.datastax.driver.core.ResultSet;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.disk.v1.bbtree.NumericIndexWriter;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 public class FlushingTest extends SAITester
 {
     @Test
-    public void testFlushingLargeStaleMemtableIndex()
+    public void testFlushingLargeStaleMemtableIndex() throws Throwable
     {
         createTable(CREATE_TABLE_TEMPLATE);
         createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
 
+        // BDKWriter#valueCount is updated when leaf values are written at BKDWriter#writeLeakBlock on every
+        // BKDWriter#DEFAULT_MAX_POINTS_IN_LEAF_NODE (1024) number of points, see LUCENE-8765
         int overwrites = NumericIndexWriter.MAX_POINTS_IN_LEAF_NODE + 1;
         for (int j = 0; j < overwrites; j++)
         {
@@ -50,14 +58,15 @@ public class FlushingTest extends SAITester
 
         ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1>=0");
         assertEquals(1, rows.all().size());
+
+        assertIndexFilesInToc(indexFiles());
     }
 
     @Test
-    public void testFlushingOverwriteDelete()
+    public void testFlushingOverwriteDelete() throws Throwable
     {
         createTable(CREATE_TABLE_TEMPLATE);
-        IndexIdentifier indexIdentifier = createIndexIdentifier(createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1")));
-        IndexTermType indexTermType = createIndexTermType(Int32Type.instance);
+        IndexContext numericIndexContext = createIndexContext(createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1")), Int32Type.instance);
 
         int sstables = 3;
         for (int j = 0; j < sstables; j++)
@@ -67,16 +76,62 @@ public class FlushingTest extends SAITester
             flush();
         }
 
+        assertIndexFilesInToc(indexFiles());
+
         ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
         assertEquals(0, rows.all().size());
-        verifyIndexFiles(indexTermType, indexIdentifier, sstables, 0, sstables);
-        verifySSTableIndexes(indexIdentifier, sstables, 0, 3);
+        verifyIndexFiles(numericIndexContext, null, sstables, 0, 0, sstables, 0);
+        verifySSTableIndexes(numericIndexContext.getIndexName(), sstables, sstables);
 
         compact();
-        waitForAssert(() -> verifyIndexFiles(indexTermType, indexIdentifier, 1, 0, 1));
+        waitForAssert(() -> verifyIndexFiles(numericIndexContext, null, 1, 0, 0, 1, 0));
 
         rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
         assertEquals(0, rows.all().size());
-        verifySSTableIndexes(indexIdentifier, 1, 0, 1);
+        verifySSTableIndexes(numericIndexContext.getIndexName(), 1, 1);
+
+        assertIndexFilesInToc(indexFiles());
+    }
+
+    @Test
+    public void testMemtableIndexFlushFailure() throws Throwable
+    {
+        Injection failMemtableComplete = Injections.newCustom("FailMemtableIndexWriterComplete")
+                                                   .add(InvokePointBuilder.newInvokePoint()
+                                                                          .onClass("org.apache.cassandra.index.sai.disk.v1.MemtableIndexWriter")
+                                                                          .onMethod("complete", "com.google.common.base.Stopwatch")
+                                                   )
+                                                   .add(ActionBuilder.newActionBuilder().actions()
+                                                                     .doThrow(java.io.IOException.class, Expression.quote("Byteman-injected fault in MemtableIndexWriter.complete"))
+                                                   )
+                                                   .build();
+        Injections.inject(failMemtableComplete);
+
+        createTable(CREATE_TABLE_TEMPLATE);
+        String indexName = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+
+        String pkValue = "key_bm_flush_fail";
+        int indexedValue = 456;
+
+        execute("INSERT INTO %s (id1, v1) VALUES (?, ?)", pkValue, indexedValue);
+
+        long oldCommitLogSize = CommitLog.instance.getActiveContentSize();
+
+        // The Byteman rule will cause the SAI part of the flush to fail
+        assertThrows(RuntimeException.class, this::flush);
+
+        // Assert that the index is still queryable for the inserted data despite the injected fault.
+        assertEquals(0, getNotQueryableIndexes().size());
+        ResultSet indexQueryResults = executeNet("SELECT id1 FROM %s WHERE v1 = ?", indexedValue);
+        assertEquals("The index should be still usable despite flush failure", 1, indexQueryResults.all().size());
+
+        // Assert that the table is still queryable by primary key.
+        ResultSet pkQueryResults = executeNet("SELECT v1 FROM %s WHERE id1 = ?", pkValue);
+        assertEquals("The table should still be queryable by primary key", 1, pkQueryResults.all().size());
+
+        // Make sure no sstable has been created:
+        assertEquals(0, getCurrentColumnFamilyStore().getLiveSSTables().size());
+        verifySSTableIndexes(indexName, 0, 0);
+        assertEquals(oldCommitLogSize, CommitLog.instance.getActiveContentSize());
     }
 }

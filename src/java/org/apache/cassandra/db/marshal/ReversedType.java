@@ -22,6 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.functions.ArgumentDeserializer;
 import org.apache.cassandra.cql3.terms.Term;
@@ -35,7 +38,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 public class ReversedType<T> extends AbstractType<T>
 {
     // interning instances
-    private static final Map<AbstractType<?>, ReversedType> instances = new ConcurrentHashMap<>();
+    private static final Map<AbstractType<?>, ReversedType<?>> instances = new ConcurrentHashMap<>();
 
     public final AbstractType<T> baseType;
 
@@ -49,16 +52,39 @@ public class ReversedType<T> extends AbstractType<T>
 
     public static <T> ReversedType<T> getInstance(AbstractType<T> baseType)
     {
-        ReversedType<T> t = instances.get(baseType);
-        return null == t
-             ? instances.computeIfAbsent(baseType, ReversedType::new)
-             : t;
+        ReversedType<?> type = instances.get(baseType);
+        if (type != null)
+            return (ReversedType<T>) type;
+
+        // Stacking {@code ReversedType} is not only unnecessary but can also break some of the code.
+        // For instance, {@code AbstractType#isValueCompatibleWith} would end up triggering the exception thrown by
+        // {@code ReversedType#isValueCompatibleWithInternal}. Therefore, an exception should be thrown if such stacking
+        // is detected.
+        Preconditions.checkArgument(!(baseType instanceof ReversedType),
+                                    "Detected a type with 2 ReversedType() back-to-back, which is not allowed.");
+
+        // We avoid constructor calls in Map#computeIfAbsent to avoid recursive update exceptions because the automatic
+        // fixing of subtypes done by the top-level constructor might attempt a recursive update to the instances map.
+        ReversedType<T> instance = new ReversedType<>(baseType);
+        return (ReversedType<T>) instances.computeIfAbsent(baseType, k -> instance);
     }
 
     private ReversedType(AbstractType<T> baseType)
     {
-        super(ComparisonType.CUSTOM, baseType.valueLengthIfFixed());
+        super(ComparisonType.CUSTOM, baseType.valueLengthIfFixed(), baseType.isMultiCell(), ImmutableList.of(baseType));
         this.baseType = baseType;
+    }
+
+    @Override
+    public AbstractType<T> with(ImmutableList<AbstractType<?>> subTypes, boolean isMultiCell)
+    {
+        Preconditions.checkArgument(subTypes.size() == 1,
+                                    "Invalid number of subTypes for ReversedType (got %s)", subTypes.size());
+
+        if (subTypes.equals(subTypes()) && isMultiCell == isMultiCell())
+            return this;
+
+        return (AbstractType<T>) getInstance(subTypes.get(0));
     }
 
     public boolean isEmptyValueMeaningless()
@@ -84,6 +110,12 @@ public class ReversedType<T> extends AbstractType<T>
                 return v;
             return v ^ 0xFF;
         };
+    }
+
+    @Override
+    public <V> boolean decodesComparableBytesExactly(V value, ValueAccessor<V> accessor)
+    {
+        return baseType.decodesComparableBytesExactly(value, accessor);
     }
 
     @Override
@@ -128,10 +160,16 @@ public class ReversedType<T> extends AbstractType<T>
     @Override
     public boolean isCompatibleWith(AbstractType<?> otherType)
     {
-        if (!(otherType instanceof ReversedType))
+        if (!otherType.isReversed())
             return false;
 
-        return this.baseType.isCompatibleWith(((ReversedType) otherType).baseType);
+        return this.baseType.isCompatibleWith(otherType.unwrap());
+    }
+
+    @Override
+    protected boolean isValueCompatibleWithInternal(AbstractType<?> otherType)
+    {
+        throw new AssertionError("This should have never been called on the ReversedType");
     }
 
     @Override
@@ -153,47 +191,18 @@ public class ReversedType<T> extends AbstractType<T>
     }
 
     @Override
-    public <V> boolean referencesUserType(V name, ValueAccessor<V> accessor)
-    {
-        return baseType.referencesUserType(name, accessor);
-    }
-
-    @Override
-    public AbstractType<?> expandUserTypes()
-    {
-        return getInstance(baseType.expandUserTypes());
-    }
-
-    @Override
-    public boolean referencesDuration()
-    {
-        return baseType.referencesDuration();
-    }
-
-    @Override
-    public ReversedType<?> withUpdatedUserType(UserType udt)
-    {
-        if (!referencesUserType(udt.name))
-            return this;
-
-        instances.remove(baseType);
-
-        return getInstance(baseType.withUpdatedUserType(udt));
-    }
-
-    @Override
     public boolean isReversed()
     {
         return true;
     }
 
     @Override
-    public String toString()
+    public String toString(boolean ignoreFreezing)
     {
-        return getClass().getName() + "(" + baseType + ")";
+        return getClass().getName() + '(' + baseType + ')';
     }
 
-    private static final class ReversedPeekableByteSource extends ByteSource.Peekable
+    private static final class ReversedPeekableByteSource extends ByteSource.PeekableImpl
     {
         private final ByteSource.Peekable original;
 

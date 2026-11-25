@@ -22,7 +22,6 @@ import java.util.function.Consumer;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.io.tries.IncrementalTrieWriter;
-import org.apache.cassandra.io.tries.Walker;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -33,11 +32,13 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
  * <p>
  * The files created by this builder are read by {@link PartitionIndex}.
  */
-class PartitionIndexBuilder implements AutoCloseable
+// Used by CNDB
+public class PartitionIndexBuilder implements AutoCloseable
 {
     private final SequentialWriter writer;
     private final IncrementalTrieWriter<PartitionIndex.Payload> trieWriter;
     private final FileHandle.Builder fhBuilder;
+    private final ByteComparable.Version version;
 
     // the last synced data file position
     private long dataSyncPosition;
@@ -60,10 +61,11 @@ class PartitionIndexBuilder implements AutoCloseable
     private DecoratedKey lastWrittenKey;
     private PartitionIndex.Payload lastPayload;
 
-    public PartitionIndexBuilder(SequentialWriter writer, FileHandle.Builder fhBuilder)
+    public PartitionIndexBuilder(SequentialWriter writer, FileHandle.Builder fhBuilder, ByteComparable.Version version)
     {
+        this.version = version;
         this.writer = writer;
-        this.trieWriter = IncrementalTrieWriter.open(PartitionIndex.TRIE_SERIALIZER, writer);
+        this.trieWriter = IncrementalTrieWriter.open(PartitionIndex.TRIE_SERIALIZER, writer, version);
         this.fhBuilder = fhBuilder;
     }
 
@@ -108,17 +110,20 @@ class PartitionIndexBuilder implements AutoCloseable
         if (partitionIndexSyncPosition < partialIndexPartitionEnd)
             return;
 
-        try (FileHandle fh = fhBuilder.withLengthOverride(writer.getLastFlushOffset()).complete())
+        writer.updateFileHandle(fhBuilder);
+        try (FileHandle fh = fhBuilder.complete())
         {
-            PartitionIndex pi = new PartitionIndexEarly(fh, partialIndexTail.root(), partialIndexTail.count(), firstKey, partialIndexLastKey, partialIndexTail.cutoff(), partialIndexTail.tail());
+            PartitionIndex pi = new PartitionIndexEarly(fh,
+                                                        partialIndexTail.root(),
+                                                        partialIndexTail.count(),
+                                                        firstKey.retainable(),
+                                                        partialIndexLastKey.retainable(),
+                                                        partialIndexTail.cutoff(),
+                                                        partialIndexTail.tail(),
+                                                        version);
             partialIndexConsumer.accept(pi);
             partialIndexConsumer = null;
         }
-        finally
-        {
-            fhBuilder.withLengthOverride(FileHandle.Builder.NO_LENGTH_OVERRIDE);
-        }
-
     }
 
     /**
@@ -136,7 +141,7 @@ class PartitionIndexBuilder implements AutoCloseable
         }
         else
         {
-            int diffPoint = ByteComparable.diffPoint(lastKey, decoratedKey, Walker.BYTE_COMPARABLE_VERSION);
+            int diffPoint = ByteComparable.diffPoint(lastKey, decoratedKey, version);
             ByteComparable prevPrefix = ByteComparable.cut(lastKey, Math.max(diffPoint, lastDiffPoint));
             trieWriter.add(prevPrefix, lastPayload);
             lastWrittenKey = lastKey;
@@ -172,12 +177,16 @@ class PartitionIndexBuilder implements AutoCloseable
             writer.writeShort(0);
         }
 
+        // The next three longs are needed to be able to open the table and must be readable at a fixed offset from the
+        // end of the file. The call below ensures that for encrypted files which do not provide precise file length.
+        writer.establishEndAddressablePosition(PartitionIndex.FOOTER_LENGTH);
+
         writer.writeLong(firstKeyPos);
         writer.writeLong(count);
         writer.writeLong(root);
 
         writer.sync();
-        fhBuilder.withLengthOverride(writer.getLastFlushOffset());
+        writer.updateFileHandle(fhBuilder);
 
         return root;
     }

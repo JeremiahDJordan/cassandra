@@ -27,54 +27,94 @@ import java.util.function.BooleanSupplier;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
-import org.apache.cassandra.index.sai.disk.PerColumnIndexWriter;
-import org.apache.cassandra.index.sai.disk.format.IndexComponent;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentBuilder;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.PerIndexFilesOwner;
+import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
+import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
+import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Throwables;
+
+import io.github.jbellis.jvector.quantization.ProductQuantization;
+
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Column index writer that accumulates (on-heap) indexed data from a compacted SSTable as it's being flushed to disk.
  */
 @NotThreadSafe
-public class SSTableIndexWriter implements PerColumnIndexWriter
+public class SSTableIndexWriter implements PerIndexWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(SSTableIndexWriter.class);
 
-    private final IndexDescriptor indexDescriptor;
-    private final StorageAttachedIndex index;
+    private final IndexComponents.ForWrite perIndexComponents;
+    private final IndexContext indexContext;
+    private final IndexMetrics indexMetrics;
     private final long nowInSec = FBUtilities.nowInSeconds();
-    private final AbstractAnalyzer analyzer;
     private final NamedMemoryLimiter limiter;
-    private final BooleanSupplier isIndexValid;
-    private final List<SegmentMetadata> segments = new ArrayList<>();
+    private final BooleanSupplier isIndexDropped;
+    private final BooleanSupplier isIndexUnloaded;
+    private final long keyCount;
 
     private boolean aborted = false;
-    private SegmentBuilder currentBuilder;
+    // The ownership of the files this writer writes, from its first call (an early-opened compaction output is live
+    // while they are written) until the SSTable's index writer has finished with the TOC, unless its index is dropped
+    // by then
+    private PerIndexFilesOwner owner;
+    private boolean ownershipTaken = false;
+    private boolean completed = false;
 
-    public SSTableIndexWriter(IndexDescriptor indexDescriptor,
-                              StorageAttachedIndex index,
-                              NamedMemoryLimiter limiter,
-                              BooleanSupplier isIndexValid)
+    // segment writer
+    private SegmentBuilder currentBuilder;
+    private final List<SegmentMetadata> segments = new ArrayList<>();
+
+    public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
+                              BooleanSupplier isIndexDropped, BooleanSupplier isIndexUnloaded, long keyCount)
     {
-        this.indexDescriptor = indexDescriptor;
-        this.index = index;
-        this.analyzer = index.hasAnalyzer() ? index.analyzer() : null;
+        this.perIndexComponents = perIndexComponents;
+        this.indexContext = perIndexComponents.context();
+        Preconditions.checkNotNull(indexContext, "Provided components %s are the per-sstable ones, expected per-index ones", perIndexComponents);
+        this.indexMetrics = indexContext.getIndexMetrics().orElse(null);
         this.limiter = limiter;
-        this.isIndexValid = isIndexValid;
+        this.isIndexDropped = isIndexDropped;
+        this.isIndexUnloaded = isIndexUnloaded;
+        this.keyCount = keyCount;
+    }
+
+    @Override
+    public IndexContext indexContext()
+    {
+        return indexContext;
+    }
+
+    @Override
+    public IndexComponents.ForWrite writtenComponents()
+    {
+        return perIndexComponents;
     }
 
     @Override
@@ -83,36 +123,42 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
         if (maybeAbort())
             return;
 
-        if (index.termType().isNonFrozenCollection())
+        // This is to avoid duplicates (and also reduce space taken by indexes on static columns).
+        // An index on a static column indexes static rows only.
+        // An index on a clustering or regular column indexes regular rows only.
+        // An index on a partition key column indexes both: a partition can consist of a static row alone, and it
+        // would be missed if its static row wasn't indexed. This matches what the memtable index and memtable flush
+        // write, and what Apache Cassandra writes.
+        ColumnMetadata column = indexContext.getDefinition();
+        if (!column.isPartitionKey() && column.isStatic() != row.isStatic())
+            return;
+
+        boolean addedRow = false;
+        if (indexContext.isNonFrozenCollection())
         {
-            Iterator<ByteBuffer> valueIterator = index.termType().valuesOf(row, nowInSec);
+            Iterator<ByteBuffer> valueIterator = indexContext.getValuesOf(row, nowInSec);
             if (valueIterator != null)
             {
                 while (valueIterator.hasNext())
                 {
                     ByteBuffer value = valueIterator.next();
-                    addTerm(index.termType().asIndexBytes(value.duplicate()), key, sstableRowId);
-                }
-            }
-        }
-        else if (index.termType().isFrozenCollection() && index.termType().indexTargetType() != IndexTarget.Type.FULL)
-        {
-            Iterator<ByteBuffer> valueIterator = index.termType().valuesOfFrozenCollection(key.partitionKey(), row, nowInSec);
-            if (valueIterator != null)
-            {
-                while (valueIterator.hasNext())
-                {
-                    ByteBuffer value = valueIterator.next();
-                    addTerm(index.termType().asIndexBytes(value.duplicate()), key, sstableRowId);
+                    addedRow = addTerm(indexContext.asIndexTerm(value.duplicate()), key, sstableRowId,
+                                       indexContext.getValidator());
                 }
             }
         }
         else
         {
-            ByteBuffer value = index.termType().valueOf(key.partitionKey(), row, nowInSec);
+            ByteBuffer value = indexContext.getValueOf(key.partitionKey(), row, nowInSec);
             if (value != null)
-                addTerm(index.termType().asIndexBytes(value.duplicate()), key, sstableRowId);
+            {
+                addedRow = addTerm(indexContext.asIndexTerm(value.duplicate()), key, sstableRowId,
+                                   indexContext.getValidator());
+            }
         }
+        if (addedRow)
+            currentBuilder.incRowCount();
+
     }
 
     @Override
@@ -122,7 +168,7 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
             return;
 
         boolean emptySegment = currentBuilder == null || currentBuilder.isEmpty();
-        logger.debug(index.identifier().logMessage("Flushing index with {}buffered data on SSTable writer switched..."), emptySegment ? "no " : "");
+        logger.debug("Flushing index {} with {}buffered data on sstable writer switched...", indexContext.getIndexName(), emptySegment ? "no " : "");
         if (!emptySegment)
             flushSegment();
     }
@@ -137,7 +183,7 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
         long elapsed;
 
         boolean emptySegment = currentBuilder == null || currentBuilder.isEmpty();
-        logger.debug(index.identifier().logMessage("Completing index flush with {}buffered data..."), emptySegment ? "no " : "");
+        logger.debug("Completing index flush with {}buffered data...", emptySegment ? "no " : "");
 
         try
         {
@@ -146,8 +192,8 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
             {
                 flushSegment();
                 elapsed = stopwatch.elapsed(TimeUnit.MILLISECONDS);
-                logger.debug(index.identifier().logMessage("Completed flush of final segment for SSTable {}. Duration: {} ms. Total elapsed: {} ms"),
-                             indexDescriptor.sstableDescriptor,
+                logger.debug("Completed flush of final segment for SSTable {}. Duration: {} ms. Total elapsed: {} ms",
+                             perIndexComponents.descriptor(),
                              elapsed - start,
                              elapsed);
             }
@@ -156,35 +202,46 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
             if (currentBuilder != null)
             {
                 long bytesAllocated = currentBuilder.totalBytesAllocated();
-                long globalBytesUsed = currentBuilder.release();
-                logger.debug(index.identifier().logMessage("Flushing final segment for SSTable {} released {}. Global segment memory usage now at {}."),
-                             indexDescriptor.sstableDescriptor, FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
+                long globalBytesUsed = currentBuilder.release(indexContext);
+                logger.debug("Flushing final segment for SSTable {} released {}. Global segment memory usage now at {}",
+                             perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
             }
 
             writeSegmentsMetadata();
 
-            // write column index completion marker, indicating whether the index is empty
-            ColumnCompletionMarkerUtil.create(indexDescriptor, index.identifier(), segments.isEmpty());
+            // No completion marker once the index is dropped: an index of the same name created since may have
+            // deleted some of these files (see StorageAttachedIndex#onAddedToExistingTable)
+            synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+            {
+                if (maybeAbort())
+                    return;
+                perIndexComponents.markComplete();
+                completed = true;
+            }
         }
         finally
         {
-            index.indexMetrics().segmentsPerCompaction.update(segments.size());
-            segments.clear();
-            index.indexMetrics().compactionCount.inc();
+            indexContext.getIndexMetrics().ifPresent(m -> {
+                m.segmentsPerCompaction.update(segments.size());
+                segments.clear();
+                m.compactionCount.inc();
+            });
         }
     }
 
     @Override
     public void abort(Throwable cause)
     {
+        if (aborted)
+            return;
+
         aborted = true;
 
-        String message = index.identifier().logMessage("Aborting SSTable index flush for {}...");
-
+        // Without a cause, this is a normal abort of the SSTable write (e.g. an interrupted compaction), not an error.
         if (cause == null)
-            logger.debug(message, indexDescriptor.sstableDescriptor);
-        else 
-            logger.warn(message, indexDescriptor.sstableDescriptor, cause);
+            logger.debug("Aborting SSTable index flush for {}...", perIndexComponents.descriptor());
+        else
+            logger.warn("Aborting SSTable index flush for {}...", perIndexComponents.descriptor(), cause);
 
         // It's possible for the current builder to be unassigned after we flush a final segment.
         if (currentBuilder != null)
@@ -192,12 +249,42 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
             // If an exception is thrown out of any writer operation prior to successful segment
             // flush, we will end up here, and we need to free up builder memory tracked by the limiter:
             long allocated = currentBuilder.totalBytesAllocated();
-            long globalBytesUsed = currentBuilder.release();
-            logger.debug(index.identifier().logMessage("Aborting index writer for SSTable {} released {}. Global segment memory usage now at {}."),
-                         indexDescriptor.sstableDescriptor, FBUtilities.prettyPrintMemory(allocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
+            long globalBytesUsed = currentBuilder.release(indexContext);
+            logger.debug("Aborting index writer for SSTable {} released {}. Global segment memory usage now at {}",
+                         perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(allocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
         }
 
-        indexDescriptor.deleteColumnIndex(index.termType(), index.identifier());
+        if (CassandraRelevantProperties.DELETE_CORRUPT_SAI_COMPONENTS.getBoolean())
+            deleteComponents();
+        else
+            logger.debug("Skipping delete of index components after failure on index build of {}.{}", perIndexComponents.indexDescriptor(), indexContext);
+    }
+
+    private void deleteComponents()
+    {
+        if (!completed)
+        {
+            perIndexComponents.forceDeleteAllComponents();
+            return;
+        }
+
+        // Once this writer has released its files after the completion marker, nothing owns the files of a dropped index
+        // unless a build of it still does: they may then be the files of a new index of the same name. An aborted flush
+        // or compaction deletes all the files of its SSTable anyway.
+        synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+        {
+            if (isIndexDropped.getAsBoolean() &&
+                !PerIndexFilesOwner.hasOwnerOfDroppedIndex(perIndexComponents.descriptor(), indexContext.getIndexName()))
+                return;
+            perIndexComponents.forceDeleteAllComponents();
+        }
+    }
+
+    @Override
+    public void releaseOwnership()
+    {
+        if (owner != null)
+            owner.close();
     }
 
     /**
@@ -210,62 +297,67 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
         if (aborted)
             return true;
 
-        if (isIndexValid.getAsBoolean())
+        if (!ownershipTaken)
+        {
+            ownershipTaken = true;
+            owner = PerIndexFilesOwner.tryOwn(perIndexComponents.descriptor(),
+                                              indexContext.getIndexName(),
+                                              isIndexDropped);
+        }
+
+        boolean dropped = isIndexDropped.getAsBoolean();
+        boolean unloaded = isIndexUnloaded.getAsBoolean();
+        if (!dropped && !unloaded)
             return false;
 
-        abort(new RuntimeException(String.format("index %s is dropped", index.identifier())));
-        return true;
+        String message = String.format("index %s is %s", indexContext.getIndexName(), dropped ? "dropped" : "unloaded");
+        RuntimeException runtimeException = new RuntimeException(message);
+
+        // abort index build for remove on disk index file
+        abort(runtimeException);
+
+        // if index is dropped, we can continue compaction task or index build without current index
+        if (dropped)
+            return true;
+
+        // if index is unloaded after unassigning tenant, fail the compaction task or index build to avoid incomplete index files
+        throw runtimeException;
     }
 
-    private void addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId) throws IOException
+    private boolean addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId, AbstractType<?> type) throws IOException
     {
-        if (!index.validateTermSize(key.partitionKey(), term, false, null))
-            return;
+        // The size of literal values is checked term by term once they're analyzed (see SegmentBuilder#analyzeAndAdd),
+        // as the memtable index does: a value may be larger than the max term size, but not its terms.
+        if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term))
+            return false;
 
         if (currentBuilder == null)
         {
-            currentBuilder = newSegmentBuilder();
+            currentBuilder = newSegmentBuilder(sstableRowId);
         }
         else if (shouldFlush(sstableRowId))
         {
             flushSegment();
-            currentBuilder = newSegmentBuilder();
+            currentBuilder = newSegmentBuilder(sstableRowId);
         }
 
-        // Some types support empty byte buffers:
-        if (term.remaining() == 0 && index.termType().skipsEmptyValue()) return;
+        if (term.remaining() == 0 && TypeUtil.skipsEmptyValue(indexContext.getValidator()))
+            return false;
 
-        if (analyzer == null || !index.termType().isLiteral())
-        {
-            limiter.increment(currentBuilder.add(term, key, sstableRowId));
-        }
-        else
-        {
-            analyzer.reset(term);
-            try
-            {
-                while (analyzer.hasNext())
-                {
-                    ByteBuffer tokenTerm = analyzer.next();
-                    limiter.increment(currentBuilder.add(tokenTerm, key, sstableRowId));
-                }
-            }
-            finally
-            {
-                analyzer.end();
-            }
-        }
+        long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
+        limiter.increment(allocated);
+        return true;
     }
 
     private boolean shouldFlush(long sstableRowId)
     {
-        // If we've hit the minimum flush size and, we've breached the global limit, flush a new segment:
+        // If we've hit the minimum flush size and we've breached the global limit, flush a new segment:
         boolean reachMemoryLimit = limiter.usageExceedsLimit() && currentBuilder.hasReachedMinimumFlushSize();
 
-        if (reachMemoryLimit)
+        if (currentBuilder.requiresFlush() || reachMemoryLimit)
         {
-            logger.debug(index.identifier().logMessage("Global limit of {} and minimum flush size of {} exceeded. " +
-                                                       "Current builder usage is {} for {} cells. Global Usage is {}. Flushing..."),
+            logger.debug("Global limit of {} and minimum flush size of {} exceeded. " +
+                         "Current builder usage is {} for {} rows. Global Usage is {}. Flushing...",
                          FBUtilities.prettyPrintMemory(limiter.limitBytes()),
                          FBUtilities.prettyPrintMemory(currentBuilder.getMinimumFlushBytes()),
                          FBUtilities.prettyPrintMemory(currentBuilder.totalBytesAllocated()),
@@ -273,50 +365,65 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
                          FBUtilities.prettyPrintMemory(limiter.currentBytesUsed()));
         }
 
-        return reachMemoryLimit || currentBuilder.exceedsSegmentLimit(sstableRowId);
+        return reachMemoryLimit || currentBuilder.exceedsSegmentLimit(sstableRowId) || currentBuilder.requiresFlush();
     }
 
     private void flushSegment() throws IOException
     {
-        long start = Clock.Global.nanoTime();
+        currentBuilder.awaitAsyncAdditions();
+        if (currentBuilder.supportsAsyncAdd()
+            && currentBuilder.totalBytesAllocatedConcurrent.sum() > 1.1 * currentBuilder.totalBytesAllocated())
+        {
+            logger.warn("Concurrent memory usage is higher than estimated: {} vs {}",
+                        currentBuilder.totalBytesAllocatedConcurrent.sum(), currentBuilder.totalBytesAllocated());
+        }
 
+        // throw exceptions that occurred during async addInternal()
+        var ae = currentBuilder.getAsyncThrowable();
+        if (ae != null)
+            Throwables.throwAsUncheckedException(ae);
+
+        long start = nanoTime();
         try
         {
             long bytesAllocated = currentBuilder.totalBytesAllocated();
-
-            SegmentMetadata segmentMetadata = currentBuilder.flush(indexDescriptor);
-
-            long flushMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(Clock.Global.nanoTime() - start));
+            SegmentMetadata segmentMetadata = currentBuilder.flush();
+            long flushMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
 
             if (segmentMetadata != null)
             {
                 segments.add(segmentMetadata);
 
                 double rowCount = segmentMetadata.numRows;
-                index.indexMetrics().compactionSegmentCellsPerSecond.update((long)(rowCount / flushMillis * 1000.0));
-
                 double segmentBytes = segmentMetadata.componentMetadatas.indexSize();
-                index.indexMetrics().compactionSegmentBytesPerSecond.update((long)(segmentBytes / flushMillis * 1000.0));
 
-                logger.debug(index.identifier().logMessage("Flushed segment with {} cells for a total of {} in {} ms."),
-                             (long) rowCount, FBUtilities.prettyPrintMemory((long) segmentBytes), flushMillis);
+                indexContext.getIndexMetrics().ifPresent(m -> {
+                    m.compactionSegmentCellsPerSecond.update((long)(rowCount / flushMillis * 1000.0));
+                    m.compactionSegmentBytesPerSecond.update((long)(segmentBytes / flushMillis * 1000.0));
+                });
+
+                logger.debug("Flushed segment with {} cells for a total of {} in {} ms for index {} with starting row id {} for sstable {}",
+                             (long) rowCount, FBUtilities.prettyPrintMemory((long) segmentBytes), flushMillis, indexContext.getIndexName(),
+                             segmentMetadata.minSSTableRowId, perIndexComponents.descriptor());
             }
 
             // Builder memory is released against the limiter at the conclusion of a successful
             // flush. Note that any failure that occurs before this (even in term addition) will
             // actuate this column writer's abort logic from the parent SSTable-level writer, and
             // that abort logic will release the current builder's memory against the limiter.
-            long globalBytesUsed = currentBuilder.release();
+            long globalBytesUsed = currentBuilder.release(indexContext);
             currentBuilder = null;
-            logger.debug(index.identifier().logMessage("Flushing index segment for SSTable {} released {}. Global segment memory usage now at {}."),
-                         indexDescriptor.sstableDescriptor, FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
+            logger.debug("Flushing index segment for SSTable {} released {}. Global segment memory usage now at {}",
+                         perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
 
         }
         catch (Throwable t)
         {
-            logger.error(index.identifier().logMessage("Failed to build index for SSTable {}."), indexDescriptor.sstableDescriptor, t);
-            indexDescriptor.deleteColumnIndex(index.termType(), index.identifier());
-            index.indexMetrics().segmentFlushErrors.inc();
+            logger.error("Failed to build index for SSTable {}", perIndexComponents.descriptor(), t);
+            perIndexComponents.forceDeleteAllComponents();
+
+            indexContext.getIndexMetrics().ifPresent(m -> m.segmentFlushErrors.inc());
+
             throw t;
         }
     }
@@ -326,7 +433,7 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
         if (segments.isEmpty())
             return;
 
-        try (MetadataWriter writer = new MetadataWriter(indexDescriptor.openPerIndexOutput(IndexComponent.META, index.identifier())))
+        try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
         {
             SegmentMetadata.write(writer, segments);
         }
@@ -337,16 +444,97 @@ public class SSTableIndexWriter implements PerColumnIndexWriter
         }
     }
 
-    private SegmentBuilder newSegmentBuilder()
+    private SegmentBuilder newSegmentBuilder(long rowIdOffset) throws IOException
     {
-        SegmentBuilder builder = index.termType().isVector() ? new SegmentBuilder.VectorSegmentBuilder(index, limiter)
-                                                             : new SegmentBuilder.TrieSegmentBuilder(index, limiter);
+        SegmentBuilder builder;
+
+        if (indexContext.isVector())
+        {
+            // if we have a PQ instance available, we can use it to build a CompactionGraph;
+            // otherwise, build on heap (which will create PQ for next time, if we have enough vectors)
+            var pqi = CassandraOnHeapGraph.getPqIfPresent(indexContext, vc -> vc.type == CompressionType.PRODUCT_QUANTIZATION);
+            // If no PQ instance available in indexes of completed sstables, check if we just wrote one in the previous segment
+            if (pqi == null && !segments.isEmpty())
+                pqi = maybeReadPqFromLastSegment();
+
+            if (pqi != null && V3OnDiskFormat.ENABLE_LTM_CONSTRUCTION)
+            {
+                var allRowsHaveVectors = allRowsHaveVectorsInWrittenSegments(indexContext);
+                builder = new SegmentBuilder.VectorOffHeapSegmentBuilder(perIndexComponents, rowIdOffset, keyCount, pqi.pq, pqi.unitVectors, allRowsHaveVectors, limiter);
+            }
+            else
+            {
+                // building on heap is the only way to get a PQ from nothing (CompactionGraph only knows how to fine-tune an existing one)
+                builder = new SegmentBuilder.VectorOnHeapSegmentBuilder(perIndexComponents, rowIdOffset, keyCount, limiter);
+            }
+        }
+        else if (indexContext.isLiteral())
+        {
+            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter);
+        }
+        else
+        {
+            builder = new SegmentBuilder.KDTreeSegmentBuilder(perIndexComponents, rowIdOffset, limiter, indexContext.getIndexWriterConfig());
+        }
 
         long globalBytesUsed = limiter.increment(builder.totalBytesAllocated());
-        logger.debug(index.identifier().logMessage("Created new segment builder while flushing SSTable {}. Global segment memory usage now at {}."),
-                     indexDescriptor.sstableDescriptor,
-                     FBUtilities.prettyPrintMemory(globalBytesUsed));
+        logger.debug("Created new segment builder while flushing SSTable {}. Global segment memory usage now at {} with {} active segment builders",
+                     perIndexComponents.descriptor(),
+                     FBUtilities.prettyPrintMemory(globalBytesUsed),
+                     SegmentBuilder.ACTIVE_BUILDER_COUNT.get() - 1);
 
         return builder;
+    }
+
+    private static boolean allRowsHaveVectorsInWrittenSegments(IndexContext indexContext)
+    {
+        for (SSTableIndex index : indexContext.getView().getIndexes())
+        {
+            for (Segment segment : index.getSegments())
+            {
+                if (segment.getIndexSearcher() instanceof  V2VectorIndexSearcher)
+                    return true; // V2 doesn't know, so we err on the side of being optimistic.  See comments in CompactionGraph
+                var searcher = (V5VectorIndexSearcher) segment.getIndexSearcher();
+                var structure = searcher.getPostingsStructure();
+                if (structure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private CassandraOnHeapGraph.PqInfo maybeReadPqFromLastSegment() throws IOException
+    {
+        var pqComponent = perIndexComponents.get(IndexComponentType.PQ);
+        assert pqComponent != null; // we always have a PQ component even if it's not actually PQ compression
+
+        var fhBuilder = StorageProvider.instance.indexBuildTimeFileHandleBuilderFor(pqComponent);
+        try (var fh = fhBuilder.complete();
+             var reader = fh.createReader())
+        {
+            var sm = segments.get(segments.size() - 1);
+            long offset = sm.componentMetadatas.get(IndexComponentType.PQ).offset;
+            // close parallel to code in CassandraDiskANN constructor, but different enough
+            // (we only want the PQ codebook) that it's difficult to extract into a common method
+            reader.seek(offset);
+            boolean unitVectors;
+            if (reader.readInt() == CassandraDiskAnn.PQ_MAGIC)
+            {
+                reader.readInt(); // skip over version
+                unitVectors = reader.readBoolean();
+            }
+            else
+            {
+                unitVectors = true;
+                reader.seek(offset);
+            }
+            var compressionType = CompressionType.values()[reader.readByte()];
+            if (compressionType == CompressionType.PRODUCT_QUANTIZATION)
+            {
+                var pq = ProductQuantization.load(reader);
+                return new CassandraOnHeapGraph.PqInfo(pq, unitVectors, sm.numRows);
+            }
+        }
+        return null;
     }
 }

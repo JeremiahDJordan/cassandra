@@ -38,13 +38,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.audit.AuditLogOptions;
+import org.apache.cassandra.config.DataStorageSpec.IntBytesBound;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.guardrails.CustomGuardrailConfig;
 import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.io.compress.BufferType;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
+import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.AUTOCOMPACTION_ON_STARTUP_ENABLED;
@@ -62,6 +64,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_PAXOS
 public class Config
 {
     private static final Logger logger = LoggerFactory.getLogger(Config.class);
+
+    // Tracks the set of config keys set by the user.  See CNDB-15137
+    public final Set<String> userSetConfigKeys = new HashSet<>();
 
     public static Set<String> splitCommaDelimited(String src)
     {
@@ -154,10 +159,17 @@ public class Config
     @Replaces(oldName = "range_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound range_request_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
 
+    @Replaces(oldName = "aggregation_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
+    public volatile DurationSpec.LongMillisecondsBound aggregation_request_timeout = new DurationSpec.LongMillisecondsBound("120000ms");
+
     @Replaces(oldName = "write_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound write_request_timeout = new DurationSpec.LongMillisecondsBound("2000ms");
 
     public volatile DurationSpec.LongMillisecondsBound short_rpc_timeout = new DurationSpec.LongMillisecondsBound("1000ms");
+
+    // HCD-632: HCD 1.2 name
+    @Replaces(oldName = "hints_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
+    public volatile DurationSpec.LongMillisecondsBound hints_request_timeout = new DurationSpec.LongMillisecondsBound("2000ms");
 
     @Replaces(oldName = "counter_write_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound counter_write_request_timeout = new DurationSpec.LongMillisecondsBound("5000ms");
@@ -170,6 +182,10 @@ public class Config
 
     @Replaces(oldName = "repair_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound repair_request_timeout = new DurationSpec.LongMillisecondsBound("120000ms");
+
+    // HCD-632: HCD 1.2 sets the old name as a number of milliseconds, HCD 2.0 before the rename as a duration
+    @Replaces(oldName = "repair_prepare_message_timeout_in_ms", converter = Converters.MILLIS_STRING_DURATION_LONG, deprecated = true)
+    public volatile DurationSpec.LongMillisecondsBound repair_prepare_message_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
 
     public Integer streaming_connections_per_host = 1;
     @Replaces(oldName = "streaming_keep_alive_period_in_secs", converter = Converters.SECONDS_DURATION, deprecated = true)
@@ -260,6 +276,8 @@ public class Config
 
     public int concurrent_reads = 32;
     public int concurrent_writes = 32;
+    public int concurrent_coordinator_reads = 32;
+    public int concurrent_coordinator_writes = 32;
     public int concurrent_counter_writes = 32;
     public int concurrent_materialized_view_writes = 32;
     public OptionaldPositiveInt available_processors = new OptionaldPositiveInt(CASSANDRA_AVAILABLE_PROCESSORS.getInt(OptionaldPositiveInt.UNDEFINED_VALUE));
@@ -318,29 +336,29 @@ public class Config
     public boolean rpc_keepalive = true;
 
     @Replaces(oldName = "internode_max_message_size_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated=true)
-    public DataStorageSpec.IntBytesBound internode_max_message_size;
+    public IntBytesBound internode_max_message_size;
 
     @Replaces(oldName = "internode_socket_send_buffer_size_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
     @Replaces(oldName = "internode_send_buff_size_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_socket_send_buffer_size = new DataStorageSpec.IntBytesBound("0B");
+    public IntBytesBound internode_socket_send_buffer_size = new IntBytesBound("0B");
     @Replaces(oldName = "internode_socket_receive_buffer_size_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
     @Replaces(oldName = "internode_recv_buff_size_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_socket_receive_buffer_size = new DataStorageSpec.IntBytesBound("0B");
+    public IntBytesBound internode_socket_receive_buffer_size = new IntBytesBound("0B");
 
     // TODO: derive defaults from system memory settings?
     @Replaces(oldName = "internode_application_send_queue_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_send_queue_capacity = new DataStorageSpec.IntBytesBound("4MiB");
+    public IntBytesBound internode_application_send_queue_capacity = new IntBytesBound("4MiB");
     @Replaces(oldName = "internode_application_send_queue_reserve_endpoint_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_send_queue_reserve_endpoint_capacity = new DataStorageSpec.IntBytesBound("128MiB");
+    public IntBytesBound internode_application_send_queue_reserve_endpoint_capacity = new IntBytesBound("128MiB");
     @Replaces(oldName = "internode_application_send_queue_reserve_global_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_send_queue_reserve_global_capacity = new DataStorageSpec.IntBytesBound("512MiB");
+    public IntBytesBound internode_application_send_queue_reserve_global_capacity = new IntBytesBound("512MiB");
 
     @Replaces(oldName = "internode_application_receive_queue_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_receive_queue_capacity = new DataStorageSpec.IntBytesBound("4MiB");
+    public IntBytesBound internode_application_receive_queue_capacity = new IntBytesBound("4MiB");
     @Replaces(oldName = "internode_application_receive_queue_reserve_endpoint_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_receive_queue_reserve_endpoint_capacity = new DataStorageSpec.IntBytesBound("128MiB");
+    public IntBytesBound internode_application_receive_queue_reserve_endpoint_capacity = new IntBytesBound("128MiB");
     @Replaces(oldName = "internode_application_receive_queue_reserve_global_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound internode_application_receive_queue_reserve_global_capacity = new DataStorageSpec.IntBytesBound("512MiB");
+    public IntBytesBound internode_application_receive_queue_reserve_global_capacity = new IntBytesBound("512MiB");
 
     // Defensive settings for protecting Cassandra from true network partitions. See (CASSANDRA-14358) for details.
     // The amount of time to wait for internode tcp connections to establish.
@@ -378,7 +396,7 @@ public class Config
     public volatile boolean native_transport_rate_limiting_enabled = false;
     public volatile int native_transport_max_requests_per_second = 1000000;
     @Replaces(oldName = "native_transport_receive_queue_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
-    public DataStorageSpec.IntBytesBound native_transport_receive_queue_capacity = new DataStorageSpec.IntBytesBound("1MiB");
+    public IntBytesBound native_transport_receive_queue_capacity = new IntBytesBound("1MiB");
 
     /**
      * Max size of values in SSTables, in MebiBytes.
@@ -464,7 +482,7 @@ public class Config
 
     public static class SSTableConfig
     {
-        public String selected_format = BigFormat.NAME;
+        public String selected_format = BtiFormat.NAME;
         public Map<String, Map<String, String>> format = new HashMap<>();
     }
 
@@ -477,6 +495,8 @@ public class Config
     public String local_system_data_file_directory;
 
     public String saved_caches_directory;
+
+    public String metadata_directory;
 
     // Commit Log
     public String commitlog_directory;
@@ -491,7 +511,7 @@ public class Config
     @Replaces(oldName = "commitlog_segment_size_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_INT, deprecated = true)
     public DataStorageSpec.IntMebibytesBound commitlog_segment_size = new DataStorageSpec.IntMebibytesBound("32MiB");
     public ParameterizedClass commitlog_compression;
-    public FlushCompression flush_compression = FlushCompression.fast;
+    public FlushCompression flush_compression;
     public int commitlog_max_compression_buffers_in_pool = 3;
     public DiskAccessMode commitlog_disk_access_mode = DiskAccessMode.legacy;
     public DiskAccessMode compaction_read_disk_access_mode = DiskAccessMode.auto;
@@ -501,6 +521,8 @@ public class Config
 
     @Replaces(oldName = "max_mutation_size_in_kb", converter = Converters.KIBIBYTES_DATASTORAGE, deprecated = true)
     public DataStorageSpec.IntKibibytesBound max_mutation_size;
+
+    public StorageFlagsConfig storage_flags = new StorageFlagsConfig();
 
     // Change-data-capture logs
     public boolean cdc_enabled = false;
@@ -564,6 +586,8 @@ public class Config
     @Replaces(oldName = "sstable_preemptive_open_interval_in_mb", converter = Converters.NEGATIVE_MEBIBYTES_DATA_STORAGE_INT, deprecated = true)
     public volatile DataStorageSpec.IntMebibytesBound sstable_preemptive_open_interval = new DataStorageSpec.IntMebibytesBound("50MiB");
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public volatile boolean key_cache_migrate_during_compaction = true;
     public volatile boolean key_cache_invalidate_after_sstable_deletion = false;
     public volatile int key_cache_keys_to_save = Integer.MAX_VALUE;
@@ -631,7 +655,7 @@ public class Config
 
     public boolean inter_dc_tcp_nodelay = true;
 
-    public MemtableAllocationType memtable_allocation_type = MemtableAllocationType.heap_buffers;
+    public MemtableAllocationType memtable_allocation_type = MemtableAllocationType.offheap_objects;
 
     public volatile boolean read_thresholds_enabled = false;
     public volatile DataStorageSpec.LongBytesBound coordinator_read_size_warn_threshold = null;
@@ -722,6 +746,7 @@ public class Config
     @Replaces(oldName = "enable_transient_replication", converter = Converters.IDENTITY, deprecated = true)
     public boolean transient_replication_enabled = false;
 
+    @Deprecated(since = "CC5") // SASI has been removed altogether, StartupChecks fail if this is true
     @Replaces(oldName = "enable_sasi_indexes", converter = Converters.IDENTITY, deprecated = true)
     public boolean sasi_indexes_enabled = false;
 
@@ -819,6 +844,7 @@ public class Config
     public volatile boolean automatic_sstable_upgrade = false;
     public volatile int max_concurrent_automatic_sstable_upgrades = 1;
     public boolean stream_entire_sstables = true;
+    public boolean netty_zerocopy_enabled = true;
 
     /**
      * When receiving a zero-copy stream, validate Digest.crc32 before the sstable is made visible.
@@ -912,6 +938,9 @@ public class Config
      */
     public ConsistencyLevel denylist_consistency_level = ConsistencyLevel.QUORUM;
 
+    public boolean emulate_dbaas_defaults = false;
+    public boolean hcd_guardrail_defaults = false;
+
     /**
      * The intial capacity for creating RangeTombstoneList.
      */
@@ -960,7 +989,9 @@ public class Config
     public volatile boolean auto_optimise_preview_repair_streams = false;
 
     // see CASSANDRA-17048 and the comment in cassandra.yaml
-    public boolean uuid_sstable_identifiers_enabled = false;
+    // HCD-632: HCD 1.2 still uses the 4.1-alpha1 name
+    @Replaces(oldName = "enable_uuid_sstable_identifiers", converter = Converters.IDENTITY, deprecated = true)
+    public boolean uuid_sstable_identifiers_enabled = true;
 
     /**
      * Client mode means that the process is a pure client, that uses C* code base but does
@@ -988,14 +1019,27 @@ public class Config
     public volatile int tables_fail_threshold = -1;
     public volatile int columns_per_table_warn_threshold = -1;
     public volatile int columns_per_table_fail_threshold = -1;
+    // Legacy 2i guardrail
     public volatile int secondary_indexes_per_table_warn_threshold = -1;
     public volatile int secondary_indexes_per_table_fail_threshold = -1;
+    public volatile int sasi_indexes_per_table_warn_threshold = -1;
+    public volatile int sasi_indexes_per_table_fail_threshold = -1;
+    // SAI indexes guardrail
+    public volatile int sai_indexes_per_table_warn_threshold = -1;
+    public volatile int sai_indexes_per_table_fail_threshold = -1;
+    public volatile int sai_indexes_total_warn_threshold = -1;
+    public volatile int sai_indexes_total_fail_threshold = -1;
+    // Trusted custom index implementations guardrail (cassandra.trusted_index_implementations)
+    public volatile int trusted_indexes_per_table_warn_threshold = -1;
+    public volatile int trusted_indexes_per_table_fail_threshold = -1;
     public volatile int materialized_views_per_table_warn_threshold = -1;
     public volatile int materialized_views_per_table_fail_threshold = -1;
     public volatile int page_size_warn_threshold = -1;
     public volatile int page_size_fail_threshold = -1;
     public volatile DataStorageSpec.LongBytesBound page_size_in_bytes_warn_threshold = null;
     public volatile DataStorageSpec.LongBytesBound page_size_in_bytes_fail_threshold = null;
+    public volatile DataStorageSpec.IntBytesBound page_weight_warn_threshold = null;
+    public volatile DataStorageSpec.IntBytesBound page_weight_fail_threshold = null;
     public volatile int partition_keys_in_select_warn_threshold = -1;
     public volatile int partition_keys_in_select_fail_threshold = -1;
     public volatile int in_select_cartesian_product_warn_threshold = -1;
@@ -1014,16 +1058,19 @@ public class Config
     public volatile boolean alter_table_enabled = true;
     public volatile boolean group_by_enabled = true;
     public volatile boolean bulk_load_enabled = true;
+    public volatile boolean logged_batch_enabled = true;
     public volatile boolean drop_truncate_table_enabled = true;
     public volatile boolean drop_keyspace_enabled = true;
     public volatile boolean secondary_indexes_enabled = true;
 
     /**
-     * If we encounter a Gossip bug where {@link org.apache.cassandra.gms.Gossiper#getMinVersion} is
-     * unable to accurately report a minimum version for the cluster, optionally force the optimized
-     * index status format added in CASSANDRA-20058.
+     * Has no effect: the optimized index status format added in CASSANDRA-20058 is always gossiped, and it is rewritten
+     * in the legacy format for peers whose messaging version needs it.
      */
     public volatile boolean force_optimized_index_status_format = false;
+
+    /** @see NewFeaturePeerVersionCheck */
+    public volatile NewFeaturePeerVersionCheck new_feature_peer_version_check = NewFeaturePeerVersionCheck.messaging;
 
     public volatile String default_secondary_index = CassandraIndex.NAME;
     public volatile boolean default_secondary_index_enabled = true;
@@ -1033,6 +1080,7 @@ public class Config
     public volatile boolean read_before_write_list_operations_enabled = true;
     public volatile boolean allow_filtering_enabled = true;
     public volatile boolean simplestrategy_enabled = true;
+    public volatile boolean counter_enabled = true;
     @Replaces(oldName = "compaction_large_partition_warning_threshold_mb", converter = Converters.LONG_BYTES_DATASTORAGE_MEBIBYTES_INT, deprecated = true)
     @Replaces(oldName = "compaction_large_partition_warning_threshold", converter = Converters.LONG_BYTES_DATASTORAGE_MEBIBYTES_DATASTORAGE, deprecated = true)
     public volatile DataStorageSpec.LongBytesBound partition_size_warn_threshold = null;
@@ -1065,6 +1113,8 @@ public class Config
     public volatile boolean vector_type_enabled = true;
     public volatile int vector_dimensions_warn_threshold = -1;
     public volatile int vector_dimensions_fail_threshold = -1;
+    public volatile int sai_ann_rerank_k_warn_threshold = -1;
+    public volatile int sai_ann_rerank_k_fail_threshold = 4 * CassandraRelevantProperties.SAI_VECTOR_SEARCH_MAX_TOP_K.getInt();
     public volatile int data_disk_usage_percentage_warn_threshold = -1;
     public volatile int data_disk_usage_percentage_fail_threshold = -1;
     public volatile DataStorageSpec.LongBytesBound data_disk_usage_max_disk_size = null;
@@ -1121,6 +1171,14 @@ public class Config
     public volatile boolean role_name_policy_reconfiguration_enabled = true;
     public volatile CustomGuardrailConfig password_policy = new CustomGuardrailConfig();
     public volatile CustomGuardrailConfig role_name_policy = new CustomGuardrailConfig();
+    // Limit the offset used in SELECT queries
+    public volatile int offset_rows_warn_threshold = -1;
+    public volatile int offset_rows_fail_threshold = -1;
+
+    // Limit the number of column value filters per SELECT query (after applying analyzers, in case they are used)
+    public volatile int query_filters_warn_threshold = -1;
+    public volatile int query_filters_fail_threshold = -1;
+
     public volatile AutoRepairConfig auto_repair = new AutoRepairConfig();
 
     /**
@@ -1367,12 +1425,32 @@ public class Config
     {
         none,
         fast,
+        adaptive,
         table
     }
 
     public enum InternodeCompression
     {
         all, none, dc
+    }
+
+    /**
+     * How the requests using a feature that older nodes don't support, or evaluate differently, check the messaging
+     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions,
+     * which every node that the query can contact must evaluate the same way, and CREATE INDEX on blob values, which
+     * every node must support.
+     */
+    public enum NewFeaturePeerVersionCheck
+    {
+        /**
+         * Every node involved must speak messaging version DS 21 or a later DataStax version.
+         */
+        messaging,
+        /**
+         * Nothing is checked. Only for a deployment that guarantees that every node runs the same build and messaging
+         * version, such as one without gossip.
+         */
+        none
     }
 
     public enum DiskAccessMode
@@ -1425,9 +1503,27 @@ public class Config
 
     public enum CommitFailurePolicy
     {
+        /**
+         * This will stop Gossip and the inter-node transports, and kill the syncing thread.
+         */
         stop,
+        /**
+         * This will kill the syncing thread.
+         */
         stop_commit,
+        /**
+         * This will set a flag that will reject all mutations that require the CL. This flag
+         * will be cleared after a successful sync. This flag is only set for errors when sync-ing
+         * the CL segments, it is identical to ignore for other errors.
+         */
+        fail_writes,
+        /**
+         * This will ignore the error, a new sync will be attempted after a full polling period.
+         */
         ignore,
+        /**
+         * This will kill the process.
+         */
         die,
     }
 
@@ -1556,6 +1652,11 @@ public class Config
 
     public static void log(Config config)
     {
+        logger.info("Node configuration:[{}]", config.toDebugString(false));
+    }
+
+    public String toDebugString(boolean json)
+    {
         Map<String, String> configMap = new TreeMap<>();
         for (Field field : Config.class.getFields())
         {
@@ -1573,7 +1674,7 @@ public class Config
             String value;
             try
             {
-                Object obj = field.get(config);
+                Object obj = field.get(this);
                 value = obj != null ? obj.toString() : "null";
             }
             catch (IllegalAccessException npe)
@@ -1582,8 +1683,11 @@ public class Config
             }
             configMap.put(name, value);
         }
-
-        logger.info("Node configuration:[{}]", Joiner.on("; ").join(configMap.entrySet()));
+        if (json)
+        {
+            return JsonUtils.writeAsJsonString(configMap);
+        }
+        return Joiner.on("; ").join(configMap.entrySet());
     }
 
     public volatile boolean dump_heap_on_uncaught_exception = false;
@@ -1640,7 +1744,8 @@ public class Config
     public DurationSpec.LongMillisecondsBound native_transport_max_backoff_on_queue_overload = new DurationSpec.LongMillisecondsBound("200ms");
 
     // 3.x Cassandra Driver has its "read" timeout set to 12 seconds, default matches this.
-    public DurationSpec.LongMillisecondsBound native_transport_timeout = new DurationSpec.LongMillisecondsBound("12s");
+    @Replaces(oldName = "native_transport_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
+    public volatile DurationSpec.LongMillisecondsBound native_transport_timeout = new DurationSpec.LongMillisecondsBound("12s");
     public boolean enforce_native_deadline_for_hints = false;
 
     public boolean paxos_repair_race_wait = true;

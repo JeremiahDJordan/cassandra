@@ -22,9 +22,11 @@ package org.apache.cassandra.index;
 
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -39,6 +41,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.Restriction;
+import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -47,16 +50,20 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.WriteOptions;
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.monitoring.Monitorable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CollatedViewIndexBuilder;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -89,10 +96,10 @@ import org.apache.cassandra.service.ClientState;
  * The methods defined in the top level interface can be grouped into 3 categories:
  * <p>
  * Management Tasks:
- * This group of methods is primarily concerned with maintenance of secondary indexes are are mainly called from
+ * This group of methods is primarily concerned with maintenance of secondary indexes are mainly called from
  * SecondaryIndexManager. It includes methods for registering and un-registering an index, performing maintenance
  * tasks such as (re)building an index from SSTable data, flushing, invalidating and so forth, as well as some to
- * retrieve general metadata about the index (index name, any internal tables used for persistence etc).
+ * retrieve general metadata about the index (index name, any internal tables used for persistence etc.).
  * Several of these maintenance functions have a return type of {@code Callable<?>}; the expectation for these methods is
  * that any work required to be performed by the method be done inside the Callable so that the responsibility for
  * scheduling its execution can rest with SecondaryIndexManager. For instance, a task like reloading index metadata
@@ -155,7 +162,6 @@ import org.apache.cassandra.service.ClientState;
  * implementation. If the returned map is not empty, validation is considered failed and an error is raised.
  * Alternatively, the implementation may choose to throw an org.apache.cassandra.exceptions.ConfigurationException
  * if invalid options are encountered.
- *
  */
 public interface Index
 {
@@ -183,11 +189,16 @@ public interface Index
 
     /**
      * Provider of {@code SecondaryIndexBuilder} instances. See {@code getBuildTaskSupport} and
-     * {@code SecondaryIndexManager.buildIndexesBlocking} for more detail.
+     * {@code SecondaryIndexManager} for more detail.
      */
     interface IndexBuildingSupport
     {
         SecondaryIndexBuilder getIndexBuildTask(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild);
+
+        default List<SecondaryIndexBuilder> getParallelIndexBuildTasks(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+        {
+            return Collections.singletonList(getIndexBuildTask(cfs, indexes, sstables, isFullRebuild));
+        }
     }
 
     /**
@@ -247,6 +258,34 @@ public interface Index
     }
 
     /**
+     * @return Period in millis to trigger a flush for indexes in the group. Non-positive value to disable it.
+     */
+    default int getFlushPeriodInMs()
+    {
+        return -1;
+    }
+
+    /**
+     * Returns true if index initialization should be skipped, false if it should run
+     * (via {@link #getInitializationTask()}); defaults to skipping based on {@link IndexBuildDecider#onInitialBuild()}
+     * decision.
+     */
+    default boolean shouldSkipInitialization()
+    {
+        return IndexBuildDecider.instance.onInitialBuild().skipped();
+    }
+
+    /**
+     * Called by {@link SecondaryIndexManager} when this index is created on a table that already exists, before it is
+     * registered and before {@link #getInitializationTask()}; not when the index is added with its table or reloaded.
+     * Index data already on disk for the table's sstables predates the index, even if it is named after it (e.g. left
+     * by a dropped index of the same name). The default does nothing.
+     */
+    default void onAddedToExistingTable()
+    {
+    }
+
+    /**
      * Return a task to perform any initialization work when a new index instance is created.
      * This may involve costly operations such as (re)building the index, and is performed asynchronously
      * by SecondaryIndexManager
@@ -284,7 +323,7 @@ public interface Index
     /**
      * Unregister current index when it's removed from system
      *
-     * @param registry the index registry to register the instance with
+     * @param registry the index registry to unregister the instance with
      */
     default void unregister(IndexRegistry registry)
     {
@@ -335,8 +374,20 @@ public interface Index
     Callable<?> getInvalidateTask();
 
     /**
+     * Return a task which unload the index, indicating it should no longer be considered usable.
+     * This should include a cleanup and releasing of resources required without removing files.
+     *
+     * @return task to be executed by the index manager to invalidate the index.
+     */
+    default Callable<?> getUnloadTask()
+    {
+        return () -> null;
+    }
+
+    /**
      * Return a task to truncate the index with the specified truncation timestamp.
      * Called when the base table is truncated.
+     *
      * @param truncatedAt timestamp of the truncation operation. This will be the same timestamp used
      *                    in the truncation of the base table.
      * @return task to be executed by the index manager when the base table is truncated.
@@ -362,6 +413,7 @@ public interface Index
      * This is called by SecondaryIndexManager in buildIndexBlocking, buildAllIndexesBlocking and rebuildIndexesBlocking
      * where a return value of false causes the index to be exluded from the set of those which will process the
      * SSTable data.
+     *
      * @return if the index should be included in the set which processes SSTable data, false otherwise.
      */
     boolean shouldBuildBlocking();
@@ -394,6 +446,27 @@ public interface Index
         return null;
     }
 
+    /**
+     * @param indexes the indexes to join
+     * @return a comma-separated list of alphabetically sorted unqualified index names
+     */
+    static String joinNames(Iterable<Index> indexes)
+    {
+        return IndexMetadata.joinNames(getMetadata(indexes));
+    }
+
+    /**
+     * @param indexes the indexes to get the metadata from
+     * @return the list of index metadata
+     */
+    static List<IndexMetadata> getMetadata(Iterable<Index> indexes)
+    {
+        List<IndexMetadata> metadata = new ArrayList<>();
+        for (Index index : indexes)
+            metadata.add(index.getIndexMetadata());
+        return metadata;
+    }
+
     /*
      * Index selection
      */
@@ -413,19 +486,28 @@ public interface Index
 
     /**
      * Called to determine whether this index can provide a searcher to execute a query on the
+     * supplied expression. This forms part of the query validation done before a CQL select
+     * statement is executed.
+     *
+     * @param expression a search query predicate
+     * @return true if this index is capable of supporting such expressions, false otherwise
+     */
+    default boolean supportsExpression(RowFilter.Expression expression)
+    {
+        return supportsExpression(expression.column(), expression.operator());
+    }
+
+    /**
+     * Called to determine whether this index can provide a searcher to execute a query on the
      * supplied column using the specified operator. This forms part of the query validation done
      * before a CQL select statement is executed.
+     *
      * @param column the target column of a search query predicate
      * @param operator the operator of a search query predicate
      * @return true if this index is capable of supporting such expressions, false otherwise
      */
     boolean supportsExpression(ColumnMetadata column, Operator operator);
 
-    default boolean supportsExpression(RowFilter.Expression expression)
-    {
-        return supportsExpression(expression.column(), expression.operator());
-    }
-    
     /**
      * Returns whether this index does any kind of filtering when the query has multiple contains expressions, assuming
      * that each of those expressions are supported as defined by {@link #supportsExpression(ColumnMetadata, Operator)}.
@@ -466,10 +548,63 @@ public interface Index
      * method should return {@code}UTF8Type.instance{@code}.
      * If the index implementation does not support custom expressions, then it should
      * return null.
-     * @return an the type of custom index expressions supported by this index, or an
+     *
+     * @return the type of custom index expressions supported by this index, or an
      *         null if custom expressions are not supported.
      */
     AbstractType<?> customExpressionValueType();
+
+    /**
+     * If the index supports custom search expressions using the
+     * {@code SELECT * FROM table WHERE expr(index_name, expression)} syntax, this method should return a new
+     * {@link RowFilter.CustomExpression} for the specified expression value. Index implementations may provide their
+     * own implementations using method {@link RowFilter.CustomExpression#isSatisfiedBy(TableMetadata, DecoratedKey, Row)}
+     * to filter reconciled rows in the coordinator. Otherwise, the default implementation will accept all rows.
+     * See DB-2185 and DSP-16537 for further details.
+     *
+     * @param metadata the indexed table metadata
+     * @param value the custom expression value
+     * @return a custom index expression for the specified value
+     */
+    default RowFilter.CustomExpression customExpressionFor(TableMetadata metadata, ByteBuffer value)
+    {
+        return new RowFilter.CustomExpression(metadata, getIndexMetadata(), value);
+    }
+
+    /**
+     * Returns whether this index transforms the indexed column values.
+     *
+     * @return {@code true} if this index transforms the indexed column values, {@code false} otherwise
+     */
+    default boolean isAnalyzed()
+    {
+        return false;
+    }
+
+    /**
+     * Returns the {@link Analyzer} for this index, if any. If the index doesn't transform the column values,
+     * this method will return an empty optional.
+     *
+     * @return the transforming column value analyzer for the index, if any
+     */
+    default Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Class representing a transformation of the indexed values done by the index.
+     * </p>
+     * This is used by the CQL operators when a filtering expression supported by an index is evaluated outside the
+     * index. It can be used to perform the same transformation on values that the index does when indexing. That way,
+     * the CQL operator can replicate the index behaviour when filtering results.
+     */
+    interface Analyzer
+    {
+        List<ByteBuffer> indexedTokens(ByteBuffer indexedValue);
+
+        List<ByteBuffer> queriedTokens();
+    }
 
     /**
      * Transform an initial RowFilter into the filter that will still need to applied
@@ -569,14 +704,98 @@ public interface Index
      */
 
     /**
-     * Creates an new {@code Indexer} object for updates to a given partition.
+     * An opaque handle returned by {@link #prepareWrite}, carried by the write context of the enclosing mutation
+     * and taken back by the index in {@link #indexerFor} ({@link CassandraWriteContext#takePreparedWrite}) for
+     * the same partition update, so an index can carry state from before the write is persisted to the moment
+     * its rows are applied. Cassandra never inspects it.
+     */
+    interface PreparedWrite
+    {
+    }
+
+    /**
+     * Whether this index wants {@link #prepareWrite} called. Off by default, and cached by the index manager
+     * when the index is registered, so that a table whose indexes do not use the hook pays nothing for it on
+     * the write path -- no call, no allocation. An index that overrides {@link #prepareWrite} must override
+     * this to return {@code true}, or it is never called.
+     */
+    default boolean preparesWrites()
+    {
+        return false;
+    }
+
+    /**
+     * Gives the index a look at a partition update BEFORE it is persisted anywhere on this replica: before the
+     * mutation is appended to the commit log, and before it reaches the memtable (where
+     * {@link #indexerFor} and the resulting {@link Indexer} callbacks observe it).
+     * <p>
+     * The one guarantee this ordering provides, and the reason the hook exists: if the process dies at any
+     * point after this method returns, either the write never made it to the commit log or, if it did and is
+     * replayed at the next startup, the index has already been told about it. An index that keeps its own
+     * write-ahead record of in-flight updates can therefore record the update here and treat the commit log
+     * replay as already covered, instead of having to detect and track replayed rows. Nothing has been fsync'd
+     * when this runs; an index that needs its own record durable before Cassandra's must arrange that itself,
+     * off the mutation thread.
+     * <p>
+     * Called, when {@link #preparesWrites} is true, for every update applied on the write path -- client writes,
+     * hints, read repair, batchlog replay, paxos commits, and the commit log replay itself -- with the
+     * {@link WriteOptions} the mutation is applied with, so an index can tell those apart (a replayed mutation,
+     * {@link WriteOptions#FOR_COMMITLOG_REPLAY}, was already prepared when it was first written). Not called for
+     * updates that skip indexing, nor while the index is not writable. The writability test is the one
+     * {@link #indexerFor} is later gated by, but it is evaluated twice, at each end of the write: an index that
+     * becomes writable in between is asked for an {@link Indexer} it was not prepared for, and its
+     * {@link CassandraWriteContext#takePreparedWrite} then returns null. An index must accept an Indexer with no
+     * handle; it can rely on every handle it did return reaching exactly one of the two outcomes below.
+     * <p>
+     * Runs on the mutation thread, before the write, while the keyspace's write order group is held: it must be
+     * fast, and it must not wait on anything the write path itself produces (a flush barrier, an fsync of this
+     * mutation). A thrown exception fails the write before anything is persisted; the handles other indexes
+     * returned for the same mutation are then {@linkplain #abortWrite aborted}. The default does nothing and
+     * returns {@code null}.
+     * <p>
+     * The handle returned here travels in the mutation's {@link CassandraWriteContext}, from which the index takes
+     * it back in {@link #indexerFor} with {@link CassandraWriteContext#takePreparedWrite}. It is handed to exactly
+     * one of those two outcomes: taken there, or {@linkplain #abortWrite aborted} because the update is never
+     * applied to this index -- never both, never neither.
+     *
+     * @param update the partition update about to be written
+     * @param options the options the enclosing mutation is applied with
+     * @param origin where the enclosing mutation came from (never null on this path)
+     * @return a handle the index will take back from the write context when the update is applied, or
+     * {@code null} if the index has nothing to carry over
+     */
+    default PreparedWrite prepareWrite(PartitionUpdate update, WriteOptions options, WriteOrigin origin)
+    {
+        return null;
+    }
+
+    /**
+     * Tells the index that a handle {@link #prepareWrite} returned was NOT taken back in {@link #indexerFor}:
+     * the write failed between the two (another index's {@code prepareWrite} threw, the commit log append
+     * failed, the memtable apply of an earlier update of the same mutation failed), the update was dropped
+     * because its table no longer exists, the index is no longer writable so it was not asked for an indexer,
+     * or the index's own {@code indexerFor} simply did not take it. Whatever {@code prepareWrite} recorded for
+     * the update should be undone: as far as this replica is concerned the write never happened. Runs on the
+     * mutation thread when the write context is closed. The default does nothing.
+     *
+     * @param prepared the handle {@link #prepareWrite} returned, never null
+     */
+    default void abortWrite(PreparedWrite prepared)
+    {
+    }
+
+    /**
+     * Creates a new {@code Indexer} object for updates to a given partition.
      *
      * @param key key of the partition being modified
      * @param columns the regular and static columns the created indexer will have to deal with.
      * This can be empty as an update might only contain partition, range and row deletions, but
      * the indexer is guaranteed to not get any cells for a column that is not part of {@code columns}.
      * @param nowInSec current time of the update operation
-     * @param ctx WriteContext spanning the update operation
+     * @param ctx WriteContext spanning the update operation. On the write path it is the
+     *            {@link CassandraWriteContext} of the enclosing mutation, carrying what {@link #prepareWrite}
+     *            returned for this update: an index that prepares writes takes its handle back with
+     *            {@link CassandraWriteContext#takePreparedWrite}.
      * @param transactionType indicates what kind of update is being performed on the base data
      *                        i.e. a write time insert/update/delete or the result of compaction
      * @param memtable current memtable that the write goes into. It's to make sure memtable and index memtable
@@ -610,9 +829,28 @@ public interface Index
      * order. This can also include duplicate calls, in cases where a memtable partition is under contention from
      * several updates. In that scenario, the same set of events may be delivered to the Indexer as memtable update
      * which failed due to contention is re-applied.
+     * </p>
+     * On a memtable that applies updates atomically (see {@link Memtable#appliesUpdatesAtomically()}), the events of an
+     * update are delivered together when its transaction commits, after the update is visible and before the next write
+     * to the partition, and not at all if the memtable fails to apply it. On other memtables they are delivered while
+     * the memtable merges the update, unless the Indexer {@linkplain #requiresAtomicUpdates requires atomic updates}
+     * and the memtable can provide them.
      */
     interface Indexer
     {
+        /**
+         * Whether this Indexer must only be told about the updates the memtable applied, once each, in the order it
+         * applied them to the partition: an index that keeps per-row state in memory needs it, as the events of a merge
+         * attempt that loses a CAS race describe a change the memtable never made. Memtables that {@linkplain
+         * Memtable#appliesUpdatesAtomicallyOnRequest apply updates atomically on request} then serialize the writes to
+         * the partition that have such an Indexer. An Indexer that delegates must return true if any of its delegates
+         * does. The default is false.
+         */
+        default boolean requiresAtomicUpdates()
+        {
+            return false;
+        }
+
         /**
          * Notification of the start of a partition update.
          * This event always occurs before any other during the update.
@@ -681,6 +919,21 @@ public interface Index
         default void removeRow(Row row) {}
 
         /**
+         * Notification that an update removed data of a row from the base table's Memtable and wrote nothing in its
+         * place: a range or partition deletion on a Memtable that applies them to rows (the trie Memtables), the older
+         * cells of a row that keeps newer ones, or a collection deletion on a row without primary key liveness info.
+         * The row may still exist, in the Memtable or in SSTables, and on the trie Memtables an insertRow or updateRow
+         * for the same row can follow. Like the other calls, it can be repeated for a retried merge on the skip-list
+         * Memtables, unless the Indexer {@linkplain #requiresAtomicUpdates requires atomic updates}. The default does
+         * nothing, so the Index keeps the entries until compaction; an Index that keeps per-row data in memory can drop
+         * the removed values, but must not take this to mean that the row is gone. An Indexer that delegates must
+         * forward this call.
+         *
+         * @param oldRowData data that was present in the row and that the update removed from the Memtable
+         */
+        default void removeRowData(Row oldRowData) {}
+
+        /**
          * Notification of the end of the partition update.
          * This event always occurs after all others for the particular update.
          */
@@ -693,11 +946,8 @@ public interface Index
 
     /**
      * Used to validate the various parameters of a supplied {@code}ReadCommand{@code},
-     * this is called prior to execution. In theory, any command instance may be checked
-     * by any {@code}Index{@code} instance, but in practice the index will be the one
-     * returned by a call to the {@code}getIndex(ColumnFamilyStore cfs){@code} method on
-     * the supplied command.
-     * <p>
+     * this is called prior to execution.
+     * </p>
      * Custom index implementations should perform any validation of query expressions here and throw a meaningful
      * InvalidRequestException when any expression or other parameter is invalid.
      *
@@ -710,10 +960,27 @@ public interface Index
     }
 
     /**
+     * Tells whether this index supports replica fitering protection or not.
+     * </p>
+     * Replica filtering protection might need to run the query row filter in the coordinator to detect stale results.
+     * An index implementation will be compatible with this protection mechanism if it returns the same results for the
+     * row filter as CQL will return with {@code ALLOW FILTERING} and without using the index. This means that index
+     * implementations using custom query syntax or applying transformations to the indexed data won't support it.
+     * See CASSANDRA-8272 for further details.
+     *
+     * @param rowFilter rowFilter of query to decide if it supports replica filtering protection or not
+     * @return true if this index supports replica filtering protection, false otherwise
+     */
+    default boolean supportsReplicaFilteringProtection(RowFilter rowFilter)
+    {
+        return true;
+    }
+
+    /**
      * Factory method for query time search helper.
      *
      * @param command the read command being executed
-     * @return an Searcher with which to perform the supplied command
+     * @return a Searcher with which to perform the supplied command
      */
     Searcher searcherFor(ReadCommand command);
 
@@ -738,17 +1005,16 @@ public interface Index
         UnfilteredPartitionIterator search(ReadExecutionController executionController);
 
         /**
-         * Replica filtering protection may fetch data that doesn't match query conditions.
-         * <p>
-         * On coordinator, we need to filter the replicas' responses again.
-         * <p>
-         * This will not be called if {@link QueryPlan#supportsReplicaFilteringProtection(RowFilter)} returns false.
+         * Returns a supplier for the custom {@link Monitorable.ExecutionInfo} for this query, to be used by
+         * {@link ReadCommand#executionInfo()} at the end of the query to collect details about the query execution in
+         * case it is considered too slow.
          *
-         * @return filtered response that satisfied query conditions
+         * @return a supplier for the execution info for this query, or {@code null} if no custom execution info is available
          */
-        default PartitionIterator filterReplicaFilteringProtection(PartitionIterator fullResponse)
+        @Nullable
+        default Supplier<Monitorable.ExecutionInfo> monitorableExecutionInfo()
         {
-            return command().rowFilter().filter(fullResponse, command().metadata(), command().nowInSec());
+            return null;
         }
     }
 
@@ -756,8 +1022,10 @@ public interface Index
      * Class providing grouped operations for indexes that communicate with each other.
      * <p>
      * Index implementations should provide a {@code Group} implementation calling to
-     * {@link SecondaryIndexManager#registerIndex(Index, Index.Group.Key, Supplier)} during index registering
-     * at {@link #register(IndexRegistry)} method.
+     * {@link IndexRegistry#registerIndex(Index, Key, Supplier)}
+     * at {@link #register(IndexRegistry)} method and provide {@code groupKey} calling to
+     * {@link IndexRegistry#unregisterIndex(Index, Key)} during index unregistering
+     * at {@link #unregister(IndexRegistry)} method
      */
     interface Group
     {
@@ -794,7 +1062,7 @@ public interface Index
          *
          * @return the indexes that are members of this group
          */
-        Set<Index> getIndexes();
+        Set<? extends Index> getIndexes();
 
         /**
          * Adds the specified {@link Index} as a member of this group.
@@ -870,13 +1138,13 @@ public interface Index
         /**
          * Get flush observer to observe partition/cell events generated by flushing SSTable (memtable flush or compaction).
          *
-         * @param descriptor The descriptor of the sstable observer is requested for.
-         * @param txn The {@link ILifecycleTransaction} associated with the SSTable being written
+         * @param descriptor    The descriptor of the sstable observer is requested for.
+         * @param txn           The {@link ILifecycleTransaction} associated with the SSTable being written
          * @param tableMetadata The immutable metadata of the table at the moment the SSTable is flushed
-         *
+         * @param keyCount      The estimated number of keys in the sstable being flushed
          * @return SSTable flush observer.
          */
-        SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata);
+        SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount);
 
         /**
          * @param type index transaction type
@@ -894,11 +1162,49 @@ public interface Index
         default void invalidate() { }
 
         /**
-         * Returns the SSTable-attached {@link Component}s created by this index group.
-         *
-         * @return the SSTable components created by this group
+         * Called when the table associated with this group has been unloaded. Implementations
+         * should dispose of any resources tied to the lifecycle of the {@link Group} without removing index files.
          */
-        Set<Component> getComponents();
+        default void unload() { }
+
+        /**
+         * Returns the set of sstable-attached components that this group will create for a newly flushed sstable.
+         * </p>
+         * Note that the result of this method is only valid for newly flushed/written sstables as the components
+         * returned will assume a version of {@link Version#current(String)} and a generation of 0. SSTables for which
+         * some index have been rebuild may have index components that do not match what this method return in
+         * particular.
+         */
+        Set<Component> componentsForNewSSTable();
+
+        /**
+         * Return the set of sstable-attached components belonging to the group that are currently "active" for the
+         * provided sstable.
+         * <p>
+         * The "active" components are the components that are currently in use, meaning that if a given component
+         * of the sstable exists with multiple versions or generation on disk, only the most recent version/generation
+         * is the active one.
+         *
+         * @param sstable the sstable to get components for.
+         * @return the set of the sstable-attached components of the provided sstable for this group.
+         */
+        Set<Component> activeComponents(SSTableReader sstable);
+
+        /**
+         * @return true if this index group is capable of supporting multiple contains restrictions, false otherwise
+         */
+        default boolean supportsMultipleContains()
+        {
+            return false;
+        }
+
+        /**
+         * @return true is this index group supports disjunction queries of "a = 1 OR a = 2" or "a IN (1, 2)"
+         */
+        default boolean supportsDisjunction()
+        {
+            return false;
+        }
 
         /**
          * Validates all indexes in the group against the specified SSTables.
@@ -916,6 +1222,25 @@ public interface Index
         default boolean validateSSTableAttachedIndexes(Collection<SSTableReader> sstables, boolean throwOnIncomplete, boolean validateChecksum)
         {
             return true;
+        }
+
+        /**
+         * Builds the SSTable-attached indexes of this group that are missing or incomplete on the specified SSTables,
+         * which are about to be added to the table (e.g. those of a stream, written without the indexes created while
+         * they were received). {@link #checkSSTableAttachedIndexesAfterAdding} must be called once they are added.
+         *
+         * @throws RuntimeException if an index can't be built, or is still incomplete after it has been built
+         */
+        default void buildMissingSSTableAttachedIndexes(Collection<SSTableReader> sstables)
+        {
+        }
+
+        /**
+         * Checks the SSTable-attached indexes of this group against the specified SSTables, just added to the table
+         * after {@link #buildMissingSSTableAttachedIndexes}: an index created after that build doesn't cover them.
+         */
+        default void checkSSTableAttachedIndexesAfterAdding(Collection<SSTableReader> sstables)
+        {
         }
 
         /**
@@ -964,14 +1289,18 @@ public interface Index
          * that it can be used to answer. Used by  {@link SecondaryIndexManager#getBestIndexQueryPlanFor(RowFilter)}
          * to determine the {@link Group} with the most selective plan for a given {@link RowFilter}.
          * Additionally, this is also used by StorageProxy.estimateResultsPerRange to calculate the initial concurrency
-         * factor for range requests
+         * factor for range requests.
+         * </p>
+         * Please note that some index implementations (SAI) will always return -1 for that method to
+         * prioritize themselves. Third party implementations can also return similar fixed values. See CNDB-14764 for
+         * details.
          *
          * @return the estimated average number of results a Searcher may return for any given command
          */
         default long getEstimatedResultRows()
         {
             // CQL only supports AND expressions, so the estimated number of results for multiple indexes will be the
-            // the lowest of the estimates for each index
+            // lowest of the estimates for each index
             return getIndexes().stream()
                                .mapToLong(Index::getEstimatedResultRows)
                                .min()
@@ -1026,17 +1355,17 @@ public interface Index
 
         /**
          * Return a function which performs post-processing on the results of a partition range read command.
-         * In future, this may be used as a generalized mechanism for transforming results on the coordinator prior
+         * In the future, this may be used as a generalized mechanism for transforming results on the coordinator prior
          * to returning them to the caller.
-         * <p>
-         * This is used on the coordinator during execution of a range command to perform post-processing of merged 
+         * </p>
+         * This is used on the coordinator during execution of a range command to perform post-processing of merged
          * results obtained from the necessary replicas. This is the only way in which results are
          * transformed in this way but this may change over time as usage is generalized.
          * See CASSANDRA-8717 for further discussion.
-         * <p>
+         * </p>
          * The function takes a PartitionIterator of the results from the replicas which has already been collated
-         * and reconciled, along with the command being executed. It returns another PartitionIterator containing the results
-         * of the transformation (which may be the same as the input if the transformation is a no-op).
+         * and reconciled, along with the command being executed. It returns another PartitionIterator containing the
+         * results of the transformation (which may be the same as the input if the transformation is a no-op).
          *
          * @param command the read command being executed
          */
@@ -1047,10 +1376,10 @@ public interface Index
 
         /**
          * Transform an initial {@link RowFilter} into the filter that will still need to applied to a set of Rows after
-         * the index has performed it's initial scan.
-         * <p>
-         * Used in {@link ReadCommand#executeLocally(ReadExecutionController)} to reduce the amount of filtering performed on the
-         * results of the index query.
+         * the index has performed its initial scan.
+         * </p>
+         * Used in {@link ReadCommand#executeLocally(ReadExecutionController)} to reduce the amount of filtering
+         * performed on the results of the index query.
          *
          * @return the (hopefully) reduced filter that would still need to be applied after
          *         the index was used to narrow the initial result set
@@ -1081,6 +1410,43 @@ public interface Index
         default boolean isTopK()
         {
             return false;
+        }
+        
+        /**
+         * @return true if the indexes in this plan support querying multiple vnode ranges at once.
+         */
+        default boolean supportsMultiRangeReadCommand()
+        {
+            return false;
+        }
+
+        /**
+         * Returns whether the replicas executing this plan may return rows that don't match the row filter of a read
+         * whose filter isn't strict (see {@link RowFilter#isStrict()}), which the coordinator then has to filter after
+         * reconciling them (CASSANDRA-19018).
+         *
+         * @return {@code true} if the replicas may return such candidate rows, {@code false} if they always apply the
+         * row filter strictly
+         */
+        default boolean returnsCandidatesForNonStrictFilters()
+        {
+            return false;
+        }
+
+        /**
+         * @return {@code true} if this plan is a BM25 request, {@code false} otherwise
+         */
+        default boolean isBM25()
+        {
+            return false;
+        }
+
+        /**
+         * @return {@code true} if this plan uses index-based filtering, {@code false} otherwise
+         */
+        default boolean usesIndexFiltering()
+        {
+            return true;
         }
     }
 

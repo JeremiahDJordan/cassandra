@@ -28,6 +28,7 @@ import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.nio.file.FileStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,9 +56,11 @@ import javax.management.ObjectName;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Multiset;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
@@ -100,7 +103,8 @@ import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DiskOptimizationStrategy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -146,6 +150,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.AUTO_BOOTS
 import static org.apache.cassandra.config.CassandraRelevantProperties.CHRONICLE_ANALYTICS_DISABLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_LOADER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_STCS_IN_L0;
+import static org.apache.cassandra.config.CassandraRelevantProperties.FILE_CACHE_SIZE_IN_MB;
 import static org.apache.cassandra.config.CassandraRelevantProperties.INITIAL_TOKEN;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IO_NETTY_TRANSPORT_ESTIMATE_SIZE_ON_SUBMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_TRANSPORT_PORT;
@@ -167,7 +172,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_JVM_DTEST_DISABLE_SSL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_SKIP_CRYPTO_PROVIDER_INSTALLATION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_STRICT_RUNTIME_CHECKS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.apache.cassandra.config.DataRateSpec.DataRateUnit.BYTES_PER_SECOND;
 import static org.apache.cassandra.config.DataRateSpec.DataRateUnit.MEBIBYTES_PER_SECOND;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.MEBIBYTES;
@@ -202,7 +206,7 @@ public class DatabaseDescriptor
      */
     private static final int MAX_NUM_TOKENS = 1536;
 
-    private static Config conf;
+    private volatile static Config conf;
     private static DefaultProgressLog.Config accordProgressLogConfig;
 
     /**
@@ -245,6 +249,14 @@ public class DatabaseDescriptor
     private static IRoleManager roleManager;
 
     private static long preparedStatementsCacheSizeInMiB;
+    
+    private static File[] dataDirectories = new File[0];
+    private static File localSystemDataFileDirectory;
+    private static File commitlogDirectory;
+    private static File hintsDirectory;
+    private static File savedCachesDirectory;
+    private static File cdcRawDirectory;
+    private static File metadataDirectory;
 
     private static long keyCacheSizeInMiB;
     private static long paxosCacheSizeInMiB;
@@ -265,12 +277,12 @@ public class DatabaseDescriptor
     private static boolean clientInitialized;
     private static boolean toolInitialized;
     private static boolean daemonInitialized;
+    private static boolean enableMemtableAndCommitLog;
 
     private static final int searchConcurrencyFactor = SEARCH_CONCURRENCY_FACTOR.getInt();
-    private static DurationSpec.IntSecondsBound autoSnapshoTtl;
+    private static DurationSpec.IntSecondsBound autoSnapshoTtl; // TODO rename it
 
     private static volatile boolean disableSTCSInL0 = DISABLE_STCS_IN_L0.getBoolean();
-    private static final boolean unsafeSystem = UNSAFE_SYSTEM.getBoolean();
 
     // turns some warnings into exceptions for testing
     private static final boolean strictRuntimeChecks = TEST_STRICT_RUNTIME_CHECKS.getBoolean();
@@ -297,10 +309,49 @@ public class DatabaseDescriptor
     private static ImmutableMap<String, SSTableFormat<?, ?>> sstableFormats;
     private static volatile SSTableFormat<?, ?> selectedSSTableFormat;
     private static StorageCompatibilityMode storageCompatibilityMode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+    // the mode set by the configuration, if any, which decides what clients, running in NONE, write
+    private static StorageCompatibilityMode configuredStorageCompatibilityMode;
 
     private static Function<CommitLog, AbstractCommitLogSegmentManager> commitLogSegmentMgrProvider = c -> DatabaseDescriptor.isCDCEnabled()
                                                                                                            ? new CommitLogSegmentManagerCDC(c, DatabaseDescriptor.getCommitLogLocation())
                                                                                                            : new CommitLogSegmentManagerStandard(c, DatabaseDescriptor.getCommitLogLocation());
+
+    static void updateInitialized(boolean clientInitialized, boolean toolInitialized, boolean daemonInitialized)
+    {
+        DatabaseDescriptor.clientInitialized = clientInitialized;
+        DatabaseDescriptor.toolInitialized = toolInitialized;
+        DatabaseDescriptor.daemonInitialized = daemonInitialized;
+    }
+
+    /**
+     * This method can be called from tests if we need to re-initialize the DD
+     * again with a new config, partitioner or snitch. Note that this method will
+     * not delete directories or null the config, it simply resets the variables
+     * that prevent changing config or directories.
+     * <p/>
+     * It cannot set the config to null because this would cause NPEs in the
+     * schedulers that are still running.
+     * <p/>
+     * It cannot delete directories because on remote storage this would result
+     * in errors if the test containers for remote storage are being shutdown
+     * concurrently. The caller should delete any directories if required.
+     * TODO If you run into problems with undeleted directories or with the
+     * caller deleting them, please add additional details here.
+     * <p/>
+     * This method is called by integration tests that run in the same JVM.
+     */
+    @VisibleForTesting
+    public static void resetUnsafe()
+    {
+        updateInitialized(false, false, false);
+
+        setPartitionerUnsafe(null);
+        IEndpointSnitch oldSnitch = getEndpointSnitch();
+        if (oldSnitch instanceof DynamicEndpointSnitch)
+            ((DynamicEndpointSnitch)oldSnitch).close();
+        setEndpointSnitch(null);
+        EndpointSnitchInfo.unregisterMBean();
+    }
 
     public static void daemonInitialization() throws ConfigurationException
     {
@@ -319,6 +370,11 @@ public class DatabaseDescriptor
 
         setConfig(config.get());
         applyAll();
+
+        createAllDirectories();
+
+        applyGuardrails(); // GuardrailsOptions.validateDataDiskUsageMaxDiskSize requires created directories
+
         AuthConfig.applyAuth();
     }
 
@@ -405,6 +461,8 @@ public class DatabaseDescriptor
         applyFailureDetector();
 
         applyEncryptionContext();
+
+        createAllDirectories();
     }
 
     /**
@@ -500,6 +558,20 @@ public class DatabaseDescriptor
         return daemonInitialized;
     }
 
+    /**
+     * Enables lifecycle transactions via {@link org.apache.cassandra.db.lifecycle.Tracker} and
+     * memtable via {@link org.apache.cassandra.db.ColumnFamilyStore}.
+     */
+    public static void setEnableMemtableAndCommitLog()
+    {
+        enableMemtableAndCommitLog = true;
+    }
+
+    public static boolean enableMemtableAndCommitLog()
+    {
+        return daemonInitialized || enableMemtableAndCommitLog;
+    }
+
     public static Config getRawConfig()
     {
         return conf;
@@ -513,14 +585,20 @@ public class DatabaseDescriptor
     @VisibleForTesting
     public static Config loadConfig() throws ConfigurationException
     {
+        Config config;
         if (Config.getOverrideLoadConfig() != null)
-            return Config.getOverrideLoadConfig().get();
+        {
+            config = Config.getOverrideLoadConfig().get();
+        }
+        else
+        {
 
         String loaderClass = CONFIG_LOADER.getString();
         ConfigurationLoader loader = loaderClass == null
                                      ? new YamlConfigurationLoader()
                                      : FBUtilities.construct(loaderClass, "configuration loading", ConfigurationLoader.class);
-        Config config = loader.loadConfig();
+            config = loader.loadConfig();
+        }
 
         if (!hasLoggedConfig)
         {
@@ -591,11 +669,9 @@ public class DatabaseDescriptor
 
         applyEncryptionContext();
 
+        initializeCommitLogDiskAccessMode();
+
         applySslContext();
-
-        createAllDirectories();
-
-        applyGuardrails();
 
         applyAccord();
 
@@ -724,6 +800,16 @@ public class DatabaseDescriptor
             throw new ConfigurationException("concurrent_writes must be at least 2, but was " + conf.concurrent_writes, false);
         }
 
+        if (conf.concurrent_coordinator_reads < 2)
+        {
+            throw new ConfigurationException("concurrent_coordinator_reads must be at least 2, but was " + conf.concurrent_coordinator_reads, false);
+        }
+
+        if (conf.concurrent_coordinator_writes < 2)
+        {
+            throw new ConfigurationException("concurrent_coordinator_writes must be at least 2, but was " + conf.concurrent_coordinator_writes, false);
+        }
+
         if (conf.concurrent_counter_writes < 2)
             throw new ConfigurationException("concurrent_counter_writes must be at least 2, but was " + conf.concurrent_counter_writes, false);
 
@@ -731,7 +817,7 @@ public class DatabaseDescriptor
             conf.networking_cache_size = new DataStorageSpec.IntMebibytesBound(Math.min(128, (int) (Runtime.getRuntime().maxMemory() / (16 * 1048576))));
 
         if (conf.file_cache_size == null)
-            conf.file_cache_size = new DataStorageSpec.IntMebibytesBound(Math.min(512, (int) (Runtime.getRuntime().maxMemory() / (4 * 1048576))));
+            conf.file_cache_size = new DataStorageSpec.IntMebibytesBound(Math.min(FILE_CACHE_SIZE_IN_MB.getInt(), (int) (Runtime.getRuntime().maxMemory() / (4 * 1048576))));
 
         // round down for SSDs and round up for spinning disks
         if (conf.file_cache_round_up == null)
@@ -785,10 +871,6 @@ public class DatabaseDescriptor
             conf.commitlog_directory = storagedirFor("commitlog");
         }
 
-        initializeCommitLogDiskAccessMode();
-        if (commitLogWriteDiskAccessMode != conf.commitlog_disk_access_mode)
-            logger.info("commitlog_disk_access_mode resolved to: {}", commitLogWriteDiskAccessMode);
-
         if (conf.accord.journal_directory == null)
         {
             conf.accord.journal_directory = storagedirFor("accord_journal");
@@ -797,6 +879,11 @@ public class DatabaseDescriptor
         if (conf.hints_directory == null)
         {
             conf.hints_directory = storagedirFor("hints");
+        }
+
+        if (conf.metadata_directory == null)
+        {
+            conf.metadata_directory = storagedirFor("metadata");
         }
 
         if (conf.native_transport_max_request_data_in_flight == null)
@@ -847,7 +934,7 @@ public class DatabaseDescriptor
                 conf.cdc_total_space = new DataStorageSpec.IntMebibytesBound(defaultSpaceInMiB);
             }
 
-            logger.info("cdc_enabled is true. Starting casssandra node with Change-Data-Capture enabled.");
+            logger.info("cdc_enabled is true. Starting cassandra node with Change-Data-Capture enabled.");
         }
 
         if (conf.saved_caches_directory == null)
@@ -875,6 +962,8 @@ public class DatabaseDescriptor
                 throw new ConfigurationException("hints_directory must not be the same as any data_file_directories", false);
             if (datadir.equals(conf.saved_caches_directory))
                 throw new ConfigurationException("saved_caches_directory must not be the same as any data_file_directories", false);
+            if (datadir.equals(conf.metadata_directory))
+                throw new ConfigurationException("metadata_directory must not be the same as any data_file_directories", false);
 
             dataFreeBytes = saturatedSum(dataFreeBytes, tryGetSpace(datadir, FileStore::getUnallocatedSpace));
         }
@@ -1419,6 +1508,8 @@ public class DatabaseDescriptor
         try
         {
             guardrails = new GuardrailsOptions(conf);
+            guardrails.applyConfig();
+            guardrails.validate();
         }
         catch (IllegalArgumentException e)
         {
@@ -1713,6 +1804,12 @@ public class DatabaseDescriptor
             conf.range_request_timeout = new DurationSpec.LongMillisecondsBound("10ms");
         }
 
+        if (conf.aggregation_request_timeout.toMilliseconds() < LOWEST_ACCEPTED_TIMEOUT.toMilliseconds())
+        {
+            logInfo("aggregation_request_timeout", conf.aggregation_request_timeout, LOWEST_ACCEPTED_TIMEOUT);
+            conf.aggregation_request_timeout = new DurationSpec.LongMillisecondsBound("10ms");
+        }
+
         if (conf.request_timeout.toMilliseconds() < LOWEST_ACCEPTED_TIMEOUT.toMilliseconds())
         {
             logInfo("request_timeout", conf.request_timeout, LOWEST_ACCEPTED_TIMEOUT);
@@ -1740,6 +1837,11 @@ public class DatabaseDescriptor
         {
             logInfo("truncate_request_timeout", conf.truncate_request_timeout, LOWEST_ACCEPTED_TIMEOUT);
             conf.truncate_request_timeout = LOWEST_ACCEPTED_TIMEOUT;
+        }
+        if(conf.native_transport_timeout.toMilliseconds() < LOWEST_ACCEPTED_TIMEOUT.toMilliseconds())
+        {
+            logInfo("native_transport_timeout", conf.native_transport_timeout, LOWEST_ACCEPTED_TIMEOUT);
+            conf.native_transport_timeout = LOWEST_ACCEPTED_TIMEOUT;
         }
     }
 
@@ -1826,7 +1928,7 @@ public class DatabaseDescriptor
                                   ? new ReconnectableSnitchHelper(initializationLocator, true)
                                   : new IEndpointStateChangeSubscriber() { /* NO-OP */ };
 
-        EndpointSnitchInfo.create();
+        EndpointSnitchInfo.registerMBean();
         LocationInfo.create();
     }
 
@@ -1879,14 +1981,13 @@ public class DatabaseDescriptor
         {
             try
             {
-                String commitLogLocation = getCommitLogLocation();
+                File commitLogLocation = getCommitLogLocation();
 
                 if (commitLogLocation == null)
                     throw new ConfigurationException("commitlog_directory must be specified", false);
 
-                File commitLogLocationDir = new File(commitLogLocation);
-                PathUtils.createDirectoriesIfNotExists(commitLogLocationDir.toPath());
-                directIOSupported = FileUtils.isDirectIOSupported(commitLogLocationDir);
+                PathUtils.createDirectoriesIfNotExists(commitLogLocation.toPath());
+                directIOSupported = FileUtils.isDirectIOSupported(commitLogLocation);
             }
             catch (IOError | ConfigurationException ex)
             {
@@ -1983,7 +2084,7 @@ public class DatabaseDescriptor
     {
         SSTableFormat<?, ?> selectedFormat;
         if (StringUtils.isBlank(selectedFormatName))
-            selectedFormatName = BigFormat.NAME;
+            selectedFormatName = BtiFormat.NAME;
         selectedFormat = sstableFormats.get(selectedFormatName);
         if (selectedFormat == null)
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
@@ -1995,8 +2096,10 @@ public class DatabaseDescriptor
 
     private static void applyCompatibilityMode()
     {
+        configuredStorageCompatibilityMode = conf == null ? null : conf.storage_compatibility_mode;
+
         if (isClientInitialized())
-            // tools or clients should not limit the sstable formats they support
+            // clients should not limit the sstable formats they support
             storageCompatibilityMode = StorageCompatibilityMode.NONE;
         else if (conf != null && conf.storage_compatibility_mode != null)
             storageCompatibilityMode = conf.storage_compatibility_mode;
@@ -2007,7 +2110,7 @@ public class DatabaseDescriptor
         ServiceLoader<SSTableFormat.Factory> loader = ServiceLoader.load(SSTableFormat.Factory.class, DatabaseDescriptor.class.getClassLoader());
         List<SSTableFormat.Factory> factories = Iterables.toList(loader);
         if (factories.isEmpty())
-            factories = ImmutableList.of(new BigFormat.BigFormatFactory());
+            factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
         applySSTableFormats(factories, conf.sstable);
     }
 
@@ -2035,7 +2138,11 @@ public class DatabaseDescriptor
         selectedSSTableFormat = getAndValidateWriteFormat(sstableFormats, sstableFormatsConfig.selected_format);
 
         sstableFormats.values().forEach(SSTableFormat::allComponents); // make sure to reach all supported components for a type so that we know all of them are registered
-        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream().map(f -> f.name() + " -> " + f.getClass().getName() + " with singleton components: " + f.allComponents()).collect(Collectors.joining(", ")));
+        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream()
+                                                                    .map(f -> f.name() + " -> " + f.getClass().getName() +
+                                                                              " writing version " + f.getLatestVersion() +
+                                                                              " with singleton components: " + f.allComponents())
+                                                                    .collect(Collectors.joining(", ")));
     }
 
     /**
@@ -2413,15 +2520,17 @@ public class DatabaseDescriptor
             if (conf.data_file_directories.length == 0)
                 throw new ConfigurationException("At least one DataFileDirectory must be specified", false);
 
-            for (String dataFileDirectory : conf.data_file_directories)
-                FileUtils.createDirectory(dataFileDirectory);
+            File[] dataDirs = new File[conf.data_file_directories.length];
+            for (int i = 0; i < conf.data_file_directories.length; i++) 
+                dataDirs[i] = StorageProvider.instance.createDirectory(conf.data_file_directories[i], StorageProvider.DirectoryType.DATA);
+            setDataDirectories(dataDirs);
 
             if (conf.local_system_data_file_directory != null)
-                FileUtils.createDirectory(conf.local_system_data_file_directory);
+                localSystemDataFileDirectory = StorageProvider.instance.createDirectory(conf.local_system_data_file_directory, StorageProvider.DirectoryType.LOCAL_SYSTEM_DATA);
 
             if (conf.commitlog_directory == null)
                 throw new ConfigurationException("commitlog_directory must be specified", false);
-            FileUtils.createDirectory(conf.commitlog_directory);
+            commitlogDirectory = StorageProvider.instance.createDirectory(conf.commitlog_directory, StorageProvider.DirectoryType.COMMITLOG);
 
             if (conf.accord.journal_directory == null)
                 throw new ConfigurationException("accord.journal_directory must be specified", false);
@@ -2429,17 +2538,22 @@ public class DatabaseDescriptor
 
             if (conf.hints_directory == null)
                 throw new ConfigurationException("hints_directory must be specified", false);
-            FileUtils.createDirectory(conf.hints_directory);
+            hintsDirectory = StorageProvider.instance.createDirectory(conf.hints_directory, StorageProvider.DirectoryType.HINTS);
 
             if (conf.saved_caches_directory == null)
                 throw new ConfigurationException("saved_caches_directory must be specified", false);
-            FileUtils.createDirectory(conf.saved_caches_directory);
+            savedCachesDirectory = StorageProvider.instance.createDirectory(conf.saved_caches_directory, StorageProvider.DirectoryType.SAVED_CACHES);
 
-            if (conf.cdc_enabled)
-            {
-                if (conf.cdc_raw_directory == null)
-                    throw new ConfigurationException("cdc_raw_directory must be specified", false);
-                FileUtils.createDirectory(conf.cdc_raw_directory);
+            if (conf.metadata_directory == null)
+                throw new ConfigurationException("metadata_directory must be specified", false);
+            metadataDirectory = StorageProvider.instance.createDirectory(conf.metadata_directory, StorageProvider.DirectoryType.METADATA);
+
+            if (conf.cdc_raw_directory == null && conf.cdc_enabled) {
+                throw new ConfigurationException("cdc_raw_directory must be specified", false);
+            }
+            
+            if (conf.cdc_raw_directory != null) {
+                cdcRawDirectory = StorageProvider.instance.createDirectory(conf.cdc_raw_directory, StorageProvider.DirectoryType.CDC);
             }
 
             boolean created = maybeCreateHeapDumpPath();
@@ -2481,7 +2595,7 @@ public class DatabaseDescriptor
     {
         IPartitioner old = partitioner;
         partitioner = newPartitioner;
-        partitionerName = partitioner.getClass().getCanonicalName();
+        partitionerName = partitioner != null ? partitioner.getClass().getCanonicalName() : null;
         return old;
     }
 
@@ -2532,7 +2646,8 @@ public class DatabaseDescriptor
 
     public static IFailureDetector newFailureDetector()
     {
-        return newFailureDetector.get();
+        // the config may not be loaded yet
+        return newFailureDetector == null ? createFailureDetector("FailureDetector") : newFailureDetector.get();
     }
 
     public static void setDefaultFailureDetector()
@@ -2565,7 +2680,7 @@ public class DatabaseDescriptor
         return conf.column_index_cache_size.toKibibytes();
     }
 
-    public static void setColumnIndexCacheSize(int val)
+    public static void setColumnIndexCacheSizeInKiB(int val)
     {
         conf.column_index_cache_size = createIntKibibyteBoundAndEnsureItIsValidForByteConversion(val, "column_index_cache_size");
     }
@@ -2726,6 +2841,16 @@ public class DatabaseDescriptor
         conf.range_request_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
     }
 
+    public static long getAggregationRpcTimeout(TimeUnit unit)
+    {
+        return conf.aggregation_request_timeout.to(unit);
+    }
+
+    public static void setAggregationRpcTimeout(long timeOutInMillis)
+    {
+        conf.aggregation_request_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
+    }
+
     public static long getWriteRpcTimeout(TimeUnit unit)
     {
         return conf.write_request_timeout.to(unit);
@@ -2734,6 +2859,11 @@ public class DatabaseDescriptor
     public static long getShortRpcTimeout(TimeUnit unit)
     {
         return conf.short_rpc_timeout.to(unit);
+    }
+
+    public static long getHintsRpcTimeout(TimeUnit unit)
+    {
+        return conf.hints_request_timeout.to(unit);
     }
 
     public static void setWriteRpcTimeout(long timeOutInMillis)
@@ -2781,6 +2911,16 @@ public class DatabaseDescriptor
         conf.repair_request_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
     }
 
+    public static long getRepairPrepareMessageTimeout(TimeUnit unit)
+    {
+        return conf.repair_prepare_message_timeout.to(unit);
+    }
+
+    public static void setRepairPrepareMessageTimeout(Long timeOutInMillis)
+    {
+        conf.repair_prepare_message_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
+    }
+
     public static boolean hasCrossNodeTimeout()
     {
         return conf.internode_timeout;
@@ -2797,13 +2937,14 @@ public class DatabaseDescriptor
     }
 
     /**
-     * @return the minimum configured {read, write, range, truncate, misc} timeout
+     * @return the minimum configured {read, write, range, aggregated, truncate, misc} timeout
      */
     public static long getMinRpcTimeout(TimeUnit unit)
     {
         return Longs.min(getRpcTimeout(unit),
                          getReadRpcTimeout(unit),
                          getRangeRpcTimeout(unit),
+                         getAggregationRpcTimeout(unit),
                          getWriteRpcTimeout(unit),
                          getCounterWriteRpcTimeout(unit),
                          getTruncateRpcTimeout(unit));
@@ -2918,6 +3059,34 @@ public class DatabaseDescriptor
         conf.phi_convict_threshold = phiConvictThreshold;
     }
 
+    public static int getConcurrentCoordinatorReaders()
+    {
+        return conf.concurrent_coordinator_reads;
+    }
+
+    public static void setConcurrentCoordinatorReaders(int concurrent_reads)
+    {
+        if (concurrent_reads < 0)
+        {
+            throw new IllegalArgumentException("Concurrent coordinator readers must be non-negative");
+        }
+        conf.concurrent_coordinator_reads = concurrent_reads;
+    }
+
+    public static int getConcurrentCoordinatorWriters()
+    {
+        return conf.concurrent_coordinator_writes;
+    }
+
+    public static void setConcurrentCoordinatorWriters(int concurrent_writers)
+    {
+        if (concurrent_writers < 0)
+        {
+            throw new IllegalArgumentException("Concurrent coordinator writers must be non-negative");
+        }
+        conf.concurrent_coordinator_writes = concurrent_writers;
+    }
+
     public static int getConcurrentReaders()
     {
         return conf.concurrent_reads;
@@ -2927,7 +3096,7 @@ public class DatabaseDescriptor
     {
         if (concurrent_reads < 0)
         {
-            throw new IllegalArgumentException("Concurrent reads must be non-negative");
+            throw new IllegalArgumentException("Concurrent readers must be non-negative");
         }
         conf.concurrent_reads = concurrent_reads;
     }
@@ -2941,7 +3110,7 @@ public class DatabaseDescriptor
     {
         if (concurrent_writers < 0)
         {
-            throw new IllegalArgumentException("Concurrent reads must be non-negative");
+            throw new IllegalArgumentException("Concurrent writers must be non-negative");
         }
         conf.concurrent_writes = concurrent_writers;
     }
@@ -3288,7 +3457,13 @@ public class DatabaseDescriptor
      */
     public static boolean useSpecificLocationForLocalSystemData()
     {
-        return conf.local_system_data_file_directory != null;
+        return localSystemDataFileDirectory != null;
+    }
+
+    @VisibleForTesting
+    public static void setSpecificLocationForLocalSystemData(File systemDir)
+    {
+        localSystemDataFileDirectory = systemDir;
     }
 
     /**
@@ -3299,13 +3474,12 @@ public class DatabaseDescriptor
      *
      * @return the locations where should be stored the local system keyspaces data
      */
-    public static String[] getLocalSystemKeyspacesDataFileLocations()
+    public static File[] getLocalSystemKeyspacesDataFileLocations()
     {
         if (useSpecificLocationForLocalSystemData())
-            return new String[]{ conf.local_system_data_file_directory };
+            return new File[] {localSystemDataFileDirectory};
 
-        return conf.data_file_directories.length == 0 ? conf.data_file_directories
-                                                      : new String[]{ conf.data_file_directories[0] };
+        return dataDirectories.length == 0  ? dataDirectories : new File[] {dataDirectories[0]};
     }
 
     /**
@@ -3313,9 +3487,9 @@ public class DatabaseDescriptor
      *
      * @return the locations where the non local system keyspaces data should be stored.
      */
-    public static String[] getNonLocalSystemKeyspacesDataFileLocations()
+    public static File[] getNonLocalSystemKeyspacesDataFileLocations()
     {
-        return conf.data_file_directories;
+        return dataDirectories;
     }
 
     /**
@@ -3323,23 +3497,73 @@ public class DatabaseDescriptor
      *
      * @return the list of all the directories where the data files can be stored.
      */
-    public static String[] getAllDataFileLocations()
+    public static File[] getAllDataFileLocations()
     {
-        if (conf.local_system_data_file_directory == null)
-            return conf.data_file_directories;
+        if (!useSpecificLocationForLocalSystemData())
+            return dataDirectories;
 
-        return ArrayUtils.addFirst(conf.data_file_directories, conf.local_system_data_file_directory);
-    }
-
-    public static String getCommitLogLocation()
-    {
-        return conf.commitlog_directory;
+        return ArrayUtils.addFirst(dataDirectories, localSystemDataFileDirectory);
     }
 
     @VisibleForTesting
-    public static void setCommitLogLocation(String value)
+    public static void setDataDirectories(File[] newDataDirectories)
     {
-        conf.commitlog_directory = value;
+        dataDirectories = newDataDirectories;
+    }
+
+    /**
+     * @return Minimum total space for all the data file directories in GB.
+     *         0 if fail to get the total space, or total space is under 1 GB.
+     */
+    public static long getDataFileDirectoriesMinTotalSpaceInGB()
+    {
+        File[] dataDirectories = getAllDataFileLocations();
+        if (dataDirectories.length == 0)
+        {
+            return 0L;
+        }
+
+        Multiset<FileStore> fileStores = HashMultiset.create();
+        for (File dir : dataDirectories)
+        {
+            try
+            {
+                fileStores.add(Files.getFileStore(dir.toPath()));
+            }
+            catch (IOException ioe)
+            {
+                logger.warn("Unable to get FileStore of {}. {}", dir, ioe);
+            }
+        }
+        return getDataFileDirectoriesMinTotalSpaceInGB(fileStores);
+    }
+
+    @VisibleForTesting
+    static long getDataFileDirectoriesMinTotalSpaceInGB(Multiset<FileStore> fileStores)
+    {
+        return fileStores.entrySet().stream().mapToLong(entry -> {
+            long totalSpace = 0L;
+            try
+            {
+                totalSpace = FileUtils.handleLargeFileSystem(entry.getElement().getTotalSpace());
+            }
+            catch (IOException ioe)
+            {
+                logger.warn("Unable to get total space of {}. {}", entry.getElement(), ioe);
+            }
+            return (totalSpace >> 30) / entry.getCount();
+        }).min().orElse(0L) * fileStores.size();
+    }
+
+    public static File getCommitLogLocation()
+    {
+        return commitlogDirectory;
+    }
+
+    @VisibleForTesting
+    public static void setCommitLogLocation(File commitLogLocation)
+    {
+        commitlogDirectory = commitLogLocation;
     }
 
     public static ParameterizedClass getCommitLogCompression()
@@ -3365,7 +3589,7 @@ public class DatabaseDescriptor
 
     public static Config.FlushCompression getFlushCompression()
     {
-        return conf.flush_compression;
+        return Objects.requireNonNullElse(conf.flush_compression, Config.FlushCompression.fast);
     }
 
     public static void setFlushCompression(Config.FlushCompression compression)
@@ -3401,26 +3625,6 @@ public class DatabaseDescriptor
     public static void setSSTablesPerReadLogThreshold(int threshold)
     {
         conf.sstables_per_read_log_threshold = threshold;
-    }
-
-    public static int getTombstoneWarnThreshold()
-    {
-        return conf.tombstone_warn_threshold;
-    }
-
-    public static void setTombstoneWarnThreshold(int threshold)
-    {
-        conf.tombstone_warn_threshold = threshold;
-    }
-
-    public static int getTombstoneFailureThreshold()
-    {
-        return conf.tombstone_failure_threshold;
-    }
-
-    public static void setTombstoneFailureThreshold(int threshold)
-    {
-        conf.tombstone_failure_threshold = threshold;
     }
 
     public static int getCachedReplicaRowsWarnThreshold()
@@ -3497,6 +3701,8 @@ public class DatabaseDescriptor
         Pair<DiskAccessMode, Boolean> accessModeDirectIoPair = resolveCommitLogWriteDiskAccessMode(conf.commitlog_disk_access_mode);
         validateCommitLogWriteDiskAccessMode(accessModeDirectIoPair);
         commitLogWriteDiskAccessMode = accessModeDirectIoPair.left;
+        if (commitLogWriteDiskAccessMode != conf.commitlog_disk_access_mode)
+            logger.info("commitlog_disk_access_mode resolved to: {}", commitLogWriteDiskAccessMode);
     }
 
     public static DiskAccessMode getBackgroundWriteDiskAccessMode()
@@ -3525,11 +3731,11 @@ public class DatabaseDescriptor
         Set<Path> paths = new HashSet<>();
 
         if (getCommitLogWriteDiskAccessMode() == DiskAccessMode.direct)
-            paths.add(new File(getCommitLogLocation()).toPath());
+            paths.add(getCommitLogLocation().toPath());
 
         if (getBackgroundWriteDiskAccessMode() == DiskAccessMode.direct)
-            for (String dataDir : getAllDataFileLocations())
-                paths.add(new File(dataDir).toPath());
+            for (File dataDir : getAllDataFileLocations())
+                paths.add(dataDir.toPath());
 
         return paths;
     }
@@ -3552,8 +3758,8 @@ public class DatabaseDescriptor
             // startup check can stat each O_DIRECT write target. Direct I/O support is validated separately
             // by the directio_support startup check.
             if (!toolInitialized)
-                for (String dataDir : getAllDataFileLocations())
-                    PathUtils.createDirectoriesIfNotExists(new File(dataDir).toPath());
+                for (File dataDir : getAllDataFileLocations())
+                    PathUtils.createDirectoriesIfNotExists(dataDir.toPath());
         }
         else if (providedMode != DiskAccessMode.standard)
         {
@@ -3564,9 +3770,9 @@ public class DatabaseDescriptor
         backgroundWriteDiskAccessMode = providedMode;
     }
 
-    public static String getSavedCachesLocation()
+    public static File getSavedCachesLocation()
     {
-        return conf.saved_caches_directory;
+        return savedCachesDirectory;
     }
 
     public static Set<InetAddressAndPort> getSeeds()
@@ -4242,7 +4448,7 @@ public class DatabaseDescriptor
 
     public static File getHintsDirectory()
     {
-        return new File(conf.hints_directory);
+        return hintsDirectory;
     }
 
     public static boolean hintWindowPersistentEnabled()
@@ -4250,11 +4456,22 @@ public class DatabaseDescriptor
         return conf.hint_window_persistent_enabled;
     }
 
+    public static File getMetadataDirectory()
+    {
+        return metadataDirectory;
+    }
+
+   @VisibleForTesting
+    public static void setMetadataDirectory(File metadataDirectory)
+    {
+        DatabaseDescriptor.metadataDirectory = metadataDirectory;
+    }
+
     public static File getSerializedCachePath(CacheType cacheType, String version, String extension)
     {
         String name = cacheType.toString()
-                      + (version == null ? "" : '-' + version + '.' + extension);
-        return new File(conf.saved_caches_directory, name);
+                + (version == null ? "" : '-' + version + '.' + extension);
+        return new File(savedCachesDirectory, name);
     }
 
     public static int getDynamicUpdateInterval()
@@ -4447,6 +4664,17 @@ public class DatabaseDescriptor
         return conf.file_cache_size.toMebibytes();
     }
 
+    public static void disableChunkCache()
+    {
+        conf.file_cache_enabled = false;
+    }
+
+    public static void enableChunkCache(int sizeInMB)
+    {
+        conf.file_cache_enabled = true;
+        conf.file_cache_size = new DataStorageSpec.IntMebibytesBound(sizeInMB);
+    }
+
     public static int getNetworkingCacheSizeInMiB()
     {
         if (conf.networking_cache_size == null)
@@ -4485,11 +4713,15 @@ public class DatabaseDescriptor
         return conf.commitlog_total_space.toMebibytes();
     }
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public static boolean shouldMigrateKeycacheOnCompaction()
     {
         return conf.key_cache_migrate_during_compaction;
     }
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public static void setMigrateKeycacheOnCompaction(boolean migrateCacheEntry)
     {
         conf.key_cache_migrate_during_compaction = migrateCacheEntry;
@@ -4688,12 +4920,36 @@ public class DatabaseDescriptor
         return conf.streaming_connections_per_host;
     }
 
+    public static boolean supportsSSTableReadMeter()
+    {
+        return conf.storage_flags.supports_sstable_read_meter;
+    }
+
+    public static boolean supportsBlacklistingDirectory()
+    {
+        return conf.storage_flags.supports_blacklisting_directory;
+    }
+
+    public static boolean supportsHardlinksForEntireSSTableStreaming()
+    {
+        return conf.storage_flags.supports_hardlinks_for_entire_sstable_streaming;
+    }
+
+    public static boolean supportsFlushBeforeStreaming()
+    {
+        return conf.storage_flags.supports_flush_before_streaming;
+    }
+
+    public static boolean nettyZerocopyEnabled()
+    {
+        return conf.netty_zerocopy_enabled;
+    }
+
     public static boolean streamEntireSSTables()
     {
         return conf.stream_entire_sstables;
     }
 
-    @VisibleForTesting
     public static boolean setStreamEntireSSTables(boolean value)
     {
         return conf.stream_entire_sstables = value;
@@ -4889,6 +5145,11 @@ public class DatabaseDescriptor
         return conf.user_defined_functions_threads_enabled;
     }
 
+    public static void enableUserDefinedFunctionsThreads(boolean enabled)
+    {
+        conf.user_defined_functions_threads_enabled = enabled;
+    }
+
     public static long getUserDefinedFunctionWarnTimeout()
     {
         return conf.user_defined_functions_warn_timeout.toMilliseconds();
@@ -4929,14 +5190,10 @@ public class DatabaseDescriptor
         conf.materialized_views_on_repair_enabled = val;
     }
 
+    @Deprecated(since = "CC5") // SASI has been removed altogether, StartupChecks fail if this is true
     public static boolean getSASIIndexesEnabled()
     {
         return conf.sasi_indexes_enabled;
-    }
-
-    public static void setSASIIndexesEnabled(boolean enableSASIIndexes)
-    {
-        conf.sasi_indexes_enabled = enableSASIIndexes;
     }
 
     public static String getDefaultSecondaryIndex()
@@ -5133,9 +5390,9 @@ public class DatabaseDescriptor
         conf.cdc_on_repair_enabled = val;
     }
 
-    public static String getCDCLogLocation()
+    public static File getCDCLogLocation()
     {
-        return conf.cdc_raw_directory;
+        return cdcRawDirectory;
     }
 
     public static long getCDCTotalSpace()
@@ -5163,11 +5420,6 @@ public class DatabaseDescriptor
     public static int searchConcurrencyFactor()
     {
         return searchConcurrencyFactor;
-    }
-
-    public static boolean isUnsafeSystem()
-    {
-        return unsafeSystem;
     }
 
     public static boolean diagnosticEventsEnabled()
@@ -6210,14 +6462,30 @@ public class DatabaseDescriptor
         return storageCompatibilityMode;
     }
 
+    /**
+     * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
+     * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
+     * sets {@link StorageCompatibilityMode#HCD_1} or no mode, which a node runs in by default: then they write for
+     * HCD_1.
+     */
+    public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
+    {
+        if (!isClientInitialized())
+            return storageCompatibilityMode;
+        return configuredStorageCompatibilityMode == null || configuredStorageCompatibilityMode == StorageCompatibilityMode.HCD_1
+               ? StorageCompatibilityMode.HCD_1
+               : StorageCompatibilityMode.NONE;
+    }
+
+    @VisibleForTesting
+    public static void setStorageCompatibilityMode(StorageCompatibilityMode mode)
+    {
+        storageCompatibilityMode = mode;
+    }
+
     public static ParameterizedClass getDefaultCompaction()
     {
         return conf != null ? conf.default_compaction : null;
-    }
-
-    public static DataStorageSpec.IntMebibytesBound getSAISegmentWriteBufferSpace()
-    {
-        return conf.sai_options.segment_write_buffer_size;
     }
 
     public static boolean getPrioritizeSAIOverLegacyIndex()
@@ -6230,6 +6498,16 @@ public class DatabaseDescriptor
         conf.sai_options.prioritize_over_legacy_index = value;
     }
 
+    public static boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return conf.sai_options.non_strict_replica_filtering_enabled;
+    }
+
+    public static void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        conf.sai_options.non_strict_replica_filtering_enabled = value;
+    }
+
     public static boolean getForceOptimizedIndexStatusFormat()
     {
         return conf.force_optimized_index_status_format;
@@ -6238,6 +6516,16 @@ public class DatabaseDescriptor
     public static void setForceOptimizedIndexStatusFormat(boolean value)
     {
         conf.force_optimized_index_status_format = value;
+    }
+
+    public static Config.NewFeaturePeerVersionCheck getNewFeaturePeerVersionCheck()
+    {
+        return conf.new_feature_peer_version_check;
+    }
+
+    public static void setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck value)
+    {
+        conf.new_feature_peer_version_check = Objects.requireNonNull(value);
     }
 
     public static RepairRetrySpec getRepairRetrySpec()
@@ -6512,6 +6800,60 @@ public class DatabaseDescriptor
     public static boolean getAccordEphemeralReadEnabledEnabled()
     {
         return conf.accord.ephemeral_reads;
+    }
+
+    public static int getSAISegmentWriteBufferSpace()
+    {
+        return conf == null ? StorageAttachedIndexOptions.DEFAULT_SEGMENT_BUFFER_MB : conf.sai_options.segment_write_buffer_size.toMebibytes();
+    }
+
+    public static void setSAISegmentWriteBufferSpace(int bufferSpace)
+    {
+        conf.sai_options.segment_write_buffer_size = new DataStorageSpec.IntMebibytesBound(bufferSpace);
+    }
+
+    public static double getSAIZeroCopyUsedThreshold()
+    {
+        return conf.sai_options.zerocopy_used_threshold;
+    }
+
+    public static void setSAIZeroCopyUsedThreshold(double threshold)
+    {
+        conf.sai_options.zerocopy_used_threshold = threshold;
+    }
+
+    @VisibleForTesting
+    public static boolean setEmulateDbaasDefaults(boolean dbaasDefaults)
+    {
+        return conf.emulate_dbaas_defaults = dbaasDefaults;
+    }
+
+    public static boolean isEmulateDbaasDefaults()
+    {
+        return conf.emulate_dbaas_defaults;
+    }
+
+    @VisibleForTesting
+    public static boolean setHcdGuardrailsDefaults(boolean hcd_guardrail_defaults)
+    {
+        return conf.hcd_guardrail_defaults = hcd_guardrail_defaults;
+    }
+
+    public static boolean isHcdGuardrailsDefaults()
+    {
+        return conf.hcd_guardrail_defaults;
+    }
+
+    public static double getAnnBruteForceExpenseFactor()
+    {
+        return conf.sai_options.ann_brute_force_factor;
+    }
+
+    public static void setAnnBruteForceExpenseFactor(double factor)
+    {
+        Preconditions.checkArgument(factor > 0.0, "ANN brute force expense factor must be greater than zero");
+        Preconditions.checkArgument(factor <= StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR, "ANN brute force expense factor must be at most " + StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR);
+        conf.sai_options.ann_brute_force_factor = factor;
     }
 
     public static AutoRepairConfig getAutoRepairConfig()

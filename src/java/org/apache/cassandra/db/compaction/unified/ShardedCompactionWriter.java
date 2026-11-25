@@ -1,13 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
+ * Copyright DataStax, Inc.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -23,14 +21,18 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.utils.FBUtilities;
 
 /**
@@ -45,21 +47,20 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
 
     private final ShardTracker boundaries;
 
-    public ShardedCompactionWriter(ColumnFamilyStore cfs,
+    /// @param uniqueKeyRatio the expected ratio between the expected number of unique keys in the output sstable and
+    /// the number of keys in the individual inputs.
+    public ShardedCompactionWriter(CompactionRealm realm,
                                    Directories directories,
                                    ILifecycleTransaction txn,
                                    Set<SSTableReader> nonExpiredSSTables,
+                                   double uniqueKeyRatio,
                                    boolean keepOriginals,
                                    boolean earlyOpenAllowed,
                                    ShardTracker boundaries)
     {
-        super(cfs, directories, txn, nonExpiredSSTables, keepOriginals, earlyOpenAllowed);
-
+        super(realm, directories, txn, nonExpiredSSTables, keepOriginals, earlyOpenAllowed);
         this.boundaries = boundaries;
-        long totalKeyCount = nonExpiredSSTables.stream()
-                                               .mapToLong(SSTableReader::estimatedKeys)
-                                               .sum();
-        this.uniqueKeyRatio = 1.0 * SSTableReader.getApproximateKeyCount(nonExpiredSSTables) / totalKeyCount;
+        this.uniqueKeyRatio = uniqueKeyRatio;
     }
 
     @Override
@@ -75,7 +76,7 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
                          key.getToken(), boundaries.shardStart(),
                          boundaries.shardIndex(),
                          FBUtilities.prettyPrintMemory(uncompressedBytesWritten),
-                         cfs.getKeyspaceName(), cfs.getTableName());
+                         realm.getKeyspaceName(), realm.getTableName());
             return true;
         }
 
@@ -83,16 +84,23 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
     }
 
     @Override
-    protected SSTableWriter sstableWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
+    protected SSTableWriter sstableWriter(Directories.DataDirectory directory, Token nextKey)
     {
         if (nextKey != null)
-            boundaries.advanceTo(nextKey.getToken());
-        return super.sstableWriter(directory, nextKey);
-    }
+            boundaries.advanceTo(nextKey);
 
-    protected long sstableKeyCount()
-    {
-        return shardAdjustedKeyCount(boundaries, nonExpiredSSTables, uniqueKeyRatio);
+        Descriptor descriptor = realm.newSSTableDescriptor(getDirectories().getLocationForDisk(directory));
+        return descriptor.getFormat().getWriterFactory().builder(descriptor)
+                         .setKeyCount(shardAdjustedKeyCount(boundaries, nonExpiredSSTables, uniqueKeyRatio))
+                         .setRepairedAt(minRepairedAt)
+                         .setPendingRepair(pendingRepair)
+                         .setTransientSSTable(isTransient)
+                         .setTableMetadataRef(realm.metadataRef())
+                         .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator))
+                         .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
+                         .addDefaultComponents(realm.getIndexManager().listIndexGroups())
+                         .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
+                         .build(txn, realm);
     }
 
     private static long shardAdjustedKeyCount(ShardTracker boundaries,

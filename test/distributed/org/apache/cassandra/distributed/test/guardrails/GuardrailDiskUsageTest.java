@@ -24,7 +24,6 @@ import java.util.concurrent.Callable;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
-import com.datastax.driver.core.exceptions.AuthenticationException;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import net.bytebuddy.ByteBuddy;
@@ -43,7 +42,6 @@ import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
-import org.apache.cassandra.distributed.util.Auth;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.disk.usage.DiskUsageBroadcaster;
 import org.apache.cassandra.service.disk.usage.DiskUsageMonitor;
@@ -66,7 +64,7 @@ public class GuardrailDiskUsageTest extends GuardrailTester
     private static Session driverSession;
 
     @BeforeClass
-    public static void setupCluster() throws IOException, InterruptedException
+    public static void setupCluster() throws IOException
     {
         // speed up the task that calculates and propagates the disk usage info
         CassandraRelevantProperties.DISK_USAGE_MONITOR_INTERVAL_MS.setInt(100);
@@ -80,26 +78,8 @@ public class GuardrailDiskUsageTest extends GuardrailTester
                                                 .set("data_disk_usage_percentage_fail_threshold", 99)
                                                 .set("authenticator", "PasswordAuthenticator"))
                               .start(), 1);
-        Auth.waitForExistingRoles(cluster.get(1));
-        com.datastax.driver.core.Cluster.Builder builder = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1")
-                                                                                           .withCredentials("cassandra", "cassandra");
-        while (true)
-        {
-            // create a regular user, since the default superuser is excluded from guardrails
-            try (com.datastax.driver.core.Cluster c = builder.build();
-                 Session session = c.connect())
-            {
-                session.execute("CREATE USER test WITH PASSWORD 'test'");
-                break;
-            }
-            catch (AuthenticationException e)
-            {
-                Thread.sleep(1000L);
-                // ignore
-            }
-        }
-        // connect using that superuser, we use the driver to get access to the client warnings
-        driverCluster = builder.withCredentials("test", "test").build();
+
+        driverCluster = buildDriverCluster(cluster);
         driverSession = driverCluster.connect();
     }
 
@@ -122,8 +102,14 @@ public class GuardrailDiskUsageTest extends GuardrailTester
         return cluster;
     }
 
+    @Override
+    protected Session getSession()
+    {
+        return driverSession;
+    }
+
     @Test
-    public void testDiskUsage() throws Throwable
+    public void testDiskUsage()
     {
         schemaChange("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         String insert = format("INSERT INTO %s(k, v) VALUES (?, 0)");

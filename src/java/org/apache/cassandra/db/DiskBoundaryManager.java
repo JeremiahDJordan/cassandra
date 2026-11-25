@@ -15,11 +15,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 package org.apache.cassandra.db;
 
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 
 import org.slf4j.Logger;
@@ -27,14 +24,12 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 
 public class DiskBoundaryManager
@@ -49,9 +44,6 @@ public class DiskBoundaryManager
 
     public DiskBoundaries getDiskBoundaries(ColumnFamilyStore cfs, TableMetadata metadata)
     {
-        if (!metadata.partitioner.splitter().isPresent())
-            return new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), DisallowedDirectories.getDirectoriesVersion());
-
         if (diskBoundaries == null || diskBoundaries.isOutOfDate())
         {
             synchronized (this)
@@ -59,8 +51,13 @@ public class DiskBoundaryManager
                 if (diskBoundaries == null || diskBoundaries.isOutOfDate())
                 {
                     logger.trace("Refreshing disk boundary cache for {}.{}", cfs.getKeyspaceName(), cfs.getTableName());
+                    SortedLocalRanges localRanges = cfs.getLocalRanges();
+
                     DiskBoundaries oldBoundaries = diskBoundaries;
-                    diskBoundaries = getDiskBoundaryValue(cfs, metadata.partitioner);
+                    diskBoundaries = !metadata.partitioner.splitter().isPresent()
+                                     ? new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), localRanges, DisallowedDirectories.getDirectoriesVersion())
+                                     : getDiskBoundaryValue(cfs, localRanges, metadata.partitioner);
+
                     if (logger.isTraceEnabled())
                         logger.trace("Updating boundaries from {} to {} for {}.{}", oldBoundaries, diskBoundaries, cfs.getKeyspaceName(), cfs.getTableName());
                 }
@@ -105,22 +102,8 @@ public class DiskBoundaryManager
         return new VersionedRangesAtEndpoint(localRanges, epoch);
     }
 
-    private static DiskBoundaries getDiskBoundaryValue(ColumnFamilyStore cfs, IPartitioner partitioner)
+    private static DiskBoundaries getDiskBoundaryValue(ColumnFamilyStore cfs, SortedLocalRanges localRanges, IPartitioner partitioner)
     {
-        if (ClusterMetadataService.instance() == null)
-            return new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), null, Epoch.EMPTY, DisallowedDirectories.getDirectoriesVersion());
-
-        RangesAtEndpoint localRanges;
-
-        ClusterMetadata metadata;
-        do
-        {
-            metadata = ClusterMetadata.current();
-            localRanges = getLocalRanges(cfs, metadata);
-            logger.debug("Got local ranges {} (epoch = {})", localRanges, metadata.epoch);
-        }
-        while (metadata.epoch != ClusterMetadata.current().epoch);
-
         int directoriesVersion;
         Directories.DataDirectory[] dirs;
         do
@@ -130,14 +113,12 @@ public class DiskBoundaryManager
         }
         while (directoriesVersion != DisallowedDirectories.getDirectoriesVersion()); // if directoriesVersion has changed we need to recalculate
 
-        if (localRanges == null || localRanges.isEmpty())
-            return new DiskBoundaries(cfs, dirs, null, metadata.epoch, directoriesVersion);
+        if (localRanges == null || localRanges.getRanges().isEmpty())
+            return new DiskBoundaries(cfs, dirs, null, localRanges, directoriesVersion);
 
-        List<PartitionPosition> positions = getDiskBoundaries(localRanges, partitioner, dirs);
-
-        return new DiskBoundaries(cfs, dirs, positions, metadata.epoch, directoriesVersion);
+        List<Token> positions = getDiskBoundaries(localRanges.getRanges(), partitioner, dirs);
+        return new DiskBoundaries(cfs, dirs, positions, localRanges, directoriesVersion);
     }
-
 
     private static RangesAtEndpoint getLocalRanges(ColumnFamilyStore cfs, ClusterMetadata metadata)
     {
@@ -163,32 +144,15 @@ public class DiskBoundaryManager
      *
      * The final entry in the returned list will always be the partitioner maximum tokens upper key bound
      */
-    private static List<PartitionPosition> getDiskBoundaries(RangesAtEndpoint replicas, IPartitioner partitioner, Directories.DataDirectory[] dataDirectories)
+    private static List<Token> getDiskBoundaries(List<Splitter.WeightedRange> weightedRanges, IPartitioner partitioner, Directories.DataDirectory[] dataDirectories)
     {
         assert partitioner.splitter().isPresent();
 
         Splitter splitter = partitioner.splitter().get();
-        boolean dontSplitRanges = DatabaseDescriptor.getNumTokens() > 1;
+        Splitter.SplitType splitType = DatabaseDescriptor.getNumTokens() > 1 ? Splitter.SplitType.PREFER_WHOLE : Splitter.SplitType.ALWAYS_SPLIT;
 
-        List<Splitter.WeightedRange> weightedRanges = new ArrayList<>(replicas.size());
-        // note that Range.sort unwraps any wraparound ranges, so we need to sort them here
-        for (Range<Token> r : Range.sort(replicas.onlyFull().ranges()))
-            weightedRanges.add(new Splitter.WeightedRange(1.0, r));
-
-        for (Range<Token> r : Range.sort(replicas.onlyTransient().ranges()))
-            weightedRanges.add(new Splitter.WeightedRange(0.1, r));
-
-        weightedRanges.sort(Comparator.comparing(Splitter.WeightedRange::left));
-
-        List<Token> boundaries = splitter.splitOwnedRanges(dataDirectories.length, weightedRanges, dontSplitRanges);
-        // If we can't split by ranges, split evenly to ensure utilisation of all disks
-        if (dontSplitRanges && boundaries.size() < dataDirectories.length)
-            boundaries = splitter.splitOwnedRanges(dataDirectories.length, weightedRanges, false);
-
-        List<PartitionPosition> diskBoundaries = new ArrayList<>();
-        for (int i = 0; i < boundaries.size() - 1; i++)
-            diskBoundaries.add(boundaries.get(i).maxKeyBound());
-        diskBoundaries.add(partitioner.getMaximumTokenForSplitting().maxKeyBound());
-        return diskBoundaries;
+        List<Token> boundaries = splitter.splitOwnedRanges(dataDirectories.length, weightedRanges, splitType).boundaries;
+        assert boundaries.size() == dataDirectories.length : "Wrong number of boundaries for directories: " + boundaries.size();
+        return boundaries;
     }
 }

@@ -36,30 +36,53 @@ import org.apache.cassandra.utils.concurrent.Ref;
  */
 public class OffHeapBitSet implements IBitSet
 {
+    /**
+     * The maximum memory that can be used by bloom filters, in megabytes, overall.
+     * The default is unlimited, a limit should only be set as a last resort measure.
+     */
+    @VisibleForTesting
     private final Memory bytes;
+    private final MemoryLimiter memoryLimiter;
 
-    public OffHeapBitSet(long numBits)
+    public OffHeapBitSet(long numBits, MemoryLimiter memoryLimiter, boolean failOnExceedingLimit) throws MemoryLimiter.ReachedMemoryLimitException
     {
-        /** returns the number of 64 bit words it would take to hold numBits */
+        this.memoryLimiter = memoryLimiter;
+        // returns the number of 64 bit words it would take to hold numBits
         long wordCount = (((numBits - 1) >>> 6) + 1);
         if (wordCount > Integer.MAX_VALUE)
             throw new UnsupportedOperationException("Bloom filter size is > 16GB, reduce the bloom_filter_fp_chance");
-        try
-        {
-            long byteCount = wordCount * 8L;
-            bytes = Memory.allocate(byteCount);
-        }
-        catch (OutOfMemoryError e)
-        {
-            throw new RuntimeException("Out of native memory occured, You can avoid it by increasing the system ram space or by increasing bloom_filter_fp_chance.");
-        }
+
+        long byteCount = wordCount * 8L;
+        bytes = allocate(byteCount, memoryLimiter, failOnExceedingLimit); // Can possibly throw OOM, but we handle it in the caller
         // flush/clear the existing memory.
         clear();
     }
 
-    private OffHeapBitSet(Memory bytes)
+    private OffHeapBitSet(Memory bytes, MemoryLimiter memoryLimiter)
     {
+        this.memoryLimiter = memoryLimiter;
         this.bytes = bytes;
+    }
+
+    private static Memory allocate(long byteCount, MemoryLimiter memoryLimiter, boolean failOnExceedingLimit) throws MemoryLimiter.ReachedMemoryLimitException
+    {
+        memoryLimiter.increment(byteCount, failOnExceedingLimit);
+        try
+        {
+            return Memory.allocate(byteCount);
+        }
+        catch (OutOfMemoryError e)
+        {
+            memoryLimiter.decrement(byteCount);
+            throw e;
+        }
+    }
+
+    private static void release(Memory memory, MemoryLimiter memoryLimiter)
+    {
+        long size = memory.size();
+        memory.free();
+        memoryLimiter.decrement(size);
     }
 
     public long capacity()
@@ -143,10 +166,11 @@ public class OffHeapBitSet implements IBitSet
         return TypeSizes.sizeof((int) bytes.size()) + bytes.size();
     }
 
-    public static <I extends InputStream & DataInput> OffHeapBitSet deserialize(I in, boolean oldBfFormat) throws IOException
+    @SuppressWarnings("resource")
+    public static <I extends InputStream & DataInput> OffHeapBitSet deserialize(I in, boolean oldBfFormat, MemoryLimiter memoryLimiter) throws IOException, MemoryLimiter.ReachedMemoryLimitException
     {
         long byteCount = in.readInt() * 8L;
-        Memory memory = Memory.allocate(byteCount);
+        Memory memory = allocate(byteCount, memoryLimiter, true);
         if (oldBfFormat)
         {
             for (long i = 0; i < byteCount; )
@@ -166,12 +190,12 @@ public class OffHeapBitSet implements IBitSet
         {
             FBUtilities.copy(in, new MemoryOutputStream(memory), byteCount);
         }
-        return new OffHeapBitSet(memory);
+        return new OffHeapBitSet(memory, memoryLimiter);
     }
 
     public void close()
     {
-        bytes.free();
+        release(bytes, memoryLimiter);
     }
 
     @Override
@@ -190,7 +214,7 @@ public class OffHeapBitSet implements IBitSet
     {
         // Similar to open bitset.
         long h = 0;
-        for (long i = bytes.size(); --i >= 0;)
+        for (long i = bytes.size(); --i >= 0; )
         {
             h ^= bytes.getByte(i);
             h = (h << 1) | (h >>> 63); // rotate left
@@ -200,6 +224,6 @@ public class OffHeapBitSet implements IBitSet
 
     public String toString()
     {
-        return "[OffHeapBitSet]";
+        return String.format("[OffHeapBitSet %s]", FBUtilities.prettyPrintMemory(serializedSize()));
     }
 }

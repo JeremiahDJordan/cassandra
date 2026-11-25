@@ -23,7 +23,9 @@ import java.nio.ByteBuffer;
 import java.util.List;
 
 import org.assertj.core.api.Assertions;
+import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
@@ -36,13 +38,27 @@ import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.schema.CQLTypeParser;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 
 public class CQLVectorTest extends CQLTester.InMemory
 {
+    @BeforeClass
+    public static void setUp()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
+    }
+    @AfterClass
+    public static void tearDown()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(true);
+    }
+    
     @Test
     public void select()
     {
@@ -78,12 +94,16 @@ public class CQLVectorTest extends CQLTester.InMemory
     }
 
     @Test
-    public void selectNonPk()
+    public void selectNonPk() throws Throwable
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int primary key, value vector<int, 2>)");
 
         execute("INSERT INTO %s (pk, value) VALUES (0, [1, 2])");
         assertRows(execute("SELECT * FROM %s WHERE value=[1, 2] ALLOW FILTERING"), row(0, list(1, 2)));
+
+        assertInvalidThrowMessage("Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING",
+                                  InvalidRequestException.class,
+                                  "SELECT * FROM %s WHERE value=[1, 2]");
     }
 
     @Test
@@ -204,6 +224,143 @@ public class CQLVectorTest extends CQLTester.InMemory
         execute("INSERT INTO %s (pk, value) VALUES (0, {z: [{y:1}, {y:2}]})");
         assertRows(execute("SELECT * FROM %s"),
                    row(0, userType("z", vector((Object)userType("y", 1), (Object)userType("y", 2)))));
+    }
+
+    @Test
+    public void schemaTypes()
+    {
+        // column and field types are stored as in Apache Cassandra 5.0, which repeats frozen<> inside vectors
+        String udt = createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, " +
+                    "t vector<tuple<int, int>, 2>, " +
+                    "l vector<frozen<list<frozen<set<int>>>>, 2>, " +
+                    "m vector<frozen<map<frozen<" + udt + ">, frozen<list<int>>>>, 2>, " +
+                    "v vector<vector<tuple<int, int>, 2>, 2>, " +
+                    "c list<vector<tuple<int, frozen<" + udt + ">>, 2>>)");
+
+        assertRows(execute("SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                           KEYSPACE, currentTable()),
+                   row("c", "list<vector<frozen<tuple<int, frozen<" + udt + ">>>, 2>>"),
+                   row("l", "vector<frozen<list<frozen<set<int>>>>, 2>"),
+                   row("m", "vector<frozen<map<frozen<" + udt + ">, frozen<list<int>>>>, 2>"),
+                   row("pk", "int"),
+                   row("t", "vector<frozen<tuple<int, int>>, 2>"),
+                   row("v", "vector<vector<frozen<tuple<int, int>>, 2>, 2>"));
+
+        String withVector = createType("CREATE TYPE %s (v vector<tuple<int, int>, 2>)");
+        assertRows(execute("SELECT field_types FROM system_schema.types WHERE keyspace_name = ? AND type_name = ?",
+                           KEYSPACE, withVector),
+                   row(list("vector<frozen<tuple<int, int>>, 2>")));
+
+        execute("ALTER TABLE %s DROP m");
+        assertRows(execute("SELECT type FROM system_schema.dropped_columns WHERE keyspace_name = ? AND table_name = ? AND column_name = 'm'",
+                           KEYSPACE, currentTable()),
+                   row("vector<frozen<map<frozen<tuple<int>>, frozen<list<int>>>>, 2>"));
+    }
+
+    @Test
+    public void legacySchemaKeysOfFunctions() throws Throwable
+    {
+        // rows of functions and aggregates written by earlier versions are keyed without frozen<> inside vectors
+        String type = "vector<frozen<tuple<int, int>>, 2>";
+        String legacy = "vector<tuple<int, int>, 2>";
+        String body = " (x vector<tuple<int, int>, 2>) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS ";
+        String f = createFunction(KEYSPACE, legacy, "CREATE FUNCTION %s" + body + "'return 1;'");
+        String tupleType = "frozen<tuple<int, vector<frozen<tuple<int, int>>, 2>>>";
+        String tupleLegacy = "frozen<tuple<int, vector<tuple<int, int>, 2>>>";
+        String state = createFunction(KEYSPACE, "int, tuple<int, vector<tuple<int, int>, 2>>",
+                                      "CREATE FUNCTION %s (s int, x tuple<int, vector<tuple<int, int>, 2>>) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s;'");
+        String a = createAggregate(KEYSPACE, "tuple<int, vector<tuple<int, int>, 2>>",
+                                   "CREATE AGGREGATE %s (tuple<int, vector<tuple<int, int>, 2>>) SFUNC " + shortFunctionName(state) + " STYPE int INITCOND 0");
+
+        rekeySchemaRow("functions", "function_name", f, type, legacy);
+        schemaChange("CREATE OR REPLACE FUNCTION " + f + body + "'return 2;'");
+        assertRows(execute("SELECT argument_types FROM system_schema.functions WHERE keyspace_name = ? AND function_name = ?",
+                           KEYSPACE, shortFunctionName(f)),
+                   row(list(type)));
+        rekeySchemaRow("functions", "function_name", f, type, legacy);
+        schemaChange("CREATE OR REPLACE FUNCTION " + f +
+                     " (x 'ReversedType(VectorType(TupleType(Int32Type,Int32Type),2))') CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 3;'");
+        assertRows(execute("SELECT argument_types FROM system_schema.functions WHERE keyspace_name = ? AND function_name = ?",
+                           KEYSPACE, shortFunctionName(f)),
+                   row(list(type)));
+        rekeySchemaRow("functions", "function_name", f, type, legacy);
+        schemaChange("DROP FUNCTION " + f);
+        assertEmpty(execute("SELECT argument_types FROM system_schema.functions WHERE keyspace_name = ? AND function_name = ?",
+                            KEYSPACE, shortFunctionName(f)));
+
+        rekeySchemaRow("aggregates", "aggregate_name", a, tupleType, tupleLegacy);
+        schemaChange("CREATE OR REPLACE AGGREGATE " + a + " (tuple<int, vector<tuple<int, int>, 2>>) SFUNC " + shortFunctionName(state) + " STYPE int INITCOND 1");
+        assertRows(execute("SELECT argument_types FROM system_schema.aggregates WHERE keyspace_name = ? AND aggregate_name = ?",
+                           KEYSPACE, shortFunctionName(a)),
+                   row(list(tupleType)));
+        rekeySchemaRow("aggregates", "aggregate_name", a, tupleType, tupleLegacy);
+        schemaChange("DROP AGGREGATE " + a);
+        assertEmpty(execute("SELECT argument_types FROM system_schema.aggregates WHERE keyspace_name = ? AND aggregate_name = ?",
+                            KEYSPACE, shortFunctionName(a)));
+    }
+
+    /**
+     * Moves the schema row of a function or aggregate taking a single argument from one argument type text to another.
+     */
+    private void rekeySchemaRow(String table, String nameColumn, String function, String from, String to) throws InterruptedException
+    {
+        String name = shortFunctionName(function);
+        String select = format("SELECT JSON * FROM system_schema.%s WHERE keyspace_name = ? AND %s = ? AND argument_types = ?", table, nameColumn);
+        String json = execute(select, KEYSPACE, name, list(from)).one().getString("[json]");
+        // schema changes are timestamped in milliseconds; keep the moved row clear of the changes before and after it
+        long timestamp = nextMillisecond();
+        execute(format("DELETE FROM system_schema.%s USING TIMESTAMP ? WHERE keyspace_name = ? AND %s = ? AND argument_types = ?", table, nameColumn),
+                timestamp, KEYSPACE, name, list(from));
+        execute(format("INSERT INTO system_schema.%s JSON ? USING TIMESTAMP ?", table), json.replace(from, to), timestamp);
+        nextMillisecond();
+    }
+
+    private static long nextMillisecond() throws InterruptedException
+    {
+        long start = FBUtilities.timestampMicros();
+        while (FBUtilities.timestampMicros() == start)
+            Thread.sleep(1);
+        return FBUtilities.timestampMicros();
+    }
+
+    @Test
+    public void userTypesInVectors() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v vector<frozen<" + udt + ">, 2>, d vector<frozen<" + udt + ">, 2>, " +
+                    "n frozen<list<vector<frozen<" + udt + ">, 2>>>)");
+
+        assertInvalidThrowMessage("Cannot drop user type '" + KEYSPACE + '.' + udt + "' as it is still used by tables " + currentTable(),
+                                  InvalidRequestException.class,
+                                  "DROP TYPE " + KEYSPACE + '.' + udt);
+
+        schemaChange("ALTER TYPE " + KEYSPACE + '.' + udt + " RENAME a TO b");
+        execute("INSERT INTO %s (pk, v, d) VALUES (0, [{b: 1}, {b: 2}], [{b: 1}, {b: 2}])");
+        assertRows(execute("SELECT v FROM %s WHERE pk = 0"), row(vector(userType("b", 1), userType("b", 2))));
+        flush();
+        schemaChange("ALTER TYPE " + KEYSPACE + '.' + udt + " ADD c text");
+        execute("INSERT INTO %s (pk, v) VALUES (1, [{b: 3, c: 'x'}, {b: 4}])");
+        assertRows(execute("SELECT v FROM %s WHERE pk = 0"), row(vector(userType("b", 1), userType("b", 2))));
+        assertRows(execute("SELECT v FROM %s WHERE pk = 1"), row(vector(userType("b", 3, "c", "x"), userType("b", 4, "c", null))));
+
+        // dropped column types are stored without user types, so that the schema loads after the type is dropped
+        execute("ALTER TABLE %s DROP d");
+        String dropped = execute("SELECT type FROM system_schema.dropped_columns WHERE keyspace_name = ? AND table_name = ? AND column_name = 'd'",
+                                 KEYSPACE, currentTable()).one().getString("type");
+        Assertions.assertThat(CQLTypeParser.parseDroppedType(KEYSPACE, dropped).asCQL3Type().toString()).isEqualTo("vector<tuple<int, text>, 2>");
+        execute("ALTER TABLE %s DROP n");
+        String nested = execute("SELECT type FROM system_schema.dropped_columns WHERE keyspace_name = ? AND table_name = ? AND column_name = 'n'",
+                                KEYSPACE, currentTable()).one().getString("type");
+        Assertions.assertThat(nested).doesNotContain(udt);
+        CQLTypeParser.parseDroppedType(KEYSPACE, nested);
+
+        // the dropped column can be added back with its type, and is read together with the sstable written before
+        execute("ALTER TABLE %s ADD d vector<frozen<" + udt + ">, 2>");
+        execute("INSERT INTO %s (pk, d) VALUES (0, [{b: 5, c: 'y'}, {b: 6}])");
+        flush();
+        compact();
+        assertRows(execute("SELECT toJson(d) FROM %s WHERE pk = 0"), row("[{\"b\": 5, \"c\": \"y\"}, {\"b\": 6, \"c\": null}]"));
     }
 
     @Test

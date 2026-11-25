@@ -19,6 +19,7 @@ package org.apache.cassandra.db.commitlog;
 
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.IOError;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,7 +64,8 @@ public class CommitLogReader
     @VisibleForTesting
     public static final int ALL_MUTATIONS = -1;
     private final CRC32 checksum;
-    private final Map<TableId, AtomicInteger> invalidMutations;
+    private final Map<TableId, AtomicInteger> invalidMutations; // if we can't find a table for a mutation, we count it here
+    private final Set<String> segmentsWithInvalidMutations;
 
     private byte[] buffer;
 
@@ -71,7 +73,13 @@ public class CommitLogReader
     {
         checksum = new CRC32();
         invalidMutations = new HashMap<>();
+        segmentsWithInvalidMutations = new HashSet<>();
         buffer = new byte[4096];
+    }
+
+    public Set<String> getSegmentsWithInvalidMutations()
+    {
+        return segmentsWithInvalidMutations;
     }
 
     public Set<Map.Entry<TableId, AtomicInteger>> getInvalidMutations()
@@ -118,6 +126,19 @@ public class CommitLogReader
             {
                 // let recover deal with it
                 filtered.add(file);
+            }
+            catch (IOError e)
+            {
+                // Only handle file-not-found errors gracefully; let other IOErrors propagate
+                // as they may indicate corruption or serious I/O issues
+                if (e.getCause() instanceof java.nio.file.NoSuchFileException)
+                {
+                    filtered.add(file);
+                }
+                else
+                {
+                    throw e;
+                }
             }
         }
 
@@ -452,9 +473,12 @@ public class CommitLogReader
             {
                 i = new AtomicInteger(1);
                 invalidMutations.put(ex.id, i);
+                segmentsWithInvalidMutations.add(desc.fileName());
             }
             else
                 i.incrementAndGet();
+
+            handler.handleInvalidMutation(ex.id);
             return;
         }
         catch (Throwable t)

@@ -29,14 +29,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -54,13 +57,22 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.repair.CommonRange;
+import org.apache.cassandra.repair.NoSuchRepairSessionException;
+import org.apache.cassandra.repair.RepairParallelism;
+import org.apache.cassandra.repair.RepairSession;
+import org.apache.cassandra.repair.Scheduler;
+import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.disk.usage.DiskUsageMonitor;
@@ -89,6 +101,8 @@ import static org.apache.cassandra.service.ActiveRepairService.instance;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
@@ -107,6 +121,8 @@ public class ActiveRepairServiceTest
     public static InetAddressAndPort LOCAL, REMOTE;
     @Mock
     public DiskUsageMonitor diskUsageMonitor;
+    private static DiskUsageMonitor originalDiskUsageMonitor;
+    private static double originalRepairDiskHeadroomRejectRatio;
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException, UnknownHostException
@@ -114,6 +130,8 @@ public class ActiveRepairServiceTest
         ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION.setBoolean(true);
         ServerTestUtils.prepareServerNoRegister();
         SchemaLoader.startGossiper();
+        originalDiskUsageMonitor = DiskUsageMonitor.instance;
+        originalRepairDiskHeadroomRejectRatio = DatabaseDescriptor.getRepairDiskHeadroomRejectRatio();
     }
 
     @Before
@@ -132,6 +150,147 @@ public class ActiveRepairServiceTest
         UnsafeJoin.unsafeJoin(local, Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken()));
         UnsafeJoin.unsafeJoin(remote, Collections.singleton(DatabaseDescriptor.getPartitioner().getMinimumToken()));
         initMocks(this);
+    }
+
+    @After
+    public void tearDown()
+    {
+        DiskUsageMonitor.instance = originalDiskUsageMonitor;
+        DatabaseDescriptor.setRepairDiskHeadroomRejectRatio(originalRepairDiskHeadroomRejectRatio);
+    }
+
+    @Test
+    public void testAbortSession() throws Exception
+    {
+        ColumnFamilyStore cfs = prepareColumnFamilyStore();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        Collection<Range<Token>> ranges = Collections.singleton(
+        new Range<>(cfs.getPartitioner().getMinimumToken(),
+                    cfs.getPartitioner().getMinimumToken()));
+
+        Set<InetAddressAndPort> neighbors = new HashSet<>(Collections.singletonList(REMOTE));
+        CommonRange commonRange = new CommonRange(neighbors, Collections.emptySet(), ranges);
+        RepairOption options = RepairOption.parse(Collections.emptyMap(), DatabaseDescriptor.getPartitioner());
+
+        // grab the private 'sessions' map via reflection
+        java.lang.reflect.Field sessionsField = ActiveRepairService.class.getDeclaredField("sessions");
+        sessionsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.ConcurrentMap<TimeUUID, RepairSession> sessionsMap =
+        (java.util.concurrent.ConcurrentMap<TimeUUID, RepairSession>) sessionsField.get(ActiveRepairService.instance());
+
+        // --- Session 1 ---
+        TimeUUID parentId1 = nextTimeUUID();
+        ActiveRepairService.instance().registerParentRepairSession(
+        parentId1, local, Collections.singletonList(cfs),
+        ranges, false, ActiveRepairService.UNREPAIRED_SSTABLE,
+        false, PreviewKind.NONE);
+        RepairSession session1 = new RepairSession(SharedContext.Global.instance, new Scheduler.NoopScheduler(),
+                                                   parentId1, commonRange, KEYSPACE5,
+                                                   options, false, CF_STANDARD1);
+        sessionsMap.put(session1.getId(), session1);
+
+        // --- Session 2 ---
+        TimeUUID parentId2 = nextTimeUUID();
+        ActiveRepairService.instance().registerParentRepairSession(
+        parentId2, local, Collections.singletonList(cfs),
+        ranges, false, ActiveRepairService.UNREPAIRED_SSTABLE,
+        false, PreviewKind.NONE);
+        RepairSession session2 = new RepairSession(SharedContext.Global.instance, new Scheduler.NoopScheduler(),
+                                                   parentId2, commonRange, KEYSPACE5,
+                                                   options, false, CF_STANDARD1);
+        sessionsMap.put(session2.getId(), session2);
+
+        // Abort only session 1
+        ActiveRepairService.instance().abortSession(parentId1);
+
+        // Parent 1 must be gone
+        try
+        {
+            ActiveRepairService.instance().getParentRepairSession(parentId1);
+            fail("Expected NoSuchRepairSessionException for aborted session");
+        }
+        catch (NoSuchRepairSessionException e)
+        {
+            // expected
+        }
+
+        // Child of session 1 must be shut down
+        assertTrue(session1.isDone());
+
+        // Parent 2 must still be alive
+        assertNotNull(ActiveRepairService.instance().getParentRepairSession(parentId2));
+
+        // Child of session 2 must NOT have been shut down
+        assertFalse(session2.isDone());
+
+        // Cleanup
+        ActiveRepairService.instance().terminateSessions();
+    }
+
+    @Test
+    public void testNetworkTimeoutErrorCorrect() throws Throwable
+    {
+        /*
+        There are two ways that the repair service can time out during the prepare phase: through a scheduled
+        timeout and through a Timeout error thrown by the underlying network. This test forces the network layer
+        itself to timeout (and return a RequestFailure), and verifies that a timeout error is received.
+         */
+        long previousRpcTimeout = DatabaseDescriptor.getRpcTimeout(TimeUnit.MILLISECONDS);
+        try
+        {
+            DatabaseDescriptor.setRpcTimeout(Integer.MAX_VALUE);
+            // shut down the cluster so that we get a guaranteed timeout. Reset the state for the next test
+            Gossiper.instance.stop();
+            initialized = false;
+            // now try to do a prepare repair
+            List<ColumnFamilyStore> columnFamilyStores = List.of(prepareColumnFamilyStore());
+            Future<?> future = ActiveRepairService.instance().prepareForRepair(nextTimeUUID(), LOCAL, Set.of(LOCAL, REMOTE),
+                                                                              RepairOption.parse(Collections.emptyMap(), IPartitioner.global()),
+                                                                              true, columnFamilyStores);
+            future.get(1, TimeUnit.MINUTES);
+            fail("Expected repair to fail with timeout");
+        }
+        catch (ExecutionException e)
+        {
+            assertTrue("Did not return the correct error message: " + e.getCause().getMessage(),
+                       e.getCause().getMessage().contains("Did not get replies from all endpoints"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setRpcTimeout(previousRpcTimeout);
+        }
+    }
+
+    @Test
+    public void testNetworkTimeoutFromScheduledTimeoutErrorCorrect() throws Throwable
+    {
+        /*
+        There are two ways that the repair service can time out during the prepare phase: through a scheduled
+        timeout and through a Timeout error thrown by the underlying network. This test shortens the scheduled
+        timeout window and forces a timeout, to ensure that the error message returned has the correct message.
+         */
+        long previousRpcTimeout = DatabaseDescriptor.getRpcTimeout(TimeUnit.MILLISECONDS);
+        try
+        {
+            DatabaseDescriptor.setRpcTimeout(20L);
+            // now try to do a prepare repair
+            List<ColumnFamilyStore> columnFamilyStores = List.of(prepareColumnFamilyStore());
+            Future<?> future = ActiveRepairService.instance().prepareForRepair(nextTimeUUID(), LOCAL, Set.of(LOCAL, REMOTE),
+                                                                              RepairOption.parse(Collections.emptyMap(), IPartitioner.global()),
+                                                                              true, columnFamilyStores);
+            future.get(1, TimeUnit.MINUTES);
+            fail("Expected repair to fail with timeout");
+        }
+        catch (ExecutionException e)
+        {
+            assertTrue("Did not return the correct error message: " + e.getCause().getMessage(),
+                       e.getCause().getMessage().contains("Did not get replies from all endpoints"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setRpcTimeout(previousRpcTimeout);
+        }
     }
 
     @Test
@@ -581,5 +740,61 @@ public class ActiveRepairServiceTest
             blocked.awaitUninterruptibly(TASK_SECONDS, TimeUnit.SECONDS);
             complete.countDown();
         }
+    }
+
+    @Test
+    public void testPrepareRepairWithDeadNodes()
+    {
+        Set<Range<Token>> ranges = StorageService.instance.getLocalReplicas(KEYSPACE5).ranges();
+        TimeUUID parentRepairSession = TimeUUID.Generator.nextTimeUUID();
+        List<ColumnFamilyStore> columnFamilyStores = Arrays.asList(prepareColumnFamilyStore());
+        boolean isForcedRepair = false;
+
+        Set<InetAddressAndPort> endpoints = new HashSet<>();
+
+        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
+        Token token = tmd.partitioner.getMinimumToken();
+        IPartitioner partitioner = tmd.partitioner;
+        Util.joinNodeToRing(REMOTE, token, partitioner);
+
+        // Mark remote node as dead
+        Util.markNodeAsDead(REMOTE);
+        endpoints.add(REMOTE);
+
+        RepairOption options = new RepairOption(RepairParallelism.PARALLEL, true, true,
+                                                false, 1, ranges, false, false,
+                                                false, false, PreviewKind.ALL, false,
+                                                false, false, false, false,
+                                                null, null);
+        try
+        {
+            ActiveRepairService.instance().prepareForRepair(parentRepairSession, LOCAL, endpoints, options, isForcedRepair, columnFamilyStores);
+            fail();
+        }
+        catch (RuntimeException ex)
+        {
+            String msg = ex.getMessage();
+            final String expected = "Endpoint not alive";
+            assertTrue(String.format("Did not see expected '%s' message", expected), msg.contains(expected));
+        }
+    }
+
+    @Test
+    public void testCleanUpLiveAndDeadNodes()
+    {
+        TimeUUID parentRepairSession = TimeUUID.Generator.nextTimeUUID();
+        Set<InetAddressAndPort> endpoints = new HashSet<>();
+        endpoints.add(LOCAL);
+
+        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
+        Token token = tmd.partitioner.getMinimumToken();
+        IPartitioner partitioner = tmd.partitioner;
+
+        Util.joinNodeToRing(REMOTE, token, partitioner);
+        Util.markNodeAsDead(REMOTE);
+
+        endpoints.add(REMOTE);
+
+        ActiveRepairService.instance().cleanUp(parentRepairSession, endpoints);
     }
 }

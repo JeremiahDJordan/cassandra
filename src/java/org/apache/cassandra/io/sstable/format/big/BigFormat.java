@@ -57,6 +57,8 @@ import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Legacy bigtable format. Components and approximate lifecycle:
@@ -156,8 +158,13 @@ import org.apache.cassandra.utils.Pair;
 public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWriter>
 {
     public static final String NAME = "big";
+    // the version written in the 4.x storage compatibility modes
+    public static final String STORAGE_COMPATIBILITY_4_VERSION = "nb";
 
-    private final Version latestVersion = new BigVersion(this, BigVersion.current_version);
+    // the version written, "nb" in the 4.x storage compatibility modes, "oa" in the 5.x ones and "pa" in the others
+    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION :
+                                          DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(6) ? "oa" : "pa";
+    private final Version latestVersion = new BigVersion(this, currentVersion);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
     private final BigTableWriterFactory writerFactory = new BigTableWriterFactory();
 
@@ -180,6 +187,11 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
                                                                                FILTER,
                                                                                STATS);
 
+        // Used by CNDB, preserved from CC 4.0
+        private static final Set<Component> REQUIRED_COMPONENTS = ImmutableSet.of(DATA,
+                                                                                  PRIMARY_INDEX,
+                                                                                  STATS);
+
         private static final Set<Component> PRIMARY_COMPONENTS = ImmutableSet.of(DATA,
                                                                                  PRIMARY_INDEX);
 
@@ -200,6 +212,8 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
                                                                              FILTER,
                                                                              SUMMARY,
                                                                              DIGEST,
+                                                                             DIGEST_CRC32C,
+                                                                             DIGEST_CRC64NVME,
                                                                              CRC,
                                                                              TOC);
     }
@@ -252,6 +266,12 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     public Set<Component> allComponents()
     {
         return Components.ALL_COMPONENTS;
+    }
+
+    @Override
+    public Set<Component> requiredComponents()
+    {
+        return Components.REQUIRED_COMPONENTS;
     }
 
     @Override
@@ -401,9 +421,9 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
 
     static class BigVersion extends Version
     {
-        public static final String current_version = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? "nb" :
-                                                     DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6) ? "oa" : "pa";
         public static final String earliest_supported_version = "ma";
+        // the newest version read except in storage compatibility mode CASSANDRA_4, whatever version is written
+        public static final String latest_supported_version = "pa";
 
         // ma (3.0.0): swap bf hash order
         //             store rows natively
@@ -421,6 +441,7 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         //
         // NOTE: When adding a new version:
         //  - Please add it to LegacySSTableTest
+        //  - Please update latest_supported_version
         //  - Please maybe add it to hasOriginatingHostId's regexp
 
         private final boolean isLatestVersion;
@@ -439,38 +460,50 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         private final boolean hasKeyRange;
         private final boolean hasUintDeletionTime;
         private final boolean hasTokenSpaceCoverage;
+        private final boolean indicesAreEncrypted;
+        private final boolean metadataIsEncrypted;
 
         /**
          * CASSANDRA-9067: 4.0 bloom filter representation changed (two longs just swapped)
          * have no 'static' bits caused by using the same upper bits for both bloom filter and token distribution.
          */
         private final boolean hasOldBfFormat;
+        // the version its format writes
+        private final String currentVersion;
 
         BigVersion(BigFormat format, String version)
         {
             super(format, version);
 
-            isLatestVersion = version.compareTo(current_version) == 0;
+            currentVersion = format.currentVersion;
+            boolean oOrLater = version.compareTo("o") >= 0;
+            boolean nOrLater = oOrLater || version.compareTo("n") >= 0;
+            boolean mOrLater = nOrLater || version.compareTo("m") >= 0;
+
+            isLatestVersion = version.compareTo(currentVersion) == 0;
 
             // Note that, we probably forgot to change that to 40 for N version, and therefore we cannot do it now.
             correspondingMessagingVersion = version.compareTo("oa") >= 0 ? MessagingService.VERSION_50 : MessagingService.VERSION_30;
 
-            hasCommitLogLowerBound = version.compareTo("mb") >= 0;
-            hasCommitLogIntervals = version.compareTo("mc") >= 0;
-            hasAccurateMinMax = version.matches("(m[d-z])|(n[a-z])"); // deprecated in 'oa' and to be removed after 'oa'
-            hasLegacyMinMax = version.matches("(m[a-z])|(n[a-z])"); // deprecated in 'oa' and to be removed after 'oa'
+            hasCommitLogLowerBound = mOrLater && version.compareTo("mb") >= 0;
+            hasCommitLogIntervals = mOrLater && version.compareTo("mc") >= 0;
+            hasAccurateMinMax = mOrLater && version.compareTo("md") >= 0 && !oOrLater; // deprecated in 'nc' and to be removed in 'oa'
+            hasLegacyMinMax = mOrLater && !oOrLater; // deprecated in 'nc' and to be removed in 'oa'
             // When adding a new version you might need to add it here
-            hasOriginatingHostId = version.compareTo("nb") >= 0 || version.matches("(m[e-z])");
-            hasMaxCompressedLength = version.compareTo("na") >= 0;
-            hasPendingRepair = version.compareTo("na") >= 0;
-            hasIsTransient = version.compareTo("na") >= 0;
-            hasMetadataChecksum = version.compareTo("na") >= 0;
-            hasOldBfFormat = version.compareTo("na") < 0;
-            hasImprovedMinMax = version.compareTo("oa") >= 0;
-            hasPartitionLevelDeletionPresenceMarker = version.compareTo("oa") >= 0;
-            hasKeyRange = version.compareTo("oa") >= 0;
-            hasUintDeletionTime = version.compareTo("oa") >= 0;
-            hasTokenSpaceCoverage = version.compareTo("oa") >= 0;
+            hasOriginatingHostId = nOrLater && version.compareTo("nb") >= 0 || mOrLater && !nOrLater && version.compareTo("me") >= 0;
+            hasMaxCompressedLength = nOrLater;
+            hasPendingRepair = nOrLater;
+            hasIsTransient = nOrLater;
+            hasMetadataChecksum = nOrLater;
+            hasOldBfFormat = !nOrLater;
+            hasImprovedMinMax = oOrLater;
+            hasPartitionLevelDeletionPresenceMarker = oOrLater;
+            hasKeyRange = oOrLater;
+            hasUintDeletionTime = oOrLater;
+            hasTokenSpaceCoverage = oOrLater;
+            // Encryption is not supported in big format
+            indicesAreEncrypted = false;
+            metadataIsEncrypted = false;
         }
 
         @Override
@@ -564,6 +597,12 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         }
 
         @Override
+        public boolean hasMisplacedPartitionLevelDeletionsPresenceMarker()
+        {
+            return false;
+        }
+
+        @Override
         public boolean hasUIntDeletionTime()
         {
             return hasUintDeletionTime;
@@ -576,15 +615,79 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         }
 
         @Override
+        public boolean indicesAreEncrypted()
+        {
+            return indicesAreEncrypted;
+        }
+        
+        @Override
+        public boolean metadataIsEncrypted()
+        {
+            return metadataIsEncrypted;
+        }
+
+        @Override
         public boolean isCompatible()
         {
-            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= current_version.charAt(0);
+            return isSupported() && !isRefusedByStorageCompatibilityMode();
+        }
+
+        @Override
+        public boolean isRefusedByStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
+        }
+
+        @Override
+        public boolean isNewerThanStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1;
+        }
+
+        private boolean isNewerThan4x()
+        {
+            return isSupported() && version.charAt(0) > STORAGE_COMPATIBILITY_4_VERSION.charAt(0);
+        }
+
+        private boolean isSupported()
+        {
+            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= latest_supported_version.charAt(0);
         }
 
         @Override
         public boolean isCompatibleForStreaming()
         {
-            return isCompatible() && version.charAt(0) == current_version.charAt(0);
+            return isCompatible() && version.charAt(0) == currentVersion.charAt(0);
+        }
+
+        @Override
+        public boolean hasZeroCopyMetadata()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean hasIncrementalNodeSyncMetadata()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean hasMaxColumnValueLengths()
+        {
+            return false;
+        }
+
+        @Override
+        public ByteComparable.Version getByteComparableVersion()
+        {
+            return ByteComparable.Version.OSS41;
+        }
+
+        @Override
+        public boolean hasImplicitlyFrozenTuples()
+        {
+            return true;
         }
     }
 

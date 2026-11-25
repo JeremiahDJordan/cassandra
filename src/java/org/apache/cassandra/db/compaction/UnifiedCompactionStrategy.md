@@ -1,19 +1,19 @@
 <!--
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+# Copyright DataStax, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
 -->
 
 # Unified compaction strategy (UCS)
@@ -212,18 +212,28 @@ a target ratio of $\frac{1200}{100} \cdot \frac 1 4 = 2^{\log_2 3}$, rounded to 
 local token space, thus 4 for the 1/4 span that the compaction covers. Assuming no overwrites and
 deletions, the resulting sstables will be of size 75 MiB, token share 1/16 and density 1200 MiB.
 
+The example above assumes that the node owns the whole token space. Because it is the local token space that is
+split, the density $d$ used to calculate $S$ must be normalized to it, i.e. it must be the size the data would have if
+it covered the whole local token space. The density used to assign sstables to levels is instead normalized to the
+whole token ring (recall that non-locally-owned ranges are excluded from $v$), and must be multiplied by the locally
+owned share of the token ring to calculate $S$. For example, if the node owned a quarter of the token ring, the
+200 MiB memtable above would have a density of 800 MiB for the purpose of assigning it to a level, but it would still
+be split into 4 shards, because it covers the whole local token space and its normalized density is thus 200 MiB.
+If multiple data directories are defined, each directory's token space is split separately, and the density must be
+normalized to the token share of a directory instead.
+
 This sharding mechanism is independent of the compaction specification.
 
 ## Full sharding scheme
 
 This sharding scheme easily admits extensions. In particular, when the size of the data set is expected to grow very
 large, to avoid having to pre-specify a high enough target size to avoid problems with per-sstable overhead, we can
-apply an "SSTable growth" parameter, which determines what part of the density growth should be assigned to increased
+apply an "sstable growth" parameter, which determines what part of the density growth should be assigned to increased
 SSTable size, reducing the growth of the number of shards (and hence non-overlapping sstables).
 
 Additionally, to allow for a mode of operation with a fixed number of shards, and splitting conditional on reaching
-a minimum size, we provide for a "minimum SSTable size" that reduces the base shard count whenever that would result
-in SSTables smaller than the provided minimum.
+a minimum size, we provide for a "minimum sstable size" that reduces the base shard count whenever that would result
+in sstables smaller than the provided minimum.
 
 Generally, the user can specify four sharding parameters:
 
@@ -239,8 +249,8 @@ S =
 \begin{cases}
 1
     & \text{if } d < m \\
-min(2^{\left\lfloor \log_2 \frac d m \right\rfloor}, x)
-    & \text{if } d < mb \text{, where } x \text{ is the largest power of 2 divisor of } b \\
+2^{\left\lfloor \log_2 \frac d m \right\rfloor}
+    & \text{if } d < mb \\
 b
     & \text{if } d < tb \\
 2^{\left\lfloor (1-\lambda) \cdot \log_2 \left( {\frac d t \cdot \frac 1 b}\right)\right\rceil} \cdot b
@@ -262,14 +272,14 @@ Some useful combinations of these parameters:
 ![Graph with lambda 0.5](unified/shards_graph_lambda_0_5.svg)
 
 - Similarly, $\lambda = 1/3$ makes the sstable growth the cubic root of the density growth, i.e. the sstable size
-  grows with the square root of the growth of the shard count. The graph below uses $b=1$ and $t = 1\mathrm{GB}$
+  grows with the square root of the growth of the shard count. The graph below uses $b=1$ and $t = 1\mathrm{GB}$ 
   (note: when $b=1$ the minimal size has no effect):
 
 ![Graph with lambda 0.33](unified/shards_graph_lambda_0_33.svg)
 
 - A growth component of 1 constructs a hierarchy with exactly $b$ shards at every level. Combined with a minumum
-  sstable size, this defines a mode of operation where we use a pre-specified
-  number of shards, but split only after reaching a minimum size. Illustrated below for $b=10$ and $m=100\mathrm{MB}$
+  sstable size, this defines a mode of operation similar to UCS V1 (as used in DSE 6.8), where we use a pre-specified
+  number of shards, but split only after reaching a minimum size. Illustrated below for $b=10$ and $m=100\mathrm{MB}$ 
   (note: the target sstable size is irrelevant when $\lambda=1$):
 
 ![Graph with lambda 1](unified/shards_graph_lambda_1.svg)
@@ -306,8 +316,8 @@ than this set alone.
 
 It is possible for our sharding scheme to end up constructing sstables spanning differently-sized shards for the same
 level. One clear example is the case of levelled compaction, where, for example, sstables enter at some density, and
-after the first compaction the result &mdash; being 2x bigger than that density &mdash; is split in the middle because 
-it has double the density. As another sstable enters the same level, we will have separate overlap sets for the first 
+after the first compaction the result &mdash; being 2x bigger than that density &mdash; is split in the middle because
+it has double the density. As another sstable enters the same level, we will have separate overlap sets for the first
 and second half of that older sstable; to be efficient, the compaction that is triggered next needs to select both.
 
 To deal with this and any other cases of partial overlap, the compaction strategy will transitively extend
@@ -337,18 +347,59 @@ is split on each output shard boundary and results in a single sstable for each 
 create sstables that span many partitions and that will thus progress nicely through the normal processing in the
 next levels of the hierarchy.
 
-## Selecting the compaction to run
+## Prioritization of compactions
 
 Compaction strategies aim to minimize the read amplification of queries, which is defined by the number of sstables
-that overlap on any given key. In order to do this most efficiently in situations where compaction is late, we select
-a compaction bucket whose overlap is the highest among the possible choices. If there are multiple such choices, we 
-choose one uniformly randomly within each level, and between the levels we prefer the lowest level (as this is expected 
-to cover a larger fraction of the token space for the same amount of work).
+that overlap on any given key. In order to do this most efficiently in situations where compaction is late, we
+prioritize compaction buckets whose overlap is higher. If there are multiple such choices, we choose one uniformly
+randomly within each level, and between the levels we prefer the lowest level (as this is expected to cover a larger
+fraction of the token space for the same amount of work).
 
-Under sustained load, this mechanism prevents the accumulation of sstables on some level that could sometimes happen 
-with legacy strategies (e.g. all resources consumed by L0 and sstables accumulating on L1) and can lead to a 
-steady state where compactions always use more sstables than the assigned threshold and fan factor and maintain a tiered
-hierarchy based on the lowest overlap they are able to maintain for the load.
+Under sustained load, this mechanism in combination with the above prevents the accumulation of sstables on some level
+that could sometimes happen with legacy strategies (e.g. all resources consumed by L0 and sstables accumulating on L1)
+and can lead to a steady state where compactions always use more sstables than the assigned threshold and fan factor and
+maintain a tiered hierarchy based on the lowest overlap they are able to maintain for the load.
+
+## Compaction thread allocation
+
+Because of sharding, UCS can do more compactions in parallel. This is especially true for higher levels of the
+hierarchy, where we would often end up with 10s or 100s of pending compactions in a very short time as new data pushes 
+all shards over the threshold at almost the same time.
+
+The above can cause all compaction threads to start work on such levels, starving other levels of computing resources
+to run. The starvation is especially apparent for level 0, where new sstables quickly accummulate and increase overlap. 
+This is a real but manageable problem when sstables are small, where the short compaction time combined with the 
+prioritization mechanism above can improve the situation relatively quickly.
+
+However, with higher lambdas (especially in fixed shards mode), higher-level compactions can take a very long time and 
+will often hog all available threads, causing very large accummulations of sstables on the lowest levels that can remain
+present for a long time and cause significant problems. To prevent this, UCS will by default limit the number of threads
+that can perform higher-level compactions to only a fair share of the total number of threads. This is fully
+configurable through parameters for a number of thread reservations, as well as a reservation mode (`per_level` or 
+`level_or_below`). 
+
+When the number of reservations is 0, the mode does not matter and all compaction threads are assigned according to the 
+prioritization explained in the previous paragraph. This provides the best utilization of compaction threads in the 
+system and works well with small sstable sizes. Even in these cases, it will result in small spikes of sstable overlap 
+on lower levels of the hierarchy when compactions on top levels are initiated.
+
+In `per-level` mode, when the number of reservations is set to an integer, UCS will reserve that many threads for each
+level of the hierarchy and assign work to the rest of the threads according to the prioritization above. Some threads 
+will be idle if no work is needed on the associated level. UCS will also reserve the given number of threads for the top
+level before it needs any compaction, to be able to respond to a new need quickly.
+
+When the number of reservations is set to `max`, or exceeds the number of available threads divided by the number of 
+levels, UCS will reserve the integer part of that ratio for each level, and will assign the remainder according
+to the prioritization, but only up to one additional compaction per level. This setting provides better smoothness, 
+reducing or fully eliminating the overlap spikes, and is imperative when sstables can grow large (i.e. with higher
+lambda). The downside of this setting is that this means fewer compaction threads will be actively used. This is thus 
+best combined with higher compaction thread counts.
+
+Using the `level_and_below` mode splits the threads as above, but makes threads for higher levels available for 
+lower-level work. In other words, it only limits the resources that higher levels may use: up to the given number plus
+any remainder for the top level, up to two times that number plus the remainder for the top two levels and so on. This 
+still solves the original problem (higher-level compactions starving low levels of resources) while making better use of
+the compaction threads. This is the mode (with `max` reservations) used by default.
 
 ## Output shard parallelization
 
@@ -382,6 +433,113 @@ limited to a number specified as a parameter of the operation (e.g. `nodetool co
 compaction thread count by default. Using a jobs of 0 will let the compaction use all available threads and run
 as quickly as possible, but this will prevent other compaction operations from running until it completes and thus
 should be used with caution, only while the database is known to not receive any writes.
+
+When [time-driven levels](#time-driven-levels) are configured, major compaction applies **within** each time bucket
+independently. SSTables from different time buckets are never compacted together, even during a
+user-triggered major compaction (e.g. via `nodetool compact`). Each bucket's SSTables are
+major-compacted separately, producing distinct output files per bucket.
+
+## Time-driven levels
+
+To support time-partitioned workloads (similar to DateTieredCompactionStrategy or
+TimeWindowCompactionStrategy), UCS allows partitioning SSTables into separate compaction arenas
+based on the age of the data (determined by the SSTable's minimum timestamp).
+
+Time-driven levels are defined within the `scaling_parameters` option using semicolon-separated
+segments:
+1. **`until <duration>` (Transient young period)**: SSTables whose age (now - minimum timestamp)
+   is less than the duration are matched by this segment. Multiple `until` segments can be
+   defined; they must be ordered by strictly increasing duration.
+2. **`every <duration>` (Repeating time-window)**: Older SSTables (whose age is greater than all
+   `until` segments) are partitioned into fixed-size repeating time windows of the specified
+   duration. The window boundaries align to multiples of the duration since the Unix epoch.
+3. **Plain/unqualified scaling parameters**: The final segment in the list can also be plain
+   scaling parameters, which act as the catch-all for all remaining (older) SSTables.
+
+The durations in `until` segments are absolute ages measured from the current time, not consecutive spans: in
+`T4 until 30m; T2 until 1h; L1000000` the first segment covers data younger than 30 minutes, the second data
+between 30 minutes and 1 hour old, and the last everything older. This is also why the durations must strictly
+increase — repeating a duration would leave the later segment unreachable, and is rejected when the option is
+validated.
+
+### Configuration Examples
+
+- **`T4 until 1d; L1000000 every 1d`**:
+  - SSTables younger than 1 day fall into the transient `until 1d` bucket and use tiered compaction
+    with fanout 4 (`T4`).
+  - SSTables older than 1 day are partitioned into fixed 1-day windows starting from the Unix epoch,
+    and each window is compacted independently using aggressive leveling (`L1000000`) inside that
+    window to merge all data into a single run.
+- **`T4 until 1d; T2 until 1w; L10`**:
+  - SSTables younger than 1 day fall into the `until 1d` bucket and use `T4` tiered compaction.
+  - SSTables between 1 day and 1 week old fall into the `until 1w` bucket and use `T2` tiered
+    compaction.
+  - SSTables older than 1 week fall into the base bucket and use `L10` leveled compaction.
+- **`T4 every 1d`**:
+  - All SSTables are partitioned into fixed 1-day windows, and each window is compacted
+    independently using `T4` tiered compaction (similar to traditional TWCS).
+
+### Regular Major Compaction of Closed Windows
+
+For time-series or time-partitioned workloads, it is often desirable to regularly perform a major
+compaction on older, closed windows. This merges all SSTables within each closed window into a single
+sorted run, which maximizes tombstone clearance and minimizes read amplification for historical data.
+
+This can be achieved under UCS by defining an older bucket with aggressive leveling (e.g., using `L1000000`
+as the scaling parameter). Because leveling with such a high fanout effectively limits the level structure
+to a single level (Level 0) with a massive capacity, UCS will automatically compact all SSTables that fall
+into that window into a single SSTable once the window is closed and no new data is being written to it.
+
+For example, with the configuration `T4 until 1d; L1000000 every 1d`:
+- During the first day, incoming data is compacted using `T4` (tiered compaction), which keeps write
+  amplification low.
+- Once the data becomes older than 1 day, it graduates to the repeating `every 1d` windows.
+- Each 1-day window is managed as a separate arena with `L1000000`. Once a window stops receiving new
+  writes, UCS triggers a compaction that merges all of its SSTables into a single file, effectively
+  performing a major compaction for that day's window.
+
+### SSTable Size Adjustment (Stranded SSTable Prevention)
+
+In time-window systems, traffic fluctuations can cause some windows to contain much smaller
+SSTables than normal. For example, if a node is configured with `T4 until 1d; L4` (where older
+data uses leveled compaction $L4$), a typical day might produce $16\text{ GiB}$ SSTables that end
+up on Level 2 in the older arena. However, a lower-traffic day might result in a $5\text{ GiB}$
+SSTable that falls on Level 1. Because subsequent days return to normal, this smaller SSTable
+remains on Level 1 and is never compacted, preventing tombstone clearance.
+
+To prevent stranded SSTables and avoid sudden base size fluctuations as large SSTables graduate to
+older buckets, UCS dynamically adjusts the Level 0 boundary (base SSTable size) of each older
+bucket.
+
+During the compaction planning phase, for each bucket $B$, UCS determines:
+1. **`youngerMaxDensity`**: The maximum density (size) among active SSTables currently present in
+   buckets younger than $B$.
+2. **`olderMinDensity`**: The minimum density (size) of any SSTable currently present in bucket $B$
+   itself.
+
+The base SSTable size for bucket $B$ is then adjusted to be the maximum of the configured base
+size, the younger maximum density, and the older minimum density:
+
+$$\text{baseSSTableSize}_B = \max(\text{baseSSTableSize}, \text{youngerMaxDensity}, \text{olderMinDensity})$$
+
+All three quantities are compared in density units, i.e. the configured base sstable size is divided by the
+data directory's share of the token ring before the maximum is taken.
+
+This ensures that:
+- Any SSTable entering an older bucket that is smaller than or equal to the size of data produced
+  by younger buckets starts at Level 0, allowing it to compact properly.
+- As large SSTables graduate from the younger bucket to the older bucket, the base size of the older
+  bucket does not drop suddenly (which would otherwise strand the graduated SSTables on higher
+  levels), since `olderMinDensity` holds the base size steady at the size of the graduated
+  SSTables.
+
+### Applicability
+
+An sstable's age comes from its minimum timestamp, which compaction recomputes over the data that survives it:
+superseded cells are dropped, so the output of a compaction can be younger than its inputs. On an append-only,
+time-series-shaped table this is exactly what is wanted. On an overwrite-heavy table it means sstables can keep
+re-entering the youngest bucket and data may never reach the oldest one, so a tombstone-clearing tier such as
+`L1000000` may never fire.
 
 ## Differences with STCS and LCS
 
@@ -440,7 +598,7 @@ the span of the lower-density ones.
 
 UCS accepts these compaction strategy parameters:
 
-* **scaling_parameters**. A list of per-level scaling parameters, specified as L*f*, T*f*, N, or an integer value
+* `scaling_parameters` A list of per-level scaling parameters, specified as L*f*, T*f*, N, or an integer value
   specifying $w$ directly. If more levels are present than the length of this list, the last value is used for all
   higher levels. Often this will be a single parameter, specifying the behaviour for all levels of the
   hierarchy.  
@@ -452,24 +610,31 @@ UCS accepts these compaction strategy parameters:
   expense of making reads more difficult.  
   N is the middle ground that has the features of levelled (one sstable run per level) as well as tiered (one
   compaction to be promoted to the next level) and a fan factor of 2. This can also be specified as T2 or L2.  
-  The default value is T4, matching the default STCS behaviour with threshold 4. To select an equivalent of LCS
-  with its default fan factor 10, use L10.
-* **target_sstable_size**. The target sstable size $t$, specified as a human-friendly size in bytes (e.g. 100 MiB =
+  The default value is T4, matching the default STCS behaviour with threshold 4. The default value in vector mode (see
+  paragraph below) is L10, equivalent to LCS with its default fan factor 10.  
+  Time-driven levels can also be configured by suffixing scaling parameter segments with
+  `until <duration>` or `every <duration>`, separated by semicolons. For example,
+  `T4 until 1d; L1000000 every 1d` configures tiered compaction ($T4$) for data younger than 1 day,
+  and repeating 1-day windows with aggressive leveling ($L1000000$) for older data. See the
+  [Time-driven levels](#time-driven-levels) section above for more details.
+* `target_sstable_size` The target sstable size $t$, specified as a human-friendly size in bytes (e.g. 100 MiB =
   $100\cdot 2^{20}$ B or (10 MB = 10,000,000 B)). The strategy will split data in shards that aim to produce sstables
   of size between $t / \sqrt 2$ and $t \cdot \sqrt 2$.  
   Smaller sstables improve streaming and repair, and make compactions shorter. On the other hand, each sstable
   on disk has a non-trivial in-memory footprint that also affects garbage collection times.  
-  Increase this if the memory pressure from the number of sstables in the system becomes too high.  
-  The default value is 1 GiB.
-* **base_shard_count**. The minimum number of shards $b$, used for levels with the smallest density. This gives the
+  Increase this if the memory pressure from the number of sstables in the system becomes too high. Also see
+  `sstable_growth` below.  
+  The default value is 1 GiB. The default value in vector mode is 5GiB.
+* `base_shard_count` The minimum number of shards $b$, used for levels with the smallest density. This gives the
   minimum compaction concurrency for the lowest levels. A low number would result in larger L0 sstables but may limit
-  the overall maximum write throughput (as every piece of data has to go through L0). The base shard count only applies after `min_sstable_size` is reached. 
-  The default value is 4 for all tables
-* **sstable_growth** The sstable growth component $\lambda$, applied as a factor in the shard exponent calculation.
+  the overall maximum write throughput (as every piece of data has to go through L0). The base shard count only applies 
+  after `min_sstable_size` is reached.  
+  The default value is 4. The default value in vector mode is 1. 
+* `sstable_growth` The sstable growth component $\lambda$, applied as a factor in the shard exponent calculation.
   This is a number between 0 and 1 that controls what part of the density growth should apply to individual sstable
   size and what part should increase the number of shards. Using a value of 1 has the effect of fixing the shard
   count to the base value. Using 0.5 makes the shard count and sstable size grow with the square root of the density
-  growth.
+  growth.  
   This is useful to decrease the sheer number of sstables that will be created for very large data sets. For
   example, without growth correction a data set of 10TiB with 1GiB target size would result in over 10k sstables,
   which may present as too much overhead both as on-heap memory used by per-sstable structures as well as time to look
@@ -477,34 +642,63 @@ UCS accepts these compaction strategy parameters:
   in this scenario (with base count 4) will reduce the potential number of sstables to ~160 of ~64GiB, which is still
   manageable both as memory overhead and individual compaction duration and space overhead. The balance between the
   two can be further tweaked by increasing $\lambda$ to get fewer but bigger sstables on the top level, and decreasing
-  it to favour a higher count of smaller sstables. The default value is 0.333 meaning the sstable size
-  grows with the square root of the growth of the shard count.
-* **min_sstable_size** The minimum sstable size $m$, applicable when the base shard count will result is sstables
+  it to favour a higher count of smaller sstables.  
+  The default value is 0.333 meaning the sstable size grows with the square root of the growth of the shard count.
+  The default value in vector mode is 1 which means the shard count will be fixed to the base value.
+* `min_sstable_size` The minimum sstable size $m$, applicable when the base shard count will result is sstables
   that are considered too small. If set, the strategy will split the space into fewer than the base count shards, to
-  make the estimated sstables size at least as large as this value. A value of 0 disables this feature.
-  The default value is 100MiB.
-* **parallelize_output_shards**. Enables or disables parallelization of compaction tasks for the output shards of a
+  make the estimated sstables size at least as large as this value. A value of 0 disables this feature. 
+  A value of `auto` sets the minimum sstable size to the size of sstables resulting from flushes. 
+  The default value is 100MiB. The default value in vector mode is 1GiB.
+* `reserved_threads` Specifies the number of threads to reserve per level. Any remaining threads will take
+  work according to the prioritization mechanism (i.e. higher overlap first). Higher reservations mean better
+  responsiveness of the compaction strategy to new work, or smoother performance, at the expense of reducing the
+  overall utilization of compaction threads. Higher values work best with high `concurrent_compactors` values.  
+  The default value is `max`, which spreads all threads as close to evenly between levels as possible. It is recommended
+  to keep this option and the next at their defaults, which should offer a good balance between responsiveness and
+  thread utilization.
+* `reservations_type` Specifies whether reservations can be used by lower levels. If set to `per_level`, the
+  reservations are only used by the specific level. If set to `level_or_below`, the reservations can be used by this
+  level as well as any one below it.  
+  The default value is `level_or_below`.
+* `parallelize_output_shards` Enables or disables parallelization of compaction tasks for the output shards of a
   compaction. This can dramatically improve compaction throughput especially on the lowest levels of the hierarchy,
   but disables early open and thus may be less efficient when compaction is configured to produce very large
   sstables.   
   The default value is `true`.
-* **expired_sstable_check_frequency_seconds**. Determines how often to check for expired SSTables.  
+* `expired_sstable_check_frequency_seconds` Determines how often to check for expired SSTables.  
   The default value is 10 minutes.
-* **max_sstables_per_shard_factor**. Limits the number of sstables per shard. If the number of sstables in a shard
-  exceeds this factor times the level's fanout, a major compaction of that shard (and of any shard sharing an sstable
-  with it) is triggered.
-  Some conditions like slow writes can lead to sstables being very small, and never overlap with enough other sstables
+* `num_shards` Specifying this switches the strategy to UCS V1 mode, where the number of shards is fixed, but a
+  minimum sstable size applies for the lowest levels. Provided for compatibility with DSE 6.8's UCS implementation.
+  Sets $b$ to the specified value, $\lambda$ to 1, and the default minimum sstable size to 'auto'.  
+  Disabled by default and cannot be used in combination with `base_shard_count`, `target_sstable_size` or
+  `sstable_growth`.
+* `max_sstables_per_shard_factor` Limits the number of SSTables per shard. If the number of sstables in a shard
+  exceeds this factor times the shard compaction threshold, a major compaction of the shard will be triggered.
+  Some conditions like slow writes can lead to SSTables being very small, and never overlap with enough other SSTables
   to be compacted.
-  So this setting is useful to prevent the number of sstables in a shard from growing too large, which can cause
-  problems due to the per-sstable overhead. Also these small sstables may still have overlaps even if under the
-  compaction threshold (eg. due to write replicas) and never compacting them wastes storage space.
+  So this setting is useful to prevent the number of SSTables in a shard from growing too large, which can cause
+  problems due to the per-sstable overhead. Also these small SSTables may still have overlaps even if under the
+  compaction threshold (eg. due to write replicas) and never compacting them wastes storage space.  
   A value of 0 disables this check.  
   The default value is 10.
 
-In **cassandra.yaml**:
+All UCS options can also be supplied as system properties, using the prefix `unified_compaction.`, e.g. 
+`-Dunified_compaction.sstable_growth=0.5` sets the default `sstable_growth` to 0.5.
 
-* **concurrent_compactors**. The number of compaction threads available. Higher values increase compaction performance
-  but may increase read and write latencies.
+In addition to this, the strategy permits different defaults to be applied to tables that have a vector column when the 
+system property `unified_compaction.override_ucs_config_for_vector_tables` is set to `true`. If this is enabled and the
+table has a column of type `vector`, the "vector mode" defaults in the list above apply. These vector defaults can be 
+altered using the prefix `unified_compaction.vector_`, e.g. 
+`-Dunified_compaction.vector_sstable_growth=1` in combination with 
+`-Dunified_compaction.override_ucs_config_for_vector_tables=true` sets the growth to 1 only for tables with a vector
+column.
+
+In `cassandra.yaml`:
+
+* `concurrent_compactors` The number of compaction threads available. Higher values increase compaction performance
+  but may increase read and write latencies. Combine a high compactor count with thread reservations for more consistent
+  performance with sustained loads.
 
 [^1]: Note: in addition to TRANSITIVE, "overlap inclusion methods" of NONE and SINGLE are also implemented for
     experimentation, but they are not recommended for the UCS sharding scheme.

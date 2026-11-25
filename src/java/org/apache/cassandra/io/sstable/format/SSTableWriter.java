@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -47,12 +48,14 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.compress.CompressionMetadataReaderType;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
+import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
@@ -71,7 +74,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * {@link Builder}, a {@link ILifecycleTransaction} and {@link SSTable.Owner} instances. Implementing classes should
  * not extend that list and all the additional properties should be included in the builder.
  */
-public abstract class SSTableWriter extends SSTable implements Transactional
+public abstract class SSTableWriter extends SSTable implements Transactional, SSTableDataSink
 {
     private final static Logger logger = LoggerFactory.getLogger(SSTableWriter.class);
 
@@ -116,7 +119,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         // sstable files were created before the sstable is registered in the lifecycle transaction, which may lead
         // to a race such that the sstable is listed as completed due to the lack of the transaction file before
         // anything is actually written to it.
-        Set<Component> existingComponents = Sets.filter(components, c -> descriptor.fileFor(c).exists());
+        Set<Component> existingComponents = Sets.filter(components(), c -> descriptor.fileFor(c).exists());
         assert existingComponents.isEmpty() : String.format("Cannot create a new SSTable in directory %s as component files %s already exist there",
                                                             descriptor.directory,
                                                             existingComponents);
@@ -129,7 +132,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional
             this.observers = Collections.unmodifiableList(observers);
             for (Index.Group group : builder.getIndexGroups())
             {
-                SSTableFlushObserver observer = group.getFlushObserver(descriptor, txn, metadata.getLocal());
+                SSTableFlushObserver observer = group.getFlushObserver(descriptor, txn, metadata.getLocal(), keyCount);
                 if (observer != null)
                 {
                     observer.begin();
@@ -160,7 +163,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         logger.warn("Failed to open " + descriptor + " for writing", ex);
         for (int i = observers.size()-1; i >= 0; i--)
             observers.get(i).abort(ex);
-        descriptor.getFormat().deleteOrphanedComponents(descriptor, components);
+        descriptor.getFormat().deleteOrphanedComponents(descriptor, components());
         txn.untrackNew(this);
     }
 
@@ -243,10 +246,15 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         return this;
     }
 
-    public void setOpenResult(boolean openResult)
-    {
-        txnProxy.openResult = openResult;
-    }
+    /**
+     * Open the resultant SSTableReader after it has been fully written.
+     *
+     * @param storageHandler the underlying storage handler. This is used in case of a failure opening the
+     *                       SSTableReader to call the `StorageHandler#onOpeningWrittenSSTableFailure` callback, which
+     *                       in some implementations may attempt to recover from the error. If `null`, the said callback
+     *                       will not be called on failure.
+     */
+    public abstract void openResult(@Nullable StorageHandler storageHandler);
 
     /**
      * Open the resultant SSTableReader before it has been fully written.
@@ -268,11 +276,27 @@ public abstract class SSTableWriter extends SSTable implements Transactional
 
     protected abstract SSTableReader openFinal(SSTableReader.OpenReason openReason);
 
-    public SSTableReader finish(boolean openResult)
+    /**
+     * @return the compression parameters the data file is written with ({@link CompressionParams#noCompression()} if
+     * it is not compressed), which the sstable metadata takes its encryptor from. Writers that know them should
+     * override this; the default implementation reads them back from the compression info file written by the data
+     * writer, if any, unless the version does not encrypt metadata (e.g. BIG): then the parameters do not matter, and
+     * {@link CompressionParams#noCompression()} is returned without reading the file.
+     */
+    protected CompressionParams dataCompressionParams()
     {
-        this.setOpenResult(openResult);
-        observers.forEach(SSTableFlushObserver::complete);
-        txnProxy.finish();
+        if (!descriptor.version.metadataIsEncrypted())
+            return CompressionParams.noCompression();
+        CompressionParams params = CompressionInfoComponent.readCompressionParamsIfExists(descriptor, CompressionMetadataReaderType.WRITE_TIME);
+        return params != null ? params : CompressionParams.noCompression();
+    }
+
+    public SSTableReader finish(boolean openResult, @Nullable StorageHandler storageHandler)
+    {
+        prepareToCommit();
+        if (openResult)
+            openResult(storageHandler);
+        txnProxy.commit();
         return finished();
     }
 
@@ -289,7 +313,28 @@ public abstract class SSTableWriter extends SSTable implements Transactional
     // finalise our state on disk, including renaming
     public final void prepareToCommit()
     {
-        txnProxy.prepareToCommit();
+        Throwable err = null;
+        try
+        {
+            txnProxy.prepareToCommit();
+        }
+        catch (Throwable t)
+        {
+            err = t;
+            throw t;
+        }
+        finally
+        {
+            // do not notify in case of error
+            if (err == null)
+            {
+                // need to generate all index files before commit, so they will be included in txn log
+                observers.forEach(obs -> obs.complete(this));
+
+                // track newly written sstable after index files are written
+                txn.trackNewWritten(this);
+            }
+         }
     }
 
     // notify sstable flush observer about sstable writer switched
@@ -300,46 +345,68 @@ public abstract class SSTableWriter extends SSTable implements Transactional
 
     public final Throwable commit(Throwable accumulate)
     {
-        try
-        {
-            observers.forEach(SSTableFlushObserver::complete);
-        }
-        catch (Throwable t)
-        {
-            // Return without advancing to COMMITTED, which will trigger abort() when the Transactional closes...
-            return Throwables.merge(accumulate, t);
-        }
-
         return txnProxy.commit(accumulate);
     }
 
     public final Throwable abort(Throwable accumulate)
     {
+        Throwable cause = accumulate;
         try
         {
-            return txnProxy.abort(accumulate);
+            accumulate = txnProxy.abort(accumulate);
         }
         finally
         {
-            observers.forEach(observer -> observer.abort(accumulate));
+            accumulate = abortObservers(cause, accumulate);
         }
+        return accumulate;
     }
 
     public final void close()
     {
-        txnProxy.close();
+        // a writer closed before it is committed or aborted is aborted, observers included
+        switch (txnProxy.state())
+        {
+            case COMMITTED:
+            case ABORTED:
+                txnProxy.close();
+                break;
+            default:
+                abort();
+        }
     }
 
     public final void abort()
     {
+        Throwable accumulate = null;
         try
         {
             txnProxy.abort();
         }
-        finally
+        catch (Throwable t)
         {
-            observers.forEach(observer -> observer.abort(null));
+            accumulate = t;
         }
+        Throwables.maybeFail(abortObservers(null, accumulate));
+    }
+
+    // every observer is aborted, whatever another one throws
+    private Throwable abortObservers(Throwable cause, Throwable accumulate)
+    {
+        for (SSTableFlushObserver observer : observers)
+        {
+            try
+            {
+                observer.abort(cause);
+            }
+            catch (Throwable t)
+            {
+                // an observer may rethrow the cause, or what another observer threw: an error can't suppress itself
+                if (t != accumulate)
+                    accumulate = Throwables.merge(accumulate, t);
+            }
+        }
+        return accumulate;
     }
 
     protected final Map<MetadataType, MetadataComponent> finalizeMetadata()
@@ -352,11 +419,6 @@ public abstract class SSTableWriter extends SSTable implements Transactional
                                                   header,
                                                   first.retainable().getKey(),
                                                   last.retainable().getKey());
-    }
-
-    protected StatsMetadata statsMetadata()
-    {
-        return (StatsMetadata) finalizeMetadata().get(MetadataType.STATS);
     }
 
     public void releaseMetadataOverhead()
@@ -382,7 +444,6 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         private final Supplier<ImmutableList<Transactional>> transactionals;
 
         private SSTableReader finalReader;
-        private boolean openResult;
         private boolean finalReaderAccessed;
 
         public TransactionalProxy(Supplier<ImmutableList<Transactional>> transactionals)
@@ -390,17 +451,64 @@ public abstract class SSTableWriter extends SSTable implements Transactional
             this.transactionals = transactionals;
         }
 
+        public void openResult(@Nullable StorageHandler storageHandler)
+        {
+            openResultInternal(storageHandler);
+        }
+
         // finalise our state on disk, including renaming
         protected void doPrepare()
         {
             transactionals.get().forEach(Transactional::prepareToCommit);
-            new StatsComponent(finalizeMetadata()).save(descriptor);
+            new StatsComponent(descriptor, finalizeMetadata()).save(descriptor, dataCompressionParams());
 
             // save the table of components
-            TOCComponent.updateTOC(descriptor, components);
+            TOCComponent.updateTOC(descriptor, components());
+        }
 
-            if (openResult)
+        protected void openResultInternal(@Nullable StorageHandler storageHandler)
+        {
+            try
+            {
                 finalReader = openFinal(SSTableReader.OpenReason.NORMAL);
+            }
+            catch (Throwable t)
+            {
+                if (storageHandler != null)
+                {
+                    Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
+                    StatsMetadata stats = (StatsMetadata) finalMetadata.get(MetadataType.STATS);
+
+                    // Try to get file pointers, but handle the case where channels may already be closed
+                    long compressedSize = 0;
+                    long uncompressedSize = 0;
+                    try
+                    {
+                        compressedSize = getOnDiskFilePointer();
+                        uncompressedSize = getFilePointer();
+                    }
+                    catch (IllegalStateException e)
+                    {
+                        // Channel may already be closed due to the error - use 0 as fallback
+                        logger.debug("Could not get file pointers after error (channel likely closed): {}", e.getMessage());
+                    }
+
+                    finalReader = storageHandler.onOpeningWrittenSSTableFailure(SSTableReader.OpenReason.NORMAL,
+                                                                                descriptor,
+                                                                                components(),
+                                                                                compressedSize,
+                                                                                uncompressedSize,
+                                                                                stats,
+                                                                                first,
+                                                                                last,
+                                                                                stats.totalRows,
+                                                                                t);
+                }
+                else
+                {
+                    throw Throwables.unchecked(t);
+                }
+            }
         }
 
         protected Throwable doCommit(Throwable accumulate)
@@ -511,7 +619,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         {
             checkNotNull(getTableMetadataRef());
 
-            addComponents(ImmutableSet.of(Components.DATA, Components.STATS, Components.DIGEST, Components.TOC));
+            addComponents(ImmutableSet.of(Components.DATA, Components.STATS, DataComponent.digestComponent, Components.TOC));
 
             if (getCompressionParams().isEnabled())
             {
@@ -535,7 +643,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional
             Set<Component> components = new HashSet<>();
             for (Index.Group group : indexGroups)
             {
-                components.addAll(group.getComponents());
+                components.addAll(group.componentsForNewSSTable());
             }
 
             return components;

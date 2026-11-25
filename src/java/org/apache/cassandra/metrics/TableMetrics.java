@@ -18,20 +18,25 @@
 package org.apache.cassandra.metrics;
 
 import java.lang.ref.WeakReference;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
+import javax.annotation.Nullable;
 
 import com.codahale.metrics.CachedGauge;
 import com.codahale.metrics.Counter;
@@ -41,15 +46,21 @@ import com.codahale.metrics.Meter;
 import com.codahale.metrics.Metric;
 import com.codahale.metrics.Timer;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 
 import org.apache.commons.lang3.ArrayUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
@@ -63,10 +74,13 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.metrics.Sampler.SamplerType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.ExpMovingAverage;
+import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.MovingAverage;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
 
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
@@ -83,6 +97,66 @@ public class TableMetrics
     public static final String INDEX_TYPE_NAME = "IndexTable";
     public static final String ALIAS_TYPE_NAME = "ColumnFamily";
     public static final String INDEX_ALIAS_TYPE_NAME = "IndexColumnFamily";
+    // CNDB will set this to MetricsAggregation.AGGREGATED in order to support large number of tenants and dedicated
+    // tenants with a large number of tables
+    public static final String TABLE_METRICS_DEFAULT_HISTOGRAMS_AGGREGATION =
+    CassandraRelevantProperties.TABLE_METRICS_DEFAULT_HISTOGRAMS_AGGREGATION.getString();
+
+    // CNDB will set this to false as it does not need global metrics since the aggregation is done in Prometheus
+    public static final boolean EXPORT_GLOBAL_METRICS = CassandraRelevantProperties.TABLE_METRICS_EXPORT_GLOBALS.getBoolean();
+
+    private static final Logger logger = LoggerFactory.getLogger(TableMetrics.class);
+
+    public static final String TABLE_EXTENSIONS_HISTOGRAMS_METRICS_KEY = "HISTOGRAM_METRICS";
+
+    @VisibleForTesting // Length of the caching period for estimated partition count. Changed by tests.
+    static long ESTIMATED_PARTITION_COUNT_CACHE_PERIOD_SECONDS = TimeUnit.MINUTES.toSeconds(5);
+
+    public enum MetricsAggregation
+    {
+        AGGREGATED((byte) 0x00),
+        INDIVIDUAL((byte) 0x01);
+
+        public final byte val;
+
+        MetricsAggregation(byte val)
+        {
+            this.val = val;
+        }
+
+        public static MetricsAggregation fromMetadata(TableMetadata metadata)
+        {
+            MetricsAggregation defaultValue = MetricsAggregation.valueOf(TABLE_METRICS_DEFAULT_HISTOGRAMS_AGGREGATION);
+            ByteBuffer bb = null;
+            try
+            {
+                bb = metadata.params.extensions.get(TABLE_EXTENSIONS_HISTOGRAMS_METRICS_KEY);
+                return bb == null ? defaultValue : MetricsAggregation.fromByte(bb.get(bb.position())); // do not change the position of the ByteBuffer!
+            }
+            catch (BufferUnderflowException | IllegalStateException ex)
+            {
+                logger.error("Failed to decode metadata extensions for metrics aggregation ({}), using default value {}", bb, defaultValue);
+                return defaultValue;
+            }
+        }
+
+        public static MetricsAggregation fromByte(byte val) throws IllegalStateException
+        {
+            for (MetricsAggregation aggr : values())
+            {
+                if (aggr.val == val)
+                    return aggr;
+            }
+
+            throw new IllegalStateException("Invalid byte: " + val);
+        }
+
+        public String asCQLString()
+        {
+            return "0x" + Hex.bytesToHex(val);
+        }
+    }
+
     /**
      * stores metrics that will be rolled into a single global metric
      */
@@ -91,14 +165,11 @@ public class TableMetrics
     private static final MetricNameFactory GLOBAL_FACTORY = new AllTableMetricNameFactory(TYPE_NAME);
     private static final MetricNameFactory GLOBAL_ALIAS_FACTORY = new AllTableMetricNameFactory(ALIAS_TYPE_NAME);
 
-    @VisibleForTesting // Length of the caching period for estimated partition count. Changed by tests.
-    static long ESTIMATED_PARTITION_COUNT_CACHE_PERIOD_SECONDS = TimeUnit.MINUTES.toSeconds(5);
-
-    public final static LatencyMetrics GLOBAL_READ_LATENCY = new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Read");
-    public final static LatencyMetrics GLOBAL_WRITE_LATENCY = new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Write");
-    public final static LatencyMetrics GLOBAL_RANGE_LATENCY = new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Range");
-    public final static LatencyMetrics GLOBAL_KEY_MIGRATION_LATENCY = new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "KeyMigration");
-    public final static LatencyMetrics GLOBAL_RANGE_MIGRATION_LATENCY = new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "RangeMigration");
+    public final static Optional<LatencyMetrics> GLOBAL_READ_LATENCY = EXPORT_GLOBAL_METRICS ? Optional.of(new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Read")) : Optional.empty();
+    public final static Optional<LatencyMetrics> GLOBAL_WRITE_LATENCY = EXPORT_GLOBAL_METRICS ? Optional.of(new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Write")) : Optional.empty();
+    public final static Optional<LatencyMetrics> GLOBAL_RANGE_LATENCY = EXPORT_GLOBAL_METRICS ? Optional.of(new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "Range")) : Optional.empty();
+    public final static Optional<LatencyMetrics> GLOBAL_KEY_MIGRATION_LATENCY = EXPORT_GLOBAL_METRICS ? Optional.of(new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "KeyMigration")) : Optional.empty();
+    public final static Optional<LatencyMetrics> GLOBAL_RANGE_MIGRATION_LATENCY = EXPORT_GLOBAL_METRICS ? Optional.of(new LatencyMetrics(GLOBAL_FACTORY, GLOBAL_ALIAS_FACTORY, "RangeMigration")) : Optional.empty();
 
     /** Total amount of data stored in the memtable that resides on-heap, including column related overhead and partitions overwritten. */
     public final Gauge<Long> memtableOnHeapDataSize;
@@ -130,25 +201,62 @@ public class TableMetrics
     public final Gauge<Long> estimatedPartitionCountInSSTablesCached;
     /** Histogram of estimated number of columns. */
     public final Gauge<long[]> estimatedColumnCountHistogram;
+    /** Approximate number of rows in SSTable*/
+    public final Gauge<Long> estimatedRowCount;
     /** Histogram of the number of sstable data files accessed per single partition read */
     public final TableHistogram sstablesPerReadHistogram;
     /** Histogram of the number of sstable data files accessed per partition range read */
     public final TableHistogram sstablesPerRangeReadHistogram;
+    /** An approximate measure of how long it takes to read a partition from an sstable, in nanoseconds. This is
+     * a moving average of a very rough approximation: the total latency for a single partition
+     * read command divided by the number of sstables that were accessed for that command.
+     * Therefore it currently includes other costs, which is not ideal but it does give a rough estimate.
+     * since disk costs would dominate computing costs. */
+    public final MovingAverage sstablePartitionReadLatency;
     /** (Local) read metrics */
-    public final LatencyMetrics readLatency;
+    public final TableLatencyMetrics readLatency;
     /** (Local) range slice metrics */
-    public final LatencyMetrics rangeLatency;
+    public final TableLatencyMetrics rangeLatency;
     /** (Local) write metrics */
-    public final LatencyMetrics writeLatency;
+    public final TableLatencyMetrics writeLatency;
+    /** The number of single partition read requests, including those dropped due to timeouts */
+    public final Counter readRequests;
+    /** The number of range read requests, including those dropped due to timeouts */
+    public final Counter rangeRequests;
+    /** The number of write requests in storage layer, including errors */
+    public final Counter writeRequests;
+    /** The number of delete requests */
+    public final Counter deleteRequests;
     /** Estimated number of tasks pending for this table */
     public final Counter pendingFlushes;
     /** Total number of bytes flushed since server [re]start */
     public final Counter bytesFlushed;
+    /** The average flushed size for sstables, which is derived from {@link this#bytesFlushed}. */
+    public final MovingAverage flushSize;
     /** The average on-disk flushed size for sstables. */
-    public final MovingAverage flushSizeOnDisk;
+    private final MovingAverage flushSizeOnDisk;
+    /** The average number of sstables created on flush. */
+    public final MovingAverage flushSegmentCount;
+    /** The average duration per 1Kb of data flushed, in nanoseconds. */
+    public final MovingAverage flushTimePerKb;
+    /** Time spent in flushing memtables */
+    public final Counter flushTime;
+    public final Counter storageAttachedIndexBuildTime;
+    public final Counter storageAttachedIndexWritingTimeForIndexBuild;
+    public final Counter storageAttachedIndexWritingTimeForCompaction;
+    public final Counter storageAttachedIndexWritingTimeForFlush;
+    public final Counter storageAttachedIndexWritingTimeForOther;
+    /** Total number of bytes inserted into memtables since server [re]start. */
+    public final Counter bytesInserted;
     /** Total number of bytes written by compaction since server [re]start */
     public final Counter compactionBytesWritten;
-    /** Estimate of number of pending compactios for this table */
+    /** Total number of bytes read by compaction since server [re]start */
+    public final Counter compactionBytesRead;
+    /** The average duration per 1Kb of data compacted, in nanoseconds. */
+    public final MovingAverage compactionTimePerKb;
+    /** Time spent in writing sstables during compaction  */
+    public final Counter compactionTime;
+    /** Estimate of number of pending compactions for this table */
     public final Gauge<Integer> pendingCompactions;
     /** Number of SSTables on disk for this CF */
     public final Gauge<Integer> liveSSTableCount;
@@ -172,12 +280,22 @@ public class TableMetrics
     public final Gauge<Long> meanPartitionSize;
     /** Memory usage of cached compression dictionaries */
     public final Gauge<Long> compressionDictionariesMemoryUsed;
+    /** False positive ratio of bloom filter */
+    public final Gauge<Double> bloomFilterFalseRatio;
+
+    public final AtomicLong inFlightBloomFilterOffHeapMemoryUsed = new AtomicLong(0);
     /** Off heap memory used by compression meta data*/
     public final Gauge<Long> compressionMetadataOffHeapMemoryUsed;
+
+    /** Shadowed keys scan metrics **/
+    public final TableHistogram shadowedKeysScannedHistogram;
+    public final TableHistogram shadowedKeysLoopsHistogram;
+
     /** Tombstones scanned in queries on this CF */
     public final TableHistogram tombstoneScannedHistogram;
     /** Purgeable tombstones scanned in queries on this CF */
     public final TableHistogram purgeableTombstoneScannedHistogram;
+    public final Counter tombstoneScannedCounter;
     /** Live rows scanned in queries on this CF */
     public final TableHistogram liveScannedHistogram;
     /** Total number of live rows read from this CF (cumulative counter, suitable for rate/windowed calculations) */
@@ -209,16 +327,16 @@ public class TableMetrics
      */
     public final Counter tombstoneWarnings;
     /** CAS Prepare metrics */
-    public final LatencyMetrics casPrepare;
+    public final TableLatencyMetrics casPrepare;
     /** CAS Propose metrics */
-    public final LatencyMetrics casPropose;
+    public final TableLatencyMetrics casPropose;
     /** CAS Commit metrics */
-    public final LatencyMetrics casCommit;
+    public final TableLatencyMetrics casCommit;
     /** Latency for locally run key migrations **/
-    public final LatencyMetrics keyMigration;
+    public final TableLatencyMetrics keyMigration;
     /** Latency for range migrations run by locally coordinated Accord repairs **/
-    public final LatencyMetrics accordRepair;
-    public final LatencyMetrics accordPostStreamRepair;
+    public final TableLatencyMetrics accordRepair;
+    public final TableLatencyMetrics accordPostStreamRepair;
     public final TableMeter accordRepairUnexpectedFailures;
     public final TableMeter mutationsRejectedOnWrongSystem;
     public final TableMeter readsRejectedOnWrongSystem;
@@ -255,9 +373,14 @@ public class TableMetrics
     /** ratio of how much we anticompact vs how much we could mutate the repair status*/
     public final Gauge<Double> mutatedAnticompactionGauge;
 
-    public final SnapshottingTimer coordinatorReadLatency;
-    public final Timer coordinatorScanLatency;
-    public final SnapshottingTimer coordinatorWriteLatency;
+    public final TableTimer<SnapshottingTimer> coordinatorReadLatency;
+    public final TableTimer coordinatorCasReadLatency;
+    public final TableTimer coordinatorScanLatency;
+    public final TableTimer coordinatorCasWriteLatency;
+    public final TableTimer<SnapshottingTimer> coordinatorWriteLatency;
+
+    /** Time spent waiting for free memtable space, either on- or off-heap */
+    public final TableHistogram waitingOnFreeMemtableSpace;
 
     private final TableMetricNameFactory factory;
     private final TableMetricNameFactory aliasFactory;
@@ -315,6 +438,13 @@ public class TableMetrics
     public final TableMeter coordinatorReadSizeWarnings;
     public final TableMeter coordinatorReadSizeAborts;
     public final TableHistogram coordinatorReadSize;
+    public final TableHistogram coordinatorRangeReadSize;
+    public final TableHistogram coordinatorRangeReadSizeWithIndex;
+    public final TableHistogram coordinatorRangeReadSizeWithoutIndex;
+    public final TableHistogram coordinatorSingleReadSize;
+    public final TableHistogram coordinatorSingleReadSizeWithIndex;
+    public final TableHistogram coordinatorSingleReadSizeWithoutIndex;
+
 
     public final TableMeter localReadSizeWarnings;
     public final TableMeter localReadSizeAborts;
@@ -333,7 +463,13 @@ public class TableMetrics
     public final ImmutableMap<SSTableFormat<?, ?>, ImmutableMap<String, Gauge<? extends Number>>> formatSpecificGauges;
 
     // Time spent building SSTableIntervalTree when constructing a new View under the Tracker lock
-    public final LatencyMetrics viewSSTableIntervalTree;
+    public final TableLatencyMetrics viewSSTableIntervalTree;
+
+    /**
+     * This property determines if new metrics dedicated to this table are created, or if keyspace metrics are
+     * used instead.
+     * */
+    public final MetricsAggregation metricsAggregation;
 
     private static Pair<Long, Long> totalNonSystemTablesSize(Predicate<SSTableReader> predicate)
     {
@@ -383,19 +519,19 @@ public class TableMetrics
     public static final Gauge<Long> globalBytesRepaired = Metrics.register(GLOBAL_FACTORY.createMetricName("BytesRepaired"),
                                                                            () -> totalNonSystemTablesSize(SSTableReader::isRepaired).left);
 
-    public static final Gauge<Long> globalBytesUnrepaired = 
+    public static final Gauge<Long> globalBytesUnrepaired =
         Metrics.register(GLOBAL_FACTORY.createMetricName("BytesUnrepaired"),
                          () -> totalNonSystemTablesSize(s -> !s.isRepaired() && !s.isPendingRepair()).left);
 
-    public static final Gauge<Long> globalBytesPendingRepair = 
+    public static final Gauge<Long> globalBytesPendingRepair =
         Metrics.register(GLOBAL_FACTORY.createMetricName("BytesPendingRepair"),
                          () -> totalNonSystemTablesSize(SSTableReader::isPendingRepair).left);
 
     public final Meter readRepairRequests;
     public final Meter shortReadProtectionRequests;
-    
+
     public final Meter replicaFilteringProtectionRequests;
-    
+
     /**
      * This histogram records the maximum number of rows {@link org.apache.cassandra.service.reads.ReplicaFilteringProtection}
      * caches at a point in time per query. With no replica divergence, this is equivalent to the maximum number of
@@ -405,6 +541,11 @@ public class TableMetrics
     public final Histogram rfpRowsCachedPerQuery;
 
     public final EnumMap<SamplerType, Sampler<?>> samplers;
+
+    /**
+     * Stores all metrics created that can be used when unregistering
+     */
+    private final Set<ReleasableMetric> all = Sets.newHashSet();
 
     private interface GetHistogram
     {
@@ -449,10 +590,18 @@ public class TableMetrics
      *
      * @param cfs ColumnFamilyStore to measure metrics
      */
-    public TableMetrics(final ColumnFamilyStore cfs)
+    public TableMetrics(final ColumnFamilyStore cfs, ReleasableMetric memtableMetrics)
     {
+        metricsAggregation = MetricsAggregation.fromMetadata(cfs.metadata());
+        logger.trace("Using {} histograms for table={}", metricsAggregation, cfs.metadata());
+
         factory = new TableMetricNameFactory(cfs, cfs.isIndex() ? INDEX_TYPE_NAME : TYPE_NAME);
         aliasFactory = new TableMetricNameFactory(cfs, cfs.isIndex() ? INDEX_ALIAS_TYPE_NAME : ALIAS_TYPE_NAME);
+
+        if (memtableMetrics != null)
+        {
+            all.add(memtableMetrics);
+        }
 
         samplers = new EnumMap<>(SamplerType.class);
         topReadPartitionFrequency = new FrequencySampler<ByteBuffer>()
@@ -525,20 +674,20 @@ public class TableMetrics
         samplers.put(SamplerType.READ_TOMBSTONE_COUNT, topReadPartitionTombstoneCount);
         samplers.put(SamplerType.READ_SSTABLE_COUNT, topReadPartitionSSTableCount);
 
-        memtableColumnsCount = createTableGauge("MemtableColumnsCount", 
+        memtableColumnsCount = createTableGauge("MemtableColumnsCount",
                                                 () -> cfs.getTracker().getView().getCurrentMemtable().operationCount());
 
         // MemtableOnHeapSize naming deprecated in 4.0
-        memtableOnHeapDataSize = createTableGaugeWithDeprecation("MemtableOnHeapDataSize", "MemtableOnHeapSize", 
+        memtableOnHeapDataSize = createTableGaugeWithDeprecation("MemtableOnHeapDataSize", "MemtableOnHeapSize",
                                                                  () -> Memtable.getMemoryUsage(cfs.getTracker().getView().getCurrentMemtable()).ownsOnHeap,
                                                                  new GlobalTableGauge("MemtableOnHeapDataSize"));
 
         // MemtableOffHeapSize naming deprecated in 4.0
-        memtableOffHeapDataSize = createTableGaugeWithDeprecation("MemtableOffHeapDataSize", "MemtableOffHeapSize", 
+        memtableOffHeapDataSize = createTableGaugeWithDeprecation("MemtableOffHeapDataSize", "MemtableOffHeapSize",
                                                                   () -> Memtable.getMemoryUsage(cfs.getTracker().getView().getCurrentMemtable()).ownsOffHeap,
                                                                   new GlobalTableGauge("MemtableOffHeapDataSize"));
-        
-        memtableLiveDataSize = createTableGauge("MemtableLiveDataSize", 
+
+        memtableLiveDataSize = createTableGauge("MemtableLiveDataSize",
                                                 () -> cfs.getTracker().getView().getCurrentMemtable().getLiveDataSize());
 
         // AllMemtablesHeapSize naming deprecated in 4.0
@@ -572,7 +721,7 @@ public class TableMetrics
         estimatedPartitionSizeHistogram = createTableGauge("EstimatedPartitionSizeHistogram", "EstimatedRowSizeHistogram",
                                                            () -> combineHistograms(cfs.getSSTables(SSTableSet.CANONICAL),
                                                                                    SSTableReader::getEstimatedPartitionSize), null);
-        
+
         estimatedPartitionCountInSSTables = new LongSupplier()
         {
             // Since the sstables only change when the tracker view changes, we can cache the value.
@@ -622,11 +771,47 @@ public class TableMetrics
         };
 
         estimatedColumnCountHistogram = createTableGauge("EstimatedColumnCountHistogram", "EstimatedColumnCountHistogram",
-                                                         () -> combineHistograms(cfs.getSSTables(SSTableSet.CANONICAL), 
+                                                         () -> combineHistograms(cfs.getSSTables(SSTableSet.CANONICAL),
                                                                                  SSTableReader::getEstimatedCellPerPartitionCount), null);
-        
-        sstablesPerReadHistogram = createTableHistogram("SSTablesPerReadHistogram", cfs.keyspace.metric.sstablesPerReadHistogram, true);
-        sstablesPerRangeReadHistogram = createTableHistogram("SSTablesPerRangeReadHistogram", cfs.keyspace.metric.sstablesPerRangeReadHistogram, true);
+
+        estimatedRowCount = createTableGauge("EstimatedRowCount", "EstimatedRowCount", new CachedGauge<>(1, TimeUnit.SECONDS)
+        {
+            public Long loadValue()
+            {
+                long memtableRows = 0;
+                OpOrder.Group readGroup = null;
+                try
+                {
+                    for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
+                    {
+                        if (readGroup == null)
+                        {
+                            readGroup = memtable.readOrdering().start();
+                        }
+                        memtableRows += Memtable.estimateRowCount(memtable);
+                    }
+                }
+                finally
+                {
+                    if (readGroup != null)
+                        readGroup.close();
+                }
+
+                long sstableRows = 0;
+                try(ColumnFamilyStore.RefViewFragment refViewFragment = cfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL)))
+                {
+                    for (SSTableReader reader: refViewFragment.sstables)
+                    {
+                        sstableRows += reader.getTotalRows();
+                    }
+                }
+                return sstableRows + memtableRows;
+            }
+        }, null);
+
+        sstablesPerReadHistogram = createTableHistogram("SSTablesPerReadHistogram", cfs.getKeyspaceMetrics().sstablesPerReadHistogram, true);
+        sstablesPerRangeReadHistogram = createTableHistogram("SSTablesPerRangeReadHistogram", cfs.getKeyspaceMetrics().sstablesPerRangeReadHistogram, true);
+        sstablePartitionReadLatency = ExpMovingAverage.decayBy100();
         compressionRatio = createTableGauge("CompressionRatio", new Gauge<Double>()
         {
             public Double getValue()
@@ -699,17 +884,35 @@ public class TableMetrics
             }
         });
 
-        readLatency = createLatencyMetrics("Read", cfs.keyspace.metric.readLatency, GLOBAL_READ_LATENCY);
-        writeLatency = createLatencyMetrics("Write", cfs.keyspace.metric.writeLatency, GLOBAL_WRITE_LATENCY);
-        rangeLatency = createLatencyMetrics("Range", cfs.keyspace.metric.rangeLatency, GLOBAL_RANGE_LATENCY);
+        readLatency = createLatencyMetrics("Read", cfs.getKeyspaceMetrics().readLatency, GLOBAL_READ_LATENCY);
+        writeLatency = createLatencyMetrics("Write", cfs.getKeyspaceMetrics().writeLatency, GLOBAL_WRITE_LATENCY);
+        rangeLatency = createLatencyMetrics("Range", cfs.getKeyspaceMetrics().rangeLatency, GLOBAL_RANGE_LATENCY);
+
+        readRequests = createTableCounter("ReadRequests");
+        rangeRequests = createTableCounter("RangeRequests");
+        writeRequests = createTableCounter("WriteRequests");
+        deleteRequests = createTableCounter("DeleteRequests");
 
         pendingFlushes = createTableCounter("PendingFlushes");
         bytesFlushed = createTableCounter("BytesFlushed");
+        flushSize = ExpMovingAverage.decayBy100();
         flushSizeOnDisk = ExpMovingAverage.decayBy1000();
+        flushSegmentCount = ExpMovingAverage.decayBy1000();
+        flushTimePerKb = ExpMovingAverage.decayBy100();
+        flushTime = createTableCounter("FlushTime");
+        storageAttachedIndexBuildTime = createTableCounter("StorageAttachedIndexBuildTime");
+        storageAttachedIndexWritingTimeForIndexBuild = createTableCounter("StorageAttachedIndexWritingTimeForIndexBuild");
+        storageAttachedIndexWritingTimeForCompaction = createTableCounter("StorageAttachedIndexWritingTimeForCompaction");
+        storageAttachedIndexWritingTimeForFlush = createTableCounter("StorageAttachedIndexWritingTimeForFlush");
+        storageAttachedIndexWritingTimeForOther= createTableCounter("StorageAttachedIndexWritingTimeForOther");
+        bytesInserted = createTableCounter("BytesInserted");
 
         compactionBytesWritten = createTableCounter("CompactionBytesWritten");
-        pendingCompactions = createTableGauge("PendingCompactions", () -> cfs.getCompactionStrategyManager().getEstimatedRemainingTasks());
-        liveSSTableCount = createTableGauge("LiveSSTableCount", () -> cfs.getTracker().getView().liveSSTables().size());
+        compactionBytesRead = createTableCounter("CompactionBytesRead");
+        compactionTimePerKb = ExpMovingAverage.decayBy100();
+        compactionTime = createTableCounter("CompactionTime");
+        pendingCompactions = createTableGauge("PendingCompactions", () -> cfs.getCompactionStrategy().getEstimatedRemainingTasks());
+        liveSSTableCount = createTableGauge("LiveSSTableCount", () -> cfs.getLiveSSTables().size());
         oldVersionSSTableCount = createTableGauge("OldVersionSSTableCount", new Gauge<Integer>()
         {
             public Integer getValue()
@@ -846,6 +1049,39 @@ public class TableMetrics
             }
         });
 
+        bloomFilterFalseRatio = createTableGauge("BloomFilterFalseRatio", new Gauge<Double>()
+        {
+            public Double getValue()
+            {
+                long falsePositiveCount = cfs.getBloomFilterFalsePositiveCount();
+                long truePositiveCount = cfs.getBloomFilterTruePositiveCount();
+                long trueNegativeCount = cfs.getBloomFilterTrueNegativeCount();
+
+                if (falsePositiveCount == 0L && truePositiveCount == 0L)
+                    return 0d;
+                return (double) falsePositiveCount / (truePositiveCount + falsePositiveCount + trueNegativeCount);
+            }
+        }, new Gauge<Double>() // global gauge
+        {
+            public Double getValue()
+            {
+                long falsePositiveCount = 0L;
+                long truePositiveCount = 0L;
+                long trueNegativeCount = 0L;
+                for (Keyspace keyspace : Keyspace.all())
+                {
+                    for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+                    {
+                        falsePositiveCount += cfs.getBloomFilterFalsePositiveCount();
+                        truePositiveCount += cfs.getBloomFilterTruePositiveCount();
+                        trueNegativeCount += cfs.getBloomFilterTrueNegativeCount();
+                    }
+                }
+                if (falsePositiveCount == 0L && truePositiveCount == 0L)
+                    return 0d;
+                return (double) falsePositiveCount / (truePositiveCount + falsePositiveCount + trueNegativeCount);
+            }
+        });
         compressionMetadataOffHeapMemoryUsed = createTableGauge("CompressionMetadataOffHeapMemoryUsed", new Gauge<Long>()
         {
             public Long getValue()
@@ -864,16 +1100,22 @@ public class TableMetrics
         additionalWrites = createTableCounter("AdditionalWrites");
         additionalWriteLatencyNanos = createTableGauge("AdditionalWriteLatencyNanos", () -> MICROSECONDS.toNanos(cfs.additionalWriteLatencyMicros));
 
-        tombstoneScannedHistogram = createTableHistogram("TombstoneScannedHistogram", cfs.keyspace.metric.tombstoneScannedHistogram, false);
-        purgeableTombstoneScannedHistogram = createTableHistogram("PurgeableTombstoneScannedHistogram", cfs.keyspace.metric.purgeableTombstoneScannedHistogram, true);
-        liveScannedHistogram = createTableHistogram("LiveScannedHistogram", cfs.keyspace.metric.liveScannedHistogram, false);
+        tombstoneScannedHistogram = createTableHistogram("TombstoneScannedHistogram", cfs.getKeyspaceMetrics().tombstoneScannedHistogram, false);
+        purgeableTombstoneScannedHistogram = createTableHistogram("PurgeableTombstoneScannedHistogram", cfs.getKeyspaceMetrics().purgeableTombstoneScannedHistogram, true);
+        shadowedKeysScannedHistogram = createTableHistogram("ShadowedKeysScannedHistogram", cfs.getKeyspaceMetrics().shadowedKeysScannedHistogram, false);
+        shadowedKeysLoopsHistogram = createTableHistogram("ShadowedKeysLoopsHistogram", cfs.getKeyspaceMetrics().shadowedKeysLoopsHistogram, false);
+        tombstoneScannedCounter = createTableCounter("TombstoneScannedCounter");
+        liveScannedHistogram = createTableHistogram("LiveScannedHistogram", cfs.getKeyspaceMetrics().liveScannedHistogram, false);
         totalRowsRead = createTableCounter("TotalRowsRead");
         totalRowsMutated = createTableCounter("TotalRowsMutated");
-        rowsMutatedPerWriteHistogram = createTableHistogram("RowsMutatedPerWriteHistogram", cfs.keyspace.metric.rowsMutatedPerWriteHistogram, false);
-        colUpdateTimeDeltaHistogram = createTableHistogram("ColUpdateTimeDeltaHistogram", cfs.keyspace.metric.colUpdateTimeDeltaHistogram, false);
-        coordinatorReadLatency = createTableTimer("CoordinatorReadLatency");
-        coordinatorScanLatency = createTableTimer("CoordinatorScanLatency");
-        coordinatorWriteLatency = createTableTimer("CoordinatorWriteLatency");
+        rowsMutatedPerWriteHistogram = createTableHistogram("RowsMutatedPerWriteHistogram", cfs.getKeyspaceMetrics().rowsMutatedPerWriteHistogram, false);
+        colUpdateTimeDeltaHistogram = createTableHistogram("ColUpdateTimeDeltaHistogram", cfs.getKeyspaceMetrics().colUpdateTimeDeltaHistogram, false);
+        coordinatorReadLatency = createTableTimer("CoordinatorReadLatency", cfs.getKeyspaceMetrics().coordinatorReadLatency);
+        coordinatorCasReadLatency = createTableTimer("CoordinatorCasReadLatency", cfs.getKeyspaceMetrics().coordinatorCasReadLatency);
+        coordinatorScanLatency = createTableTimer("CoordinatorScanLatency", cfs.getKeyspaceMetrics().coordinatorScanLatency);
+        coordinatorWriteLatency = createTableTimer("CoordinatorWriteLatency", cfs.getKeyspaceMetrics().coordinatorWriteLatency);
+        coordinatorCasWriteLatency = createTableTimer("CoordinatorCasWriteLatency", cfs.getKeyspaceMetrics().coordinatorCasWriteLatency);
+        waitingOnFreeMemtableSpace = createTableHistogram("WaitingOnFreeMemtableSpace", cfs.getKeyspaceMetrics().waitingOnFreeMemtableSpace, false);
 
         // We do not want to capture view mutation specific metrics for a view
         // They only makes sense to capture on the base table
@@ -884,8 +1126,8 @@ public class TableMetrics
         }
         else
         {
-            viewLockAcquireTime = createTableTimer("ViewLockAcquireTime", cfs.keyspace.metric.viewLockAcquireTime);
-            viewReadTime = createTableTimer("ViewReadTime", cfs.keyspace.metric.viewReadTime);
+            viewLockAcquireTime = createTableTimer("ViewLockAcquireTime", cfs.getKeyspaceMetrics().viewLockAcquireTime);
+            viewReadTime = createTableTimer("ViewReadTime", cfs.getKeyspaceMetrics().viewReadTime);
         }
 
         trueSnapshotsSize = createTableGauge("SnapshotsSize", cfs::trueSnapshotsSize);
@@ -896,34 +1138,34 @@ public class TableMetrics
         tombstoneFailures = createTableCounter("TombstoneFailures");
         tombstoneWarnings = createTableCounter("TombstoneWarnings");
 
-        casPrepare = createLatencyMetrics("CasPrepare", cfs.keyspace.metric.casPrepare);
-        casPropose = createLatencyMetrics("CasPropose", cfs.keyspace.metric.casPropose);
-        casCommit = createLatencyMetrics("CasCommit", cfs.keyspace.metric.casCommit);
-        keyMigration = createLatencyMetrics("KeyMigration", cfs.keyspace.metric.keyMigration, GLOBAL_KEY_MIGRATION_LATENCY);
-        accordRepair = createLatencyMetrics("AccordRepair", cfs.keyspace.metric.accordRepair, GLOBAL_RANGE_MIGRATION_LATENCY);
-        accordPostStreamRepair = createLatencyMetrics("AccordPostStreamRepair", cfs.keyspace.metric.accordPostStreamRepair);
-        accordRepairUnexpectedFailures = createTableMeter("AccordRepairUnexpectedFailures", cfs.keyspace.metric.rangeMigrationUnexpectedFailures);
-        mutationsRejectedOnWrongSystem = createTableMeter("MutationsRejectedOnWrongSystem", cfs.keyspace.metric.mutationsRejectedOnWrongSystem);
-        readsRejectedOnWrongSystem = createTableMeter("ReadsRejectedOnWrongSystem", cfs.keyspace.metric.readsRejectedOnWrongSystem);
+        casPrepare = createLatencyMetrics("CasPrepare", cfs.getKeyspaceMetrics().casPrepare, Optional.empty());
+        casPropose = createLatencyMetrics("CasPropose", cfs.getKeyspaceMetrics().casPropose, Optional.empty());
+        casCommit = createLatencyMetrics("CasCommit", cfs.getKeyspaceMetrics().casCommit, Optional.empty());
+        keyMigration = createLatencyMetrics("KeyMigration", cfs.getKeyspaceMetrics().keyMigration, GLOBAL_KEY_MIGRATION_LATENCY);
+        accordRepair = createLatencyMetrics("AccordRepair", cfs.getKeyspaceMetrics().accordRepair, GLOBAL_RANGE_MIGRATION_LATENCY);
+        accordPostStreamRepair = createLatencyMetrics("AccordPostStreamRepair", cfs.getKeyspaceMetrics().accordPostStreamRepair, Optional.empty());
+        accordRepairUnexpectedFailures = createTableMeter("AccordRepairUnexpectedFailures", cfs.getKeyspaceMetrics().rangeMigrationUnexpectedFailures);
+        mutationsRejectedOnWrongSystem = createTableMeter("MutationsRejectedOnWrongSystem", cfs.getKeyspaceMetrics().mutationsRejectedOnWrongSystem);
+        readsRejectedOnWrongSystem = createTableMeter("ReadsRejectedOnWrongSystem", cfs.getKeyspaceMetrics().readsRejectedOnWrongSystem);
 
         repairsStarted = createTableCounter("RepairJobsStarted");
         repairsCompleted = createTableCounter("RepairJobsCompleted");
 
-        anticompactionTime = createTableTimer("AnticompactionTime", cfs.keyspace.metric.anticompactionTime);
-        validationTime = createTableTimer("ValidationTime", cfs.keyspace.metric.validationTime);
-        repairSyncTime = createTableTimer("RepairSyncTime", cfs.keyspace.metric.repairSyncTime);
+        anticompactionTime = createTableTimer("AnticompactionTime", cfs.getKeyspaceMetrics().anticompactionTime);
+        validationTime = createTableTimer("ValidationTime", cfs.getKeyspaceMetrics().validationTime);
+        repairSyncTime = createTableTimer("RepairSyncTime", cfs.getKeyspaceMetrics().repairSyncTime);
 
-        bytesValidated = createTableHistogram("BytesValidated", cfs.keyspace.metric.bytesValidated, false);
-        partitionsValidated = createTableHistogram("PartitionsValidated", cfs.keyspace.metric.partitionsValidated, false);
-        bytesAnticompacted = createTableMeter("BytesAnticompacted", cfs.keyspace.metric.bytesAnticompacted, true);
-        bytesMutatedAnticompaction = createTableMeter("BytesMutatedAnticompaction", cfs.keyspace.metric.bytesMutatedAnticompaction, true);
-        bytesPreviewed = createTableMeter("BytesPreviewed", cfs.keyspace.metric.bytesPreviewed);
-        tokenRangesPreviewedDesynchronized = createTableMeter("TokenRangesPreviewedDesynchronized", cfs.keyspace.metric.tokenRangesPreviewedDesynchronized);
-        bytesPreviewedDesynchronized = createTableMeter("BytesPreviewedDesynchronized", cfs.keyspace.metric.bytesPreviewedDesynchronized);
+        bytesValidated = createTableHistogram("BytesValidated", cfs.getKeyspaceMetrics().bytesValidated, false);
+        partitionsValidated = createTableHistogram("PartitionsValidated", cfs.getKeyspaceMetrics().partitionsValidated, false);
+        bytesAnticompacted = createTableMeter("BytesAnticompacted", cfs.getKeyspaceMetrics().bytesAnticompacted, true);
+        bytesMutatedAnticompaction = createTableMeter("BytesMutatedAnticompaction", cfs.getKeyspaceMetrics().bytesMutatedAnticompaction, true);
+        bytesPreviewed = createTableMeter("BytesPreviewed", cfs.getKeyspaceMetrics().bytesPreviewed);
+        tokenRangesPreviewedDesynchronized = createTableMeter("TokenRangesPreviewedDesynchronized", cfs.getKeyspaceMetrics().tokenRangesPreviewedDesynchronized);
+        bytesPreviewedDesynchronized = createTableMeter("BytesPreviewedDesynchronized", cfs.getKeyspaceMetrics().bytesPreviewedDesynchronized);
         mutatedAnticompactionGauge = createTableGauge("MutatedAnticompactionGauge", () ->
         {
-            double bytesMutated = bytesMutatedAnticompaction.table.getCount();
-            double bytesAnticomp = bytesAnticompacted.table.getCount();
+            double bytesMutated = bytesMutatedAnticompaction.tableOrKeyspaceMeter().getCount();
+            double bytesAnticomp = bytesAnticompacted.tableOrKeyspaceMeter().getCount();
             if (bytesAnticomp + bytesMutated > 0)
                 return bytesMutated / (bytesAnticomp + bytesMutated);
             return 0.0;
@@ -934,11 +1176,11 @@ public class TableMetrics
         replicaFilteringProtectionRequests = createTableMeter("ReplicaFilteringProtectionRequests");
         rfpRowsCachedPerQuery = createHistogram("ReplicaFilteringProtectionRowsCachedPerQuery", true);
 
-        confirmedRepairedInconsistencies = createTableMeter("RepairedDataInconsistenciesConfirmed", cfs.keyspace.metric.confirmedRepairedInconsistencies);
-        unconfirmedRepairedInconsistencies = createTableMeter("RepairedDataInconsistenciesUnconfirmed", cfs.keyspace.metric.unconfirmedRepairedInconsistencies);
+        confirmedRepairedInconsistencies = createTableMeter("RepairedDataInconsistenciesConfirmed", cfs.getKeyspaceMetrics().confirmedRepairedInconsistencies);
+        unconfirmedRepairedInconsistencies = createTableMeter("RepairedDataInconsistenciesUnconfirmed", cfs.getKeyspaceMetrics().unconfirmedRepairedInconsistencies);
 
-        repairedDataTrackingOverreadRows = createTableHistogram("RepairedDataTrackingOverreadRows", cfs.keyspace.metric.repairedDataTrackingOverreadRows, false);
-        repairedDataTrackingOverreadTime = createTableTimer("RepairedDataTrackingOverreadTime", cfs.keyspace.metric.repairedDataTrackingOverreadTime);
+        repairedDataTrackingOverreadRows = createTableHistogram("RepairedDataTrackingOverreadRows", cfs.getKeyspaceMetrics().repairedDataTrackingOverreadRows, false);
+        repairedDataTrackingOverreadTime = createTableTimer("RepairedDataTrackingOverreadTime", cfs.getKeyspaceMetrics().repairedDataTrackingOverreadTime);
 
         unleveledSSTables = createTableGauge("UnleveledSSTables", cfs::getUnleveledSSTables, () -> {
             // global gauge
@@ -950,30 +1192,42 @@ public class TableMetrics
             return cnt;
         });
 
-        clientTombstoneWarnings = createTableMeter("ClientTombstoneWarnings", cfs.keyspace.metric.clientTombstoneWarnings);
-        clientTombstoneAborts = createTableMeter("ClientTombstoneAborts", cfs.keyspace.metric.clientTombstoneAborts);
+        clientTombstoneWarnings = createTableMeter("ClientTombstoneWarnings", cfs.getKeyspaceMetrics().clientTombstoneWarnings);
+        clientTombstoneAborts = createTableMeter("ClientTombstoneAborts", cfs.getKeyspaceMetrics().clientTombstoneAborts);
 
-        coordinatorReadSizeWarnings = createTableMeter("CoordinatorReadSizeWarnings", cfs.keyspace.metric.coordinatorReadSizeWarnings);
-        coordinatorReadSizeAborts = createTableMeter("CoordinatorReadSizeAborts", cfs.keyspace.metric.coordinatorReadSizeAborts);
-        coordinatorReadSize = createTableHistogram("CoordinatorReadSize", cfs.keyspace.metric.coordinatorReadSize, false);
+        coordinatorReadSizeWarnings = createTableMeter("CoordinatorReadSizeWarnings", cfs.getKeyspaceMetrics().coordinatorReadSizeWarnings);
+        coordinatorReadSizeAborts = createTableMeter("CoordinatorReadSizeAborts", cfs.getKeyspaceMetrics().coordinatorReadSizeAborts);
+        coordinatorReadSize = createTableHistogram("CoordinatorReadSize", cfs.getKeyspaceMetrics().coordinatorReadSize, false);
+        coordinatorRangeReadSize = createTableHistogram("CoordinatorRangeReadSize", cfs.getKeyspaceMetrics().coordinatorRangeReadSize, false);
+        coordinatorRangeReadSizeWithIndex = createTableHistogram("CoordinatorRangeReadSizeWithIndex", cfs.getKeyspaceMetrics().coordinatorRangeReadSizeWithIndex, false);
+        coordinatorRangeReadSizeWithoutIndex = createTableHistogram("CoordinatorRangeReadSizeWithoutIndex", cfs.getKeyspaceMetrics().coordinatorRangeReadSizeWithoutIndex, false);
+        coordinatorSingleReadSize = createTableHistogram("CoordinatorSingleReadSize", cfs.getKeyspaceMetrics().coordinatorSingleReadSize, false);
+        coordinatorSingleReadSizeWithIndex = createTableHistogram("CoordinatorSingleReadSizeWithIndex", cfs.getKeyspaceMetrics().coordinatorSingleReadSizeWithIndex, false);
+        coordinatorSingleReadSizeWithoutIndex = createTableHistogram("CoordinatorSingleReadSizeWithoutIndex", cfs.getKeyspaceMetrics().coordinatorSingleReadSizeWithoutIndex, false);
 
-        localReadSizeWarnings = createTableMeter("LocalReadSizeWarnings", cfs.keyspace.metric.localReadSizeWarnings);
-        localReadSizeAborts = createTableMeter("LocalReadSizeAborts", cfs.keyspace.metric.localReadSizeAborts);
-        localReadSize = createTableHistogram("LocalReadSize", cfs.keyspace.metric.localReadSize, false);
 
-        rowIndexSizeWarnings = createTableMeter("RowIndexSizeWarnings", cfs.keyspace.metric.rowIndexSizeWarnings);
-        rowIndexSizeAborts = createTableMeter("RowIndexSizeAborts", cfs.keyspace.metric.rowIndexSizeAborts);
-        rowIndexSize = createTableHistogram("RowIndexSize", cfs.keyspace.metric.rowIndexSize, false);
+        localReadSizeWarnings = createTableMeter("LocalReadSizeWarnings", cfs.getKeyspaceMetrics().localReadSizeWarnings);
+        localReadSizeAborts = createTableMeter("LocalReadSizeAborts", cfs.getKeyspaceMetrics().localReadSizeAborts);
+        localReadSize = createTableHistogram("LocalReadSize", cfs.getKeyspaceMetrics().localReadSize, false);
 
-        tooManySSTableIndexesReadWarnings = createTableMeter("TooManySSTableIndexesReadWarnings", cfs.keyspace.metric.tooManySSTableIndexesReadWarnings);
-        tooManySSTableIndexesReadAborts = createTableMeter("TooManySSTableIndexesReadAborts", cfs.keyspace.metric.tooManySSTableIndexesReadAborts);
+        rowIndexSizeWarnings = createTableMeter("RowIndexSizeWarnings", cfs.getKeyspaceMetrics().rowIndexSizeWarnings);
+        rowIndexSizeAborts = createTableMeter("RowIndexSizeAborts", cfs.getKeyspaceMetrics().rowIndexSizeAborts);
+        rowIndexSize = createTableHistogram("RowIndexSize", cfs.getKeyspaceMetrics().rowIndexSize, false);
+
+        tooManySSTableIndexesReadWarnings = createTableMeter("TooManySSTableIndexesReadWarnings", cfs.getKeyspaceMetrics().tooManySSTableIndexesReadWarnings);
+        tooManySSTableIndexesReadAborts = createTableMeter("TooManySSTableIndexesReadAborts", cfs.getKeyspaceMetrics().tooManySSTableIndexesReadAborts);
+
+        viewSSTableIntervalTree = createLatencyMetrics("ViewSSTableIntervalTree", cfs.getKeyspaceMetrics().viewSSTableIntervalTree, Optional.empty());
 
         writeSizeWarnings = createTableMeter("WriteSizeWarnings", cfs.keyspace.metric.writeSizeWarnings);
         writeTombstoneWarnings = createTableMeter("WriteTombstoneWarnings", cfs.keyspace.metric.writeTombstoneWarnings);
 
-        viewSSTableIntervalTree = createLatencyMetrics("ViewSSTableIntervalTree", cfs.keyspace.metric.viewSSTableIntervalTree);
-
         formatSpecificGauges = createFormatSpecificGauges(cfs);
+    }
+
+    public MovingAverage flushSizeOnDisk()
+    {
+        return flushSizeOnDisk;
     }
 
     private Memtable.MemoryUsage getMemoryUsageWithIndexes(ColumnFamilyStore cfs)
@@ -985,9 +1239,78 @@ public class TableMetrics
         return usage;
     }
 
-    public void updateSSTableIterated(int count)
+    public void incLiveRows(long liveRows)
+    {
+        liveScannedHistogram.update(liveRows);
+    }
+
+    public void incShadowedKeys(long numLoops, long numShadowedKeys)
+    {
+        shadowedKeysLoopsHistogram.update(numLoops);
+        shadowedKeysScannedHistogram.update(numShadowedKeys);
+    }
+
+    public void incTombstones(long tombstones, boolean triggerWarning)
+    {
+        tombstoneScannedHistogram.update(tombstones);
+        tombstoneScannedCounter.inc(tombstones);
+
+        if (triggerWarning)
+            tombstoneWarnings.inc();
+    }
+
+    public void incBytesFlushed(long inputSize, long outputSize, long elapsedNanos)
+    {
+        bytesFlushed.inc(outputSize);
+        flushSize.update(outputSize);
+        // this assumes that at least 1 Kb was flushed, which should always be the case, then rounds down
+        flushTimePerKb.update(elapsedNanos / (double) Math.max(1, inputSize / 1024L));
+    }
+
+    public void updateStorageAttachedIndexBuildTime(long totalTimeSpentNanos)
+    {
+        storageAttachedIndexBuildTime.inc(TimeUnit.NANOSECONDS.toMicros(totalTimeSpentNanos));
+    }
+
+    public void updateStorageAttachedIndexWritingTime(long totalTimeSpentNanos, OperationType opType)
+    {
+        long totalTimeSpentMicros = TimeUnit.NANOSECONDS.toMicros(totalTimeSpentNanos);
+        switch (opType)
+        {
+            case INDEX_BUILD:
+                storageAttachedIndexWritingTimeForIndexBuild.inc(totalTimeSpentMicros);
+                break;
+            case COMPACTION:
+                storageAttachedIndexWritingTimeForCompaction.inc(totalTimeSpentMicros);
+                break;
+            case FLUSH:
+                storageAttachedIndexWritingTimeForFlush.inc(totalTimeSpentMicros);
+                break;
+            default:
+                storageAttachedIndexWritingTimeForOther.inc(totalTimeSpentMicros);
+        }
+    }
+
+    public void memTableFlushCompleted(long totalTimeSpentNanos) {
+        flushTime.inc(TimeUnit.NANOSECONDS.toMicros(totalTimeSpentNanos));
+    }
+
+    public void incBytesCompacted(long inputDiskSize, long outputDiskSize, long elapsedMillis)
+    {
+        compactionBytesRead.inc(inputDiskSize);
+        compactionBytesWritten.inc(outputDiskSize);
+        compactionTime.inc(TimeUnit.MILLISECONDS.toMicros(elapsedMillis));
+        // only update compactionTimePerKb when there are non-expired sstables (inputDiskSize > 0)
+        if (inputDiskSize > 0)
+            compactionTimePerKb.update(1024.0 * elapsedMillis / inputDiskSize);
+    }
+
+    public void updateSSTableIterated(int count, int intersectingCount, long elapsedNanos)
     {
         sstablesPerReadHistogram.update(count);
+
+        if (intersectingCount > 0)
+            sstablePartitionReadLatency.update(elapsedNanos / (double) intersectingCount);
     }
 
     public void updateSSTableIteratedInRangeRead(int count)
@@ -1000,6 +1323,9 @@ public class TableMetrics
      */
     public void release()
     {
+        for (ReleasableMetric entry : all)
+            entry.release();
+
         Metrics.removeIfMatch(fullName -> resolveShortMetricName(fullName, TableMetricNameFactory.GROUP_NAME,
                                                                  factory.type(),
                                                                  factory.scope()),
@@ -1166,22 +1492,40 @@ public class TableMetrics
 
     protected TableHistogram createTableHistogram(String name, String alias, Histogram keyspaceHistogram, boolean considerZeroes)
     {
-        Histogram cfHistogram = Metrics.histogram(factory.createMetricName(name), aliasFactory.createMetricName(alias), considerZeroes);
-        register(name, alias, cfHistogram);
-        return new TableHistogram(cfHistogram,
-                                  keyspaceHistogram,
-                                  Metrics.histogram(GLOBAL_FACTORY.createMetricName(name),
-                                                    GLOBAL_ALIAS_FACTORY.createMetricName(alias),
-                                                    considerZeroes));
+        Histogram globalHistogram = null;
+        if (EXPORT_GLOBAL_METRICS)
+        {
+            globalHistogram = Metrics.histogram(GLOBAL_FACTORY.createMetricName(name),
+                                                GLOBAL_ALIAS_FACTORY.createMetricName(alias),
+                                                considerZeroes);
+        }
+
+        Histogram tableHistogram = null;
+        if (metricsAggregation == MetricsAggregation.INDIVIDUAL)
+        {
+            tableHistogram = Metrics.histogram(factory.createMetricName(name), aliasFactory.createMetricName(alias), considerZeroes);
+            register(name, alias, tableHistogram);
+        }
+
+        return new TableHistogram(tableHistogram, keyspaceHistogram, globalHistogram);
     }
 
     protected TableTimer createTableTimer(String name, Timer keyspaceTimer)
     {
-        Timer cfTimer = Metrics.timer(factory.createMetricName(name), aliasFactory.createMetricName(name));
-        register(name, name, keyspaceTimer);
-        Timer global = Metrics.timer(GLOBAL_FACTORY.createMetricName(name), GLOBAL_ALIAS_FACTORY.createMetricName(name));
+        Timer globalTimer = null;
+        if (EXPORT_GLOBAL_METRICS)
+        {
+            globalTimer = Metrics.timer(GLOBAL_FACTORY.createMetricName(name), GLOBAL_ALIAS_FACTORY.createMetricName(name));
+        }
 
-        return new TableTimer(cfTimer, keyspaceTimer, global);
+        Timer tableTimer = null;
+        if (metricsAggregation == MetricsAggregation.INDIVIDUAL)
+        {
+            tableTimer = Metrics.timer(factory.createMetricName(name), aliasFactory.createMetricName(name));
+            register(name, name, keyspaceTimer);
+        }
+
+        return new TableTimer(tableTimer, keyspaceTimer, globalTimer);
     }
 
     protected SnapshottingTimer createTableTimer(String name)
@@ -1203,18 +1547,40 @@ public class TableMetrics
 
     protected TableMeter createTableMeter(String name, String alias, Meter keyspaceMeter, boolean globalMeterGaugeCompatible)
     {
-        Meter meter = Metrics.meter(factory.createMetricName(name), aliasFactory.createMetricName(alias));
-        register(name, alias, meter);
-        return new TableMeter(meter,
-                              keyspaceMeter,
-                              Metrics.meter(globalMeterGaugeCompatible, GLOBAL_FACTORY.createMetricName(name),
-                                            GLOBAL_ALIAS_FACTORY.createMetricName(alias)));
+        Meter globalMeter = null;
+        if (EXPORT_GLOBAL_METRICS)
+        {
+            globalMeter = Metrics.meter(globalMeterGaugeCompatible,
+                                        GLOBAL_FACTORY.createMetricName(name),
+                                        GLOBAL_ALIAS_FACTORY.createMetricName(alias));
+        }
+
+        Meter tableMeter = null;
+        if (metricsAggregation == MetricsAggregation.INDIVIDUAL)
+        {
+            tableMeter = Metrics.meter(factory.createMetricName(name), aliasFactory.createMetricName(alias));
+            register(name, alias, tableMeter);
+        }
+
+        return new TableMeter(tableMeter, keyspaceMeter, globalMeter);
     }
 
-    private LatencyMetrics createLatencyMetrics(String namePrefix, LatencyMetrics ... parents)
+    private TableLatencyMetrics createLatencyMetrics(String namePrefix, LatencyMetrics keyspace, Optional<LatencyMetrics> global)
     {
-        // All metrics which are registered with the same factory type will be removed when release() is called.
-        return new LatencyMetrics(factory, namePrefix, parents);
+        TableLatencyMetrics metric;
+        if (metricsAggregation == MetricsAggregation.INDIVIDUAL)
+        {
+            LatencyMetrics[] parents = Stream.of(Optional.of(keyspace), global).filter(Optional::isPresent)
+                                             .map(Optional::get).toArray(LatencyMetrics[]::new);
+            LatencyMetrics innerMetrics = new LatencyMetrics(factory, namePrefix, parents);
+            metric = new TableLatencyMetrics.IndividualTableLatencyMetrics(innerMetrics);
+        }
+        else
+        {
+            metric = new TableLatencyMetrics.AggregatingTableLatencyMetrics(keyspace, global);
+        }
+        all.add(metric);
+        return metric;
     }
 
     /**
@@ -1251,17 +1617,105 @@ public class TableMetrics
         Optional.ofNullable(ALL_TABLE_METRICS.get(name.getName())).ifPresent(set -> set.remove(metric));
     }
 
+    public interface TableLatencyMetrics extends ReleasableMetric
+    {
+        void addNano(long latencyNanos);
+
+        LatencyMetrics tableOrKeyspaceMetric();
+
+        /**
+         * Used when {@link MetricsAggregation#AGGREGATED} is set for this table.
+         * <br/>
+         * Table latency metrics that forwards all calls to the first parent metric (keyspace metric by convention).
+         * Thanks to the forwarding, the table doesn't have to maintain its own metrics. The metrics for this table
+         * are aggregated with metrics comming from other tables that use {@link MetricsAggregation#AGGREGATED}.
+         */
+        class AggregatingTableLatencyMetrics implements TableLatencyMetrics
+        {
+            private final LatencyMetrics keyspace;
+            private final Optional<LatencyMetrics> global;
+
+            public AggregatingTableLatencyMetrics(LatencyMetrics keyspace, Optional<LatencyMetrics> global)
+            {
+                this.keyspace = keyspace;
+                this.global = global;
+                Preconditions.checkState(keyspace != null, "Keyspace metrics should not be null");
+            }
+
+            @Override
+            public void addNano(long latencyNanos)
+            {
+                keyspace.addNano(latencyNanos);
+                global.ifPresent(g -> g.addNano(latencyNanos));
+            }
+
+            @Override
+            public LatencyMetrics tableOrKeyspaceMetric()
+            {
+                return keyspace;
+            }
+
+            @Override
+            public void release()
+            {
+                // noop
+            }
+        }
+
+        /**
+         * Used when {@link MetricsAggregation#INDIVIDUAL} is set for this table.
+         * <br/>
+         * Table latency metrics that don't aggreagte, i.e. the given table maintains its own latency metrics.
+         */
+        class IndividualTableLatencyMetrics implements TableLatencyMetrics
+        {
+            private final LatencyMetrics latencyMetrics;
+
+            public IndividualTableLatencyMetrics(LatencyMetrics latencyMetrics)
+            {
+                this.latencyMetrics = latencyMetrics;
+            }
+
+            @Override
+            public void addNano(long latencyNanos)
+            {
+                latencyMetrics.addNano(latencyNanos);
+            }
+
+            @Override
+            public LatencyMetrics tableOrKeyspaceMetric()
+            {
+                return latencyMetrics;
+            }
+
+            @Override
+            public void release()
+            {
+                latencyMetrics.release();
+            }
+        }
+    }
+
     public static class TableMeter
     {
         public final Meter[] all;
-        public final Meter table;
-        public final Meter global;
+        @Nullable
+        private final Meter table;
+        private final Meter keyspace;
 
-        private TableMeter(Meter table, Meter keyspace, Meter global)
+        /**
+         * Table meter wrapper that forwards updates to all provided non-null meters.
+         *
+         * @param table meter that is {@code null} if the metrics are not collected indidually for each table, see {@link TableMetrics#metricsAggregation}.
+         * @param keyspace meter
+         * @param global meter that is {@code null} if global metrics are not collected, see {@link TableMetrics#EXPORT_GLOBAL_METRICS}
+         */
+        private TableMeter(@Nullable Meter table, Meter keyspace, @Nullable Meter global)
         {
+            Preconditions.checkState(keyspace != null, "Keyspace meter can't be null");
             this.table = table;
-            this.global = global;
-            this.all = new Meter[]{table, keyspace, global};
+            this.keyspace = keyspace;
+            this.all = Stream.of(table, keyspace, global).filter(Objects::nonNull).toArray(Meter[]::new);
         }
 
         public void mark()
@@ -1276,46 +1730,74 @@ public class TableMetrics
                 meter.mark(val);
             }
         }
+
+        public Meter tableOrKeyspaceMeter()
+        {
+            return table == null ? keyspace : table;
+        }
     }
 
     public static class TableHistogram
     {
-        public final Histogram[] all;
-        public final Histogram cf;
-        public final Histogram global;
+        private final Histogram[] all;
+        @Nullable
+        private final Histogram table;
+        private final Histogram keyspace;
 
-        private TableHistogram(Histogram cf, Histogram keyspace, Histogram global)
+        /**
+         * Table histogram wrapper that forwards updates to all provided non-null histograms.
+         *
+         * @param table histogram that is {@code null} if the metrics are not collected indidually for each table, see {@link TableMetrics#metricsAggregation}.
+         * @param keyspace histogram
+         * @param global histogram that is {@code null} if global metrics are not collected, see {@link TableMetrics#EXPORT_GLOBAL_METRICS}
+         */
+        private TableHistogram(@Nullable Histogram table, Histogram keyspace, @Nullable Histogram global)
         {
-            this.cf = cf;
-            this.global = global;
-            this.all = new Histogram[]{cf, keyspace, global};
+            Preconditions.checkState(keyspace != null, "Keyspace histogram can't be null");
+            this.table = table;
+            this.keyspace = keyspace;
+            this.all = Stream.of(table, keyspace, global).filter(Objects::nonNull).toArray(Histogram[]::new);
         }
 
         public void update(long i)
         {
-            for(Histogram histo : all)
+            for (Histogram histo : all)
             {
                 histo.update(i);
             }
         }
+
+        public Histogram tableOrKeyspaceHistogram()
+        {
+            return table == null ? keyspace : table;
+        }
     }
 
-    public static class TableTimer
+    public static class TableTimer<T extends Timer>
     {
-        public final Timer[] all;
-        public final Timer cf;
-        public final Timer global;
+        private final Timer[] all;
+        @Nullable
+        private final T cf;
+        private final T keyspace;
 
-        private TableTimer(Timer cf, Timer keyspace, Timer global)
+        /**
+         * Table timer wrapper that forwards updates to all provided non-null timers.
+         *
+         * @param cf timer that is {@code null} if the metrics are not collected indidually for each table, see {@link TableMetrics#metricsAggregation}.
+         * @param keyspace timer
+         * @param global timer that is {@code null} if global metrics are not collected, see {@link TableMetrics#EXPORT_GLOBAL_METRICS}
+         */
+        private TableTimer(@Nullable T cf, T keyspace, @Nullable T global)
         {
+            Preconditions.checkState(keyspace != null, "Keyspace timer can't be null");
             this.cf = cf;
-            this.global = global;
-            this.all = new Timer[]{cf, keyspace, global};
+            this.keyspace = keyspace;
+            this.all = Stream.of(cf, keyspace, global).filter(Objects::nonNull).map(t -> (Timer) t).toArray(Timer[]::new);
         }
 
         public void update(long i, TimeUnit unit)
         {
-            for(Timer timer : all)
+            for (Timer timer : all)
             {
                 timer.update(i, unit);
             }
@@ -1324,6 +1806,11 @@ public class TableMetrics
         public Context time()
         {
             return new Context(all);
+        }
+
+        public T tableOrKeyspaceTimer()
+        {
+            return cf == null ? keyspace : cf;
         }
 
         public static class Context implements AutoCloseable
@@ -1356,7 +1843,7 @@ public class TableMetrics
         TableMetricNameFactory(ColumnFamilyStore cfs, String type)
         {
             this.keyspaceName = cfs.getKeyspaceName();
-            this.tableName = cfs.name;
+            this.tableName = cfs.getTableName();
             this.type = type;
         }
 
@@ -1399,6 +1886,12 @@ public class TableMetrics
                                                            "type=" + type +
                                                            ",name=" + metricName);
         }
+    }
+
+    @FunctionalInterface
+    public interface ReleasableMetric
+    {
+        void release();
     }
 
     private static class GlobalTableGauge implements Gauge<Long>

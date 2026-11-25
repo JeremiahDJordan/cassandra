@@ -52,6 +52,24 @@ public class EmptyRebufferer implements Rebufferer, RebuffererFactory
     }
 
     @Override
+    public long adjustPosition(long position)
+    {
+        return position;
+    }
+
+    @Override
+    public long positionForSkip(long currentPosition, int bytesToSkip)
+    {
+        return currentPosition + bytesToSkip;
+    }
+
+    @Override
+    public long remainingBytes(long position)
+    {
+        return 0;
+    }
+
+    @Override
     public BufferHolder rebuffer(long position)
     {
         return EMPTY;
@@ -67,5 +85,16 @@ public class EmptyRebufferer implements Rebufferer, RebuffererFactory
     public Rebufferer instantiateRebufferer(boolean isScan)
     {
         return this;
+    }
+
+    @Override
+    public int chunkSize()
+    {
+        return -1;
+    }
+
+    @Override
+    public void invalidateIfCached(long position)
+    {
     }
 }

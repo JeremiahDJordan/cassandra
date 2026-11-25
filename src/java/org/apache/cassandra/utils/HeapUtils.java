@@ -188,9 +188,9 @@ public final class HeapUtils
      * Retrieves the process ID or <code>null</code> if the process ID cannot be retrieved.
      * @return the process ID or <code>null</code> if the process ID cannot be retrieved.
      */
-    private static Long getProcessId()
+    public static Long getProcessId()
     {
-        long pid = NativeLibrary.getProcessID();
+        long pid = INativeLibrary.instance.getProcessID();
         if (pid >= 0)
             return pid;
 

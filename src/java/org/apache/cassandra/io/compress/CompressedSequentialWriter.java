@@ -20,13 +20,22 @@ package org.apache.cassandra.io.compress;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.file.OpenOption;
 import java.util.Optional;
 import java.util.zip.CRC32;
+import java.util.zip.CheckedInputStream;
+import java.util.zip.Checksum;
 
 import javax.annotation.Nullable;
+
+import com.google.common.base.Preconditions;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
@@ -34,6 +43,7 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.ChecksumWriter;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.File;
@@ -41,6 +51,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.MemoryUtil;
@@ -49,6 +60,8 @@ import static org.apache.cassandra.utils.Throwables.merge;
 
 public class CompressedSequentialWriter extends SequentialWriter
 {
+    protected static final Logger logger = LoggerFactory.getLogger(CompressedSequentialWriter.class);
+
     protected final ChecksumWriter crcMetadata;
 
     // holds offset in the file where current chunk should be written
@@ -57,6 +70,7 @@ public class CompressedSequentialWriter extends SequentialWriter
 
     // index file writer (random I/O)
     protected final CompressionMetadata.Writer metadataWriter;
+    private final CompressionParams parameters;
     private final ICompressor compressor;
 
     // used to store compressed data
@@ -73,6 +87,7 @@ public class CompressedSequentialWriter extends SequentialWriter
 
     private final ByteBuffer crcCheckBuffer = ByteBuffer.allocate(4);
     protected final Optional<File> digestFile;
+    private final ChecksumType checksumType;
 
     private final int maxCompressedLength;
     private final boolean isDictionaryEnabled;
@@ -93,14 +108,21 @@ public class CompressedSequentialWriter extends SequentialWriter
                                      .build();
     }
 
+    /**
+     * When corruption is found, the file writer is reset to previous data point but we can't reset the CRC checksum.
+     * So we have to recompute digest value.
+     */
+    private boolean recomputeChecksum = false;
+
     public CompressedSequentialWriter(File file,
                                       File offsetsFile,
                                       @Nullable File digestFile,
+                                      ChecksumType checksumType,
                                       SequentialWriterOption option,
                                       CompressionParams parameters,
                                       MetadataCollector sstableMetadataCollector)
     {
-        this(file, offsetsFile, digestFile, option, parameters, sstableMetadataCollector, null);
+        this(file, offsetsFile, digestFile, checksumType, option, parameters, sstableMetadataCollector, null);
     }
 
     /**
@@ -109,6 +131,7 @@ public class CompressedSequentialWriter extends SequentialWriter
      * @param file File to write
      * @param offsetsFile File to write compression metadata
      * @param digestFile File to write digest, or null if not needed
+     * @param checksumType Checksum type of the digest file
      * @param option Write option (buffer size and type will be set the same as compression params)
      * @param parameters Compression parameters
      * @param sstableMetadataCollector Metadata collector
@@ -118,6 +141,7 @@ public class CompressedSequentialWriter extends SequentialWriter
     public CompressedSequentialWriter(File file,
                                       File offsetsFile,
                                       @Nullable File digestFile,
+                                      ChecksumType checksumType,
                                       SequentialWriterOption option,
                                       CompressionParams parameters,
                                       MetadataCollector sstableMetadataCollector,
@@ -125,13 +149,22 @@ public class CompressedSequentialWriter extends SequentialWriter
                                       OpenOption... extraOpenOptions)
     {
         super(file, allocateBuffer(parameters), buildOption(option, parameters), true, extraOpenOptions);
+        this.parameters = parameters;
         ICompressor compressor = parameters.getSstableCompressor();
         this.digestFile = Optional.ofNullable(digestFile);
+        this.checksumType = checksumType;
 
         // buffer for compression should be the same size as buffer itself
         compressed = compressor.preferredBufferType().allocate(compressor.initialCompressedBufferLength(buffer.capacity()));
 
         maxCompressedLength = parameters.maxCompressedLength();
+        if (compressor.encryptionOnly() != null)
+        {
+            // This should have already been verified by CompressionParams. Make sure the invalid setting didn't somehow get through.
+            Preconditions.checkState(parameters.maxCompressedLength() == Integer.MAX_VALUE,
+                                     CompressionParams.MIN_COMPRESS_RATIO + " cannot be used in combination with encryption.\n" +
+                                     "Compression parameters: %s", parameters.asMap());
+        }
 
         // Note that we cannot rely on the compressor type to tell whether dictionary compression is enabled.
         // Because the `CompressionParams` for this method is updated at the callsite, `DataComponent.buildWriter`.
@@ -173,7 +206,15 @@ public class CompressedSequentialWriter extends SequentialWriter
      */
     protected ChecksumWriter createChecksumWriter()
     {
-        return new ChecksumWriter(new DataOutputStream(Channels.newOutputStream(channel)));
+        return new ChecksumWriter(new DataOutputStream(Channels.newOutputStream(channel)), checksumType);
+    }
+
+    /**
+     * @return the compression parameters the file is written with, i.e. those stored in its compression info file
+     */
+    public CompressionParams parameters()
+    {
+        return parameters;
     }
 
     @Override
@@ -185,7 +226,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, getPath());
+            throw new FSReadError(e, getFile());
         }
     }
 
@@ -212,6 +253,15 @@ public class CompressedSequentialWriter extends SequentialWriter
         // resetAndTruncate leaves fchannel.position() past EOF after its verification reads + truncate;
         // re-seek so the next chunk lands at chunkOffset. No-op under linear writes.
         seekToChunkStart();
+
+        if (buffer.limit() == 0)
+        {
+            // nothing to compress
+            if (runPostFlush != null)
+                runPostFlush.accept(0);
+
+            return;
+        }
 
         try
         {
@@ -256,7 +306,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         // write out the compressed data and checksum
         toWrite.flip();
         writeChunk(toWrite);
-        lastFlushOffset = uncompressedSize;
+        lastFlushOffset += uncompressedLength;
 
         if (toWrite == buffer)
             buffer.position(uncompressedLength);
@@ -284,7 +334,7 @@ public class CompressedSequentialWriter extends SequentialWriter
     public CompressionMetadata open(long overrideLength)
     {
         if (overrideLength <= 0)
-            overrideLength = uncompressedSize;
+            overrideLength = lastFlushOffset;
         return metadataWriter.open(overrideLength, chunkOffset);
     }
 
@@ -298,6 +348,21 @@ public class CompressedSequentialWriter extends SequentialWriter
 
     @Override
     public synchronized void resetAndTruncate(DataPosition mark)
+    {
+        try
+        {
+            doResetAndTruncate(mark);
+        }
+        catch (Throwable t)
+        {
+            CompressedFileWriterMark realMark = mark instanceof CompressedFileWriterMark ? (CompressedFileWriterMark) mark : null;
+            logger.error("Failed to reset and truncate {} at chunk offset {} because of {}", file.name(),
+                         realMark == null ? -1 : realMark.chunkOffset, t.getMessage());
+            throw t;
+        }
+    }
+
+    private synchronized void doResetAndTruncate(DataPosition mark)
     {
         assert mark instanceof CompressedFileWriterMark;
 
@@ -326,12 +391,12 @@ public class CompressedSequentialWriter extends SequentialWriter
             compressed = compressor.preferredBufferType().allocate(chunkSize);
         }
 
-        try
+        try(FileChannel readChannel = StorageProvider.instance.writeTimeReadFileChannelFor(getFile()))
         {
             compressed.clear();
             compressed.limit(chunkSize);
-            fchannel.position(chunkOffset);
-            fchannel.read(compressed);
+            readChannel.position(chunkOffset);
+            readChannel.read(compressed);
 
             try
             {
@@ -345,7 +410,7 @@ public class CompressedSequentialWriter extends SequentialWriter
             }
             catch (IOException e)
             {
-                throw new CorruptBlockException(getPath(), chunkOffset, chunkSize, e);
+                throw new CorruptBlockException(getFile(), chunkOffset, chunkSize, e);
             }
 
             CRC32 checksum = new CRC32();
@@ -353,22 +418,24 @@ public class CompressedSequentialWriter extends SequentialWriter
             checksum.update(compressed);
 
             crcCheckBuffer.clear();
-            fchannel.read(crcCheckBuffer);
+            readChannel.read(crcCheckBuffer);
             crcCheckBuffer.flip();
-            if (crcCheckBuffer.getInt() != (int) checksum.getValue())
-                throw new CorruptBlockException(getPath(), chunkOffset, chunkSize);
+            int storedChecksum = crcCheckBuffer.getInt();
+            int computedChecksum = (int) checksum.getValue();
+            if (storedChecksum != computedChecksum)
+                throw new CorruptBlockException(getFile(), chunkOffset, chunkSize, storedChecksum, computedChecksum);
         }
         catch (CorruptBlockException e)
         {
-            throw new CorruptSSTableException(e, getPath());
+            throw new CorruptSSTableException(e, getFile());
         }
         catch (EOFException e)
         {
-            throw new CorruptSSTableException(new CorruptBlockException(getPath(), chunkOffset, chunkSize), getPath());
+            throw new CorruptSSTableException(new CorruptBlockException(getFile(), chunkOffset, chunkSize), getFile());
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, getPath());
+            throw new FSReadError(e, getFile());
         }
 
         // Mark as dirty so we can guarantee the newly buffered bytes won't be lost on a rebuffer
@@ -377,9 +444,13 @@ public class CompressedSequentialWriter extends SequentialWriter
         bufferOffset = truncateTarget - buffer.position();
         chunkCount = realMark.nextChunkIndex - 1;
 
-        // truncate data and index file
+        // truncate data and index file. Unfortunately we can't reset and truncate CRC value, we have to recompute
+        // the CRC value otherwise it won't match the actual file checksum
+        recomputeChecksum = true;
         truncate(chunkOffset, bufferOffset);
         metadataWriter.resetAndTruncate(realMark.nextChunkIndex - 1);
+
+        logger.info("reset and truncated {} to {}", file, chunkOffset);
     }
 
     private void truncate(long toFileSize, long toBufferOffset)
@@ -391,7 +462,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, getPath());
+            throw new FSWriteError(e, getFile());
         }
     }
 
@@ -414,7 +485,7 @@ public class CompressedSequentialWriter extends SequentialWriter
             }
             catch (IOException e)
             {
-                throw new FSReadError(e, getPath());
+                throw new FSReadError(e, getFile());
             }
         }
     }
@@ -472,8 +543,8 @@ public class CompressedSequentialWriter extends SequentialWriter
         protected void doPrepare()
         {
             syncInternal();
-            writeDigestFile();
-            sstableMetadataCollector.addCompressionRatio(compressedSize, uncompressedSize);
+            maybeWriteChecksum();
+            sstableMetadataCollector.addCompressionRatio(chunkOffset, lastFlushOffset);
             metadataWriter.finalizeLength(current(), chunkCount).prepareToCommit();
         }
 
@@ -492,6 +563,40 @@ public class CompressedSequentialWriter extends SequentialWriter
             }
 
             return accumulate;
+        }
+    }
+
+    private void maybeWriteChecksum()
+    {
+        if (digestFile.isEmpty())
+            return;
+
+        File digest = digestFile.get();
+        if (recomputeChecksum)
+        {
+            logger.info("Rescanning data file to populate digest into {} because file writer has been reset and truncated", digest);
+            try (FileChannel fileChannel = StorageProvider.instance.writeTimeReadFileChannelFor(file);
+                 InputStream stream = Channels.newInputStream(fileChannel))
+            {
+                Checksum checksum = checksumType.newInstance();
+                try (CheckedInputStream checkedInputStream = new CheckedInputStream(stream, checksum))
+                {
+                    byte[] chunk = new byte[64 * 1024];
+                    while (checkedInputStream.read(chunk) >= 0) {}
+
+                    long digestValue = checkedInputStream.getChecksum().getValue();
+                    ChecksumWriter.writeFullChecksum(digest, digestValue);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new FSWriteError(e, digest);
+            }
+            logger.info("Successfully recomputed checksum for {}", digest);
+        }
+        else
+        {
+            crcMetadata.writeFullChecksum(digest);
         }
     }
 

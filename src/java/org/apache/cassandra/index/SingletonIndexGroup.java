@@ -25,30 +25,42 @@ import java.util.Collections;
 import java.util.Set;
 import java.util.function.Predicate;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Sets;
+
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
  * An {@link Index.Group} containing a single {@link Index}, to which it just delegates the calls.
+ * <p>
+ * The delegate is fixed at construction: {@link #addIndex} and {@link #removeIndex} only change the membership that
+ * {@link SecondaryIndexManager} drops the group by, so callers still holding the group after its index is removed
+ * keep delegating to it.
  */
 public class SingletonIndexGroup implements Index.Group
 {
     private final Index delegate;
-    private final Set<Index> indexes;
+    private final Set<Index> indexes = Sets.newConcurrentHashSet();
 
     protected SingletonIndexGroup(Index delegate)
     {
-        this.delegate = delegate;
-        this.indexes = Collections.singleton(delegate);
+        // This class does not work for SAI because the `componentsForNewBuid` method would be incorrect (so more
+        // generally, it does not work for indexes that use dedicated sstable components, which is only SAI). See
+        // comments on `componentsForNewBuid` for more details.
+        Preconditions.checkState(!(delegate instanceof StorageAttachedIndex), "This should not be used with SAI");
+        this.delegate = Preconditions.checkNotNull(delegate);
     }
 
     @Override
@@ -63,9 +75,23 @@ public class SingletonIndexGroup implements Index.Group
     }
 
     @Override
+    public void addIndex(Index index)
+    {
+        Preconditions.checkArgument(delegate.equals(index), "Cannot add %s to the singleton group of %s", index, delegate);
+        indexes.add(index);
+    }
+
+    @Override
+    public void removeIndex(Index index)
+    {
+        Preconditions.checkState(containsIndex(index));
+        indexes.remove(index);
+    }
+
+    @Override
     public boolean containsIndex(Index index)
     {
-        return index.equals(delegate);
+        return indexes.contains(index);
     }
 
     @Override
@@ -77,25 +103,52 @@ public class SingletonIndexGroup implements Index.Group
                                     IndexTransaction.Type transactionType,
                                     Memtable memtable)
     {
-        return indexSelector.test(delegate) ? delegate.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable)
-                                            : null;
+        return indexSelector.test(delegate)
+               ? delegate.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable)
+               : null;
     }
 
     @Override
     public Index.QueryPlan queryPlanFor(RowFilter rowFilter)
     {
-        return SingletonIndexQueryPlan.create(delegate, rowFilter);
+        if (rowFilter.indexHints.excludes(delegate))
+            return null;
+
+        // Indexes using a singleton group don't support disjunctions,
+        // so we only consider the top-level AND expressions for index selection.
+        for (RowFilter.Expression e : rowFilter.withoutDisjunctions().expressions())
+        {
+            if (delegate.supportsExpression(e))
+                return new SingletonIndexQueryPlan(delegate, delegate.getPostIndexQueryFilter(rowFilter));
+        }
+
+        return null;
     }
 
     @Override
-    public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata)
+    public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount)
     {
         return delegate.getFlushObserver(descriptor, txn);
     }
 
     @Override
-    public Set<Component> getComponents()
+    public Set<Component> componentsForNewSSTable()
     {
-        return delegate.getComponents();
+        // This class is only used for indexes that don't use per-sstable components, aka not-SAI (note that SASI uses
+        // some "file" per sstable, but it is not a `Component` in practice). We could add an equivalent
+        // `componentsForNewSSTable` method in `Index`, so that we can call `delegate.componentsForNewBuild` here, but
+        // this would kind of weird for SAI because of the per-sstable components: should they be returned by such
+        // method on `Index` or not? Tldr, for SAI, it's cleaner to deal with components created at the group level,
+        // which is what `StorageAttachedIndexGroup.componentsForNewBuild` does, and it's simpler to always use
+        // `StorageAttachedIndexGroup` for SAI, which is the case. So at that point, adding an
+        // `Index.componentsForNewSSTable` method would just be dead code, so let's avoid it.
+        return Collections.emptySet();
+    }
+
+    @Override
+    public Set<Component> activeComponents(SSTableReader sstable)
+    {
+        // Same rermarks as for `componentsForNewBuid`.
+        return Collections.emptySet();
     }
 }

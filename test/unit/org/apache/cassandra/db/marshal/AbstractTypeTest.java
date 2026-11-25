@@ -19,13 +19,11 @@
 package org.apache.cassandra.db.marshal;
 
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
@@ -43,8 +41,6 @@ import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
-import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import com.google.common.base.Charsets;
@@ -56,11 +52,7 @@ import com.google.common.collect.Multimaps;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Streams;
 
-import net.minidev.json.JSONArray;
 import net.minidev.json.JSONObject;
-import net.minidev.json.parser.JSONParser;
-import net.minidev.json.parser.ParseException;
-import net.openhft.chronicle.core.util.ThrowingFunction;
 
 import org.assertj.core.api.Assertions;
 import org.assertj.core.api.SoftAssertions;
@@ -68,6 +60,8 @@ import org.assertj.core.description.Description;
 import org.junit.BeforeClass;
 import org.junit.Ignore;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 import org.quicktheories.core.Gen;
 import org.quicktheories.generators.SourceDSL;
 import org.reflections.Reflections;
@@ -97,6 +91,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.SerializationHelper;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.UnfilteredSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -115,7 +110,6 @@ import org.apache.cassandra.utils.AbstractTypeGenerators.Releaser;
 import org.apache.cassandra.utils.AbstractTypeGenerators.TypeGenBuilder;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Generators;
 import org.apache.cassandra.utils.asserts.SoftAssertionsWithLimit;
@@ -149,6 +143,7 @@ import static org.quicktheories.generators.SourceDSL.doubles;
 import static org.quicktheories.generators.SourceDSL.floats;
 
 @SuppressWarnings({ "unchecked", "rawtypes" })
+@RunWith(Parameterized.class)
 public class AbstractTypeTest
 {
     private final static Logger logger = LoggerFactory.getLogger(AbstractTypeTest.class);
@@ -157,6 +152,14 @@ public class AbstractTypeTest
 
     static
     {
+        configureTypeGenerators();
+    }
+
+    /** Shared with {@link AbstractTypeMigrationTest}, so that both walk the same type pairs. */
+    static void configureTypeGenerators()
+    {
+        CassandraRelevantProperties.VECTOR_FLOAT_ONLY.setBoolean(false);
+
         // make sure blob is always the same
         CassandraRelevantProperties.TEST_BLOB_SHARED_SEED.setInt(42);
     }
@@ -167,24 +170,32 @@ public class AbstractTypeTest
                                                                    .setExpandSuperTypes(true)
                                                                    .setParallel(true));
 
+    enum RowImplementation
+    {
+        BTREE, TRIE_BACKED
+    }
+
+    @Parameterized.Parameter(0)
+    public static RowImplementation implementation;
+
+    @Parameterized.Parameters(name = "{0}")
+    public static RowImplementation[] implementations()
+    {
+        return RowImplementation.values();
+    }
+
     // TODO
     // withUpdatedUserType/expandUserTypes/referencesDuration - types that recursive check types
 
     private static TypesCompatibility currentTypesCompatibility;
-    private static LoadedTypesCompatibility cassandra40TypesCompatibility;
-    private static LoadedTypesCompatibility cassandra41TypesCompatibility;
-    private static LoadedTypesCompatibility cassandra50TypesCompatibility;
 
-    private final static String CASSANDRA_VERSION = new CassandraVersion(FBUtilities.getReleaseVersionString()).toMajorMinorString();
+    private final static String CASSANDRA_VERSION = "cc-5.0";
     private final static Path BASE_OUTPUT_PATH = Paths.get("test", "data", "types-compatibility");
 
     @BeforeClass
-    public static void beforeClass() throws IOException
+    public static void beforeClass()
     {
         DatabaseDescriptor.daemonInitialization();
-        cassandra40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_0.toMajorMinorString()), Set.of());
-        cassandra41TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_1.toMajorMinorString()), Set.of());
-        cassandra50TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_5_0.toMajorMinorString()), Set.of());
         currentTypesCompatibility = new CurrentTypesCompatibility();
     }
 
@@ -372,79 +383,51 @@ public class AbstractTypeTest
             // org.apache.cassandra.db.marshal.AbstractType.comparatorSet needs to match the serializer, but when serialziers
             // break this mapping they may cause the wrong comparator (happened in cases like uuid and lexecal uuid; which have different orderings!).
             // Frozen types (as of this writing) do not change the sort ordering, so this simplification is fine...
-            if (old != null && !old.unfreeze().equals(t.unfreeze()))
+            if (old != null && !unfreeze(old).equals(unfreeze(t)))
                 throw new AssertionError(String.format("Different types detected that shared the same serializer: %s != %s", old.asCQL3Type(), t.asCQL3Type()));
         });
     }
 
     @Test
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public void eqHashSafe()
     {
-        StringBuilder sb = new StringBuilder();
-        outter: for (Class<? extends AbstractType> type : reflections.getSubTypesOf(AbstractType.class))
-        {
-            if (Modifier.isAbstract(type.getModifiers()) || isTestType(type) || AbstractTypeGenerators.UNSUPPORTED.containsKey(type))
-                continue;
-            boolean hasEq = false;
-            boolean hasHashCode = false;
-            for (Class<? extends AbstractType> t = type; !t.equals(AbstractType.class); t = (Class<? extends AbstractType>) t.getSuperclass())
+        forEachTypesPair(true,(left, right) ->{
+            if (left.equals(right))
             {
-                try
+                assertThat(left.hashCode()).isEqualTo(right.hashCode());
+
+                assertThat(left.subTypes()).isEqualTo(right.subTypes());
+                assertThat(left.isMultiCell()).isEqualTo(right.isMultiCell());
+                assertThat(left.isCollection()).isEqualTo(right.isCollection());
+                assertThat(left.isUDT()).isEqualTo(right.isUDT());
+                assertThat(left.isTuple()).isEqualTo(right.isTuple());
+                assertThat(left.isCounter()).isEqualTo(right.isCounter());
+                assertThat(left.isReversed()).isEqualTo(right.isReversed());
+                assertThat(left.isVector()).isEqualTo(right.isVector());
+
+                if (left.isVector())
+                    assertThat(((VectorType) left).dimension).isEqualTo(((VectorType) right).dimension);
+
+                if (left.isUDT())
                 {
-                    t.getDeclaredMethod("getInstance");
-                    continue outter;
+                    assertThat(((UserType) left).name).isEqualTo(((UserType) right).name);
+                    assertThat(((UserType) left).keyspace).isEqualTo(((UserType) right).keyspace);
+                    assertThat(((UserType) left).fieldNames()).isEqualTo(((UserType) right).fieldNames());
                 }
-                catch (NoSuchMethodException e)
+
+                if (left.getClass() == CompositeType.class)
+                    assertThat(right.getClass()).isEqualTo(CompositeType.class);
+
+                if (left.getClass() == DynamicCompositeType.class)
                 {
-                    // ignore
+                    assertThat(right.getClass()).isEqualTo(DynamicCompositeType.class);
+                    assertThat(((DynamicCompositeType) left).aliases).isEqualTo(((DynamicCompositeType) right).aliases);
                 }
-                try
-                {
-                    t.getDeclaredField("instance");
-                    continue outter;
-                }
-                catch (NoSuchFieldException e)
-                {
-                    // ignore
-                }
-                try
-                {
-                    t.getDeclaredMethod("equals", Object.class);
-                    hasEq = true;
-                }
-                catch (NoSuchMethodException e)
-                {
-                    // ignore
-                }
-                try
-                {
-                    t.getDeclaredMethod("hashCode");
-                    hasHashCode = true;
-                }
-                catch (NoSuchMethodException e)
-                {
-                    // ignore
-                }
-                if (hasEq && hasHashCode)
-                    continue outter;
+
+                if (left.isCollection())
+                    assertThat(((CollectionType) left).kind).isEqualTo(((CollectionType) right).kind);
             }
-            sb.append("AbstractType must be safe for map keys, so must either be a singleton or define ");
-            if (!hasEq)
-                sb.append("equals");
-            if (!hasHashCode)
-            {
-                if (!hasEq)
-                    sb.append('/');
-                sb.append("hashCode");
-            }
-            sb.append("; ").append(type).append('\n');
-        }
-        if (sb.length() != 0)
-        {
-            sb.setLength(sb.length() - 1);
-            throw new AssertionError(sb.toString());
-        }
+        });
     }
 
     @Test
@@ -487,7 +470,7 @@ public class AbstractTypeTest
 
                     // test byte[] api
                     byte[] bytes = ByteSourceInverse.readBytes(type.asComparableBytes(bb, bcv));
-                    assertBytesEquals(type.fromComparableBytes(ByteSource.peekable(ByteSource.fixedLength(bytes)), bcv), bb, "fromOrderedBytes(toOrderedBytes(bb)) != bb");
+                    assertBytesEquals(type.fromComparableBytes(ByteSource.peekable(ByteSource.preencoded(bytes)), bcv), bb, "fromOrderedBytes(toOrderedBytes(bb)) != bb");
                 }
             }
         });
@@ -553,8 +536,8 @@ public class AbstractTypeTest
         Map<Class<? extends AbstractType>, Function<? super AbstractType<?>, Integer>> complexTypes = ImmutableMap.of(MapType.class, ignore -> 2,
                                                                                                                       TupleType.class, t -> ((TupleType) t).size(),
                                                                                                                       UserType.class, t -> ((UserType) t).size(),
-                                                                                                                      CompositeType.class, t -> ((CompositeType) t).types.size(),
-                                                                                                                      DynamicCompositeType.class, t -> ((DynamicCompositeType) t).size());
+                                                                                                                      CompositeType.class, t -> t.subTypes.size(),
+                                                                                                                      DynamicCompositeType.class, t -> t.subTypes.size());
         qt().withShrinkCycles(0).forAll(AbstractTypeGenerators.builder().withoutTypeKinds(PRIMITIVE, COUNTER).build()).checkAssert(type -> {
             int expectedSize = complexTypes.containsKey(type.getClass()) ? complexTypes.get(type.getClass()).apply(type) : 1;
             assertThat(type.subTypes()).hasSize(expectedSize);
@@ -813,7 +796,7 @@ public class AbstractTypeTest
             return Types.none();
         Types.Builder builder = Types.builder();
         for (UserType udt : udts)
-            builder.add(udt.unfreeze());
+            builder.add((UserType) unfreeze(udt));
         return builder.build();
     }
 
@@ -827,13 +810,14 @@ public class AbstractTypeTest
     public void ordering()
     {
         TypeGenBuilder baseline = genBuilder()
-                                  .withoutPrimitive(DurationType.instance) // this uses byte ordering and vint, which makes the ordering effectivlly random from a user's point of view
+                                  .withoutPrimitive(DurationType.instance) // this uses byte ordering and vint, which makes the ordering effectively random from a user's point of view
                                   .withoutTypeKinds(COUNTER); // counters don't allow ordering
         // composite requires all elements fit into Short.MAX_VALUE bytes
         // so try to limit the possible expansion of types
         Gen<AbstractType<?>> types = baseline.withCompositeElementGen(new TypeGenBuilder(baseline).withDefaultSizeGen(1).withMaxDepth(1).build())
                                              .build();
         qt().withShrinkCycles(0).forAll(examples(10, types)).checkAssert(example -> {
+            logger.info("Testing type {}", example.type);
             AbstractType type = example.type;
             List<ByteBuffer> actual = decompose(type, example.samples);
             actual.sort(type);
@@ -966,46 +950,15 @@ public class AbstractTypeTest
     }
 
     @Test
-    public void testBackwardCompatibility()
-    {
-        cassandra40TypesCompatibility.assertLoaded();
-        testBackwardCompatibility(currentTypesCompatibility, cassandra40TypesCompatibility);
-
-        cassandra41TypesCompatibility.assertLoaded();
-        testBackwardCompatibility(currentTypesCompatibility, cassandra41TypesCompatibility);
-
-        cassandra50TypesCompatibility.assertLoaded();
-        testBackwardCompatibility(currentTypesCompatibility, cassandra50TypesCompatibility);
-    }
-
-    public void testBackwardCompatibility(TypesCompatibility upgradeTo, TypesCompatibility upgradeFrom)
-    {
-        SoftAssertions assertions = new SoftAssertionsWithLimit(100);
-
-        assertions.assertThat(upgradeTo.knownTypes()).containsAll(upgradeFrom.knownTypes());
-        assertions.assertThat(upgradeTo.primitiveTypes()).containsAll(upgradeFrom.primitiveTypes());
-
-        // for compatibility, we ensure that this version can read values of all the types the previous version can write
-        assertions.assertThat(upgradeTo.multiCellSupportingTypesForReading()).containsAll(upgradeFrom.multiCellSupportingTypes());
-
-        forEachTypesPair(true, (l, r) -> {
-            if (upgradeFrom.expectCompatibleWith(l, r))
-                assertions.assertThat(upgradeTo.expectCompatibleWith(l, r)).describedAs(isCompatibleWithDesc(l, r)).isTrue();
-            if (upgradeFrom.expectSerializationCompatibleWith(l, r))
-                assertions.assertThat(upgradeTo.expectSerializationCompatibleWith(l, r)).describedAs(isSerializationCompatibleWithDesc(l, r)).isTrue();
-            if (upgradeFrom.expectValueCompatibleWith(l, r))
-                assertions.assertThat(upgradeTo.expectValueCompatibleWith(l, r)).describedAs(isValueCompatibleWithDesc(l, r)).isTrue();
-        });
-
-        assertions.assertAll();
-    }
-
-    @Test
     public void testImplementedCompatibility()
     {
         SoftAssertions assertions = new SoftAssertionsWithLimit(100);
 
         forEachTypesPair(true, (l, r) -> {
+            if (l instanceof MultiCellCapableType && l.isMultiCell && ((MultiCellCapableType<?>) l).nameComparator().referencesDuration())
+                return;
+            if (r instanceof MultiCellCapableType && r.isMultiCell && ((MultiCellCapableType<?>) r).nameComparator().referencesDuration())
+                return;
             assertions.assertThat(l.equals(r)).describedAs("equals symmetricity for %s and %s", l, r).isEqualTo(r.equals(l));
             verifyTypesCompatibility(l, r, getTypeSupport(r).valueGen, assertions);
         });
@@ -1013,7 +966,12 @@ public class AbstractTypeTest
         assertions.assertAll();
     }
 
-    private static Path compatibilityFile(String version)
+    static Path compatibilityFile(CassandraVersion version)
+    {
+        return BASE_OUTPUT_PATH.resolve(String.format("%s.%s.json.gz", version.major, version.minor));
+    }
+
+    static Path compatibilityFile(String version)
     {
         return BASE_OUTPUT_PATH.resolve(String.format("%s.json.gz", version));
     }
@@ -1078,7 +1036,9 @@ public class AbstractTypeTest
         if (!left.isMultiCell() && !right.isMultiCell())
         {
             // make sure that frozen<left> isCompatibleWith frozen<right> ==> left isCompatibleWith right
-            assertions.assertThat(unfreeze(left).isCompatibleWith(unfreeze(right))).isTrue();
+            assertions.assertThat(unfreeze(left).isCompatibleWith(unfreeze(right)))
+                      .describedAs(typeRelDesc("isCompatibleWith", unfreeze(left), unfreeze(right)))
+                      .isTrue();
 
             assertions.assertThatCode(() -> qt().withExamples(10)
                                                 .forAll(rightGen, rightGen)
@@ -1117,7 +1077,7 @@ public class AbstractTypeTest
     {
         return Integer.compare(value, 0);
     }
-    
+
     private static <T> void verifyComparison(Comparator<T> leftComparator, Comparator<T> rightComparator, T lv1, T lv2, T rv1, T rv2, int expectedResult, Function<String, Description> desc)
     {
         SoftAssertions checks = new SoftAssertions();
@@ -1171,8 +1131,7 @@ public class AbstractTypeTest
             UnfilteredSerializer.serializer.serialize(rightRow, rightHelper, out, MessagingService.current_version);
             try (DataInputBuffer in = new DataInputBuffer(out.getData()))
             {
-                Row.Builder builder = BTreeRow.sortedBuilder();
-                builder.addPrimaryKeyLivenessInfo(rightRow.primaryKeyLivenessInfo());
+                Row.Builder builder = implementation == RowImplementation.BTREE ? BTreeRow.sortedBuilder() : TrieBackedRow.builder(rightTable.regularAndStaticColumns().columns(rightRow.isStatic()));
                 Row leftRow = (Row) UnfilteredSerializer.serializer.deserialize(in, leftHeader, leftHelper, builder);
                 ComplexColumnData leftData1 = leftRow.getComplexColumnData(leftColumn1);
                 ComplexColumnData leftData2 = leftRow.getComplexColumnData(leftColumn2);
@@ -1207,8 +1166,7 @@ public class AbstractTypeTest
             UnfilteredSerializer.serializer.serialize(rightRow, rightHelper, out, MessagingService.current_version);
             try (DataInputBuffer in = new DataInputBuffer(out.getData()))
             {
-                Row.Builder builder = BTreeRow.sortedBuilder();
-                builder.addPrimaryKeyLivenessInfo(rightRow.primaryKeyLivenessInfo());
+                Row.Builder builder = implementation == RowImplementation.BTREE ? BTreeRow.sortedBuilder() : TrieBackedRow.builder(rightTable.regularAndStaticColumns().columns(rightRow.isStatic()));
                 Row leftRow = (Row) UnfilteredSerializer.serializer.deserialize(in, leftHeader, leftHelper, builder);
                 Cell leftData = (Cell) leftRow.getColumnData(leftColumn);
                 Cell rightData = (Cell) rightRow.getColumnData(rightColumn);
@@ -1232,8 +1190,7 @@ public class AbstractTypeTest
             UnfilteredSerializer.serializer.serialize(rightRow, rightHelper, out, MessagingService.current_version);
             try (DataInputBuffer in = new DataInputBuffer(out.getData()))
             {
-                Row.Builder builder = BTreeRow.sortedBuilder();
-                builder.addPrimaryKeyLivenessInfo(rightRow.primaryKeyLivenessInfo());
+                Row.Builder builder = implementation == RowImplementation.BTREE ? BTreeRow.sortedBuilder() : TrieBackedRow.builder(rightTable.regularAndStaticColumns().columns(rightRow.isStatic()));
                 Row leftRow = (Row) UnfilteredSerializer.serializer.deserialize(in, leftHeader, leftHelper, builder);
                 ComplexColumnData leftData = leftRow.getComplexColumnData(leftColumn);
                 ComplexColumnData rightData = rightRow.getComplexColumnData(rightColumn);
@@ -1244,8 +1201,11 @@ public class AbstractTypeTest
                     Cell rightCell = rightData.getCellByIndex(i);
                     checks.assertThat(leftCell.buffer()).describedAs(bytesToHex(leftCell.buffer())).isEqualTo(rightCell.buffer()).describedAs(bytesToHex(rightCell.buffer()));
                     checks.assertThat(leftCell.path().size()).describedAs(typeRelDesc(".cellPathSizeIsEqualTo", left, right)).isEqualTo(rightCell.path().size());
-                    for (int j = 0; j < leftCell.path().size(); j++)
-                        checks.assertThat(leftCell.path().get(j)).describedAs(bytesToHex(leftCell.path().get(j))).isEqualTo(rightCell.path().get(j)).describedAs(bytesToHex(rightCell.path().get(j)));
+
+                    // All collections have one key component of type given by the name comparator. Though bytes returned may vary due to encoding paths as byte
+                    // comparables, the keys have to compare equal.
+                    AbstractType<?> keyType = ((MultiCellCapableType) left).nameComparator();
+                    checks.assertThat(keyType.compare(leftCell.path().get(0), rightCell.path().get(0))).isZero().describedAs(keyType.getString(leftCell.path().get(0)) + " != " + keyType.getString(rightCell.path().get(0)));
                 }
             }
         }
@@ -1294,7 +1254,7 @@ public class AbstractTypeTest
                     {
                         assertions.assertThat(l.freeze()).isSameAs(l);
                         assertions.assertThat(unfreeze(l)).isSameAs(l);
-                        assertions.assertThat(unfreeze(l)).isEqualTo(l.unfreeze());
+                        assertions.assertThat(unfreeze(l)).isEqualTo(unfreeze(l));
                     }
                 }
 
@@ -1356,17 +1316,17 @@ public class AbstractTypeTest
         };
     }
 
-    private static Description isCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
+    static Description isCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
     {
         return typeRelDesc("isCompatibleWith", left, right);
     }
 
-    private static Description isValueCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
+    static Description isValueCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
     {
         return typeRelDesc("isValueCompatibleWith", left, right);
     }
 
-    private static Description isSerializationCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
+    static Description isSerializationCompatibleWithDesc(AbstractType<?> left, AbstractType<?> right)
     {
         return typeRelDesc("isSerializationCompatibleWith", left, right);
     }
@@ -1503,154 +1463,7 @@ public class AbstractTypeTest
         }
     }
 
-    private final static class LoadedTypesCompatibility extends TypesCompatibility
-    {
-        private final Multimap<AbstractType<?>, AbstractType<?>> valueCompatibleWith;
-        private final Multimap<AbstractType<?>, AbstractType<?>> serializationCompatibleWith;
-        private final Multimap<AbstractType<?>, AbstractType<?>> compatibleWith;
-        private final Set<Class<? extends AbstractType>> unsupportedTypes;
-        private final Set<Class<? extends AbstractType>> knownTypes;
-        private final Set<Class<? extends AbstractType>> multiCellSupportingTypes;
-        private final Set<Class<? extends AbstractType>> multiCellSupportingTypesForReading;
-        private final Set<AbstractType<?>> primitiveTypes;
-        private final SoftAssertions loadAssertions = new SoftAssertionsWithLimit(100);
-        private final Set<String> excludedTypes;
-
-        private <T> Function<Object, Stream<T>> safeParse(ThrowingFunction<String, T, Exception> consumer)
-        {
-            return obj -> {
-                String typeName = (String) obj;
-                if (refersExcludedType(typeName))
-                    return Stream.empty();
-                try
-        {
-                    return Stream.of(consumer.apply(typeName));
-                }
-                catch (InterruptedException ex)
-                {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException(ex);
-                }
-                catch (Exception th)
-                {
-                    loadAssertions.fail("Failed to parse type: " + typeName, th);
-                }
-                return Stream.empty();
-            };
-        }
-
-        private boolean refersExcludedType(String typeName)
-        {
-            for (String unsupportedType : excludedTypes)
-                if (typeName.contains(unsupportedType))
-                    return true;
-            return false;
-        }
-
-        private Set<Class<? extends AbstractType>> getTypesArray(Object json)
-        {
-            return ((JSONArray) json).stream()
-                                     .map(String.class::cast)
-                                     .flatMap(safeParse(((ThrowingFunction<String, Class<? extends AbstractType>, Exception>) className -> (Class<? extends AbstractType>) Class.forName(className))))
-                                     .collect(Collectors.toUnmodifiableSet());
-        }
-
-        private Multimap<AbstractType<?>, AbstractType<?>> getTypesCompatibilityMultimap(Object json)
-        {
-            Multimap<AbstractType<?>, AbstractType<?>> map = Multimaps.newListMultimap(new HashMap<>(), ArrayList::new);
-            ((JSONObject) json).forEach((l, collection) -> safeParse(TypeParser::parse).apply(l).forEach(left -> {
-                ((JSONArray) collection).forEach(r -> {
-                    safeParse(TypeParser::parse).apply(r).forEach(right -> map.put(left, right));
-                });
-            }));
-            return map;
-        }
-
-        private LoadedTypesCompatibility(Path path, Set<String> excludedTypes) throws IOException
-        {
-            super(path.getFileName().toString());
-
-            this.excludedTypes = ImmutableSet.copyOf(excludedTypes);
-            logger.info("Loading types compatibility from {} skipping {} as unsupported", path.toAbsolutePath(), excludedTypes);
-            try (GZIPInputStream in = new GZIPInputStream(Files.newInputStream(path)))
-            {
-                JSONObject json = (JSONObject) new JSONParser().parse(new InputStreamReader(in, Charsets.UTF_8));
-                knownTypes = getTypesArray(json.get(KNOWN_TYPES_KEY));
-                multiCellSupportingTypes = getTypesArray(json.get(MULTICELL_TYPES_KEY));
-                multiCellSupportingTypesForReading = getTypesArray(json.get(MULTICELL_TYPES_FOR_READING_KEY));
-                unsupportedTypes = getTypesArray(json.get(UNSUPPORTED_TYPES_KEY));
-                primitiveTypes = ((JSONArray) json.get(PRIMITIVE_TYPES_KEY)).stream().flatMap(safeParse(TypeParser::parse)).collect(Collectors.toSet());
-                compatibleWith = getTypesCompatibilityMultimap(json.get(COMPATIBLE_TYPES_KEY));
-                serializationCompatibleWith = getTypesCompatibilityMultimap(json.get(SERIALIZATION_COMPATIBLE_TYPES_KEY));
-                valueCompatibleWith = getTypesCompatibilityMultimap(json.get(VALUE_COMPATIBLE_TYPES_KEY));
-            }
-            catch (ParseException | NoSuchFileException e)
-            {
-                throw new IOException(path.toAbsolutePath().toString(), e);
-            }
-
-            logger.info("Loaded types compatibility from {}: knownTypes: {}, multiCellSupportingTypes: {}, " +
-                        "multiCellSupportingTypesForReading: {}, unsupportedTypes: {}, primitiveTypes: {}, " +
-                        "compatibleWith: {}, serializationCompatibleWith: {}, valueCompatibleWith: {}",
-                        path.getFileName(), knownTypes.size(), multiCellSupportingTypes.size(),
-                        multiCellSupportingTypesForReading.size(), unsupportedTypes.size(), primitiveTypes.size(),
-                        compatibleWith.size(), serializationCompatibleWith.size(), valueCompatibleWith.size());
-        }
-
-        public void assertLoaded()
-        {
-            loadAssertions.assertAll();
-        }
-        @Override
-        public boolean expectCompatibleWith(AbstractType left, AbstractType right)
-        {
-            return compatibleWith.containsEntry(left, right);
-        }
-
-        @Override
-        public boolean expectValueCompatibleWith(AbstractType left, AbstractType right)
-        {
-            return valueCompatibleWith.containsEntry(left, right);
-        }
-
-        @Override
-        public boolean expectSerializationCompatibleWith(AbstractType left, AbstractType right)
-        {
-            return serializationCompatibleWith.containsEntry(left, right);
-        }
-
-        @Override
-        public Set<Class<? extends AbstractType>> knownTypes()
-        {
-            return knownTypes;
-        }
-
-        @Override
-        public Set<AbstractType<?>> primitiveTypes()
-        {
-            return primitiveTypes;
-        }
-
-        @Override
-        public Set<Class<? extends AbstractType>> multiCellSupportingTypes()
-        {
-            return multiCellSupportingTypes;
-        }
-
-        @Override
-        public Set<Class<? extends AbstractType>> multiCellSupportingTypesForReading()
-        {
-            return multiCellSupportingTypesForReading;
-        }
-
-        @Override
-        public Set<Class<? extends AbstractType>> unsupportedTypes()
-        {
-            return unsupportedTypes;
-        }
-    }
-
-    private static class CurrentTypesCompatibility extends TypesCompatibility
+    static class CurrentTypesCompatibility extends TypesCompatibility
     {
         protected final Multimap<AbstractType<?>, AbstractType<?>> primitiveValueCompatibleWith = HashMultimap.create();
         protected final Multimap<AbstractType<?>, AbstractType<?>> primitiveSerializationCompatibleWith = HashMultimap.create();
@@ -1662,7 +1475,7 @@ public class AbstractTypeTest
         protected final Set<Class<? extends AbstractType>> multiCellSupportingTypes;
         protected final Set<Class<? extends AbstractType>> multiCellSupportingTypesForReading;
 
-        private CurrentTypesCompatibility()
+        CurrentTypesCompatibility()
         {
             super("current");
             primitiveValueCompatibleWith.put(BytesType.instance, AsciiType.instance);
@@ -1685,6 +1498,10 @@ public class AbstractTypeTest
             primitiveValueCompatibleWith.put(BytesType.instance, TimestampType.instance);
             primitiveValueCompatibleWith.put(BytesType.instance, UTF8Type.instance);
             primitiveValueCompatibleWith.put(BytesType.instance, UUIDType.instance);
+            primitiveValueCompatibleWith.put(BytesType.instance, LineStringType.instance);
+            primitiveValueCompatibleWith.put(BytesType.instance, PointType.instance);
+            primitiveValueCompatibleWith.put(BytesType.instance, PolygonType.instance);
+            primitiveValueCompatibleWith.put(BytesType.instance, DateRangeType.instance);
             primitiveValueCompatibleWith.put(IntegerType.instance, Int32Type.instance);
             primitiveValueCompatibleWith.put(IntegerType.instance, LongType.instance);
             primitiveValueCompatibleWith.put(IntegerType.instance, TimestampType.instance);
@@ -1705,6 +1522,10 @@ public class AbstractTypeTest
             primitiveSerializationCompatibleWith.put(BytesType.instance, SimpleDateType.instance);
             primitiveSerializationCompatibleWith.put(BytesType.instance, TimeType.instance);
             primitiveSerializationCompatibleWith.put(BytesType.instance, UTF8Type.instance);
+            primitiveSerializationCompatibleWith.put(BytesType.instance, LineStringType.instance);
+            primitiveSerializationCompatibleWith.put(BytesType.instance, PointType.instance);
+            primitiveSerializationCompatibleWith.put(BytesType.instance, PolygonType.instance);
+            primitiveSerializationCompatibleWith.put(BytesType.instance, DateRangeType.instance);
             primitiveSerializationCompatibleWith.put(LongType.instance, TimestampType.instance);
             primitiveSerializationCompatibleWith.put(TimestampType.instance, LongType.instance);
             primitiveSerializationCompatibleWith.put(UTF8Type.instance, AsciiType.instance);

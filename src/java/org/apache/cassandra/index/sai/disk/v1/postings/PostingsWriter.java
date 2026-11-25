@@ -27,26 +27,28 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.LongArrayList;
 import org.apache.lucene.store.DataOutput;
-import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.util.packed.DirectWriter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.index.sai.disk.ResettableByteBuffersIndexOutput;
-import org.apache.cassandra.index.sai.disk.format.IndexComponent;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
-import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
-import org.apache.cassandra.index.sai.postings.PostingList;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
+import org.apache.cassandra.index.sai.disk.oldlucene.DirectWriterAdapter;
+import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
+import org.apache.cassandra.index.sai.disk.oldlucene.ResettableByteBuffersIndexOutput;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Math.max;
+import static java.lang.Math.min;
+
 
 /**
  * Encodes, compresses and writes postings lists to disk.
- * <p>
- * All postings in the posting list are delta encoded, then deltas are divided into blocks for compression.
- * The deltas are based on the final value of the previous block. For the first block in the posting list
- * the first value in the block is written as a VLong prior to block delta encodings.
+ *
+ * All row IDs in the posting list are delta encoded, then deltas are divided into blocks for compression.
  * <p>
  * In packed blocks, longs are encoded with the same bit width (FoR compression). The block size (i.e. number of
  * longs inside block) is fixed (currently 128). Additionally blocks that are all the same value are encoded in an
@@ -58,77 +60,92 @@ import static java.lang.Math.max;
  *
  * <p>
  * Packed blocks are favoured, meaning when the postings are long enough, {@link PostingsWriter} will try
- * to encode most data as a packed block. Take a term with 259 postings as an example, the first 256 postings are encoded
+ * to encode most data as a packed block. Take a term with 259 row IDs as an example, the first 256 IDs are encoded
  * as two packed blocks, while the remaining 3 are encoded as one VLong block.
  * </p>
  * <p>
- * Each posting list ends with a block summary containing metadata and a skip table, written right after all postings
- * blocks. Skip interval is the same as block size, and each skip entry points to the end of each block.
- * Skip table consist of block offsets and last values of each block, compressed as two FoR blocks.
+ * Each posting list ends with a meta section and a skip table, that are written right after all postings blocks. Skip
+ * interval is the same as block size, and each skip entry points to the end of each block.  Skip table consist of
+ * block offsets and maximum rowids of each block, compressed as two FoR blocks.
  * </p>
  *
  * Visual representation of the disk format:
  * <pre>
  *
- * +========+========================+=====+==============+===============+===============+=====+========================+========+
- * | HEADER | POSTINGS LIST (TERM 1)                                                      | ... | POSTINGS LIST (TERM N) | FOOTER |
- * +========+========================+=====+==============+===============+===============+=====+========================+========+
- *          | FIRST VALUE| FOR BLOCK (1)| ... | FOR BLOCK (N)| BLOCK SUMMARY              |
- *          +---------------------------+-----+--------------+---------------+------------+
- *                                                           | BLOCK SIZE    |            |
- *                                                           | LIST SIZE     | SKIP TABLE |
- *                                                           +---------------+------------+
- *                                                                           | BLOCKS POS.|
- *                                                                           | MAX VALUES |
- *                                                                           +------------+
+ * +========+========================+=====+==============+===============+============+=====+========================+========+
+ * | HEADER | POSTINGS LIST (TERM 1)                                                   | ... | POSTINGS LIST (TERM N) | FOOTER |
+ * +========+========================+=====+==============+===============+============+=====+========================+========+
+ *          | FOR BLOCK (1)          | ... | FOR BLOCK (N)| BLOCK SUMMARY              |
+ *          +------------------------+-----+--------------+---------------+------------+
+ *                                                        | BLOCK SIZE    |            |
+ *                                                        | LIST SIZE     | SKIP TABLE |
+ *                                                        +---------------+------------+
+ *                                                                        | BLOCKS POS.|
+ *                                                                        | MAX ROWIDS |
+ *                                                                        +------------+
  *
  *  </pre>
  */
 @NotThreadSafe
 public class PostingsWriter implements Closeable
 {
+    protected static final Logger logger = LoggerFactory.getLogger(PostingsWriter.class);
+
     // import static org.apache.lucene.codecs.lucene50.Lucene50PostingsFormat.BLOCK_SIZE;
-    private final static int BLOCK_SIZE = 128;
+    private final static int BLOCK_ENTRIES = 128;
 
     private static final String POSTINGS_MUST_BE_SORTED_ERROR_MSG = "Postings must be sorted ascending, got [%s] after [%s]";
 
     private final IndexOutput dataOutput;
-    private final int blockSize;
+    private final int blockEntries;
     private final long[] deltaBuffer;
+    private final int[] freqBuffer; // frequency is capped at 255
     private final LongArrayList blockOffsets = new LongArrayList();
-    private final LongArrayList blockMaximumPostings = new LongArrayList();
-    private final ResettableByteBuffersIndexOutput inMemoryOutput = new ResettableByteBuffersIndexOutput("blockOffsets");
+    private final LongArrayList blockMaxIDs = new LongArrayList();
+    private final ResettableByteBuffersIndexOutput inMemoryOutput;
 
     private final long startOffset;
 
     private int bufferUpto;
-    private long firstPosting = Long.MIN_VALUE;
-    private long lastPosting = Long.MIN_VALUE;
-    private long maxDelta;
+    private long lastSegmentRowId;
+    // This number is the count of row ids written to the postings for this segment. Because a segment row id can be in
+    // multiple postings list for the segment, this number could exceed Integer.MAX_VALUE, so we use a long.
     private long totalPostings;
+    private final boolean writeFrequencies;
 
-    public PostingsWriter(IndexDescriptor indexDescriptor, IndexIdentifier indexIdentifier) throws IOException
+    public PostingsWriter(IndexComponents.ForWrite components) throws IOException
     {
-        this(indexDescriptor, indexIdentifier, BLOCK_SIZE);
+        this(components, BLOCK_ENTRIES);
     }
 
-    public PostingsWriter(IndexOutputWriter dataOutput) throws IOException
+    public PostingsWriter(IndexComponents.ForWrite components, boolean writeFrequencies) throws IOException
     {
-        this(dataOutput, BLOCK_SIZE);
+        this(components.addOrGet(IndexComponentType.POSTING_LISTS).openOutput(true), BLOCK_ENTRIES, writeFrequencies);
+    }
+
+
+    public PostingsWriter(IndexOutput dataOutput) throws IOException
+    {
+        this(dataOutput, BLOCK_ENTRIES, false);
     }
 
     @VisibleForTesting
-    PostingsWriter(IndexDescriptor indexDescriptor, IndexIdentifier indexIdentifier, int blockSize) throws IOException
+    PostingsWriter(IndexComponents.ForWrite components, int blockEntries) throws IOException
     {
-        this(indexDescriptor.openPerIndexOutput(IndexComponent.POSTING_LISTS, indexIdentifier, true), blockSize);
+        this(components.addOrGet(IndexComponentType.POSTING_LISTS).openOutput(true), blockEntries, false);
     }
 
-    private PostingsWriter(IndexOutputWriter dataOutput, int blockSize) throws IOException
+    private PostingsWriter(IndexOutput dataOutput, int blockEntries, boolean writeFrequencies) throws IOException
     {
-        this.blockSize = blockSize;
+        assert dataOutput instanceof IndexOutputWriter;
+        logger.debug("Creating postings writer for output {}", dataOutput);
+        this.writeFrequencies = writeFrequencies;
+        this.blockEntries = blockEntries;
         this.dataOutput = dataOutput;
         startOffset = dataOutput.getFilePointer();
-        deltaBuffer = new long[blockSize];
+        deltaBuffer = new long[blockEntries];
+        freqBuffer = new int[blockEntries];
+        inMemoryOutput = LuceneCompat.getResettableByteBuffersIndexOutput(dataOutput.order(), 1024, "blockOffsets", dataOutput.version());
         SAICodecUtils.writeHeader(dataOutput);
     }
 
@@ -174,23 +191,22 @@ public class PostingsWriter implements Closeable
         checkArgument(postings != null, "Expected non-null posting list.");
         checkArgument(postings.size() > 0, "Expected non-empty posting list.");
 
-        lastPosting = Long.MIN_VALUE;
         resetBlockCounters();
         blockOffsets.clear();
-        blockMaximumPostings.clear();
+        blockMaxIDs.clear();
 
-        long posting;
+        int segmentRowId;
         // When postings list are merged, we don't know exact size, just an upper bound.
         // We need to count how many postings we added to the block ourselves.
         int size = 0;
-        while ((posting = postings.nextPosting()) != PostingList.END_OF_STREAM)
+        while ((segmentRowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
         {
-            writePosting(posting);
+            writePosting(segmentRowId, postings.frequency());
             size++;
             totalPostings++;
         }
-
-        assert size > 0 : "No postings were written";
+        if (size == 0)
+            return -1;
 
         finish();
 
@@ -204,63 +220,56 @@ public class PostingsWriter implements Closeable
         return totalPostings;
     }
 
-    private void writePosting(long posting) throws IOException
-    {
-        if (lastPosting == Long.MIN_VALUE)
-        {
-            firstPosting = posting;
-            deltaBuffer[bufferUpto++] = 0;
-        }
-        else
-        {
-            if (posting < lastPosting)
-                throw new IllegalArgumentException(String.format(POSTINGS_MUST_BE_SORTED_ERROR_MSG, posting, lastPosting));
-            long delta = posting - lastPosting;
-            maxDelta = max(maxDelta, delta);
-            deltaBuffer[bufferUpto++] = delta;
-        }
-        lastPosting = posting;
+    private void writePosting(long segmentRowId, int freq) throws IOException {
+        if (!(segmentRowId >= lastSegmentRowId || lastSegmentRowId == 0))
+            throw new IllegalArgumentException(String.format(POSTINGS_MUST_BE_SORTED_ERROR_MSG, segmentRowId, lastSegmentRowId));
 
-        if (bufferUpto == blockSize)
-        {
-            addBlockToSkipTable();
-            writePostingsBlock();
+        assert freq > 0;
+        final long delta = segmentRowId - lastSegmentRowId;
+        deltaBuffer[bufferUpto] = delta;
+        freqBuffer[bufferUpto] = min(freq, 255);
+        bufferUpto++;
+
+        if (bufferUpto == blockEntries) {
+            addBlockToSkipTable(segmentRowId);
+            writePostingsBlock(bufferUpto);
             resetBlockCounters();
         }
+        lastSegmentRowId = segmentRowId;
     }
 
     private void finish() throws IOException
     {
         if (bufferUpto > 0)
         {
-            addBlockToSkipTable();
-            writePostingsBlock();
+            addBlockToSkipTable(lastSegmentRowId);
+
+            writePostingsBlock(bufferUpto);
         }
     }
 
     private void resetBlockCounters()
     {
-        firstPosting = Long.MIN_VALUE;
         bufferUpto = 0;
-        maxDelta = 0;
+        lastSegmentRowId = 0;
     }
 
-    private void addBlockToSkipTable()
+    private void addBlockToSkipTable(long maxSegmentRowID)
     {
         blockOffsets.add(dataOutput.getFilePointer());
-        blockMaximumPostings.add(lastPosting);
+        blockMaxIDs.add(maxSegmentRowID);
     }
 
     private void writeSummary(int exactSize) throws IOException
     {
-        dataOutput.writeVInt(blockSize);
+        dataOutput.writeVInt(blockEntries);
         dataOutput.writeVInt(exactSize);
         writeSkipTable();
     }
 
     private void writeSkipTable() throws IOException
     {
-        assert blockOffsets.size() == blockMaximumPostings.size();
+        assert blockOffsets.size() == blockMaxIDs.size();
         dataOutput.writeVInt(blockOffsets.size());
 
         // compressing offsets in memory first, to know the exact length (with padding)
@@ -269,34 +278,32 @@ public class PostingsWriter implements Closeable
         writeSortedFoRBlock(blockOffsets, inMemoryOutput);
         dataOutput.writeVLong(inMemoryOutput.getFilePointer());
         inMemoryOutput.copyTo(dataOutput);
-        writeSortedFoRBlock(blockMaximumPostings, dataOutput);
+        writeSortedFoRBlock(blockMaxIDs, dataOutput);
     }
 
-    private void writePostingsBlock() throws IOException
-    {
-        final int bitsPerValue = maxDelta == 0 ? 0 : DirectWriter.unsignedBitsRequired(maxDelta);
-
-        // If we have a first posting, indicating that this is the first block in the posting list
-        // then write it prior to the deltas.
-        if (firstPosting != Long.MIN_VALUE)
-            dataOutput.writeVLong(firstPosting);
-
+    private void writePostingsBlock(int entries) throws IOException {
+        // Find max value to determine bits needed
+        long maxValue = 0;
+        for (int i = 0; i < entries; i++) {
+            maxValue = max(maxValue, deltaBuffer[i]);
+            if (writeFrequencies)
+                maxValue = max(maxValue, freqBuffer[i]);
+        }
+        
+        // Use the maximum bits needed for either value type
+        final int bitsPerValue = maxValue == 0 ? 0 : LuceneCompat.directWriterUnsignedBitsRequired(dataOutput.order(), maxValue);
+        
         dataOutput.writeByte((byte) bitsPerValue);
-        if (bitsPerValue > 0)
-        {
-            final DirectWriter writer = DirectWriter.getInstance(dataOutput, blockSize, bitsPerValue);
-            for (int index = 0; index < bufferUpto; ++index)
-            {
-                writer.add(deltaBuffer[index]);
-            }
-            if (bufferUpto < blockSize)
-            {
-                // Pad the rest of the block with 0, so we don't write invalid
-                // values from previous blocks
-                for (int index = bufferUpto; index < blockSize; index++)
-                {
-                    writer.add(0);
-                }
+        if (bitsPerValue > 0) {
+            // Write interleaved [delta][freq] pairs
+            final DirectWriterAdapter writer = LuceneCompat.directWriterGetInstance(dataOutput.order(),
+                                                                                    dataOutput,
+                                                                                    writeFrequencies ? entries * 2L : entries,
+                                                                                    bitsPerValue);
+            for (int i = 0; i < entries; ++i) {
+                writer.add(deltaBuffer[i]);
+                if (writeFrequencies)
+                    writer.add(freqBuffer[i]);
             }
             writer.finish();
         }
@@ -304,14 +311,14 @@ public class PostingsWriter implements Closeable
 
     private void writeSortedFoRBlock(LongArrayList values, IndexOutput output) throws IOException
     {
+        assert !values.isEmpty();
         final long maxValue = values.getLong(values.size() - 1);
 
-        assert values.size() > 0;
-        final int bitsPerValue = maxValue == 0 ? 0 : DirectWriter.unsignedBitsRequired(maxValue);
+        final int bitsPerValue = maxValue == 0 ? 0 : LuceneCompat.directWriterUnsignedBitsRequired(output.order(), maxValue);
         output.writeByte((byte) bitsPerValue);
         if (bitsPerValue > 0)
         {
-            final DirectWriter writer = DirectWriter.getInstance(output, values.size(), bitsPerValue);
+            final DirectWriterAdapter writer = LuceneCompat.directWriterGetInstance(output.order(), output, values.size(), bitsPerValue);
             for (int i = 0; i < values.size(); ++i)
             {
                 writer.add(values.getLong(i));

@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3.statements.schema;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableSet;
@@ -30,13 +31,14 @@ import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.FunctionResource;
 import org.apache.cassandra.auth.IResource;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.ScalarFunction;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -44,6 +46,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.UserFunctions.FunctionsDiff;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
@@ -71,8 +74,10 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
     private final Term.Raw rawInitialValue;
     private final boolean orReplace;
     private final boolean ifNotExists;
+    private final boolean deterministic;
 
-    public CreateAggregateStatement(String keyspaceName,
+    public CreateAggregateStatement(String queryString,
+                                    String keyspaceName,
                                     String aggregateName,
                                     List<CQL3Type.Raw> rawArgumentTypes,
                                     CQL3Type.Raw rawStateType,
@@ -80,9 +85,10 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
                                     FunctionName finalFunctionName,
                                     Term.Raw rawInitialValue,
                                     boolean orReplace,
-                                    boolean ifNotExists)
+                                    boolean ifNotExists,
+                                    boolean deterministic)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.aggregateName = aggregateName;
         this.rawArgumentTypes = rawArgumentTypes;
         this.rawStateType = rawStateType;
@@ -91,6 +97,7 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
         this.rawInitialValue = rawInitialValue;
         this.orReplace = orReplace;
         this.ifNotExists = ifNotExists;
+        this.deterministic = deterministic;
     }
 
     @Override
@@ -115,6 +122,10 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
 
         if (!rawStateType.isImplicitlyFrozen() && rawStateType.isFrozen())
             throw ire("State type '%s' cannot be frozen; remove frozen<> modifier from '%s'", rawStateType, rawStateType);
+
+        if (deterministic && !SchemaKeyspace.hasDeterminismColumns())
+            throw ire("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is %s; " +
+                      "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
 
         Keyspaces schema = metadata.schema.getKeyspaces();
         KeyspaceMetadata keyspace = schema.getNullable(keyspaceName);
@@ -214,7 +225,8 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
                             returnType,
                             (ScalarFunction) stateFunction,
                             (ScalarFunction) finalFunction,
-                            initialValue);
+                            initialValue,
+                            deterministic);
 
         UserFunction existingAggregate = keyspace.userFunctions.find(aggregate.name(), argumentTypes).orElse(null);
         if (null != existingAggregate)
@@ -228,7 +240,7 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
             if (!orReplace)
                 throw ire("Aggregate '%s' already exists", aggregateName);
 
-            if (!returnType.isCompatibleWith(existingAggregate.returnType()))
+            if (!returnType.isCompatibleWith(existingAggregate.returnType())) // shouldn't this condition be opposite direction? existingAggregate.returnType().isCompatibleWith(returnType)?
             {
                 throw ire("Cannot replace aggregate '%s', the new return type %s isn't compatible with the return type %s of existing function",
                           aggregateName,
@@ -312,7 +324,7 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
         return format("%s(%s)", finalFunctionName, rawStateType);
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<CreateAggregateStatement>
     {
         private final FunctionName aggregateName;
         private final List<CQL3Type.Raw> rawArgumentTypes;
@@ -322,6 +334,7 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
         private final Term.Raw rawInitialValue;
         private final boolean orReplace;
         private final boolean ifNotExists;
+        private final boolean deterministic;
 
         public Raw(FunctionName aggregateName,
                    List<CQL3Type.Raw> rawArgumentTypes,
@@ -330,7 +343,8 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
                    String finalFunctionName,
                    Term.Raw rawInitialValue,
                    boolean orReplace,
-                   boolean ifNotExists)
+                   boolean ifNotExists,
+                   boolean deterministic)
         {
             this.aggregateName = aggregateName;
             this.rawArgumentTypes = rawArgumentTypes;
@@ -340,13 +354,21 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
             this.rawInitialValue = rawInitialValue;
             this.orReplace = orReplace;
             this.ifNotExists = ifNotExists;
+            this.deterministic = deterministic;
         }
 
-        public CreateAggregateStatement prepare(ClientState state)
+        @Override
+        public CreateAggregateStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            String keyspaceName = aggregateName.hasKeyspace() ? aggregateName.keyspace : state.getKeyspace();
+            String keyspaceName = keyspaceMapper.apply(aggregateName.hasKeyspace() ? aggregateName.keyspace : state.getKeyspace());
+            if (keyspaceMapper != Constants.IDENTITY_STRING_MAPPER)
+            {
+                rawArgumentTypes.forEach(t -> t.forEachUserType(name -> name.updateKeyspaceIfDefined(keyspaceMapper)));
+                rawStateType.forEachUserType(name -> name.updateKeyspaceIfDefined(keyspaceMapper));
+            }
 
-            return new CreateAggregateStatement(keyspaceName,
+            return new CreateAggregateStatement(rawCQLStatement,
+                                                keyspaceName,
                                                 aggregateName.name,
                                                 rawArgumentTypes,
                                                 rawStateType,
@@ -354,7 +376,8 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
                                                 null != finalFunctionName ? new FunctionName(keyspaceName, finalFunctionName) : null,
                                                 rawInitialValue,
                                                 orReplace,
-                                                ifNotExists);
+                                                ifNotExists,
+                                                deterministic);
         }
     }
 }

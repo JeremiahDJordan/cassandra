@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.gms;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,6 +51,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -76,6 +80,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -217,7 +222,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         inflightEcho.clear();
         justRemovedEndpoints.clear();
         expireTimeEndpointMap.clear();
+        endpointStateMap.values().forEach(EndpointState::maybeRemoveUpdater);
         endpointStateMap.clear();
+        Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
     }
 
     private static final boolean disableThreadValidation = GOSSIP_DISABLE_THREAD_VALIDATION.getBoolean();
@@ -338,7 +345,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         // half of QUARATINE_DELAY, to ensure justRemovedEndpoints has enough leeway to prevent re-gossip
         fatClientTimeout = (QUARANTINE_DELAY / 2);
         /* register with the Failure Detector for receiving Failure detector events */
-        FailureDetector.instance.registerFailureDetectionEventListener(this);
+        IFailureDetector.instance.registerFailureDetectionEventListener(this);
 
         // Register this instance with JMX
         if (registerJmx)
@@ -348,11 +355,13 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
         subscribers.add(new IEndpointStateChangeSubscriber()
         {
+            @Override
             public void onJoin(InetAddressAndPort endpoint, EndpointState state)
             {
                 maybeRecompute(state);
             }
 
+            @Override
             public void onAlive(InetAddressAndPort endpoint, EndpointState state)
             {
                 maybeRecompute(state);
@@ -610,7 +619,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         epState.addApplicationState(ApplicationState.RPC_READY, StorageService.instance.valueFactory.rpcReady(false));
         epState.forceHighestPossibleVersionUnsafe();
         markDead(endpoint, epState);
-        FailureDetector.instance.forceConviction(endpoint);
+        IFailureDetector.instance.forceConviction(endpoint);
         GossiperDiagnostics.markedAsShutdown(this, endpoint);
         for (IEndpointStateChangeSubscriber subscriber : subscribers)
             subscriber.onChange(endpoint, ApplicationState.STATUS_WITH_PORT, shutdown);
@@ -635,7 +644,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         if (shutdown == null)
             throw new AssertionError("Remote shutdown sent but missing STATUS_WITH_PORT; " + remoteState);
         remoteState.forceHighestPossibleVersionUnsafe();
-        endpointStateMap.put(endpoint, remoteState);
+        // removeEndpoint() keeps the state of an endpoint that left the ring, but unwires it from Nodes. The shutdown
+        // state of such an endpoint stays unwired, so that it doesn't bring the removed peer back into Nodes.
+        if (epState.hasUpdater())
+            putEndpointState(endpoint, remoteState);
+        else
+            endpointStateMap.put(endpoint, remoteState);
         markDead(endpoint, remoteState);
         FailureDetector.instance.forceConviction(endpoint);
         GossiperDiagnostics.markedAsShutdown(this, endpoint);
@@ -668,9 +682,10 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         checkProperThreadForStateMutation();
         inflightEcho.remove(endpoint);
         unreachableEndpoints.remove(endpoint);
-        endpointStateMap.remove(endpoint);
+        removeEndpointState(endpoint);
+        Nodes.peers().remove(endpoint, true, true);
         expireTimeEndpointMap.remove(endpoint);
-        FailureDetector.instance.remove(endpoint);
+        IFailureDetector.instance.remove(endpoint);
         quarantineEndpoint(endpoint);
         if (logger.isDebugEnabled())
             logger.debug("evicting {} from gossip", endpoint);
@@ -700,6 +715,10 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         if (disableEndpointRemoval)
             return;
 
+        endpointStateMap.computeIfPresent(endpoint, (key, value) -> {
+            value.maybeRemoveUpdater();
+            return value;
+        });
         liveEndpoints.remove(endpoint);
         unreachableEndpoints.remove(endpoint);
         MessagingService.instance().versions.reset(endpoint);
@@ -828,9 +847,128 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         Assassinate.assassinateEndpoint(endpoint);
     }
 
-    public boolean isKnownEndpoint(InetAddressAndPort endpoint)
+    public void reviveEndpoint(String address) throws UnknownHostException
     {
-        return endpointStateMap.containsKey(endpoint);
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
+        EndpointState epState = endpointStateMap.get(endpoint);
+        logger.warn("Reviving {} via gossip", endpoint);
+
+        if (epState == null)
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": no endpoint-state");
+
+        int generation = epState.getHeartBeatState().getGeneration();
+        int heartbeat = epState.getHeartBeatState().getHeartBeatVersion();
+
+        logger.info("Have endpoint-state for {}: status={}, generation={}, heartbeat={}",
+                endpoint, epState.getStatus(), generation, heartbeat);
+
+        if (!isSilentShutdownState(epState))
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": not in a (silent) shutdown state: " + epState.getStatus());
+
+        if (FailureDetector.instance.isAlive(endpoint))
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": still alive (failure-detector)");
+
+        logger.info("Sleeping for {}ms to ensure {} does not change", StorageService.RING_DELAY_MILLIS, endpoint);
+        Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, TimeUnit.MILLISECONDS);
+        // make sure the endpoint state did not change
+        EndpointState newState = endpointStateMap.get(endpoint);
+        if (newState == null)
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": endpoint-state disappeared");
+        if (newState.getHeartBeatState().getGeneration() != generation)
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": still alive, generation changed while trying to reviving it");
+        if (newState.getHeartBeatState().getHeartBeatVersion() != heartbeat)
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": still alive, heartbeat changed while trying to reviving it");
+
+        epState.updateTimestamp(); // make sure we don't evict it too soon
+        epState.forceNewerGenerationUnsafe();
+
+        // using the tokens from the endpoint-state as that is the real source of truth
+        Collection<Token> tokens = getTokensFromEndpointState(epState, DatabaseDescriptor.getPartitioner());
+        if (tokens == null || tokens.isEmpty())
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": no tokens from TokenMetadata");
+
+        epState.addApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.normal(tokens));
+        epState.addApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.normal(tokens));
+        handleMajorStateChange(endpoint, epState);
+        Uninterruptibles.sleepUninterruptibly(intervalInMillis * 4, TimeUnit.MILLISECONDS);
+        logger.warn("Finished reviving {}, status={}, generation={}, heartbeat={}",
+                endpoint, epState.getStatus(), generation, heartbeat);
+    }
+
+    public void unsafeSetEndpointState(String address, String status) throws UnknownHostException
+    {
+        logger.warn("Forcibly changing gossip status of " + address + " to " + status);
+
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
+        EndpointState epState = endpointStateMap.get(endpoint);
+
+        if (epState == null)
+            throw new RuntimeException("No state for endpoint " + endpoint);
+
+        int generation = epState.getHeartBeatState().getGeneration();
+        int heartbeat = epState.getHeartBeatState().getHeartBeatVersion();
+
+        logger.info("Have endpoint-state for {}: status={}, generation={}, heartbeat={}",
+                endpoint, epState.getStatus(), generation, heartbeat);
+
+        if (FailureDetector.instance.isAlive(endpoint))
+            throw new RuntimeException("Cannot update status for endpoint " + endpoint + ": still alive (failure-detector)");
+
+        Collection<Token> tokens = getTokensFromEndpointState(epState, DatabaseDescriptor.getPartitioner());
+
+        VersionedValue newStatus;
+        switch (status.toLowerCase())
+        {
+            case "hibernate":
+                newStatus = StorageService.instance.valueFactory.hibernate(true);
+                break;
+            case "normal":
+                newStatus = StorageService.instance.valueFactory.normal(tokens);
+                break;
+            case "left":
+                newStatus = StorageService.instance.valueFactory.left(tokens, computeExpireTime());
+                break;
+            case "shutdown":
+                newStatus = StorageService.instance.valueFactory.shutdown(true);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown status '" + status + '\'');
+        }
+
+        epState.updateTimestamp(); // make sure we don't evict it too soon
+        epState.forceNewerGenerationUnsafe();
+
+        epState.addApplicationState(ApplicationState.STATUS, newStatus);
+        epState.addApplicationState(ApplicationState.STATUS_WITH_PORT, newStatus);
+
+        handleMajorStateChange(endpoint, epState);
+
+        logger.warn("Forcibly changed gossip status of " + endpoint + " to " + newStatus);
+    }
+
+    public Collection<Token> getTokensFor(InetAddressAndPort endpoint, IPartitioner partitioner)
+    {
+        EndpointState state = getEndpointStateForEndpoint(endpoint);
+        if (state == null)
+            return Collections.emptyList();
+
+        return getTokensFromEndpointState(state, partitioner);
+    }
+
+    private Collection<Token> getTokensFromEndpointState(EndpointState state, IPartitioner partitioner)
+    {
+        try
+        {
+            VersionedValue versionedValue = state.getApplicationState(ApplicationState.TOKENS);
+            if (versionedValue == null)
+                return Collections.emptyList();
+
+            return TokenSerializer.deserialize(partitioner, new DataInputStream(new ByteArrayInputStream(versionedValue.toBytes())));
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
     }
 
     public int getCurrentGenerationNumber(InetAddressAndPort endpoint)
@@ -967,7 +1105,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         long now = currentTimeMillis();
         long nowNano = nanoTime();
 
-        long pending = Stage.GOSSIP.executor().getPendingTaskCount();
+        long pending = Stage.GOSSIP.getPendingTaskCount();
         if (pending > 0 && lastProcessedMessageAt < now - 1000)
         {
             // if some new messages just arrived, give the executor some time to work on them
@@ -988,7 +1126,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             if (endpoint.equals(getBroadcastAddressAndPort()))
                 continue;
 
-            FailureDetector.instance.interpret(endpoint);
+            IFailureDetector.instance.interpret(endpoint);
             EndpointState epState = endpointStateMap.get(endpoint);
             if (epState != null)
             {
@@ -1178,7 +1316,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         */
         if (localEndpointState != null)
         {
-            IFailureDetector fd = FailureDetector.instance;
+            IFailureDetector fd = IFailureDetector.instance;
             int localGeneration = localEndpointState.getHeartBeatState().getGeneration();
             int remoteGeneration = remoteEndpointState.getHeartBeatState().getGeneration();
             if (remoteGeneration > localGeneration)
@@ -1310,11 +1448,13 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     /**
      * This method is called whenever there is a "big" change in ep state (a generation change for a known node).
+     * It is public as the state change simulation is needed in testing, otherwise should not be used directly.
      *
      * @param ep      endpoint
      * @param epState EndpointState for the endpoint
      */
-    private void handleMajorStateChange(InetAddressAndPort ep, EndpointState epState)
+    @VisibleForTesting
+    public void handleMajorStateChange(InetAddressAndPort ep, EndpointState epState)
     {
         checkProperThreadForStateMutation();
         EndpointState localEpState = endpointStateMap.get(ep);
@@ -1329,7 +1469,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         }
 
         logger.trace("Adding endpoint state for {}", ep);
-        endpointStateMap.put(ep, epState);
+        putEndpointState(ep, epState);
 
         if (localEpState != null)
         {   // the node restarted: it is up to the subscriber to take whatever action is necessary
@@ -1538,7 +1678,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             else
             {
                 // this is a new node, report it to the FD in case it is the first time we are seeing it AND it's not alive
-                FailureDetector.instance.report(ep);
+                IFailureDetector.instance.report(ep);
                 handleMajorStateChange(ep, remoteState);
             }
         }
@@ -1863,7 +2003,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         HeartBeatState hbState = new HeartBeatState(generationNbr);
         EndpointState localState = new EndpointState(hbState);
         localState.markAlive();
-        endpointStateMap.putIfAbsent(getBroadcastAddressAndPort(), localState);
+        putEndpointStateIfAbsent(FBUtilities.getBroadcastAddressAndPort(), localState);
     }
 
     public void forceNewerGeneration()
@@ -1928,11 +2068,17 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         EndpointState mystate = endpointStateMap.get(getBroadcastAddressAndPort());
         if (mystate != null && !isSilentShutdownState(mystate) && StorageService.instance.isJoined())
         {
+            // HCD-73 note: not using announceShutdown() here because we clone the EndpointState for the message payload
             logger.info("Announcing shutdown");
             shutdownAnnounced.set(true);
 
             addLocalApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.shutdown(true));
             addLocalApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.shutdown(true));
+            // Stop answering gossip syns before announcing and while we wait for the announcement to be delivered.
+            // Otherwise, older peers that do not treat SHUTDOWN as a dead state can process our ack, call markAlive()
+            // and leave a stale inflight ECHO_REQ that makes them ignore our restart (CNDB-19931).
+            if (scheduledGossipTask != null)
+                scheduledGossipTask.cancel(false);
             // clone endpointstate to avoid it changing between serializedSize and serialize calls
             EndpointState clone = new EndpointState(mystate);
             Message<GossipShutdown> message = Message.out(Verb.GOSSIP_SHUTDOWN, new GossipShutdown(clone));
@@ -1944,6 +2090,21 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             logger.warn("No local state, state is in silent shutdown, or node hasn't joined, not announcing shutdown");
         if (scheduledGossipTask != null)
             scheduledGossipTask.cancel(false);
+    }
+
+    /**
+     * This method sends the node shutdown status to all live endpoints.
+     * It does not close the gossiper itself.
+     */
+    public void announceShutdown()
+    {
+        logger.info("Announcing shutdown");
+        addLocalApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.shutdown(true));
+        addLocalApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.shutdown(true));
+        Message<GossipShutdown> message = shutdownMessage();
+        for (InetAddressAndPort ep : liveEndpoints)
+            MessagingService.instance().send(message, ep);
+        Uninterruptibles.sleepUninterruptibly(SHUTDOWN_ANNOUNCE_DELAY_IN_MS.getInt(), TimeUnit.MILLISECONDS);
     }
 
     public boolean isEnabled()
@@ -1964,7 +2125,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         HeartBeatState hbState = new HeartBeatState(generationNbr);
         EndpointState newState = new EndpointState(hbState);
         newState.markAlive();
-        EndpointState oldState = endpointStateMap.putIfAbsent(addr, newState);
+        EndpointState oldState = putEndpointStateIfAbsent(addr, newState);
         EndpointState localState = oldState == null ? newState : oldState;
 
         // always add the version state
@@ -1982,6 +2143,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         EndpointState localState = endpointStateMap.get(endpoint);
         localState.addApplicationState(state, value);
+        localState.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+        localState.maybeUpdate();
     }
 
     public long getEndpointDowntime(String address) throws UnknownHostException
@@ -2191,8 +2354,18 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     public void unsafeSendShutdown(InetAddressAndPort to)
     {
-        Message<?> message = Message.out(Verb.GOSSIP_SHUTDOWN, noPayload);
-        MessagingService.instance().send(message, to);
+        MessagingService.instance().send(shutdownMessage(), to);
+    }
+
+    /**
+     * A GOSSIP_SHUTDOWN message carrying this node's endpoint state. The verb's serializer ({@link GossipShutdown#serializer})
+     * casts the payload to {@link GossipShutdown} on 5.0-family messaging versions, so a message with no payload fails to
+     * serialize there and is never delivered. The state is cloned so it can't change between serializedSize and serialize.
+     */
+    private Message<GossipShutdown> shutdownMessage()
+    {
+        EndpointState mystate = endpointStateMap.get(getBroadcastAddressAndPort());
+        return Message.out(Verb.GOSSIP_SHUTDOWN, new GossipShutdown(new EndpointState(mystate)));
     }
 
     public void unsafeSendLocalEndpointStateTo(InetAddressAndPort ep)
@@ -2445,5 +2618,47 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         logger.info("Setting gossip_quarantine_disabled: {}", enabled);
         DatabaseDescriptor.setGossipQuarantineDisabled(enabled);
+    }
+
+    private EndpointState putEndpointState(InetAddressAndPort endpoint, @Nonnull EndpointState state)
+    {
+        state.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+
+        EndpointState prev = endpointStateMap.put(endpoint, state);
+        if (prev != null && prev != state)
+            prev.maybeRemoveUpdater();
+
+        state.maybeUpdate();
+        if (prev != state)
+            PeerCheckCache.peersChanged();
+
+        return prev;
+    }
+
+    private EndpointState putEndpointStateIfAbsent(InetAddressAndPort endpoint, @Nonnull EndpointState state)
+    {
+        state.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false));
+
+        EndpointState prev = endpointStateMap.putIfAbsent(endpoint, state);
+
+        if (prev != null && prev != state)
+            state.maybeRemoveUpdater();
+        else
+            state.maybeUpdate();
+        if (prev == null)
+            PeerCheckCache.peersChanged();
+
+        return prev;
+    }
+
+    private EndpointState removeEndpointState(InetAddressAndPort endpoint)
+    {
+        EndpointState removedState = endpointStateMap.remove(endpoint);
+        if (removedState != null)
+        {
+            removedState.maybeRemoveUpdater();
+            PeerCheckCache.peersChanged();
+        }
+        return removedState;
     }
 }

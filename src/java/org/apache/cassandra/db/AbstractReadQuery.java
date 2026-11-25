@@ -26,6 +26,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.monitoring.MonitorableImpl;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
@@ -60,9 +61,10 @@ abstract class AbstractReadQuery extends MonitorableImpl implements ReadQuery
     }
 
     // Monitorable interface
+    @Override
     public String name()
     {
-        return toCQLString();
+        return toCQLString(Redaction.REDACT);
     }
 
     @Override
@@ -96,26 +98,45 @@ abstract class AbstractReadQuery extends MonitorableImpl implements ReadQuery
     }
 
     /**
-     * Recreate the CQL string corresponding to this query.
+     * Recreates the CQL string corresponding to this query.
+     * </p>
+     * If the {@code redact} parameter is set to {@code true}, the query string will be redacted, replacing any specific
+     * column values with '?'. If set to {@code false}, the query string will not be redacted, and it might expose the
+     * queried column values which might contain sensitive data. The latter will be problematic if the query string ends
+     * up in logs or any other unprotected place. Therefore, non-redaction should only be used for debugging purposes or
+     * to present the query string to the same end user that created the query.
      * <p>
      * Note that in general the returned string will not be exactly the original user string, first
-     * because there isn't always a single syntax for a given query,  but also because we don't have
+     * because there isn't always a single syntax for a given query, but also because we don't have
      * all the information needed (we know the non-PK columns queried but not the PK ones as internally
-     * we query them all). So this shouldn't be relied too strongly, but this should be good enough for
-     * debugging purpose which is what this is for.
+     * we query them all). So this shouldn't be relied upon too strongly, but this should be good enough for
+     * debugging purposes which is what this is for.
+     *
+     * @param redaction whether to redact the queried column values.
      */
-    public String toCQLString()
+
+    public String toUnredactedCQLString()
+    {
+        return toCQLString(Redaction.NONE);
+    }
+
+    public String toRedactedCQLString()
+    {
+        return toCQLString(Redaction.REDACT);
+    }
+
+    public String toCQLString(Redaction redaction)
     {
         CqlBuilder builder = new CqlBuilder();
-        builder.append("SELECT ").append(columnFilter().toCQLString());
+        builder.append("SELECT ").append(columnFilter().toCQLString(redaction));
         builder.append(" FROM ").append(ColumnIdentifier.maybeQuote(metadata().keyspace))
-                                .append('.')
-                                .append(ColumnIdentifier.maybeQuote(metadata().name));
+               .append('.')
+               .append(ColumnIdentifier.maybeQuote(metadata().name));
 
-        appendCQLWhereClause(builder);
+        appendCQLWhereClause(builder, redaction);
 
         if (limits() != DataLimits.NONE)
-            builder.append(' ').append(limits());
+            builder.append(' ').append(limits().toCQLString());
 
         // ALLOW FILTERING might not be strictly necessary
         builder.append(" ALLOW FILTERING");
@@ -124,13 +145,22 @@ abstract class AbstractReadQuery extends MonitorableImpl implements ReadQuery
             IndexHints indexHints = rowFilter().indexHints;
             Set<String> included = IndexMetadata.toNames(indexHints.included);
             Set<String> excluded = IndexMetadata.toNames(indexHints.excluded);
-            b.append(SelectOptions.INCLUDED_INDEXES, included).append(SelectOptions.EXCLUDED_INDEXES, excluded);
+            b.append(SelectOptions.INCLUDED_INDEXES, included)
+             .append(SelectOptions.EXCLUDED_INDEXES, excluded)
+             .append(SelectOptions.ANN_OPTIONS, rowFilter().annOptions().toCQLString())
+             .append(SelectOptions.OPTIMIZER_OPTIONS, rowFilter().optimizerOptions.toCQLString());
         });
+
+        // The limits used by the subsequent queries of paging don't have a clear direct translation into CQL.
+        // However, they change the meaning of the query, and it can be useful to identify them in logs.
+        // That's why here we append a fragment of invalid CQL syntanx, at the end of the query.
+        if (limits.isPagingContinuation())
+            builder.append(" [paging continuation]");
 
         return builder.toString();
     }
 
-    protected abstract void appendCQLWhereClause(CqlBuilder builder);
+    protected abstract void appendCQLWhereClause(CqlBuilder builder, Redaction redaction);
 
     @Override
     public String monitoredOnKeyspace()

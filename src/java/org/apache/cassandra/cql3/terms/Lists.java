@@ -19,9 +19,9 @@ package org.apache.cassandra.cql3.terms;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -42,9 +42,11 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MultiElementType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -93,10 +95,10 @@ public abstract class Lists
     public static AssignmentTestable.TestResult testListAssignment(ColumnSpecification receiver,
                                                                    List<? extends AssignmentTestable> elements)
     {
-        if (!(receiver.type instanceof ListType))
+        if (!(receiver.type instanceof ListType || receiver.type instanceof VectorType))
             return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
 
-        // If there is no elements, we can't say it's an exact match (an empty list if fundamentally polymorphic).
+        // If there is no elements, we can't say it's an exact match (an empty list is fundamentally polymorphic).
         if (elements.isEmpty())
             return AssignmentTestable.TestResult.WEAKLY_ASSIGNABLE;
 
@@ -140,16 +142,59 @@ public abstract class Lists
     public static <T> ListType<?> getExactListTypeIfKnown(List<T> items,
                                                           java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Optional<AbstractType<?>> type = items.stream().map(mapper).filter(Objects::nonNull).findFirst();
-        return type.isPresent() ? ListType.getInstance(type.get(), false) : null;
+        AbstractType<?> type = getElementType(items, mapper);
+        return type != null ? ListType.getInstance(type.freeze(), false) : null;
+    }
+
+    /**
+     * Returns the element type of a list or set literal from its items, if it can be known. It isn't frozen: it may be a
+     * non-frozen UDT or collection.
+     *
+     * @param items the items mapped to the elements
+     * @param mapper the mapper used to retrieve the element types from the items
+     * @return the element type from the items if it can be known or <code>null</code>
+     */
+    public static <T> AbstractType<?> getElementType(List<T> items,
+                                                     java.util.function.Function<T, AbstractType<?>> mapper)
+    {
+        AbstractType<?> type = null;
+        for (T item : items)
+            type = selectElementType(type, mapper.apply(item));
+        return type;
+    }
+
+    /**
+     * Picks the type of the elements of a collection literal, given the type picked from its previous elements and the
+     * type of another element (either of which may be {@code null} if unknown): the picked type is kept if it can read
+     * the other element's values, like a varint for an int, else the other type is used if it reads and orders the
+     * picked type's values in the same way, like a tuple with more components. Any other element is rejected. The types
+     * are compared frozen, as the elements are serialized in their frozen form.
+     */
+    static AbstractType<?> selectElementType(AbstractType<?> type, AbstractType<?> otherType)
+    {
+        if (otherType == null)
+            return type;
+
+        if (type == null)
+            return otherType;
+
+        AbstractType<?> frozenType = type.freeze();
+        AbstractType<?> frozenOtherType = otherType.freeze();
+        if (frozenType.isValueCompatibleWith(frozenOtherType))
+            return type;
+
+        if (frozenOtherType.isCompatibleWith(frozenType))
+            return otherType;
+
+        throw new InvalidRequestException("Invalid collection literal: all selectors must have the same CQL type inside collection literals");
     }
 
     public static <T> ListType<?> getPreferredCompatibleType(List<T> items,
                                                              java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> type = AssignmentTestable.getCompatibleTypeIfKnown(types);
-        return type == null ? null : ListType.getInstance(type, false);
+        return type == null ? null : ListType.getInstance(type.freeze(), false);
     }
 
     public static class Literal extends Term.Raw
@@ -469,10 +514,16 @@ public abstract class Lists
             List<ByteBuffer> toAdd = value.getElements();
             final int totalCount = toAdd.size();
 
+            // Guardrails about collection size are only checked for the added elements without considering
+            // already existent elements. This is done so to avoid read-before-write, having additional checks
+            // during SSTable write.
+            Guardrails.itemsPerCollection.guard(totalCount, column.name.toString(), false, builder.clientState);
+
             // we have to obey MAX_NANOS per batch - in the unlikely event a client has decided to prepend a list with
             // an insane number of entries.
             PrecisionTime pt = null;
             int remainingInBatch = 0;
+            int dataSize = 0;
             for (int i = totalCount - 1; i >= 0; i--)
             {
                 if (remainingInBatch == 0)
@@ -484,8 +535,10 @@ public abstract class Lists
 
                 // TODO: is this safe as part of LWTs?
                 ByteBuffer uuid = ByteBuffer.wrap(atUnixMillisAsBytes(pt.millis, (pt.nanos + remainingInBatch--)));
-                builder.addCell(column, CellPath.create(uuid), toAdd.get(i));
+                Cell<?> cell = builder.addCell(column, CellPath.create(uuid), toAdd.get(i));
+                dataSize += cell.dataSize();
             }
+            Guardrails.collectionListSize.guard(dataSize, column.name.toString(), false, builder.clientState);
         }
     }
 

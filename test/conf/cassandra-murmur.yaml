@@ -11,6 +11,7 @@ commitlog_directory: build/test/cassandra/commitlog
 cdc_raw_directory: build/test/cassandra/cdc_raw
 cdc_enabled: false
 hints_directory: build/test/cassandra/hints
+metadata_directory: build/test/cassandra/metadata
 partitioner: org.apache.cassandra.dht.Murmur3Partitioner
 listen_address: 127.0.0.1
 storage_port: 7012
@@ -44,3 +45,7 @@ sasi_indexes_enabled: true
 materialized_views_enabled: true
 accord:
     journal_directory: build/test/cassandra/accord_journal
+default_compaction:
+    class_name: UnifiedCompactionStrategy
+    parameters:
+        base_shard_count: 1

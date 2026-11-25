@@ -31,10 +31,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 
 import org.apache.commons.io.IOUtils;
@@ -43,12 +47,13 @@ import org.jboss.byteman.agent.submit.Submit;
 import org.jboss.byteman.rule.helper.Helper;
 
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.INativeLibrary;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.Expression.expr;
 import static org.apache.cassandra.inject.Expression.method;
 import static org.apache.cassandra.inject.Expression.quote;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class Injections
 {
@@ -87,6 +92,9 @@ public class Injections
         long pid = getProcessId();
         List<String> properties = new ArrayList<>();
         properties.add("org.jboss.byteman.transform.all=true");
+        // uncomment below two lines to add debug or/and more verbose info, if you need to debug an injection
+        // properties.add("org.jboss.byteman.verbose=true");
+        // properties.add("org.jboss.byteman.debug=true");
         Install.install(Long.toString(pid), true, true, FBUtilities.getBroadcastAddressAndPort().getAddress().getHostAddress(), port, properties.toArray(new String[0]));
         return port;
     }
@@ -109,7 +117,7 @@ public class Injections
      */
     private static Long getProcessId()
     {
-        long pid = NativeLibrary.getProcessID();
+        long pid = INativeLibrary.instance.getProcessID();
         if (pid >= 0)
             return pid;
 
@@ -188,6 +196,9 @@ public class Injections
          * Adds a new action to the injection. Adding a new action cause creation of a new rule because a single rule
          * can only have a single action. Do not confuse an action with a statement - an action is bundle of bindings,
          * condition under which it can be invoked and a sequence of statements.
+         *
+         * If you just need to add a statement to the existing action, see {@link #withLastActionBuilder(Consumer)} and
+         * {@link #lastActionBuilder()}.
          */
         public B add(ActionBuilder builder)
         {
@@ -206,6 +217,28 @@ public class Injections
         public B add(ActionBuilder.Builder builder)
         {
             return add(builder.toActionBuilder());
+        }
+
+        /**
+         * Allows to modify the last defined action. You can add new bindings, conditions and statements. If you need
+         * to create a new action, please see {@link #add(ActionBuilder)}.
+         */
+        public ActionBuilder lastActionBuilder()
+        {
+            Preconditions.checkState(!actionBuilders.isEmpty());
+            ActionBuilder ab = actionBuilders.getLast();
+            return ab;
+        }
+
+        /**
+         * @see #lastActionBuilder()
+         */
+        public B withLastActionBuilder(Consumer<ActionBuilder> builder)
+        {
+            Preconditions.checkState(!actionBuilders.isEmpty());
+            ActionBuilder ab = actionBuilders.getLast();
+            builder.accept(ab);
+            return (B) this;
         }
     }
 
@@ -423,6 +456,247 @@ public class Injections
         }
     }
 
+    /**
+     * Creates a new {@link Hold} injection, which gives up waiting after {@link Hold#DEFAULT_TIMEOUT_SECONDS}.
+     *
+     * @param name name of the hold, in its messages
+     */
+    public static Hold.HoldBuilder newHold(String name)
+    {
+        return newHold(name, Hold.DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Creates a new {@link Hold} injection.
+     *
+     * @param name name of the hold, in its messages
+     * @param timeoutSeconds how long the held call waits for the release at most
+     */
+    public static Hold.HoldBuilder newHold(String name, long timeoutSeconds)
+    {
+        return new Hold.HoldBuilder(name, timeoutSeconds);
+    }
+
+    /**
+     * Creates an injection that holds the first call to reach it until the test releases it. Later calls go on
+     * without waiting, and don't release it. The held call gives up waiting after a timeout, which makes the release
+     * fail, as does an interruption of the held call or a second release.
+     */
+    public static class Hold extends Injection
+    {
+        public static final long DEFAULT_TIMEOUT_SECONDS = 60;
+        // by injection id: holds of the same name are distinct
+        private static final Map<String, Hold> holds = new ConcurrentHashMap<>();
+        private final String name;
+        private final long timeoutSeconds;
+        private final AtomicBoolean taken = new AtomicBoolean();
+        private final AtomicBoolean releasing = new AtomicBoolean();
+        private final CountDownLatch reached = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private final CountDownLatch left = new CountDownLatch(1);
+        private volatile Thread thread;
+        private volatile boolean held;
+        private volatile boolean interrupted;
+        private volatile boolean expired;
+
+        private Hold(String id, String name, long timeoutSeconds, Rule[] rules)
+        {
+            super(id, rules);
+            this.name = name;
+            this.timeoutSeconds = timeoutSeconds;
+            holds.put(id, this);
+        }
+
+        /**
+         * Waits for a call to reach the hold, and checks it is still held.
+         */
+        public void awaitHeld() throws InterruptedException
+        {
+            assertThat(reached.await(60, TimeUnit.SECONDS)).as("hold %s reached", name).isTrue();
+            assertHeld();
+        }
+
+        /**
+         * Checks the call the hold took is still held: nothing has released it, and it hasn't given up waiting.
+         */
+        public void assertHeld()
+        {
+            assertThat(held && !interrupted && !expired && released.getCount() == 1).as("hold %s held", name).isTrue();
+        }
+
+        /**
+         * Releases the call the hold took, once, and waits for it to leave its wait released rather than given up.
+         */
+        public void release() throws InterruptedException
+        {
+            assertThat(releasing.compareAndSet(false, true)).as("hold %s released once", name).isTrue();
+            assertHeld();
+            released.countDown();
+            assertThat(left.await(60, TimeUnit.SECONDS)).as("hold %s left", name).isTrue();
+            assertThat(expired || interrupted).as("hold %s given up", name).isFalse();
+        }
+
+        /**
+         * The thread of the call the hold took, if any.
+         */
+        public Thread heldThread()
+        {
+            return thread;
+        }
+
+        /**
+         * Releases every hold, whether or not a call reached it, without checking or waiting (cleanup after a failure
+         * too), and forgets them.
+         */
+        public static void releaseAll()
+        {
+            holds.values().forEach(hold -> hold.released.countDown());
+            holds.clear();
+        }
+
+        /**
+         * Holds the calling thread until the release, if it is the first to arrive; returns at once otherwise.
+         */
+        public void arrive() throws InterruptedException
+        {
+            if (!taken.compareAndSet(false, true))
+                return;
+            thread = Thread.currentThread();
+            held = true;
+            reached.countDown();
+            try
+            {
+                expired = !released.await(timeoutSeconds, TimeUnit.SECONDS);
+            }
+            catch (InterruptedException e)
+            {
+                interrupted = true;
+                throw e;
+            }
+            finally
+            {
+                held = false;
+                left.countDown();
+            }
+        }
+
+        @CallMe
+        public static void doAction(String id) throws InterruptedException
+        {
+            Hold hold = holds.get(id);
+            if (hold != null)
+                hold.arrive();
+        }
+
+        public static class HoldBuilder extends CrossProductInjectionBuilder<Hold, HoldBuilder>
+        {
+            private final String name;
+            private final long timeoutSeconds;
+
+            private HoldBuilder(String name, long timeoutSeconds)
+            {
+                super(String.format("hold/%s/%s", name, UUID.randomUUID()));
+                this.name = name;
+                this.timeoutSeconds = timeoutSeconds;
+                add(newActionBuilder().actions().doAction(method(Hold.class, CallMe.class).args(quote(id))));
+            }
+
+            @Override
+            public Hold build()
+            {
+                return new Hold(id, name, timeoutSeconds, getRules());
+            }
+        }
+    }
+
+    /**
+     * Creates {@link Times} injection.
+     *
+     * @param name name of the internal counter
+     * @param defaultTimes the number of times the action should be executed
+     */
+    public static Times.TimesBuilder newTimes(String name, int defaultTimes)
+    {
+        return new Times.TimesBuilder(name, defaultTimes);
+    }
+
+    /**
+     * Creates an injection which allows to invoke a defined action for a defined number of times.
+     */
+    public static class Times extends Injection
+    {
+        private static Map<String, AtomicLong> counters = new ConcurrentHashMap<>();
+        private final AtomicLong internalCounter;
+        private final int defaultTimes;
+
+        private Times(String id, String name, int defaultTimes, Rule[] rules)
+        {
+            super(id, rules);
+            this.internalCounter = counters.computeIfAbsent(name, n -> new AtomicLong(defaultTimes));
+            this.defaultTimes = defaultTimes;
+            reset();
+        }
+
+        /**
+         * Get the remaining number of times the action will be attempted to be executed.
+         */
+        public long get()
+        {
+            return internalCounter.get();
+        }
+
+        /**
+         * Reset the internal counter to the original value.
+         */
+        public void reset()
+        {
+            reset(defaultTimes);
+        }
+
+        /**
+         * Reset the internal counter to the given value.
+         */
+        public void reset(int n)
+        {
+            internalCounter.set(n);
+        }
+
+        @CallMe
+        public static boolean decrementAndCheck(String name)
+        {
+            AtomicLong counter = counters.get(name);
+            long value = counter.decrementAndGet();
+            return value >= 0;
+        }
+
+        public static class TimesBuilder extends CrossProductInjectionBuilder<Times, TimesBuilder>
+        {
+            private final String name;
+            private final int defaultTimes;
+
+            private TimesBuilder(String name, int defaultTimes)
+            {
+                super(String.format("times/%s/%s", name, UUID.randomUUID().toString()));
+                this.name = name;
+                this.defaultTimes = defaultTimes;
+            }
+
+            @Override
+            public TimesBuilder add(ActionBuilder builder)
+            {
+                super.add(builder);
+                builder.conditions().when(method(Times.class, CallMe.class).args(quote(name)));
+                return this;
+            }
+
+            @Override
+            public Times build()
+            {
+                return new Times(id, name, defaultTimes, getRules());
+            }
+        }
+    }
+
     public abstract static class SingleActionBuilder<T extends Injection, B extends InjectionBuilder<T>>
             extends MultiInvokePointInjectionBuilder<T, B>
     {
@@ -496,7 +770,7 @@ public class Injections
         public PauseBuilder(String name, long timeout)
         {
             super(String.format("pause/%s/%s", name, UUID.randomUUID()));
-            actionBuilder.actions().doAction(expr("Thread.sleep").args(timeout));
+            actionBuilder.actions().doAction(expr("Thread.sleep").args(timeout+"L"));
         }
 
         /**

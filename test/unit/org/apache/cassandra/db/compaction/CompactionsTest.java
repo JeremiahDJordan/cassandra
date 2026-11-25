@@ -26,10 +26,17 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 
 import org.junit.After;
 import org.junit.Before;
@@ -38,6 +45,7 @@ import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
@@ -69,7 +77,7 @@ import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.ValueAccessors;
 import org.apache.cassandra.db.partitions.FilteredPartition;
-import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -89,15 +97,26 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
+import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @RunWith(Parameterized.class)
 public class CompactionsTest
@@ -223,7 +242,7 @@ public class CompactionsTest
 
         // enable compaction, submit background and wait for it to complete
         store.enableAutoCompaction();
-        FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(store));
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(store));
         do
         {
             TimeUnit.SECONDS.sleep(1);
@@ -254,14 +273,16 @@ public class CompactionsTest
         // disable compaction while flushing
         store.disableAutoCompaction();
 
-        //Populate sstable1 with with keys [0a..29aaaaaaaaaaa] Partitions have to be big enough 
-        //that prevent the size dependent AbstractCompactionStrategy.worthDroppingTombstones to trigger 
-        //a compaction.
-        populate(KEYSPACE1, CF_STANDARD1, 0, 29, "aaaaaaaaaaa",3); //ttl=3s
+        //Populate sstable1 with keys [0a..29a]: with BTI, worthDroppingTombstones estimates the overlapping keys from
+        //the mean partition size, which the histogram rounds up to the next bucket offset; the suffixes put the
+        //partitions just below one (signed deletion times take 11 more bytes per partition), so the estimate stays
+        //close to the real count.
+        int suffixLength = DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().hasUIntDeletionTime() ? 11 : 30;
+        populate(KEYSPACE1, CF_STANDARD1, 0, 29, "a".repeat(suffixLength), 3); //ttl=3s
         Util.flush(store);
 
         //Populate sstable2 with with keys [0b..29b] (keys do not overlap with SSTable1, but the range is almost fully covered)
-        long timestamp2 = populate(KEYSPACE1, CF_STANDARD1, 0, 29, "bbbbbbbbbbb", 3); //ttl=3s
+        long timestamp2 = populate(KEYSPACE1, CF_STANDARD1, 0, 29, "b".repeat(suffixLength), 3); //ttl=3s
         Util.flush(store);
 
         assertEquals(2, store.getLiveSSTables().size());
@@ -275,7 +296,7 @@ public class CompactionsTest
 
         // enable compaction, submit background and wait for it to complete
         store.enableAutoCompaction();
-        FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(store));
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(store));
         do
         {
             TimeUnit.SECONDS.sleep(1);
@@ -297,7 +318,7 @@ public class CompactionsTest
         SchemaTestUtil.announceTableUpdate(store.metadata().unbuild().gcGraceSeconds(1).compaction(CompactionParams.stcs(compactionOptions)).build());
 
         //submit background task again and wait for it to complete
-        FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(store));
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(store));
         do
         {
             TimeUnit.SECONDS.sleep(1);
@@ -313,6 +334,99 @@ public class CompactionsTest
 
         // make sure max timestamp of compacted sstables is recorded properly after compaction.
         assertMaxTimestamp(store, timestamp2);
+    }
+
+    /** A small key range overlap with another sstable does not prevent a single-sstable tombstone compaction. */
+    @Test
+    public void testTombstoneCompactionOfSSTableWithSmallOverlap() throws Exception
+    {
+        Map<String, String> compactionOptions = new HashMap<>();
+        compactionOptions.put("tombstone_compaction_interval", "1");
+        compactionOptions.put("unchecked_tombstone_compaction", "false");
+
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore(CF_STANDARD1);
+        store.clearUnsafe();
+        SchemaTestUtil.announceTableUpdate(store.metadata().unbuild().gcGraceSeconds(1).compaction(CompactionParams.stcs(compactionOptions)).build());
+        store.disableAutoCompaction();
+
+        // sstable1: 300 partitions of one live row and nine rows with a TTL. With BIG, more than 256 keys give an index
+        // summary of more than two entries, so the estimate is informative with either sstable format.
+        populate(KEYSPACE1, CF_STANDARD1, 0, 299, 3); //ttl=3s
+        Util.flush(store);
+        SSTableReader sstable1 = Iterables.getOnlyElement(store.getLiveSSTables());
+        long originalSize1 = sstable1.uncompressedLength();
+
+        // sstable2: a live row in two partitions of sstable1 that are next to each other in token order
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int i = 0; i <= 299; i++)
+            keys.add(Util.dk(Integer.toString(i)));
+        keys.sort(DecoratedKey::compareTo);
+        long timestamp = System.currentTimeMillis();
+        for (DecoratedKey key : keys.subList(150, 152))
+            new RowUpdateBuilder(store.metadata(), timestamp, key.getKey())
+                .clustering("0")
+                .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                .build()
+                .applyUnsafe();
+        Util.flush(store);
+        assertEquals(2, store.getLiveSSTables().size());
+        SSTableReader sstable2 = Iterables.getOnlyElement(Sets.difference(store.getLiveSSTables(), Collections.singleton(sstable1)));
+
+        // wait for the TTLs, gc_grace_seconds and tombstone_compaction_interval to pass
+        TimeUnit.SECONDS.sleep(5);
+
+        store.enableAutoCompaction();
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(store));
+        do
+        {
+            TimeUnit.SECONDS.sleep(1);
+        } while (CompactionManager.instance.getPendingTasks() > 0 || CompactionManager.instance.getActiveCompactions() > 0);
+
+        // sstable1 was compacted on its own, sstable2 was not touched
+        assertEquals(2, store.getLiveSSTables().size());
+        assertFalse("the sstable with a small overlap should have been tombstone-compacted", store.getLiveSSTables().contains(sstable1));
+        assertTrue(store.getLiveSSTables().contains(sstable2));
+        SSTableReader compacted = Iterables.getOnlyElement(Sets.difference(store.getLiveSSTables(), Collections.singleton(sstable2)));
+        assertTrue("should be less than " + originalSize1 + ", but was " + compacted.uncompressedLength(),
+                   compacted.uncompressedLength() < originalSize1);
+    }
+
+    /** The tombstone check doesn't estimate the overlaps of an sstable that was compacted away and released. */
+    @Test
+    public void testTombstoneCheckOfReleasedSSTable() throws Exception
+    {
+        Map<String, String> compactionOptions = new HashMap<>();
+        compactionOptions.put("tombstone_compaction_interval", "1");
+        compactionOptions.put("unchecked_tombstone_compaction", "false");
+
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore(CF_STANDARD1);
+        store.clearUnsafe();
+        SchemaTestUtil.announceTableUpdate(store.metadata().unbuild().gcGraceSeconds(1).compaction(CompactionParams.stcs(compactionOptions)).build());
+        store.disableAutoCompaction();
+
+        populate(KEYSPACE1, CF_STANDARD1, 0, 299, 3); //ttl=3s
+        Util.flush(store);
+        SSTableReader sstable = Iterables.getOnlyElement(store.getLiveSSTables());
+
+        // wait for the TTLs, gc_grace_seconds and tombstone_compaction_interval to pass
+        TimeUnit.SECONDS.sleep(5);
+
+        store.forceMajorCompaction();
+        LifecycleTransaction.waitForDeletions();
+        assertFalse(store.getLiveSSTables().contains(sstable));
+        Ref<SSTableReader> ref = sstable.tryRef();
+        if (ref != null)
+        {
+            ref.release();
+            fail("the compacted sstable is still referenced");
+        }
+
+        long gcBefore = store.gcBefore(FBUtilities.nowInSeconds());
+        assertTrue(sstable.getEstimatedDroppableTombstoneRatio(gcBefore) > 0.2);
+        LegacyAbstractCompactionStrategy strategy = (LegacyAbstractCompactionStrategy) store.getCompactionStrategyContainer().getStrategies(false, null).get(0);
+        assertFalse(strategy.worthDroppingTombstones(sstable, gcBefore));
     }
 
     public static void assertMaxTimestamp(ColumnFamilyStore cfs, long maxTimestampExpected)
@@ -536,7 +650,7 @@ public class CompactionsTest
 
         Collection<SSTableReader> sstablesBefore = cfs.getLiveSSTables();
 
-        ImmutableBTreePartition partition = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, key).build());
+        Partition partition = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, key).build());
         assertTrue(!partition.isEmpty());
 
         RowUpdateBuilder deleteRowBuilder = new RowUpdateBuilder(table, 2, key);
@@ -545,7 +659,7 @@ public class CompactionsTest
         // Remove key
 
         partition = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, key).build());
-        assertTrue(partition.iterator().next().cells().iterator().next().isTombstone());
+        assertTrue(partition.rowIterator().next().cells().iterator().next().isTombstone());
 
         // Sleep one second so that the removal is indeed purgeable even with gcgrace == 0
         Thread.sleep(1000);
@@ -709,5 +823,117 @@ public class CompactionsTest
         assertEquals(3, CompactionManager.instance.getCoreCompactorThreads());
         CompactionManager.instance.setConcurrentCompactors(1);
         assertEquals(1, CompactionManager.instance.getCoreCompactorThreads());
+    }
+
+    @Test
+    public void testCompactionsCanBeInterrupted() throws Exception
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore(CF_STANDARD1);
+        store.clearUnsafe();
+
+        // disable compaction while flushing
+        store.disableAutoCompaction();
+
+        // Write a bit of data
+        for (int j = 0; j < 2; j++)
+        {
+            for (int i = 1; i < 100; i++)
+            {
+                new RowUpdateBuilder(store.metadata(), 0, ByteBufferUtil.bytes("key" + i))
+                .clustering("Column1")
+                .add("val", ByteBufferUtil.bytes("abcd"))
+                .build()
+                .apply();
+            }
+
+            store.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        }
+
+        assertTrue(store.getLiveSSTables().size() >= 2);
+
+        // Enable compaction but do not submit any background compactions
+        store.getCompactionStrategyContainer().enable();
+
+        CountDownLatch compactionRegistered = new CountDownLatch(1);
+        CountDownLatch resumeCompaction = new CountDownLatch(1);
+        TableOperationObserver obs = Mockito.mock(TableOperationObserver.class);
+
+        when(obs.onOperationStart(any(TableOperation.class))).thenAnswer(invocation -> {
+            NonThrowingCloseable ret = CompactionManager.instance.active.onOperationStart(invocation.getArgument(0));
+            compactionRegistered.countDown(); // this makes sure we don't attempt to interrupt a compaction before it has registered
+            resumeCompaction.await(); // this will block the compaction just after it has registered so that we can interrupt it before it even starts
+            return ret;
+        });
+
+        List<Future<?>> compactions = CompactionManager.instance.submitMaximal(store, FBUtilities.nowInSeconds(), false, obs, OperationType.MAJOR_COMPACTION);
+        assertEquals("Expected one compaction to be submitted", 1, compactions.size());
+
+        // Wait for compaction to register with its operation observer (the metrics)
+        compactionRegistered.await(1, TimeUnit.MINUTES);
+
+        // Interrupt the compaction, this only works if CompactionManager.instance.active.onOperationStart() has already been called
+        boolean ret = CompactionManager.instance.interruptCompactionFor(ImmutableList.of(store.metadata()), TableOperation.StopTrigger.UNIT_TESTS);
+        assertTrue("Compaction should have been interrupted", ret);
+
+        // Let the compaction continue running
+        resumeCompaction.countDown();
+
+        // Make sure the compactions was interrupted
+        try
+        {
+            compactions.get(0).get();
+            fail("Compaction should have been interrupted");
+        }
+        catch(Throwable t)
+        {
+            t = Throwables.getRootCause(t);
+            assertTrue(t.getMessage(), t instanceof CompactionInterruptedException);
+        }
+    }
+
+    @Test
+    public void testCompactionListener()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        cfs.addSSTable(MockSchema.sstable(1, true, cfs));
+        ActiveOperations.CompactionProgressListener listener = Mockito.mock(ActiveOperations
+                                                                            .CompactionProgressListener.class);
+        TableOperation.Progress progress = new AbstractTableOperation
+                                               .OperationProgress(cfs.metadata(),
+                                                                  OperationType.ANTICOMPACTION,
+                                                                  0,
+                                                                  0,
+                                                                  TimeUUID.Generator.nextTimeUUID(),
+                                                                  cfs.getLiveSSTables());
+
+        AbstractTableOperation operation = new AbstractTableOperation()
+        {
+            public Progress getProgress()
+            {
+                return progress;
+            }
+
+            public boolean isGlobal()
+            {
+                return false;
+            }
+        };
+        CompactionManager.instance.active.registerListener(listener);
+
+        try (NonThrowingCloseable cls = CompactionManager.instance.active.onOperationStart(operation))
+        {
+            verify(listener).onStarted(progress);
+            verify(listener, never()).onCompleted(progress);
+        }
+        verify(listener, times(1)).onStarted(progress);
+        verify(listener, times(1)).onCompleted(progress);
+
+        try (NonThrowingCloseable cls = CompactionManager.instance.active.onOperationStart(operation))
+        {
+            CompactionManager.instance.active.unregisterListener(listener);
+        }
+        verify(listener, times(2)).onStarted(progress);
+        verify(listener, times(1)).onCompleted(progress);
     }
 }

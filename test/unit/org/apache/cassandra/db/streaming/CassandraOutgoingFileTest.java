@@ -19,9 +19,11 @@
 package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
+import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.List;
 
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -36,12 +38,19 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.EndpointMessagingVersions;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class CassandraOutgoingFileTest
@@ -87,6 +96,61 @@ public class CassandraOutgoingFileTest
     }
 
     @Test
+    public void testBtiDaReceiver() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        EndpointMessagingVersions versions = MessagingService.instance().versions;
+        try
+        {
+            assertSame(CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.of(FBUtilities.getBroadcastAddressAndPort()));
+            assertNotNull(CassandraOutgoingFile.BtiDaReceiver.of(peer).refusal);
+            for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+            {
+                versions.set(peer, version);
+                assertSame(String.valueOf(version), CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.of(peer));
+            }
+            versions.set(peer, MessagingService.VERSION_DS_20);
+            assertSame(CassandraOutgoingFile.BtiDaReceiver.PARTITIONS, CassandraOutgoingFile.BtiDaReceiver.of(peer));
+            for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
+            {
+                versions.set(peer, version);
+                CassandraOutgoingFile.BtiDaReceiver receiver = CassandraOutgoingFile.BtiDaReceiver.of(peer);
+                assertFalse(String.valueOf(version), receiver.entire);
+                assertNotNull(String.valueOf(version), receiver.refusal);
+            }
+        }
+        finally
+        {
+            versions.reset(peer);
+        }
+    }
+
+    /**
+     * An entire bti "da" sstable is streamed by partitions to a peer that doesn't read it, entire to the others.
+     */
+    @Test
+    public void testEntireBtiDaToPeerThatDoesntReadIt()
+    {
+        Assume.assumeTrue("the sstable is a bti da one", sstable.descriptor.version.toFormatAndVersionString().equals("bti-da"));
+        List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
+        List<SSTableReader.PartitionPositionBounds> sections = sstable.getPositionsForRanges(requestedRanges);
+        for (CassandraOutgoingFile.BtiDaReceiver receiver : new CassandraOutgoingFile.BtiDaReceiver[]{ CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.PARTITIONS })
+        {
+            CassandraOutgoingFile cof = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(), sections,
+                                                                  requestedRanges, sstable.estimatedKeys(), receiver);
+            try
+            {
+                assertEquals(receiver.entire, cof.computeShouldStreamEntireSSTables());
+            }
+            finally
+            {
+                cof.releaseStreamRebuildStatus();
+                cof.getRef().release();
+            }
+        }
+    }
+
+    @Test
     public void validateFullyContainedIn_SingleContiguousRange_Succeeds()
     {
         List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
@@ -100,7 +164,7 @@ public class CassandraOutgoingFileTest
     }
 
     @Test
-    public void validateFullyContainedIn_PartialOverlap_Fails()
+    public void validateFullyContainedIn_PartialOverlap_Fails() throws IOException
     {
         List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), getTokenAtIndex(2)));
 
@@ -113,7 +177,7 @@ public class CassandraOutgoingFileTest
     }
 
     @Test
-    public void validateFullyContainedIn_SplitRange_Succeeds()
+    public void validateFullyContainedIn_SplitRange_Succeeds() throws IOException
     {
         List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), getTokenAtIndex(4)),
                                                          new Range<>(getTokenAtIndex(2), getTokenAtIndex(6)),
@@ -128,7 +192,7 @@ public class CassandraOutgoingFileTest
         assertTrue(cof.contained(sections, sstable));
     }
 
-    private DecoratedKey getKeyAtIndex(int i)
+    private DecoratedKey getKeyAtIndex(int i) throws IOException
     {
         int count = 0;
         DecoratedKey key;
@@ -148,7 +212,7 @@ public class CassandraOutgoingFileTest
         return key;
     }
 
-    private Token getTokenAtIndex(int i)
+    private Token getTokenAtIndex(int i) throws IOException
     {
         return getKeyAtIndex(i).getToken();
     }

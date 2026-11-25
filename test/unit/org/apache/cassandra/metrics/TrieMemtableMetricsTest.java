@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -29,6 +30,7 @@ import java.util.stream.Stream;
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.Session;
 
+import org.awaitility.Awaitility;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
@@ -45,6 +47,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.OverrideConfigurationLoader;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.EmbeddedCassandraService;
 import org.apache.cassandra.service.StorageService;
@@ -87,6 +90,8 @@ public class TrieMemtableMetricsTest extends SchemaLoader
         MEMTABLE_SHARD_COUNT.setInt(NUM_SHARDS);
 
         cassandra = ServerTestUtils.startEmbeddedCassandraService();
+
+        assertEquals(AbstractShardedMemtable.getDefaultShardCount(), NUM_SHARDS);
 
         cluster = Cluster.builder().addContactPoint("127.0.0.1").withPort(DatabaseDescriptor.getNativeTransportPort()).build();
         session = cluster.connect();
@@ -140,17 +145,28 @@ public class TrieMemtableMetricsTest extends SchemaLoader
         writeAndFlush(10);
         assertEquals(10, metrics.contendedPuts.getCount() + metrics.uncontendedPuts.getCount());
 
+        // lastFlushShardDataSize is updated asynchronously. Wait until we can see the result.
+        Awaitility.await()
+                  .atMost(30, TimeUnit.SECONDS)
+                  .until(() -> metrics.lastFlushShardDataSizes.maxGauge.getValue() > 0);
+        Long maxShardSize = metrics.lastFlushShardDataSizes.maxGauge.getValue();
+
         // verify that metrics survive flush / memtable switching
-        writeAndFlush(10);
-        assertEquals(20, metrics.contendedPuts.getCount() + metrics.uncontendedPuts.getCount());
-        assertEquals(metrics.lastFlushShardDataSizes.toString(), NUM_SHARDS, metrics.lastFlushShardDataSizes.numSamplesGauge.getValue().intValue());
+        writeAndFlush(100);
+        assertEquals(110, metrics.contendedPuts.getCount() + metrics.uncontendedPuts.getCount());
+        // lastFlushShardDataSize is updated asynchronously. Wait until we can see the result.
+        Awaitility.await()
+                  .atMost(30, TimeUnit.SECONDS)
+                  .until(() -> metrics.lastFlushShardDataSizes.maxGauge.getValue() > maxShardSize);
+        assertEquals(metrics.lastFlushShardDataSizes.toString(), NUM_SHARDS, (int) metrics.lastFlushShardDataSizes.numSamplesGauge.getValue());
+        assertThat(metrics.lastFlushShardDataSizes.maxGauge.getValue(), greaterThan(maxShardSize));
     }
 
     @Test
     @BMRules(rules = { @BMRule(name = "Delay memtable update",
-    targetClass = "InMemoryTrie",
-    targetMethod = "putSingleton",
-    action = "java.lang.Thread.sleep(10)")})
+    targetClass = "InMemoryBaseTrie.Mutator",
+    targetMethod = "apply",
+    action = "java.lang.Thread.sleep(100)")})
     public void testContentionMetrics() throws IOException, ExecutionException, InterruptedException
     {
         ColumnFamilyStore cfs = recreateTable();
@@ -193,7 +209,7 @@ public class TrieMemtableMetricsTest extends SchemaLoader
 
     private TrieMemtableMetricsView getMemtableMetrics(ColumnFamilyStore cfs)
     {
-        return new TrieMemtableMetricsView(cfs.getKeyspaceName(), cfs.name);
+        return TrieMemtableMetricsView.getOrCreate(cfs.keyspace.getName(), cfs.name);
     }
 
     private void writeAndFlush(int rows) throws IOException, ExecutionException, InterruptedException

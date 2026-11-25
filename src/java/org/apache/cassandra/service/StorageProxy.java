@@ -50,7 +50,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
-import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,6 +81,7 @@ import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TruncateRequest;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteThresholds;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
@@ -104,10 +104,13 @@ import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -125,6 +128,8 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.Replicas;
 import org.apache.cassandra.metrics.CASClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.DenylistMetrics;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
 import org.apache.cassandra.metrics.ReadResponseMetrics;
@@ -142,6 +147,12 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.IAccordService.IAccordResult;
@@ -157,7 +168,6 @@ import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.UnsupportedTransactionConsistencyLevel;
-import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitConsumer;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitMutations;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingDecision;
@@ -170,6 +180,8 @@ import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.service.paxos.v1.PrepareCallback;
 import org.apache.cassandra.service.paxos.v1.ProposeCallback;
+import org.apache.cassandra.service.paxos.PaxosUtils;
+import org.apache.cassandra.service.paxos.PrepareResponse;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.ReadCoordinator;
@@ -201,11 +213,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
 import static org.apache.cassandra.db.partitions.PartitionIterators.singletonIterator;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casReadMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casWriteMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetricsForLevel;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.viewWriteMetrics;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.writeMetrics;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.writeMetricsForLevel;
 import static org.apache.cassandra.net.Message.out;
@@ -249,6 +256,7 @@ public class StorageProxy implements StorageProxyMBean
     private static final Logger logger = LoggerFactory.getLogger(StorageProxy.class);
 
     public static final String UNREACHABLE = "UNREACHABLE";
+    private static final String OVERLOADED_TRACE_MESSAGE = "Overloaded";
 
     private static final int FAILURE_LOGGING_INTERVAL_SECONDS = CassandraRelevantProperties.FAILURE_LOGGING_INTERVAL_SECONDS.getInt();
     private static final String UNSAFE_MIXED_MUTATIONS_MSG = "Mutations look to have different time sources, some are using 'USING TIMESTAMP' and others are using the server timestamp; writes to the Accord table will not be linearizable while using transactions.  To allow this behavior set accord.mixed_time_source_handling=log or ignore";
@@ -258,6 +266,174 @@ public class StorageProxy implements StorageProxyMBean
     private static final WritePerformer counterWriteOnCoordinatorPerformer;
 
     public static final StorageProxy instance = new StorageProxy();
+
+    private static final Mutator mutator = MutatorProvider.instance;
+
+    private static final boolean useDynamicSnitchForCounterLeader = CassandraRelevantProperties.USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER.getBoolean();
+
+    public static class DefaultMutator implements Mutator
+    {
+        @Override
+        public AbstractWriteResponseHandler<IMutation> mutateCounter(CounterMutation cm, String localDataCenter, Dispatcher.RequestTime requestTime)
+        {
+            return defaultMutateCounter(cm, localDataCenter, requestTime);
+        }
+
+        @Override
+        public AbstractWriteResponseHandler<IMutation> mutateCounterOnLeader(CounterMutation mutation,
+                                                                             String localDataCenter,
+                                                                             StorageProxy.WritePerformer performer,
+                                                                             Runnable callback,
+                                                                             Dispatcher.RequestTime requestTime)
+        {
+            return performWrite(mutation, mutation.consistency(), localDataCenter, performer, callback, WriteType.COUNTER, requestTime);
+        }
+
+        @Override
+        public AbstractWriteResponseHandler<IMutation> mutateStandard(Mutation mutation, ConsistencyLevel consistencyLevel, String localDataCenter, WritePerformer standardWritePerformer, Runnable callback, WriteType writeType, Dispatcher.RequestTime requestTime)
+        {
+            return performWrite(mutation, consistencyLevel, localDataCenter, standardWritePerformer, callback, writeType, requestTime);
+        }
+
+        @Override
+        public AbstractWriteResponseHandler<Commit> mutatePaxos(Commit proposal, ConsistencyLevel consistencyLevel, boolean allowHints, Dispatcher.RequestTime requestTime)
+        {
+            return defaultCommitPaxos(proposal, consistencyLevel, allowHints, requestTime);
+        }
+
+        @Override
+        public void mutateAtomically(Collection<Mutation> mutations, ConsistencyLevel consistencyLevel, boolean requireQuorumForRemove, Dispatcher.RequestTime requestTime, ClientRequestsMetrics metrics, ClientState clientState) throws UnavailableException, OverloadedException, WriteTimeoutException
+        {
+            Tracing.trace("Determining replicas for atomic batch");
+            long startTime = nanoTime();
+
+            QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(clientState, true, mutations, consistencyLevel);
+
+            if (mutations.stream().anyMatch(mutation -> Keyspace.open(mutation.getKeyspaceName()).getReplicationStrategy().hasTransientReplicas()))
+                throw new AssertionError("Logged batches are unsupported with transient replication");
+
+            try
+            {
+
+                // If we are requiring quorum nodes for removal, we upgrade consistency level to QUORUM unless we already
+                // require ALL, or EACH_QUORUM. This is so that *at least* QUORUM nodes see the update.
+                ConsistencyLevel batchConsistencyLevel = requireQuorumForRemove
+                                                         ? ConsistencyLevel.QUORUM
+                                                         : consistencyLevel;
+
+                switch (consistencyLevel)
+                {
+                    case ALL:
+                    case EACH_QUORUM:
+                        batchConsistencyLevel = consistencyLevel;
+                }
+
+                ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forBatchlogWrite(batchConsistencyLevel == ConsistencyLevel.ANY,
+                                                                                 false,
+                                                                                 mutations.iterator().next().getKeyspaceName());
+
+                final TimeUUID batchUUID = nextTimeUUID();
+                BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
+                                                              () -> asyncRemoveFromBatchlog(replicaPlan, batchUUID, requestTime));
+
+                // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
+                List<WriteResponseHandlerWrapper> wrappers = wrapBatchResponseHandlers(mutations, consistencyLevel, batchConsistencyLevel, cleanup, requestTime);
+
+                // write to the batchlog
+                syncWriteToBatchlog(mutations, replicaPlan, batchUUID, requestTime);
+
+                // now actually perform the writes and wait for them to complete
+                // note this is the actual change between CC and OSS - OSS uses syncWriteBatchedMutations and does not
+                // include waiting for the batched mutations to complete
+                asyncWriteBatchedMutations(wrappers, requestTime);
+
+                // wait for batched mutations to complete
+                for (StorageProxy.WriteResponseHandlerWrapper wrapper : wrappers)
+                    wrapper.handler.get();
+
+                writeTracker.onDone();
+            }
+            catch (UnavailableException e)
+            {
+                metrics.writeMetrics.unavailables.mark();
+                metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
+                Tracing.trace("Unavailable");
+                writeTracker.onError(e);
+                throw e;
+            }
+            catch (WriteTimeoutException e)
+            {
+                metrics.writeMetrics.timeouts.mark();
+                metrics.writeMetricsForLevel(consistencyLevel).timeouts.mark();
+                Tracing.trace("Write timeout; received {} of {} required replies", e.received, e.blockFor);
+                writeTracker.onError(e);
+                throw e;
+            }
+            catch (WriteFailureException e)
+            {
+                metrics.writeMetrics.failures.mark();
+                metrics.writeMetricsForLevel(consistencyLevel).failures.mark();
+                Tracing.trace("Write failure; received {} of {} required replies", e.received, e.blockFor);
+                writeTracker.onError(e);
+                throw e;
+            }
+            finally
+            {
+                long endTime = nanoTime();
+                long latency = endTime - startTime;
+                long serviceLatency = endTime - requestTime.startedAtNanos();
+                metrics.writeMetrics.executionTimeMetrics.addNano(latency);
+                metrics.writeMetrics.serviceTimeMetrics.addNano(serviceLatency);
+                metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+                metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
+                StorageProxy.updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+            }
+        }
+
+        @Override
+        public void clearBatchlog(String keyspace, Dispatcher.RequestTime requestTime, ReplicaPlan.ForWrite replicaPlan, TimeUUID batchUUID)
+        {
+            StorageProxy.asyncRemoveFromBatchlog(replicaPlan, batchUUID, requestTime);
+        }
+
+        @Override
+        public void persistBatchlog(Collection<Mutation> mutations, Dispatcher.RequestTime requestTime, ReplicaPlan.ForWrite replicaPlan, TimeUUID batchUUID)
+        {
+            // write to the batchlog
+            StorageProxy.syncWriteToBatchlog(mutations, replicaPlan, batchUUID, requestTime);
+        }
+
+        private List<WriteResponseHandlerWrapper> wrapBatchResponseHandlers(Collection<Mutation> mutations,
+                                                                              ConsistencyLevel consistencyLevel,
+                                                                              ConsistencyLevel batchConsistencyLevel,
+                                                                              BatchlogResponseHandler.BatchlogCleanup cleanup,
+                                                                              Dispatcher.RequestTime requestTime)
+        {
+            List<StorageProxy.WriteResponseHandlerWrapper> wrappers = new ArrayList<>(mutations.size());
+
+            // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
+            for (Mutation mutation : mutations)
+            {
+                StorageProxy.WriteResponseHandlerWrapper wrapper = StorageProxy.wrapBatchResponseHandler(mutation,
+                                                                                                         consistencyLevel,
+                                                                                                         batchConsistencyLevel,
+                                                                                                         WriteType.BATCH,
+                                                                                                         cleanup,
+                                                                                                         requestTime);
+                // exit early if we can't fulfill the CL at this time.
+                wrappers.add(wrapper);
+            }
+
+            return wrappers;
+        }
+
+        private void asyncWriteBatchedMutations(List<StorageProxy.WriteResponseHandlerWrapper> wrappers, Dispatcher.RequestTime requestTime)
+        throws WriteTimeoutException, OverloadedException
+        {
+            String localDataCenter = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
+            StorageProxy.asyncWriteBatchedMutations(wrappers, localDataCenter, Stage.MUTATION, requestTime);
+        }
+    }
 
     private static volatile int maxHintsInProgress = 128 * FBUtilities.getAvailableProcessors();
     private static final CacheLoader<InetAddressAndPort, AtomicInteger> hintsInProgress = new CacheLoader<InetAddressAndPort, AtomicInteger>()
@@ -273,6 +449,7 @@ public class StorageProxy implements StorageProxyMBean
     private static final PartitionDenylist partitionDenylist = new PartitionDenylist();
 
     private volatile long logBlockingReadRepairAttemptsUntilNanos = Long.MIN_VALUE;
+    private static volatile QueryInfoTracker queryInfoTracker = QueryInfoTracker.NOOP;
 
     private StorageProxy()
     {
@@ -282,11 +459,13 @@ public class StorageProxy implements StorageProxyMBean
     {
         MBeanWrapper.instance.registerMBean(instance, MBEAN_NAME);
         HintsService.instance.registerMBean();
+        PaxosUtils.instance.registerMBean();
 
         standardWritePerformer = (mutation, targets, responseHandler, localDataCenter, requestTime) ->
         {
             assert mutation instanceof Mutation;
             sendToHintedReplicas((Mutation) mutation, targets, responseHandler, localDataCenter, Stage.MUTATION, requestTime);
+            mutator.onAppliedMutation(mutation);
         };
 
         /*
@@ -306,10 +485,8 @@ public class StorageProxy implements StorageProxyMBean
         {
             EndpointsForToken selected = targets.contacts().withoutSelf();
             Replicas.temporaryAssertFull(selected); // TODO CASSANDRA-14548
-            Stage.COUNTER_MUTATION.executor()
-                                  .execute(counterWriteTask(mutation, targets.withContacts(selected), responseHandler, localDataCenter, requestTime));
+            Stage.COUNTER_MUTATION.execute(counterWriteTask(mutation, targets.withContacts(selected), responseHandler, localDataCenter, requestTime));
         };
-
 
         ReadRepairMetrics.init();
         ReadResponseMetrics.init();
@@ -323,6 +500,23 @@ public class StorageProxy implements StorageProxyMBean
                         "the restricted case of upgrading from a pre-CASSANDRA-12126 version, and only if you " +
                         "understand the tradeoff.", Paxos.getPaxosVariant());
         }
+    }
+
+    /**
+     * Registers the provided query info tracker
+     *
+     * <p>Note that only 1 query tracker can be registered at a time, so the provided tracker will unconditionally
+     * replace the currently registered tracker.
+     *
+     * @param tracker the tracker to register.
+     */
+    public void registerQueryTracker(QueryInfoTracker tracker) {
+        Objects.requireNonNull(tracker);
+        queryInfoTracker = tracker;
+    }
+
+    public static QueryInfoTracker queryTracker() {
+        return queryInfoTracker;
     }
 
     /**
@@ -384,6 +578,29 @@ public class StorageProxy implements StorageProxyMBean
                                                             key, keyspaceName, cfName));
         }
 
+        // Delegate the whole operation through the Mutator SPI so a custom Mutator observes the
+        // begin and the completion of every CAS operation, whichever consensus protocol runs it
+        // (the default implementation dispatches to casWithConsensusRouting).
+        TableMetadata metadata = Schema.instance.validateTable(keyspaceName, cfName);
+        return mutator.mutateCas(metadata, key, request, consistencyForPaxos, consistencyForCommit,
+                                 clientState, nowInSeconds, requestTime);
+    }
+
+    /**
+     * Runs a CAS operation with the consensus protocol that owns the key (Paxos v1 or v2, or Accord), retrying
+     * with the new protocol when the key migrates while the operation runs.
+     */
+    public static RowIterator casWithConsensusRouting(String keyspaceName,
+                                                      String cfName,
+                                                      DecoratedKey key,
+                                                      CASRequest request,
+                                                      ConsistencyLevel consistencyForPaxos,
+                                                      ConsistencyLevel consistencyForCommit,
+                                                      ClientState clientState,
+                                                      long nowInSeconds,
+                                                      Dispatcher.RequestTime requestTime)
+    throws UnavailableException, IsBootstrappingException, RequestFailureException, RequestTimeoutException, InvalidRequestException, CasWriteUnknownResultException
+    {
         ConsensusAttemptResult lastAttemptResult = null;
         do
         {
@@ -442,48 +659,107 @@ public class StorageProxy implements StorageProxyMBean
                                                     Dispatcher.RequestTime requestTime)
     throws UnavailableException, IsBootstrappingException, RequestFailureException, RequestTimeoutException, InvalidRequestException
     {
+        String keyspaceName = metadata.keyspace;
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspaceName);
+        QueryInfoTracker.LWTWriteTracker lwtTracker = queryTracker().onLWTWrite(clientState,
+                                                                                metadata,
+                                                                                key,
+                                                                                consistencyForPaxos,
+                                                                                consistencyForCommit);
+        // All three sensor types are registered against the user-table context here on the coordinator.
+        // This same context is reused for system.paxos I/O via the following two-step mechanism:
+        //
+        // 1. Re-attribution inside SystemKeyspace (replica-local):
+        //    Every system.paxos read (loadPaxosState) and write (savePaxosPromise / savePaxosProposal /
+        //    savePaxosCommit) temporarily registers a sensor under PaxosContext (system.paxos metadata),
+        //    measures the actual bytes, then calls transferPaxosSensorBytes() which copies that value into
+        //    Context.from(userTableMetadata) on the same RequestSensors — re-keying the measurement from
+        //    system.paxos to the user table before the reply is sent.
+        //    Concretely: Prepare reads+writes system.paxos (loadPaxosState + savePaxosPromise),
+        //    Propose reads+writes system.paxos (loadPaxosState + savePaxosProposal), and
+        //    Commit writes system.paxos (savePaxosCommit) and, when the condition was met, also applies
+        //    the user-table mutation — all of these bytes end up under the user-table context after transfer.
+        //
+        // 2. Merging replica values back into the coordinator sensor (ResponseVerbHandler):
+        //    Each verb handler (PrepareVerbHandler, ProposeVerbHandler, CommitVerbHandler) on the replica
+        //    encodes the accumulated sensor values into the internode response as custom parameters
+        //    (SensorsCustomParams.addSensorsToInternodeResponse). The coordinator's ResponseVerbHandler
+        //    detects AbstractPaxosCallback instances and calls incrementSensor() on this RequestSensors
+        //    object with the user-table context, accumulating all replica contributions here.
+        //
+        // The Commit object carries the user-table TableMetadata (set in Commit.newPrepare via
+        // Schema.instance.validateTable above), so message.payload.update.metadata() on every verb handler
+        // is the user-table metadata, not system.paxos — guaranteeing consistent context across all replicas.
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(keyspaceName));
+        Context context = Context.from(metadata);
+        sensors.registerSensor(context, Type.WRITE_BYTES); // track user table + paxos table write bytes
+        sensors.registerSensor(context, Type.READ_BYTES); // track user table + paxos table read bytes
+        sensors.registerSensor(context, Type.INDEX_WRITE_BYTES); // track secondary index write bytes on commit
+        sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME); // track user table + paxos table write execution time
+        sensors.registerSensor(context, Type.READ_EXECUTION_TIME); // track user table precondition + paxos table state read execution time
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.WRITE_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        RequestTracker.instance.set(sensors);
         try
         {
+            consistencyForPaxos.validateForCas(keyspaceName, clientState);
+            consistencyForCommit.validateForCasCommit(Keyspace.open(keyspaceName).getReplicationStrategy(), keyspaceName, clientState);
+
             Function<Ballot, Pair<PartitionUpdate, RowIterator>> updateProposer = ballot ->
             {
-                // read the current values and check they validate the conditions
-                Tracing.trace("Reading existing values for CAS precondition");
-                SinglePartitionReadCommand readCommand = request.readCommand(nowInSeconds);
-                ConsistencyLevel readConsistency = consistencyForPaxos == ConsistencyLevel.LOCAL_SERIAL ? ConsistencyLevel.LOCAL_QUORUM : ConsistencyLevel.QUORUM;
-
-                FilteredPartition current;
-                try (RowIterator rowIter = readOne(readCommand, readConsistency, requestTime))
+                long startTimeNanos = Clock.Global.nanoTime();
+                try
                 {
-                    current = FilteredPartition.create(rowIter);
-                }
+                    // read the current values and check they validate the conditions
+                    Tracing.trace("Reading existing values for CAS precondition");
+                    SinglePartitionReadCommand readCommand = (SinglePartitionReadCommand) request.readCommand(nowInSeconds);
+                    ConsistencyLevel readConsistency = consistencyForPaxos == ConsistencyLevel.LOCAL_SERIAL ? ConsistencyLevel.LOCAL_QUORUM : ConsistencyLevel.QUORUM;
 
-                if (!request.appliesTo(current))
+                    FilteredPartition current;
+
+                    try (RowIterator rowIter = readOne(readCommand, readConsistency, clientState, requestTime, lwtTracker))
+                    {
+                        current = FilteredPartition.create(rowIter);
+                    }
+
+                    if (!request.appliesTo(current))
+                    {
+                        Tracing.trace("CAS precondition does not match current values {}", current);
+                        lwtTracker.onNotApplied();
+                        lwtTracker.onDone();
+                        metrics.casWriteMetrics.conditionNotMet.inc();
+                        return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), current.rowIterator(false));
+                    }
+
+                    // Create the desired updates
+                    PartitionUpdate updates = request.makeUpdates(current, clientState, ballot);
+
+                    // Update the metrics before triggers potentially add mutations.
+                    ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(updates);
+                    lwtTracker.onApplied(updates);
+                    lwtTracker.onDone();
+
+                    long size = updates.dataSize();
+                    metrics.casWriteMetrics.mutationSize.update(size);
+                    metrics.writeMetricsForLevel(consistencyForPaxos).mutationSize.update(size);
+
+                    // Apply triggers to cas updates. A consideration here is that
+                    // triggers emit Mutations, and so a given trigger implementation
+                    // may generate mutations for partitions other than the one this
+                    // paxos round is scoped for. In this case, TriggerExecutor will
+                    // validate that the generated mutations are targetted at the same
+                    // partition as the initial updates and reject (via an
+                    // InvalidRequestException) any which aren't.
+                    updates = TriggerExecutor.instance.execute(updates);
+
+                    return Pair.create(updates, null);
+                }
+                finally
                 {
-                    Tracing.trace("CAS precondition does not match current values {}", current);
-                    casWriteMetrics.conditionNotMet.inc();
-                    return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), current.rowIterator(false));
+                    metrics.casWriteMetrics.createProposalLatency.addNano(Clock.Global.nanoTime() - startTimeNanos);
                 }
-
-                // Create the desired updates
-                PartitionUpdate updates = request.makeUpdates(current, clientState, ballot);
-
-                // Update the metrics before triggers potentially add mutations.
-                ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(updates);
-
-                long size = updates.dataSize();
-                casWriteMetrics.mutationSize.update(size);
-                writeMetricsForLevel(consistencyForPaxos).mutationSize.update(size);
-
-                // Apply triggers to cas updates. A consideration here is that
-                // triggers emit Mutations, and so a given trigger implementation
-                // may generate mutations for partitions other than the one this
-                // paxos round is scoped for. In this case, TriggerExecutor will
-                // validate that the generated mutations are targetted at the same
-                // partition as the initial updates and reject (via an
-                // InvalidRequestException) any which aren't.
-                updates = TriggerExecutor.instance.execute(updates);
-
-                return Pair.create(updates, null);
             };
 
             return casResult(doPaxos(metadata,
@@ -491,43 +767,77 @@ public class StorageProxy implements StorageProxyMBean
                                      consistencyForPaxos,
                                      consistencyForCommit,
                                      consistencyForCommit,
+                                     clientState,
                                      requestTime,
-                                     casWriteMetrics,
-                                     updateProposer));
+                                     metrics.casWriteMetrics,
+                                     updateProposer,
+                                     false));
         }
         catch (CasWriteUnknownResultException e)
         {
-            casWriteMetrics.unknownResult.mark();
+            metrics.casWriteMetrics.unknownResult.mark();
+            lwtTracker.onError(e);
             throw e;
         }
         catch (CasWriteTimeoutException wte)
         {
-            casWriteMetrics.timeouts.mark();
-            writeMetricsForLevel(consistencyForPaxos).timeouts.mark();
+            metrics.casWriteMetrics.timeouts.mark();
+            metrics.writeMetricsForLevel(consistencyForPaxos).timeouts.mark();
+            lwtTracker.onError(wte);
             throw new CasWriteTimeoutException(wte.writeType, wte.consistency, wte.received, wte.blockFor, wte.contentions);
         }
         catch (ReadTimeoutException e)
         {
-            casWriteMetrics.timeouts.mark();
-            writeMetricsForLevel(consistencyForPaxos).timeouts.mark();
+            metrics.casWriteMetrics.timeouts.mark();
+            metrics.writeMetricsForLevel(consistencyForPaxos).timeouts.mark();
+            lwtTracker.onError(e);
             throw e;
         }
         catch (ReadAbortException e)
         {
-            casWriteMetrics.markAbort(e);
-            writeMetricsForLevel(consistencyForPaxos).markAbort(e);
+            metrics.casWriteMetrics.markAbort(e);
+            metrics.writeMetricsForLevel(consistencyForPaxos).markAbort(e);
             throw e;
         }
         catch (WriteFailureException | ReadFailureException e)
         {
-            casWriteMetrics.failures.mark();
-            writeMetricsForLevel(consistencyForPaxos).failures.mark();
+            metrics.casWriteMetrics.failures.mark();
+            metrics.writeMetricsForLevel(consistencyForPaxos).failures.mark();
+            lwtTracker.onError(e);
             throw e;
         }
         catch (UnavailableException e)
         {
-            casWriteMetrics.unavailables.mark();
-            writeMetricsForLevel(consistencyForPaxos).unavailables.mark();
+            metrics.casWriteMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyForPaxos).unavailables.mark();
+            lwtTracker.onError(e);
+            throw e;
+        }
+        catch (OverloadedException e)
+        {
+            // Thrown by checkHintOverload during the commit phase, or by a Mutator.onCasCommit veto.
+            metrics.casWriteMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyForPaxos).unavailables.mark();
+            Tracing.trace(OVERLOADED_TRACE_MESSAGE);
+            lwtTracker.onError(e);
+            throw e;
+        }
+        catch (RequestExecutionException e)
+        {
+            // Fallback for types outside the concrete families above -- typically a base-typed or
+            // custom Mutator.onCasCommit veto: mark the closest family meter (none for unknown
+            // families) and keep the tracker informed.
+            if (e instanceof RequestTimeoutException)
+            {
+                metrics.casWriteMetrics.timeouts.mark();
+                metrics.writeMetricsForLevel(consistencyForPaxos).timeouts.mark();
+            }
+            else if (e instanceof RequestFailureException)
+            {
+                metrics.casWriteMetrics.failures.mark();
+                metrics.writeMetricsForLevel(consistencyForPaxos).failures.mark();
+            }
+            lwtTracker.onError(e);
             throw e;
         }
         finally
@@ -535,8 +845,12 @@ public class StorageProxy implements StorageProxyMBean
             // We track latency based on request processing time, since the amount of time that request spends in the queue
             // is not a representative metric of replica performance.
             long latency = nanoTime() - requestTime.startedAtNanos();
-            casWriteMetrics.addNano(latency);
-            writeMetricsForLevel(consistencyForPaxos).addNano(latency);
+            metrics.casWriteMetrics.executionTimeMetrics.addNano(latency);
+            metrics.casWriteMetrics.serviceTimeMetrics.addNano(latency);
+            metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
+            metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(latency);
+            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            CostCalculator.populateCostSensors(sensors);
         }
     }
 
@@ -570,6 +884,7 @@ public class StorageProxy implements StorageProxyMBean
      *     {@link ConsistencyLevel#LOCAL_SERIAL}).
      * @param consistencyForReplayCommits the consistency for the commit phase of "replayed" in-progress operations.
      * @param consistencyForCommit the consistency for the commit phase of _this_ operation update.
+     * @param clientState the client state.
      * @param requestTime the nano time for the start of the query this is part of. This is the base time for
      *     timeouts.
      * @param casMetrics the metrics to update for this operation.
@@ -577,6 +892,7 @@ public class StorageProxy implements StorageProxyMBean
      *     this operation and 2) the result that the whole method should return. This can return {@code null} in the
      *     special where, after having "prepared" (and thus potentially replayed in-progress upgdates), we don't want
      *     to propose anything (the whole method then return {@code null}).
+     * @param skipCommitConsistencyValidation whether to skip {@link ConsistencyLevel#validateForCasCommit} for commit consistency
      * @return the second element of the pair returned by {@code createUpdateProposal} (for the last call of that method
      *     if that method is called multiple times due to retries).
      */
@@ -585,9 +901,11 @@ public class StorageProxy implements StorageProxyMBean
                                        ConsistencyLevel consistencyForPaxos,
                                        ConsistencyLevel consistencyForReplayCommits,
                                        ConsistencyLevel consistencyForCommit,
+                                       ClientState clientState,
                                        Dispatcher.RequestTime requestTime,
                                        CASClientRequestMetrics casMetrics,
-                                       Function<Ballot, Pair<PartitionUpdate, RowIterator>> createUpdateProposal)
+                                       Function<Ballot, Pair<PartitionUpdate, RowIterator>> createUpdateProposal,
+                                       boolean skipCommitConsistencyValidation)
     throws UnavailableException, IsBootstrappingException, RequestFailureException, RequestTimeoutException, InvalidRequestException
     {
         int contentions = 0;
@@ -595,9 +913,10 @@ public class StorageProxy implements StorageProxyMBean
         AbstractReplicationStrategy latestRs = keyspace.getReplicationStrategy();
         try
         {
-            consistencyForPaxos.validateForCas();
-            consistencyForReplayCommits.validateForCasCommit(latestRs);
-            consistencyForCommit.validateForCasCommit(latestRs);
+            consistencyForPaxos.validateForCas(metadata.keyspace, clientState);
+            consistencyForReplayCommits.validateForCasCommit(latestRs, metadata.keyspace, clientState);
+            if (!skipCommitConsistencyValidation)
+                consistencyForCommit.validateForCasCommit(latestRs, metadata.keyspace, clientState);
 
             long timeoutNanos = DatabaseDescriptor.getCasContentionTimeout(NANOSECONDS);
             long deadline = requestTime.computeDeadline(timeoutNanos);
@@ -624,14 +943,14 @@ public class StorageProxy implements StorageProxyMBean
 
                 Commit proposal = Commit.newProposal(ballot, proposalPair.left);
                 Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", ballot);
-                if (proposePaxos(proposal, replicaPlan, true, requestTime))
+                if (proposePaxos(proposal, replicaPlan, true, requestTime, casMetrics))
                 {
                     // We skip committing accepted updates when they are empty. This is an optimization which works
                     // because we also skip replaying those same empty update in beginAndRepairPaxos (see the longer
                     // comment there). As empty update are somewhat common (serial reads and non-applying CAS propose
                     // them), this is worth bothering.
                     if (!proposal.update.isEmpty())
-                        commitPaxos(proposal, consistencyForCommit, true, requestTime);
+                        notifyAndCommitPaxos(proposal, consistencyForCommit, true, requestTime, casMetrics, Mutator.CasCommitOrigin.CLIENT_OPERATION);
                     RowIterator result = proposalPair.right;
                     if (result != null)
                         Tracing.trace("CAS did not apply");
@@ -642,8 +961,7 @@ public class StorageProxy implements StorageProxyMBean
 
                 Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
                 contentions++;
-
-                Uninterruptibles.sleepUninterruptibly(ThreadLocalRandom.current().nextInt(100), TimeUnit.MILLISECONDS);
+                PaxosUtils.applyPaxosContentionBackoff(casMetrics);
                 // continue to retry
             }
         }
@@ -669,6 +987,43 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
+     * Announces a decided proposal to the installed {@link Mutator} and dispatches its commit, pairing the
+     * announcement with a terminal {@link Mutator.CasCommitOutcome}.
+     *
+     * <p>The notification may veto the commit: a RequestExecutionException thrown by
+     * {@link Mutator#onCasCommit} propagates (see {@link MutatorProvider#notifyCasCommit}), skipping the
+     * commit dispatch, and surfaces to the caller like any other commit failure.
+     *
+     * <p>The proposal is already DECIDED when this is called, so any failure to confirm the commit here
+     * (a mutator veto skipping the dispatch, timeout, replica failure, interruption surfaced as
+     * UncheckedInterruptedException) leaves it decided-but-not-confirmed: UNCONFIRMED is reported before
+     * the failure surfaces. At commit consistency ANY the commit dispatch does not block and thus cannot
+     * fail here, delivering no terminal beyond the announcement itself — unless the notification vetoed,
+     * which does deliver UNCONFIRMED. For any other commit consistency, returning normally means a quorum
+     * acknowledged the commit and the value is now readable at that consistency, reported as APPLIED.
+     */
+    private static void notifyAndCommitPaxos(Commit proposal,
+                                             ConsistencyLevel consistencyForCommit,
+                                             boolean allowHints,
+                                             Dispatcher.RequestTime requestTime,
+                                             CASClientRequestMetrics casMetrics,
+                                             Mutator.CasCommitOrigin origin)
+    {
+        try
+        {
+            MutatorProvider.notifyCasCommit(proposal, consistencyForCommit, origin);
+            commitPaxos(proposal, consistencyForCommit, allowHints, requestTime, casMetrics, origin);
+        }
+        catch (RuntimeException e)
+        {
+            MutatorProvider.notifyCasCommitCompleted(proposal, consistencyForCommit, origin, Mutator.CasCommitOutcome.UNCONFIRMED);
+            throw e;
+        }
+        if (consistencyForCommit != ConsistencyLevel.ANY)
+            MutatorProvider.notifyCasCommitCompleted(proposal, consistencyForCommit, origin, Mutator.CasCommitOutcome.APPLIED);
+    }
+
+    /**
      * begin a Paxos session by sending a prepare request and completing any in-progress requests seen in the replies
      *
      * @return the Paxos ballot promised by the replicas if no in-progress requests were seen and a quorum of
@@ -690,27 +1045,20 @@ public class StorageProxy implements StorageProxyMBean
         long deadline = requestTime.computeDeadline(timeoutNanos);
         while (nanoTime() < deadline)
         {
-            // We want a timestamp that is guaranteed to be unique for that node (so that the ballot is globally unique), but if we've got a prepare rejected
-            // already we also want to make sure we pick a timestamp that has a chance to be promised, i.e. one that is greater that the most recently known
-            // in progress (#5667). Lastly, we don't want to use a timestamp that is older than the last one assigned by ClientState or operations may appear
-            // out-of-order (#7801).
-            long minTimestampMicrosToUse = summary == null ? Long.MIN_VALUE : 1 + summary.mostRecentInProgressCommit.ballot.unixMicros();
-            // Note that ballotMicros is not guaranteed to be unique if two proposal are being handled concurrently by the same coordinator. But we still
-            // need ballots to be unique for each proposal so we have to use getRandomTimeUUIDFromMicros.
-            Ballot ballot = nextBallot(minTimestampMicrosToUse, consistencyForPaxos == SERIAL ? GLOBAL : LOCAL);
+            Ballot ballot = nextPrepareBallot(summary, consistencyForPaxos);
 
             // prepare
             try
             {
                 Tracing.trace("Preparing {}", ballot);
                 Commit toPrepare = Commit.newPrepare(key, metadata, ballot);
-                summary = preparePaxos(toPrepare, paxosPlan, requestTime);
+                summary = preparePaxos(toPrepare, paxosPlan, requestTime, casMetrics);
                 if (!summary.promised)
                 {
                     Tracing.trace("Some replicas have already promised a higher ballot than ours; aborting");
                     contentions++;
                     // sleep a random amount to give the other proposer a chance to finish
-                    Uninterruptibles.sleepUninterruptibly(ThreadLocalRandom.current().nextInt(100), MILLISECONDS);
+                    PaxosUtils.applyPaxosContentionBackoff(casMetrics);
                     continue;
                 }
 
@@ -739,17 +1087,12 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     Tracing.trace("Finishing incomplete paxos round {}", inProgress);
                     casMetrics.unfinishedCommit.inc();
-                    Commit refreshedInProgress = Commit.newProposal(ballot, inProgress.update);
-                    if (proposePaxos(refreshedInProgress, paxosPlan, false, requestTime))
-                    {
-                        commitPaxos(refreshedInProgress, consistencyForCommit, false, requestTime);
-                    }
-                    else
+                    if (!finishInProgressPaxosRound(inProgress, ballot, paxosPlan, consistencyForCommit, requestTime, casMetrics))
                     {
                         Tracing.trace("Some replicas have already promised a higher ballot than ours; aborting");
                         // sleep a random amount to give the other proposer a chance to finish
                         contentions++;
-                        Uninterruptibles.sleepUninterruptibly(ThreadLocalRandom.current().nextInt(100), MILLISECONDS);
+                        PaxosUtils.applyPaxosContentionBackoff(casMetrics);
                     }
                     continue;
                 }
@@ -759,9 +1102,15 @@ public class StorageProxy implements StorageProxyMBean
                 // Since we waited for quorum nodes, if some of them haven't seen the last commit (which may just be a timing issue, but may also
                 // mean we lost messages), we pro-actively "repair" those nodes, and retry.
                 Iterable<InetAddressAndPort> missingMRC = summary.replicasMissingMostRecentCommit(metadata);
-                if (Iterables.size(missingMRC) > 0)
+                int missingMRCSize = Iterables.size(missingMRC);
+                if (missingMRCSize > 0)
                 {
                     Tracing.trace("Repairing replicas that missed the most recent commit");
+                    casMetrics.missingMostRecentCommit.inc(missingMRCSize);
+                    // A veto (RequestExecutionException from Mutator.onCasCommit) propagates here too, skipping
+                    // the refresh and aborting the driving operation; the lagging replicas are refreshed by a
+                    // later operation instead. No terminal is delivered either way (fire-and-forget site).
+                    MutatorProvider.notifyCasCommit(mostRecent, consistencyForCommit, Mutator.CasCommitOrigin.REFRESH_COMMITTED);
                     sendCommit(mostRecent, consistencyForPaxos, missingMRC);
                     // TODO: provided commits don't invalid the prepare we just did above (which they don't), we could just wait
                     // for all the missingMRC to acknowledge this commit and then move on with proposing our value. But that means
@@ -783,6 +1132,46 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
+     * Picks the ballot for the next prepare attempt of {@link #beginAndRepairPaxos}.
+     *
+     * <p>We want a timestamp that is guaranteed to be unique for that node (so that the ballot is globally unique), but if we've got a prepare rejected
+     * already we also want to make sure we pick a timestamp that has a chance to be promised, i.e. one that is greater that the most recently known
+     * in progress (#5667). Lastly, we don't want to use a timestamp that is older than the last one assigned by ClientState or operations may appear
+     * out-of-order (#7801).
+     *
+     * <p>Note that ballotMicros is not guaranteed to be unique if two proposal are being handled concurrently by the same coordinator. But we still
+     * need ballots to be unique for each proposal so we have to use getRandomTimeUUIDFromMicros.
+     */
+    private static Ballot nextPrepareBallot(PrepareCallback summary, ConsistencyLevel consistencyForPaxos)
+    {
+        long minTimestampMicrosToUse = summary == null ? Long.MIN_VALUE : 1 + summary.mostRecentInProgressCommit.ballot.unixMicros();
+        return nextBallot(minTimestampMicrosToUse, consistencyForPaxos == SERIAL ? GLOBAL : LOCAL);
+    }
+
+    /**
+     * Completes an in-progress paxos round witnessed by {@link #beginAndRepairPaxos}, re-proposing its update
+     * under our own ballot. If the proposal is accepted, the commit is announced to the installed
+     * {@link Mutator} (which may veto it, see {@link #notifyAndCommitPaxos}: the recovered round then stays
+     * uncommitted and is re-attempted by a later operation on the partition) and dispatched.
+     *
+     * @return true if the re-proposal was accepted (and its commit dispatched), false if it was pre-empted
+     * by a higher ballot and the caller must back off and retry.
+     */
+    private static boolean finishInProgressPaxosRound(Commit inProgress,
+                                                      Ballot ballot,
+                                                      ReplicaPlan.ForPaxosWrite paxosPlan,
+                                                      ConsistencyLevel consistencyForCommit,
+                                                      Dispatcher.RequestTime requestTime,
+                                                      CASClientRequestMetrics casMetrics)
+    {
+        Commit refreshedInProgress = Commit.newProposal(ballot, inProgress.update);
+        if (!proposePaxos(refreshedInProgress, paxosPlan, false, requestTime, casMetrics))
+            return false;
+        notifyAndCommitPaxos(refreshedInProgress, consistencyForCommit, false, requestTime, casMetrics, Mutator.CasCommitOrigin.REPAIR_IN_PROGRESS);
+        return true;
+    }
+
+    /**
      * Unlike commitPaxos, this does not wait for replies
      */
     private static void sendCommit(Commit commit, ConsistencyLevel consistencyForPaxos, Iterable<InetAddressAndPort> replicas)
@@ -792,42 +1181,55 @@ public class StorageProxy implements StorageProxyMBean
             MessagingService.instance().send(message, target);
     }
 
-    private static PrepareCallback preparePaxos(Commit toPrepare, ReplicaPlan.ForPaxosWrite replicaPlan, Dispatcher.RequestTime requestTime)
+    private static PrepareCallback preparePaxos(Commit toPrepare, ReplicaPlan.ForPaxosWrite replicaPlan, Dispatcher.RequestTime requestTime,
+                                                CASClientRequestMetrics casMetrics) 
     throws WriteTimeoutException
     {
-        PrepareCallback callback = new PrepareCallback(toPrepare.update.partitionKey(), toPrepare.update.metadata(), replicaPlan.requiredParticipants(), replicaPlan.consistencyLevel(), requestTime);
-        Message<Commit> message = Message.out(PAXOS_PREPARE_REQ, toPrepare);
-
-        boolean hasLocalRequest = false;
-        for (Replica replica: replicaPlan.contacts())
+        long startTimeNanos = Clock.Global.nanoTime();
+        try
         {
-            if (replica.isSelf())
+            PrepareCallback callback = new PrepareCallback(toPrepare.update.partitionKey(), toPrepare.update.metadata(), replicaPlan.requiredParticipants(), replicaPlan.consistencyLevel(), requestTime);
+            Message<Commit> message = Message.out(PAXOS_PREPARE_REQ, toPrepare);
+
+            boolean hasLocalRequest = false;
+
+            for (Replica replica : replicaPlan.contacts())
             {
-                hasLocalRequest = true;
-                PAXOS_PREPARE_REQ.stage.execute(() -> {
-                    try
-                    {
-                        callback.onResponse(message.responseWith(doPrepare(toPrepare)));
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.error("Failed paxos prepare locally", ex);
-                    }
-                });
+                if (replica.isSelf())
+                {
+                    hasLocalRequest = true;
+                    PAXOS_PREPARE_REQ.stage.execute(() -> {
+                        try
+                        {
+                            // WRITE_EXECUTION_TIME is tracked in SystemKeyspace.savePaxosWritePromise
+                            PrepareResponse response = doPrepare(toPrepare);
+                            callback.onResponse(message.responseWith(response));
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.error("Failed paxos prepare locally", ex);
+                        }
+                    });
+                }
+                else
+                {
+                    MessagingService.instance().sendWithCallback(message, replica.endpoint(), callback);
+                }
             }
+
+            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(toPrepare.update.metadata().keyspace);
+            if (hasLocalRequest)
+                metrics.writeMetrics.localRequests.mark();
             else
-            {
-                MessagingService.instance().sendWithCallback(message, replica.endpoint(), callback);
-            }
+                metrics.writeMetrics.remoteRequests.mark();
+
+            callback.await();
+            return callback;
         }
-
-        if (hasLocalRequest)
-            writeMetrics.localRequests.mark();
-        else
-            writeMetrics.remoteRequests.mark();
-
-        callback.await();
-        return callback;
+        finally
+        {
+            casMetrics.prepareLatency.addNano(Clock.Global.nanoTime() - startTimeNanos);
+        }
     }
 
     /**
@@ -835,45 +1237,78 @@ public class StorageProxy implements StorageProxyMBean
      * When {@param backoffIfPartial} is true, the proposer backs off when seeing the proposal being accepted by some but not a quorum.
      * The result of the cooresponding CAS in uncertain as the accepted proposal may or may not be spread to other nodes in later rounds.
      */
-    private static boolean proposePaxos(Commit proposal, ReplicaPlan.ForPaxosWrite replicaPlan, boolean backoffIfPartial, Dispatcher.RequestTime requestTime)
+    private static boolean proposePaxos(Commit proposal, ReplicaPlan.ForPaxosWrite replicaPlan, boolean backoffIfPartial,
+                                        Dispatcher.RequestTime requestTime, CASClientRequestMetrics casMetrics)
     throws WriteTimeoutException, CasWriteUnknownResultException
     {
-        ProposeCallback callback = new ProposeCallback(replicaPlan.contacts().size(), replicaPlan.requiredParticipants(), !backoffIfPartial, replicaPlan.consistencyLevel(), requestTime);
-        Message<Commit> message = Message.out(PAXOS_PROPOSE_REQ, proposal);
-
-        for (Replica replica : replicaPlan.contacts())
+        long startTimeNanos = Clock.Global.nanoTime();
+        try
         {
-            if (replica.isSelf())
+            ProposeCallback callback = new ProposeCallback(proposal.update.metadata(), replicaPlan.contacts().size(), replicaPlan.requiredParticipants(), !backoffIfPartial, replicaPlan.consistencyLevel(), requestTime);
+            Message<Commit> message = Message.out(PAXOS_PROPOSE_REQ, proposal);
+            for (Replica replica : replicaPlan.contacts())
             {
-                PAXOS_PROPOSE_REQ.stage.execute(() -> {
-                    try
-                    {
-                        Message<Boolean> response = message.responseWith(doPropose(proposal));
-                        callback.onResponse(response);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.error("Failed paxos propose locally", ex);
-                    }
-                });
+                if (replica.isSelf())
+                {
+                    PAXOS_PROPOSE_REQ.stage.execute(() -> {
+                        try
+                        {
+                            // WRITE_EXECUTION_TIME is tracked in SystemKeyspace.savePaxosProposal
+                            Boolean response = doPropose(proposal);
+                            callback.onResponse(message.responseWith(response));
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.error("Failed paxos propose locally", ex);
+                        }
+                    });
+                }
+                else
+                {
+                    MessagingService.instance().sendWithCallback(message, replica.endpoint(), callback);
+                }
             }
-            else
-            {
-                MessagingService.instance().sendWithCallback(message, replica.endpoint(), callback);
-            }
+            callback.await();
+
+            if (callback.isSuccessful())
+                return true;
+
+            if (backoffIfPartial && !callback.isFullyRefused())
+                throw new CasWriteUnknownResultException(replicaPlan.consistencyLevel(), callback.getAcceptCount(), replicaPlan.requiredParticipants());
         }
-        callback.await();
-
-        if (callback.isSuccessful())
-            return true;
-
-        if (backoffIfPartial && !callback.isFullyRefused())
-            throw new CasWriteUnknownResultException(replicaPlan.consistencyLevel(), callback.getAcceptCount(), replicaPlan.requiredParticipants());
+        finally
+        {
+            casMetrics.proposeLatency.addNano(Clock.Global.nanoTime() - startTimeNanos);
+        }
 
         return false;
     }
 
-    private static void commitPaxos(Commit proposal, ConsistencyLevel consistencyLevel, boolean allowHints, Dispatcher.RequestTime requestTime) throws WriteTimeoutException
+    @Nullable
+    private static void commitPaxos(Commit proposal, ConsistencyLevel consistencyLevel, boolean allowHints, Dispatcher.RequestTime requestTime,
+                                    CASClientRequestMetrics casMetrics, Mutator.CasCommitOrigin origin) throws WriteTimeoutException
+    {
+        long startTimeNanos = Clock.Global.nanoTime();
+        boolean shouldBlock = consistencyLevel != ConsistencyLevel.ANY;
+        AbstractWriteResponseHandler<Commit> responseHandler = mutator.mutatePaxos(proposal, consistencyLevel, allowHints, requestTime);
+        // the warnings of another proposer's commit aren't for this request's client
+        if (responseHandler != null && origin != Mutator.CasCommitOrigin.CLIENT_OPERATION)
+            responseHandler.discardReplicaWarnings();
+        if (shouldBlock && responseHandler != null)
+        {
+            try
+            {
+                responseHandler.get();
+            }
+            finally
+            {
+                casMetrics.commitLatency.addNano(Clock.Global.nanoTime() - startTimeNanos);
+            }
+        }
+    }
+
+    @Nullable
+    private static AbstractWriteResponseHandler<Commit> defaultCommitPaxos(Commit proposal, ConsistencyLevel consistencyLevel, boolean allowHints, Dispatcher.RequestTime requestTime) throws WriteTimeoutException
     {
         boolean shouldBlock = consistencyLevel != ConsistencyLevel.ANY;
         Keyspace keyspace = Keyspace.open(proposal.update.metadata().keyspace);
@@ -922,8 +1357,7 @@ public class StorageProxy implements StorageProxyMBean
             }
         }
 
-        if (shouldBlock)
-            responseHandler.get();
+        return responseHandler;
     }
 
     /**
@@ -939,7 +1373,19 @@ public class StorageProxy implements StorageProxyMBean
             {
                 try
                 {
-                    PaxosState.commitDirect(message.payload);
+                    // WRITE_EXECUTION_TIME is tracked in PaxosState.applyCommit and SystemKeyspace.savePaxosCommit
+                    Object previousWarnings = ReplicaWarnings.capture();
+                    try
+                    {
+                        PaxosState.commitDirect(message.payload, p -> mutator.onAppliedProposal(p));
+                    }
+                    finally
+                    {
+                        List<String> warnings = ReplicaWarnings.drain();
+                        ReplicaWarnings.restore(previousWarnings);
+                        if (warnings != null && responseHandler != null)
+                            responseHandler.addReplicaWarnings(warnings);
+                    }
                     if (responseHandler != null)
                         responseHandler.onResponse(null);
                 }
@@ -975,36 +1421,61 @@ public class StorageProxy implements StorageProxyMBean
      * @param consistencyLevel the consistency level for the operation
      * @param requestTime object holding times when request got enqueued and started execution
      */
-    public static void mutate(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime)
+    public static void mutate(List<? extends IMutation> mutations,
+                              ConsistencyLevel consistencyLevel,
+                              Dispatcher.RequestTime requestTime,
+                              ClientRequestsMetrics metrics,
+                              ClientState state)
     throws UnavailableException, OverloadedException, WriteTimeoutException, WriteFailureException
     {
         Tracing.trace("Determining replicas for mutation");
         final String localDataCenter = DatabaseDescriptor.getLocator().local().datacenter;
 
+        QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(state, false, mutations, consistencyLevel);
+
+        // Request sensors are utilized to track usages from replicas serving a write request
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestTracker.instance.set(sensors);
+
         AbstractWriteResponseHandler<IMutation>[] responseHandlers = new AbstractWriteResponseHandler[mutations.size()];
         WriteType plainWriteType = mutations.size() <= 1 ? WriteType.SIMPLE : WriteType.UNLOGGED_BATCH;
 
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.WRITE_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
         try
         {
             int j = 0;
             for (IMutation mutation : mutations)
             {
+                // register the sensors for the mutation before the actual write is performed
+                for (PartitionUpdate pu: mutation.getPartitionUpdates())
+                {
+                    if (pu.metadata().isIndex()) continue;
+                    sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_BYTES);
+                    sensors.registerSensor(Context.from(pu.metadata()), Type.INDEX_WRITE_BYTES);
+                    sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_EXECUTION_TIME);
+                    sensors.registerSensor(Context.from(pu.metadata()), Type.INTERNODE_BYTES);
+                }
+
                 if (mutation instanceof CounterMutation)
                     responseHandlers[j++] = mutateCounter((CounterMutation)mutation, localDataCenter, requestTime);
                 else
-                    responseHandlers[j++] = performWrite(mutation, consistencyLevel, localDataCenter, standardWritePerformer, null, plainWriteType, requestTime);
+                    responseHandlers[j++] = mutator.mutateStandard((Mutation)mutation, consistencyLevel, localDataCenter, standardWritePerformer, null, plainWriteType, requestTime);
             }
 
             // upgrade to full quorum any failed cheap quorums
             for (int i = 0 ; i < mutations.size() ; ++i)
             {
-                if (!(mutations.get(i) instanceof CounterMutation)) // at the moment, only non-counter writes support cheap quorums
+                if (!(mutations.get(i) instanceof CounterMutation) && mutator instanceof DefaultMutator) // at the moment, only non-counter writes support cheap quorums
                     responseHandlers[i].maybeTryAdditionalReplicas(mutations.get(i), standardWritePerformer, localDataCenter);
             }
 
             // wait for writes.  throws TimeoutException if necessary
             for (AbstractWriteResponseHandler<IMutation> responseHandler : responseHandlers)
                 responseHandler.get();
+
+            writeTracker.onDone();
         }
         catch (WriteTimeoutException|WriteFailureException ex)
         {
@@ -1016,34 +1487,37 @@ public class StorageProxy implements StorageProxyMBean
             {
                 if (ex instanceof WriteFailureException)
                 {
-                    writeMetrics.failures.mark();
-                    writeMetricsForLevel(consistencyLevel).failures.mark();
+                    metrics.writeMetrics.failures.mark();
+                    metrics.writeMetricsForLevel(consistencyLevel).failures.mark();
                     WriteFailureException fe = (WriteFailureException)ex;
                     Tracing.trace("Write failure; received {} of {} required replies, failed {} requests",
                                   fe.received, fe.blockFor, fe.failureReasonByEndpoint.size());
                 }
                 else
                 {
-                    writeMetrics.timeouts.mark();
-                    writeMetricsForLevel(consistencyLevel).timeouts.mark();
+                    metrics.writeMetrics.timeouts.mark();
+                    metrics.writeMetricsForLevel(consistencyLevel).timeouts.mark();
                     WriteTimeoutException te = (WriteTimeoutException)ex;
                     Tracing.trace("Write timeout; received {} of {} required replies", te.received, te.blockFor);
                 }
+                writeTracker.onError(ex);
                 throw ex;
             }
         }
         catch (UnavailableException e)
         {
-            writeMetrics.unavailables.mark();
-            writeMetricsForLevel(consistencyLevel).unavailables.mark();
+            metrics.writeMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
             Tracing.trace("Unavailable");
+            writeTracker.onError(e);
             throw e;
         }
         catch (OverloadedException e)
         {
-            writeMetrics.unavailables.mark();
-            writeMetricsForLevel(consistencyLevel).unavailables.mark();
-            Tracing.trace("Overloaded");
+            metrics.writeMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
+            Tracing.trace(OVERLOADED_TRACE_MESSAGE);
+            writeTracker.onError(e);
             throw e;
         }
         finally
@@ -1051,9 +1525,12 @@ public class StorageProxy implements StorageProxyMBean
             // We track latency based on request processing time, since the amount of time that request spends in the queue
             // is not a representative metric of replica performance.
             long latency = nanoTime() - requestTime.startedAtNanos();
-            writeMetrics.addNano(latency);
-            writeMetricsForLevel(consistencyLevel).addNano(latency);
+            metrics.writeMetrics.executionTimeMetrics.addNano(latency);
+            metrics.writeMetrics.serviceTimeMetrics.addNano(latency);
+            metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+            metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(latency);
             updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+            CostCalculator.populateCostSensors(sensors);
         }
     }
 
@@ -1106,12 +1583,12 @@ public class StorageProxy implements StorageProxyMBean
      * across all replicas.
      *
      * @param mutations the mutations to be applied across the replicas
-     * @param writeCommitLog if commitlog should be written
+     * @param writeOptions describes desired write properties
      * @param baseComplete time from epoch in ms that the local base mutation was(or will be) completed
      * @param requestTime object holding times when request got enqueued and started execution
      */
-    public static void mutateMV(ByteBuffer dataKey, Collection<Mutation> mutations, boolean writeCommitLog, AtomicLong baseComplete, Dispatcher.RequestTime requestTime)
-    throws UnavailableException, OverloadedException, WriteTimeoutException
+    public static void mutateMV(ByteBuffer dataKey, Collection<Mutation> mutations, WriteOptions writeOptions, AtomicLong baseComplete, Dispatcher.RequestTime requestTime)
+            throws UnavailableException, OverloadedException, WriteTimeoutException
     {
         Tracing.trace("Determining replicas for mutation");
         final String localDataCenter = DatabaseDescriptor.getLocator().local().datacenter;
@@ -1119,6 +1596,8 @@ public class StorageProxy implements StorageProxyMBean
         long startTime = nanoTime();
 
         ClusterMetadata metadata = ClusterMetadata.current();
+        String ks = mutations.iterator().next().getKeyspaceName();
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(ks);
 
         try
         {
@@ -1127,8 +1606,7 @@ public class StorageProxy implements StorageProxyMBean
 
             if (StorageService.instance.isStarting() || StorageService.instance.isJoining() || StorageService.instance.isMoving())
             {
-                BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(),
-                                                        mutations), writeCommitLog);
+                BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), mutations), writeOptions);
             }
             else
             {
@@ -1175,7 +1653,7 @@ public class StorageProxy implements StorageProxyMBean
                     {
                         try
                         {
-                            mutation.apply(writeCommitLog);
+                            mutation.apply(writeOptions);
                             nonLocalMutations.remove(mutation);
                             // won't trigger cleanup
                             cleanup.decrement();
@@ -1204,13 +1682,14 @@ public class StorageProxy implements StorageProxyMBean
                                                                   baseComplete,
                                                                   WriteType.BATCH,
                                                                   cleanup,
-                                                                  requestTime));
+                                                                  requestTime,
+                                                                  metrics));
                     }
                 }
 
                 // Apply to local batchlog memtable in this thread
                 if (!nonLocalMutations.isEmpty())
-                    BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations), writeCommitLog);
+                    BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations), writeOptions);
 
                 // Perform remote writes
                 if (!wrappers.isEmpty())
@@ -1219,7 +1698,9 @@ public class StorageProxy implements StorageProxyMBean
         }
         finally
         {
-            viewWriteMetrics.addNano(nanoTime() - startTime);
+            final long endTime = nanoTime();
+            metrics.viewWriteMetrics.executionTimeMetrics.addNano(endTime - startTime);
+            metrics.viewWriteMetrics.serviceTimeMetrics.addNano(endTime - requestTime.startedAtNanos());
         }
     }
 
@@ -1228,7 +1709,8 @@ public class StorageProxy implements StorageProxyMBean
                                           ConsistencyLevel consistencyLevel,
                                           boolean mutateAtomically,
                                           Dispatcher.RequestTime requestTime,
-                                          AccordTimestamps accordTimestamps)
+                                          AccordTimestamps accordTimestamps,
+                                          ClientState state)
     throws WriteTimeoutException, WriteFailureException, UnavailableException, OverloadedException, InvalidRequestException
     {
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistWritesEnabled())
@@ -1257,16 +1739,17 @@ public class StorageProxy implements StorageProxyMBean
                               .viewManager
                               .updatesAffectView(mutations, true);
 
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspaceName);
         long size = IMutation.dataSize(augmented != null ? augmented : mutations);
-        writeMetrics.mutationSize.update(size);
-        writeMetricsForLevel(consistencyLevel).mutationSize.update(size);
+        metrics.writeMetrics.mutationSize.update(size);
+        metrics.writeMetricsForLevel(consistencyLevel).mutationSize.update(size);
         if (augmented != null || mutateAtomically || updatesView)
-            mutateAtomically(augmented != null ? augmented : (List<Mutation>)mutations, consistencyLevel, updatesView, requestTime);
+            mutateAtomically(augmented != null ? augmented : (List<Mutation>)mutations, consistencyLevel, updatesView, requestTime, metrics, state);
         else
-            dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps);
+            dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps, metrics, state);
     }
 
-    public static void dispatchMutationsWithRetryOnDifferentSystem(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+    public static void dispatchMutationsWithRetryOnDifferentSystem(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps, ClientRequestsMetrics metrics, ClientState state)
     {
         // mutations are never normalised; they are normalised (if necessary) once their consensus system is known
         Preconditions.checkArgument(accordTimestamps != AccordTimestamps.NORMALISED, "Mutations are never normalised; use %s to overwrite their times", AccordTimestamps.OVERWRITE);
@@ -1296,22 +1779,22 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     if (normalMutations != null)
                     {
-                        mutate(normalMutations, consistencyLevel, requestTime);
+                        mutate(normalMutations, consistencyLevel, requestTime, metrics, state);
                         Tracing.trace("Successfully wrote normal mutations");
                     }
                 }
                 catch (RetryOnDifferentSystemException e)
                 {
-                    writeMetrics.retryDifferentSystem.mark();
-                    writeMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
+                    metrics.writeMetrics.retryDifferentSystem.mark();
+                    metrics.writeMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
                     logger.debug("Retrying mutations on different system because some mutations were misrouted according to Cassandra");
                     Tracing.trace("Got {} from normal mutations, will retry", e);
                     continue;
                 }
                 catch (CoordinatorBehindException e)
                 {
-                    writeMetrics.retryCoordinatorBehind.mark();
-                    writeMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
+                    metrics.writeMetrics.retryCoordinatorBehind.mark();
+                    metrics.writeMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
                     mutations.forEach(IMutation::clearCachedSerializationsForRetry);
                     logger.debug("Retrying mutations now that coordinator has caught up to cluster metadata");
                     Tracing.trace("Got {} from normal mutations, will retry", e);
@@ -1435,175 +1918,50 @@ public class StorageProxy implements StorageProxyMBean
      * @param requireQuorumForRemove at least a quorum of nodes will see update before deleting batchlog
      * @param requestTime object holding times when request got enqueued and started execution
      */
-    public static void mutateAtomically(List<Mutation> mutations,
+    public static void mutateAtomically(Collection<Mutation> mutations,
                                         ConsistencyLevel consistencyLevel,
                                         boolean requireQuorumForRemove,
-                                        Dispatcher.RequestTime requestTime)
+                                        Dispatcher.RequestTime requestTime,
+                                        ClientRequestsMetrics metrics,
+                                        ClientState clientState)
     throws UnavailableException, OverloadedException, WriteTimeoutException
     {
-        Tracing.trace("Determining replicas for atomic batch");
-        long startTime = nanoTime();
-        boolean attributeNonAccordLatency = true;
-        long nonAccordEndTime = -1;
-
-        for (IMutation mutation : mutations)
+        // Request sensors are utilized to track usages from replicas serving atomic batch request.
+        // Must be installed on the thread-local before calling mutator.mutateAtomically() so that
+        // AbstractWriteResponseHandler captures a non-null sensors object, and ResponseVerbHandler
+        // can accumulate replica sensor values back into it.
+        // This mirrors the same pattern used in mutate() and cas() for consistency across all
+        // coordinator write paths.
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestTracker.instance.set(sensors);
+        // Register sensors for each mutation partition before the mutator constructs WriteResponseHandlers.
+        // AbstractWriteResponseHandler captures the sensors reference at construction time, so both
+        // sensor creation (above) and registration (here) must precede any call to getWriteResponseHandler().
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.WRITE_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        for (Mutation mutation : mutations)
         {
-            if (Keyspace.open(mutation.getKeyspaceName()).getReplicationStrategy().hasTransientReplicas())
-                throw new AssertionError("Logged batches are unsupported with transient replication");
-        }
-
-        try
-        {
-            ConsistencyLevel batchConsistencyLevel = consistencyLevelForBatchLog(consistencyLevel, requireQuorumForRemove);
-            // This can't be updated for each iteration because cleanup has to go to the correct replicas which is where the batchlog is originally written
-            ReplicaPlan.ForWrite batchlogReplicaPlan = ReplicaPlans.forBatchlogWrite(ClusterMetadata.current(), batchConsistencyLevel == ConsistencyLevel.ANY);
-            final TimeUUID batchUUID = nextTimeUUID();
-            boolean wroteToBatchLog = false;
-            while (true)
+            for (PartitionUpdate pu : mutation.getPartitionUpdates())
             {
-                ClusterMetadata cm = ClusterMetadata.current();
-                // In case we hit an error in before/during splitting
-                attributeNonAccordLatency = true;
-                List<WriteResponseHandlerWrapper> wrappers = new ArrayList<>(mutations.size());
-                List<Mutation> accordMutations = new ArrayList<>(mutations.size());
-                BatchlogCleanup cleanup = new BatchlogCleanup(() -> asyncRemoveFromBatchlog(batchlogReplicaPlan, batchUUID, requestTime));
-
-                // add a handler for each mutation that will not be written on Accord - includes checking availability, but doesn't initiate any writes, yet
-                SplitConsumer<Mutation> splitConsumer = (accordMutation, normalMutation, originalMutations, mutationIndex) -> {
-                    Mutation eitherMutation = normalMutation != null ? normalMutation : accordMutation;
-                    Keyspace keyspace = Keyspace.open(eitherMutation.getKeyspaceName());
-                    Token tk = eitherMutation.key().getToken();
-
-                    if (accordMutation != null)
-                        accordMutations.add(accordMutation);
-
-                    if (normalMutation == null)
-                        return;
-
-                    // Always construct the replica plan to check availability
-                    ReplicaPlan.ForWrite dataReplicaPlan = ReplicaPlans.forWrite(cm, keyspace, consistencyLevel, tk, ReplicaPlans.writeNormal);
-
-                    if (dataReplicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
-                        writeMetrics.localRequests.mark();
-                    else
-                        writeMetrics.remoteRequests.mark();
-
-                    WriteResponseHandlerWrapper wrapper = wrapBatchResponseHandler(normalMutation,
-                                                                                   dataReplicaPlan,
-                                                                                   batchConsistencyLevel,
-                                                                                   WriteType.BATCH,
-                                                                                   cleanup,
-                                                                                   requestTime);
-                    wrappers.add(wrapper);
-                };
-                splitMutationsIntoAccordAndNormal(cm, mutations,  splitConsumer);
-                attributeNonAccordLatency = !wrappers.isEmpty();
-                cleanup.setMutationsWaitingFor(wrappers.size() + (accordMutations.isEmpty() ? 0 : 1));
-                Tracing.trace("Split batch into Accord {} and normal {}", accordMutations, wrappers);
-
-                // If the entire batch can execute on Accord then we can skip the batch log entirely
-                // Write to the batch log first in case it fails so we don't end up with Accord applying
-                // part of the batch independently
-                if (!wrappers.isEmpty() && !wroteToBatchLog)
-                {
-                    // write to the batchlog, including writes that will be routed to Accord to preserve the behavior
-                    // of the batch log where if part of a batch is visible then eventually the entire batch is visible.
-                    // If the Accord routed mutations depend on the Accord txn succeeding then it is no longer consistent
-                    // with the mutations delivered by the batch log since an unacknowledged Accord txn won't be retried
-                    // unless those mutations are also written to the batch log
-                    // Only write to the log once and reuse the batchUUID for every attempt to route the mutations correctly
-                    doFallibleWriteWithMetricTracking(() -> syncWriteToBatchlog(mutations, batchlogReplicaPlan, batchUUID, requestTime), consistencyLevel);
-                    Tracing.trace("Successfully wrote to batchlog");
-                    wroteToBatchLog = true;
-                }
-
-                // Start Accord executing so it executes while the mutations are synchronously applied
-                IAccordResult<TxnResult> accordResult = !accordMutations.isEmpty() ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, AccordTimestamps.DECLARED) : null;
-
-                Throwable failure = null;
-                try
-                {
-                    // now actually perform the writes and wait for them to complete
-                    if (!wrappers.isEmpty())
-                    {
-                        doFallibleWriteWithMetricTracking(() -> syncWriteBatchedMutations(wrappers, Stage.MUTATION, requestTime), consistencyLevel);
-                        Tracing.trace("Successfully wrote normal mutations");
-                    }
-                }
-                catch (RetryOnDifferentSystemException e)
-                {
-                    writeMetrics.retryDifferentSystem.mark();
-                    writeMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
-                    logger.debug("Retrying batch txn on different system because some mutations were misrouted");
-                    Tracing.trace("Got {} from normal mutations, will retry", e);
-                    continue;
-                }
-                catch (CoordinatorBehindException e)
-                {
-                    writeMetrics.retryCoordinatorBehind.mark();
-                    writeMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
-                    mutations.forEach(IMutation::clearCachedSerializationsForRetry);
-                    logger.debug("Retrying batch now that coordinator has caught up to cluster metadata");
-                    Tracing.trace("Got {} from normal mutations, will retry", e);
-                    continue;
-                }
-                catch (Exception e)
-                {
-                    failure = Throwables.merge(failure, e);
-                }
-                finally
-                {
-                    // Try to exclude most of the Accord time
-                    nonAccordEndTime = nanoTime();
-                }
-
-                // Check if the Accord mutations succeeded asynchronously
-                try
-                {
-                    // It's notable here that the Accord portion of the batch will not be hinted
-                    // while the regular mutations are hinted on failure and also going to be replayed later from
-                    // the batch log. It wouldn't be difficult to add hinting here, but it does seem redundant with
-                    // the batch log.
-                    if (accordResult != null)
-                    {
-                        TxnResult result = accordResult.awaitAndGet();
-                        TxnResult.Kind kind = result.kind();
-                        if (kind == retry_new_protocol && failure == null)
-                            continue;
-                        TxnValidationRejection.maybeThrow(result);
-                        Tracing.trace("Successfully wrote Accord mutations");
-                        cleanup.ackMutation();
-                    }
-                }
-                catch (Exception e)
-                {
-                    failure = Throwables.merge(failure, e);
-                }
-                if (failure != null)
-                    throw unchecked(failure);
-                break;
+                if (pu.metadata().isIndex()) continue;
+                sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_BYTES);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.INDEX_WRITE_BYTES);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_EXECUTION_TIME);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.INTERNODE_BYTES);
             }
         }
-        catch (Exception t)
+        try
         {
-            // Unexpected error so it would be helpful to have details
-            Tracing.trace("{}", getStackTraceAsToString(t));
-            throw t;
+            mutator.mutateAtomically(mutations, consistencyLevel, requireQuorumForRemove, requestTime, metrics, clientState);
         }
         finally
         {
-            if (attributeNonAccordLatency)
-            {
-                // On the exception path nonAccordEndTime will be -1
-                long latency = nonAccordEndTime != -1 ? nonAccordEndTime : nanoTime() - startTime;
-                writeMetrics.addNano(latency);
-                writeMetricsForLevel(consistencyLevel).addNano(latency);
-                updateCoordinatorWriteLatencyTableMetric(mutations, latency);
-            }
+            CostCalculator.populateCostSensors(sensors);
         }
     }
 
-    private static void updateCoordinatorWriteLatencyTableMetric(Collection<? extends IMutation> mutations, long latency)
+    public static void updateCoordinatorWriteLatencyTableMetric(Collection<? extends IMutation> mutations, long latency)
     {
         if (null == mutations)
         {
@@ -1661,14 +2019,14 @@ public class StorageProxy implements StorageProxyMBean
                 logger.trace("Sending batchlog store request {} to {} for {} mutations", batch.id, replica, batch.size());
 
             if (replica.isSelf())
-                performLocally(Stage.MUTATION, replica, () -> BatchlogManager.store(batch), handler, "Batchlog store", requestTime);
+                storeBatchLocally(Stage.MUTATION, replica, () -> BatchlogManager.store(batch), handler, requestTime);
             else
                 MessagingService.instance().sendWithCallback(message, replica.endpoint(), handler);
         }
         handler.get();
     }
 
-    private static void asyncRemoveFromBatchlog(ReplicaPlan.ForWrite replicaPlan, TimeUUID uuid, Dispatcher.RequestTime requestTime)
+    protected static void asyncRemoveFromBatchlog(ReplicaPlan.ForWrite replicaPlan, TimeUUID uuid, Dispatcher.RequestTime requestTime)
     {
         Message<TimeUUID> message = Message.out(Verb.BATCH_REMOVE_REQ, uuid);
         for (Replica target : replicaPlan.contacts())
@@ -1677,7 +2035,7 @@ public class StorageProxy implements StorageProxyMBean
                 logger.trace("Sending batchlog remove request {} to {}", uuid, target);
 
             if (target.isSelf())
-                performLocally(Stage.MUTATION, target, () -> BatchlogManager.remove(uuid), "Batchlog remove", requestTime);
+                removeBatchLocally(Stage.MUTATION, target, () -> BatchlogManager.remove(uuid), requestTime);
             else
                 MessagingService.instance().send(message, target.endpoint());
         }
@@ -1701,20 +2059,27 @@ public class StorageProxy implements StorageProxyMBean
         }
     }
 
-    private static void syncWriteBatchedMutations(Iterable<WriteResponseHandlerWrapper> wrappers, Stage stage, Dispatcher.RequestTime requestTime)
-    throws WriteTimeoutException, OverloadedException
+    public static AbstractWriteResponseHandler<IMutation> getWriteResponseHandler(IMutation mutation,
+                                                                                  ConsistencyLevel consistencyLevel,
+                                                                                  @Nullable Runnable callback,
+                                                                                  WriteType writeType,
+                                                                                  Dispatcher.RequestTime requestTime)
     {
-        String localDataCenter = DatabaseDescriptor.getLocator().local().datacenter;
+        Keyspace keyspace = mutation.getKeyspace();
+        Token tk = mutation.key().getToken();
 
-        for (WriteResponseHandlerWrapper wrapper : wrappers)
-        {
-            EndpointsForToken sendTo = wrapper.handler.replicaPlan.liveAndDown();
-            Replicas.temporaryAssertFull(sendTo); // TODO: CASSANDRA-14549
-            sendToHintedReplicas(wrapper.mutation, wrapper.handler.replicaPlan.withContacts(sendTo), wrapper.handler, localDataCenter, stage, requestTime);
-        }
+        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeNormal);
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspace.getName());
+        if (replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
+            metrics.writeMetrics.localRequests.mark();
+        else
+            metrics.writeMetrics.remoteRequests.mark();
 
-        for (WriteResponseHandlerWrapper wrapper : wrappers)
-            wrapper.handler.get();
+        AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
+
+        AbstractWriteResponseHandler<IMutation> responseHandler = rs.getWriteResponseHandler(replicaPlan, callback, writeType, mutation.hintOnFailure(), requestTime);
+
+        return responseHandler;
     }
 
     /**
@@ -1739,35 +2104,22 @@ public class StorageProxy implements StorageProxyMBean
                                                                        WriteType writeType,
                                                                        Dispatcher.RequestTime requestTime)
     {
-        String keyspaceName = mutation.getKeyspaceName();
-        Keyspace keyspace = Keyspace.open(keyspaceName);
-        Token tk = mutation.key().getToken();
-
-        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeNormal);
-
-        if (replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
-            writeMetrics.localRequests.mark();
-        else
-            writeMetrics.remoteRequests.mark();
-
-        AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-        AbstractWriteResponseHandler<IMutation> responseHandler = rs.getWriteResponseHandler(replicaPlan, callback, writeType, mutation.hintOnFailure(), requestTime);
-
-        performer.apply(mutation, replicaPlan, responseHandler, localDataCenter, requestTime);
+        AbstractWriteResponseHandler<IMutation> responseHandler = getWriteResponseHandler(mutation, consistencyLevel, callback, writeType, requestTime);
+        performer.apply(mutation, responseHandler.replicaPlan, responseHandler, localDataCenter, requestTime);
         return responseHandler;
     }
 
     // same as performWrites except does not initiate writes (but does perform availability checks).
-    private static WriteResponseHandlerWrapper wrapBatchResponseHandler(Mutation mutation,
-                                                                        ReplicaPlan.ForWrite replicaPlan,
-                                                                        ConsistencyLevel batchConsistencyLevel,
-                                                                        WriteType writeType,
-                                                                        BatchlogResponseHandler.BatchlogCleanup cleanup,
-                                                                        Dispatcher.RequestTime requestTime)
+    public static WriteResponseHandlerWrapper wrapBatchResponseHandler(Mutation mutation,
+                                                                       ConsistencyLevel consistencyLevel,
+                                                                       ConsistencyLevel batchConsistencyLevel,
+                                                                       WriteType writeType,
+                                                                       BatchlogResponseHandler.BatchlogCleanup cleanup,
+                                                                       Dispatcher.RequestTime requestTime)
     {
-        AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-        AbstractWriteResponseHandler<IMutation> writeHandler = rs.getWriteResponseHandler(replicaPlan, null, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new BatchlogResponseHandler<>(writeHandler, batchConsistencyLevel.blockFor(rs), cleanup, requestTime);
+        AbstractWriteResponseHandler<IMutation> writeHandler = getWriteResponseHandler(mutation, consistencyLevel, null, writeType, requestTime);
+        int batchlogBlockFor = batchConsistencyLevel.blockFor(writeHandler.replicaPlan().replicationStrategy());
+        BatchlogResponseHandler<IMutation> batchHandler = new BatchlogResponseHandler<>(writeHandler, batchlogBlockFor, cleanup, requestTime);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 
@@ -1781,14 +2133,15 @@ public class StorageProxy implements StorageProxyMBean
                                                                             AtomicLong baseComplete,
                                                                             WriteType writeType,
                                                                             BatchlogResponseHandler.BatchlogCleanup cleanup,
-                                                                            Dispatcher.RequestTime requestTime)
+                                                                            Dispatcher.RequestTime requestTime,
+                                                                            ClientRequestsMetrics metrics)
     {
         AbstractReplicationStrategy replicationStrategy = replicaPlan.replicationStrategy();
         AbstractWriteResponseHandler<IMutation> writeHandler = replicationStrategy.getWriteResponseHandler(replicaPlan, () -> {
             long delay = Math.max(0, currentTimeMillis() - baseComplete.get());
-            viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
+            metrics.viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
         }, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockFor(replicationStrategy), cleanup, requestTime);
+        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockFor(replicationStrategy), cleanup, requestTime, metrics);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 
@@ -1920,7 +2273,7 @@ public class StorageProxy implements StorageProxyMBean
         if (insertLocal)
         {
             checkNotNull(localReplica);
-            performLocally(stage, localReplica, mutation::apply, responseHandler, mutation, requestTime);
+            performMutationLocally(stage, localReplica, mutation, responseHandler, requestTime);
         }
 
         if (localDc != null)
@@ -1995,7 +2348,7 @@ public class StorageProxy implements StorageProxyMBean
         return select.get(ThreadLocalRandom.current().nextInt(0, select.size()));
     }
 
-    private static void performLocally(Stage stage, Replica localReplica, final Runnable runnable, String description, Dispatcher.RequestTime requestTime)
+    private static void removeBatchLocally(Stage stage, Replica localReplica, final Runnable runnable, Dispatcher.RequestTime requestTime)
     {
         stage.maybeExecuteImmediately(new LocalMutationRunnable(localReplica, requestTime)
         {
@@ -2007,14 +2360,14 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 catch (Exception ex)
                 {
-                    logger.error("Failed to apply mutation locally : ", ex);
+                    logger.error("Failed to store batch locally: ", ex);
                 }
             }
 
             @Override
             public String description()
             {
-                return description;
+                return "Batchlog remove";
             }
 
             @Override
@@ -2025,7 +2378,7 @@ public class StorageProxy implements StorageProxyMBean
         });
     }
 
-    private static void performLocally(Stage stage, Replica localReplica, final Runnable runnable, final RequestCallback<?> handler, Object description, Dispatcher.RequestTime requestTime)
+    private static void storeBatchLocally(Stage stage, Replica localReplica, final Runnable runnable, final RequestCallback<?> handler, Dispatcher.RequestTime requestTime)
     {
         stage.maybeExecuteImmediately(new LocalMutationRunnable(localReplica, requestTime)
         {
@@ -2059,7 +2412,76 @@ public class StorageProxy implements StorageProxyMBean
             {
                 // description is an Object and toString() called so we do not have to evaluate the Mutation.toString()
                 // unless expliclitly checked
-                return description.toString();
+                return "Batchlog store";
+            }
+
+            @Override
+            protected Verb verb()
+            {
+                return Verb.MUTATION_REQ;
+            }
+        });
+    }
+
+    // Applies the mutation and gives the handler the client warnings the write raised, also if it fails
+    private static void applyCapturingWarnings(IMutation mutation, RequestCallback<?> handler)
+    {
+        Object previousWarnings = ReplicaWarnings.capture();
+        try
+        {
+            mutation.apply();
+        }
+        finally
+        {
+            List<String> warnings = ReplicaWarnings.drain();
+            ReplicaWarnings.restore(previousWarnings);
+            if (warnings != null)
+                handler.addReplicaWarnings(warnings);
+        }
+    }
+
+    private static void performMutationLocally(Stage stage, Replica localReplica, IMutation mutation, RequestCallback<?> handler, Dispatcher.RequestTime requestTime)
+    {
+        Collection<TableMetadata> tables =
+                mutation.getPartitionUpdates().stream()
+                        .map(PartitionUpdate::metadata)
+                        .filter(tm -> !tm.isIndex())
+                        .collect(Collectors.toList());
+
+        stage.maybeExecuteImmediately(new LocalMutationRunnable(localReplica, requestTime)
+        {
+            public void runMayThrow()
+            {
+                try
+                {
+                    long writeStartNanos = nanoTime();
+                    applyCapturingWarnings(mutation, handler);
+                    long writeElapsedNanos = nanoTime() - writeStartNanos;
+
+                    if (!tables.isEmpty())
+                    {
+                        double elapsedPerTable = (double) writeElapsedNanos / tables.size();
+                        for (TableMetadata tm : tables)
+                        {
+                            Context context = Context.from(tm);
+                            handler.accumulateExecutionTimeSensor(context, Type.WRITE_EXECUTION_TIME, elapsedPerTable);
+                        }
+                    }
+                    handler.onResponse(null);
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex instanceof WriteTimeoutException))
+                        logger.error("Failed to apply mutation locally: ", ex);
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(ex));
+                }
+            }
+
+            @Override
+            public String description()
+            {
+                // Mutation.toString() is only evaluated when the description is explicitly checked
+                return mutation.toString();
             }
 
             @Override
@@ -2086,6 +2508,11 @@ public class StorageProxy implements StorageProxyMBean
      */
     public static AbstractWriteResponseHandler<IMutation> mutateCounter(CounterMutation cm, String localDataCenter, Dispatcher.RequestTime requestTime) throws UnavailableException, OverloadedException
     {
+        return mutator.mutateCounter(cm, localDataCenter, requestTime);
+    }
+
+    private static AbstractWriteResponseHandler<IMutation> defaultMutateCounter(CounterMutation cm, String localDataCenter, Dispatcher.RequestTime requestTime) throws UnavailableException, OverloadedException
+    {
         ClusterMetadata metadata = ClusterMetadata.current();
         Pair<Replica, EndpointsForToken> replicas = ReplicaPlans.findCounterLeaderReplica(metadata, cm.getKeyspaceName(), cm.key(), localDataCenter, cm.consistency());
 
@@ -2106,7 +2533,8 @@ public class StorageProxy implements StorageProxyMBean
             // This host isn't a replica, so mark the request as being remote. If this host is a
             // replica, applyCounterMutationOnCoordinator() in the branch above will call performWrite(), and
             // there we'll mark a local request against the metrics.
-            writeMetrics.remoteRequests.mark();
+            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspaceName);
+            metrics.writeMetrics.remoteRequests.mark();
 
             ReplicaPlan.ForWrite forWrite = ReplicaPlans.forForwardingCounterWrite(metadata, keyspace, tk,
                                                                                    clm -> ReplicaPlans.findCounterLeaderReplica(clm, cm.getKeyspaceName(), cm.key(), localDataCenter, cm.consistency()));
@@ -2126,7 +2554,7 @@ public class StorageProxy implements StorageProxyMBean
     public static AbstractWriteResponseHandler<IMutation> applyCounterMutationOnLeader(CounterMutation cm, String localDataCenter, Runnable callback, Dispatcher.RequestTime requestTime)
     throws UnavailableException, OverloadedException
     {
-        return performWrite(cm, cm.consistency(), localDataCenter, counterWritePerformer, callback, WriteType.COUNTER, requestTime);
+        return mutator.mutateCounterOnLeader(cm, localDataCenter, counterWritePerformer, callback, requestTime);
     }
 
     // Same as applyCounterMutationOnLeader but must with the difference that it use the MUTATION stage to execute the write (while
@@ -2134,7 +2562,7 @@ public class StorageProxy implements StorageProxyMBean
     public static AbstractWriteResponseHandler<IMutation> applyCounterMutationOnCoordinator(CounterMutation cm, String localDataCenter, Dispatcher.RequestTime requestTime)
     throws UnavailableException, OverloadedException
     {
-        return performWrite(cm, cm.consistency(), localDataCenter, counterWriteOnCoordinatorPerformer, null, WriteType.COUNTER, requestTime);
+        return mutator.mutateCounterOnLeader(cm, localDataCenter, counterWriteOnCoordinatorPerformer, null, requestTime);
     }
 
     private static Runnable counterWriteTask(final IMutation mutation,
@@ -2150,8 +2578,29 @@ public class StorageProxy implements StorageProxyMBean
             {
                 assert mutation instanceof CounterMutation;
 
+                long writeStartNanos = nanoTime();
                 Mutation result = ((CounterMutation) mutation).applyCounterMutation();
+                long writeElapsedNanos = nanoTime() - writeStartNanos;
+
+                // Accumulate the leader's apply time into WRITE_EXECUTION_TIME before eventually dispatching the
+                // resulting mutation to replica: their execution time will be accumulated via ResponseVerbHandler.
+                RequestSensors sensors = RequestTracker.instance.get();
+                if (sensors != null)
+                {
+                    Collection<TableMetadata> writeTables = mutation.getPartitionUpdates().stream()
+                                                                    .map(PartitionUpdate::metadata)
+                                                                    .filter(tm -> !tm.isIndex())
+                                                                    .collect(Collectors.toList());
+                    if (!writeTables.isEmpty())
+                    {
+                        double elapsedPerTable = (double) writeElapsedNanos / writeTables.size();
+                        for (TableMetadata tm : writeTables)
+                            sensors.incrementSensor(Context.from(tm), Type.WRITE_EXECUTION_TIME, elapsedPerTable);
+                    }
+                }
+
                 responseHandler.onResponse(null);
+                mutator.onAppliedCounter(result, responseHandler);
                 sendToHintedReplicas(result, replicaPlan, responseHandler, localDataCenter, Stage.COUNTER_MUTATION, requestTime);
             }
         };
@@ -2165,19 +2614,83 @@ public class StorageProxy implements StorageProxyMBean
         return true;
     }
 
-    public static RowIterator readOne(SinglePartitionReadCommand command, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime)
+    public static RowIterator readOne(SinglePartitionReadCommand command,
+                                      ConsistencyLevel consistencyLevel,
+                                      ClientState clientState,
+                                      Dispatcher.RequestTime requestTime,
+                                      QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
     {
-        return PartitionIterators.getOnlyElement(read(SinglePartitionReadCommand.Group.one(command), consistencyLevel, requestTime), command);
+        return PartitionIterators.getOnlyElement(read(SinglePartitionReadCommand.Group.one(command),
+                                                      consistencyLevel,
+                                                      clientState,
+                                                      requestTime,
+                                                      readTracker),
+                                                 command);
+    }
+
+    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                         ConsistencyLevel consistencyLevel,
+                                         ClientState clientState,
+                                         Dispatcher.RequestTime requestTime)
+    {
+        QueryInfoTracker.ReadTracker readTracker = StorageProxy.queryTracker().onRead(clientState,
+                                                                                      group.metadata(),
+                                                                                      group.queries,
+                                                                                      consistencyLevel);
+        // Request sensors are utilized to track usages from replicas serving a read request:
+        // sensor registration is put specifically here because this method is invoked by the top level
+        // read command and hence must create a new RequestSensors object; invoking this from other "read" methods
+        // would be wrong as it would override any existing RequestSensors.
+        RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(group.metadata().keyspace));
+        Context context = Context.from(group.metadata());
+        requestSensors.registerSensor(context, Type.READ_BYTES);
+        requestSensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+        requestSensors.registerSensor(context, Type.WRITE_EXECUTION_TIME); // tracks Paxos Prepare + Propose (+ replay Commit) execution time for SERIAL/LOCAL_SERIAL reads
+        requestSensors.registerSensor(context, Type.WRITE_BYTES);          // tracks system.paxos write bytes from Prepare/Propose (+ replay Commit if any) for SERIAL/LOCAL_SERIAL reads
+        Context requestContext = Context.from(requestSensors);
+        requestSensors.registerSensor(requestContext, Type.READ_COST);
+        requestSensors.registerSensor(requestContext, Type.TOTAL_COST);
+        RequestTracker.instance.set(requestSensors);
+        PartitionIterator partitions = read(group, consistencyLevel, clientState, requestTime, readTracker);
+        partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
+
+        // Partition iteration is lazy: compute cost sensors once the iterator is fully consumed.
+        return PartitionIterators.doOnClose(partitions, () -> {
+            try
+            {
+                CostCalculator.populateCostSensors(requestSensors);
+            }
+            finally
+            {
+                readTracker.onDone();
+            }
+        });
     }
 
     /**
      * Performs the actual reading of a row out of the StorageService, fetching
      * a specific set of column names from a given column family.
      */
-    public static PartitionIterator read(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime)
+    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                         ConsistencyLevel consistencyLevel,
+                                         ClientState clientState,
+                                         Dispatcher.RequestTime requestTime,
+                                         QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
     {
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
+        ColumnFamilyStore cfs = Keyspace.openAndGetStore(group.metadata());
+
+        if (!cfs.isReadyToServeData() && !systemKeyspaceQuery(group.queries))
+        {
+            metrics.readMetrics.unavailables.mark();
+            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
+            IsBootstrappingException exception = new IsBootstrappingException();
+            logRequestException(exception, group.queries);
+            throw exception;
+        }
+
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistReadsEnabled())
         {
             for (SinglePartitionReadCommand command : group.queries)
@@ -2192,8 +2705,8 @@ public class StorageProxy implements StorageProxyMBean
         }
 
         return consistencyLevel.isSerialConsistency()
-             ? readWithConsensus(group, consistencyLevel, requestTime)
-             : dispatchReadWithRetryOnDifferentSystem(group, consistencyLevel, ReadCoordinator.DEFAULT, requestTime);
+             ? readWithConsensus(group, consistencyLevel, clientState, requestTime, readTracker)
+             : dispatchReadWithRetryOnDifferentSystem(group, consistencyLevel, ReadCoordinator.DEFAULT, requestTime, readTracker);
     }
 
     public static boolean hasJoined()
@@ -2221,7 +2734,11 @@ public class StorageProxy implements StorageProxyMBean
                                                                     isForWrite);
     }
 
-    private static PartitionIterator readWithConsensus(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime)
+    private static PartitionIterator readWithConsensus(SinglePartitionReadCommand.Group group,
+                                                       ConsistencyLevel consistencyLevel,
+                                                       ClientState clientState,
+                                                       Dispatcher.RequestTime requestTime,
+                                                       QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
         ConsensusAttemptResult lastResult;
@@ -2236,7 +2753,7 @@ public class StorageProxy implements StorageProxyMBean
                     lastResult = Paxos.read(group, consistencyLevel, requestTime, decision.minHLC);
                     break;
                 case paxosV1:
-                    lastResult = legacyReadWithPaxos(group, consistencyLevel, requestTime);
+                    lastResult = legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
                     break;
                 case accord:
                     lastResult = readWithAccord(cm, group, consistencyLevel, requestTime);
@@ -2349,13 +2866,14 @@ public class StorageProxy implements StorageProxyMBean
         }
     }
 
-    private static ConsensusAttemptResult legacyReadWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime)
+    private static ConsensusAttemptResult legacyReadWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState clientState, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
         long start = nanoTime();
         if (group.queries.size() > 1)
             throw new InvalidRequestException("SERIAL/LOCAL_SERIAL consistency may only be requested for one partition at a time");
 
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
         SinglePartitionReadCommand command = group.queries.get(0);
         TableMetadata metadata = command.metadata();
         DecoratedKey key = command.partitionKey();
@@ -2385,9 +2903,11 @@ public class StorageProxy implements StorageProxyMBean
                         consistencyLevel,
                         consistencyForReplayCommitsOrFetch,
                         ConsistencyLevel.ANY,
+                        clientState,
                         requestTime,
-                        casReadMetrics,
-                        updateProposer);
+                        metrics.casReadMetrics,
+                        updateProposer,
+                        true); // skip guardrail for ANY which is blocked by CNDB
             }
             catch (WriteTimeoutException e)
             {
@@ -2398,36 +2918,81 @@ public class StorageProxy implements StorageProxyMBean
                 throw new ReadFailureException(consistencyLevel, e.received, e.blockFor, false, e.failureReasonByEndpoint);
             }
 
-            return serialReadResult(fetchRows(group.queries, consistencyForReplayCommitsOrFetch, ReadCoordinator.DEFAULT, requestTime));
+            return serialReadResult(fetchRows(group.queries, consistencyForReplayCommitsOrFetch, ReadCoordinator.DEFAULT, requestTime, readTracker));
+        }
+        catch (CasWriteUnknownResultException e)
+        {
+            metrics.casReadMetrics.unknownResult.mark();
+            readTracker.onError(e);
+            throw e;
         }
         catch (UnavailableException e)
         {
-            readMetrics.unavailables.mark();
-            casReadMetrics.unavailables.mark();
-            readMetricsForLevel(consistencyLevel).unavailables.mark();
+            metrics.readMetrics.unavailables.mark();
+            metrics.casReadMetrics.unavailables.mark();
+            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
             logRequestException(e, group.queries);
+            readTracker.onError(e);
+            throw e;
+        }
+        catch (OverloadedException e)
+        {
+            // Thrown by checkHintOverload while committing a repaired round, or by a Mutator.onCasCommit veto
+            // of that commit (the serial read must complete in-progress rounds before it can proceed).
+            metrics.readMetrics.unavailables.mark();
+            metrics.casReadMetrics.unavailables.mark();
+            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
+            Tracing.trace(OVERLOADED_TRACE_MESSAGE);
+            logRequestException(e, group.queries);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadTimeoutException e)
         {
-            readMetrics.timeouts.mark();
-            casReadMetrics.timeouts.mark();
-            readMetricsForLevel(consistencyLevel).timeouts.mark();
+            metrics.readMetrics.timeouts.mark();
+            metrics.casReadMetrics.timeouts.mark();
+            metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
             logRequestException(e, group.queries);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadAbortException e)
         {
-            readMetrics.markAbort(e);
-            casReadMetrics.markAbort(e);
-            readMetricsForLevel(consistencyLevel).markAbort(e);
+            metrics.readMetrics.markAbort(e);
+            metrics.casReadMetrics.markAbort(e);
+            metrics.readMetricsForLevel(consistencyLevel).markAbort(e);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadFailureException e)
         {
-            readMetrics.failures.mark();
-            casReadMetrics.failures.mark();
-            readMetricsForLevel(consistencyLevel).failures.mark();
+            metrics.readMetrics.failures.mark();
+            metrics.casReadMetrics.failures.mark();
+            metrics.readMetricsForLevel(consistencyLevel).failures.mark();
+            readTracker.onError(e);
+            throw e;
+        }
+        catch (RequestExecutionException e)
+        {
+            // Fallback for types outside the concrete families above -- typically a base-typed or
+            // custom Mutator.onCasCommit veto: mark the closest family meter (none for unknown
+            // families) and keep the tracker informed.
+            if (e instanceof RequestTimeoutException)
+            {
+                metrics.readMetrics.timeouts.mark();
+                metrics.casReadMetrics.timeouts.mark();
+                metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
+                // logged for timeouts only, matching the concrete catches above (the failure-family
+                // ones deliberately do not log)
+                logRequestException(e, group.queries);
+            }
+            else if (e instanceof RequestFailureException)
+            {
+                metrics.readMetrics.failures.mark();
+                metrics.casReadMetrics.failures.mark();
+                metrics.readMetricsForLevel(consistencyLevel).failures.mark();
+            }
+            readTracker.onError(e);
             throw e;
         }
         finally
@@ -2436,17 +3001,29 @@ public class StorageProxy implements StorageProxyMBean
             // internal paging may be composed of multiple distinct reads, whereas RequestTime relates to the single
             // client request. This is a measure of how long this specific individual read took, not total time since
             // processing of the client began.
-            long latency = nanoTime() - start;
-            readMetrics.addNano(latency);
-            casReadMetrics.addNano(latency);
-            readMetricsForLevel(consistencyLevel).addNano(latency);
-            Keyspace.open(metadata.keyspace).getColumnFamilyStore(metadata.name).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            long endTime = nanoTime();
+            long latency = endTime - start;
+            long serviceLatency = endTime - requestTime.startedAtNanos();
+            metrics.readMetrics.executionTimeMetrics.addNano(latency);
+            metrics.readMetrics.serviceTimeMetrics.addNano(serviceLatency);
+            metrics.casReadMetrics.executionTimeMetrics.addNano(latency);
+            metrics.casReadMetrics.serviceTimeMetrics.addNano(serviceLatency);
+            metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+            metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
+            ColumnFamilyStore cfs = Keyspace.open(metadata.keyspace).getColumnFamilyStore(metadata.name);
+            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }
 
-    public static PartitionIterator dispatchReadWithRetryOnDifferentSystem(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ReadCoordinator coordinator, Dispatcher.RequestTime requestTime)
+    public static PartitionIterator dispatchReadWithRetryOnDifferentSystem(SinglePartitionReadCommand.Group group,
+                                                                           ConsistencyLevel consistencyLevel,
+                                                                           ReadCoordinator coordinator,
+                                                                           Dispatcher.RequestTime requestTime,
+                                                                           QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
         while (true)
         {
             ClusterMetadata cm = ClusterMetadata.current();
@@ -2464,22 +3041,22 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     if (normalReads != null)
                     {
-                        normalPartitions = readRegular(normalReads, consistencyLevel, coordinator, requestTime);
+                        normalPartitions = readRegular(normalReads, consistencyLevel, coordinator, requestTime, readTracker);
                         Tracing.trace("Successfully executed normal reads");
                     }
                 }
                 catch (RetryOnDifferentSystemException e)
                 {
-                    readMetrics.retryDifferentSystem.mark();
-                    readMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
+                    metrics.readMetrics.retryDifferentSystem.mark();
+                    metrics.readMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
                     logger.debug("Retrying reads on different system because some reads were misrouted according to Accord");
                     Tracing.trace("Got {} from normal reads, will retry", e);
                     continue;
                 }
                 catch (CoordinatorBehindException e)
                 {
-                    readMetrics.retryCoordinatorBehind.mark();
-                    readMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
+                    metrics.readMetrics.retryCoordinatorBehind.mark();
+                    metrics.readMetricsForLevel(consistencyLevel).retryCoordinatorBehind.mark();
                     logger.debug("Retrying reads now that coordinator has caught up to cluster metadata");
                     Tracing.trace("Got {} from normal reads, will retry", e);
                     continue;
@@ -2498,8 +3075,8 @@ public class StorageProxy implements StorageProxyMBean
                         ConsensusAttemptResult consensusResult = getConsensusAttemptResultFromAsyncTxnResult(accordResult, accordReads.queries.size(), index -> group.queries.get(index).isReversed());
                         if (consensusResult == RETRY_NEW_PROTOCOL)
                         {
-                            readMetrics.retryDifferentSystem.mark();
-                            readMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
+                            metrics.readMetrics.retryDifferentSystem.mark();
+                            metrics.readMetricsForLevel(consistencyLevel).retryDifferentSystem.mark();
                             Tracing.trace("Accord returned retry new protocol");
                             logger.debug("Retrying reads on different system because some reads were misrouted according to Accord");
                             continue;
@@ -2531,7 +3108,8 @@ public class StorageProxy implements StorageProxyMBean
                         partitions.add(singletonIterator(mergeIterator.next()));
                     }
                     resultIterator = PartitionIterators.concat(partitions);}
-                return maybeEnforceLimits(resultIterator, group);
+                // Let the indexes do any processing here, including reordering results, before applying the limits.
+                return maybeEnforceLimits(group.postReconciliationProcessing(resultIterator), group);
             }
             catch (Exception t)
             {
@@ -2555,37 +3133,46 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     @SuppressWarnings("resource")
-    private static PartitionIterator readRegular(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ReadCoordinator coordinator, Dispatcher.RequestTime requestTime)
+    private static PartitionIterator readRegular(SinglePartitionReadCommand.Group group,
+                                                 ConsistencyLevel consistencyLevel,
+                                                 ReadCoordinator coordinator,
+                                                 Dispatcher.RequestTime requestTime,
+                                                 QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
         long start = nanoTime();
         try
         {
-            return fetchRows(group.queries, consistencyLevel, coordinator, requestTime);
+            return fetchRows(group.queries, consistencyLevel, coordinator, requestTime, readTracker);
         }
         catch (UnavailableException e)
         {
-            readMetrics.unavailables.mark();
-            readMetricsForLevel(consistencyLevel).unavailables.mark();
+            metrics.readMetrics.unavailables.mark();
+            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
             logRequestException(e, group.queries);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadTimeoutException e)
         {
-            readMetrics.timeouts.mark();
-            readMetricsForLevel(consistencyLevel).timeouts.mark();
+            metrics.readMetrics.timeouts.mark();
+            metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
             logRequestException(e, group.queries);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadAbortException e)
         {
-            recordReadRegularAbort(consistencyLevel, e);
+            recordReadRegularAbort(consistencyLevel, e, metrics);
+            readTracker.onError(e);
             throw e;
         }
         catch (ReadFailureException e)
         {
-            readMetrics.failures.mark();
-            readMetricsForLevel(consistencyLevel).failures.mark();
+            metrics.readMetrics.failures.mark();
+            metrics.readMetricsForLevel(consistencyLevel).failures.mark();
+            readTracker.onError(e);
             throw e;
         }
         finally
@@ -2594,19 +3181,23 @@ public class StorageProxy implements StorageProxyMBean
             // internal paging may be composed of multiple distinct reads, whereas RequestTime relates to the single
             // client request. This is a measure of how long this specific individual read took, not total time since
             // processing of the client began.
-            long latency = nanoTime() - start;
-            readMetrics.addNano(latency);
-            readMetricsForLevel(consistencyLevel).addNano(latency);
+            long endTime = nanoTime();
+            long latency = endTime - start;
+            long serviceLatency = endTime - requestTime.startedAtNanos();
+            metrics.readMetrics.executionTimeMetrics.addNano(latency);
+            metrics.readMetrics.serviceTimeMetrics.addNano(serviceLatency);
+            metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+            metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
                 Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }
 
-    public static void recordReadRegularAbort(ConsistencyLevel consistencyLevel, Throwable cause)
+    public static void recordReadRegularAbort(ConsistencyLevel consistencyLevel, Throwable cause, ClientRequestsMetrics metrics)
     {
-        readMetrics.markAbort(cause);
-        readMetricsForLevel(consistencyLevel).markAbort(cause);
+        metrics.readMetrics.markAbort(cause);
+        metrics.readMetricsForLevel(consistencyLevel).markAbort(cause);
     }
 
     public static PartitionIterator concatAndBlockOnRepair(List<PartitionIterator> iterators, List<ReadRepair<?, ?>> repairs)
@@ -2654,7 +3245,8 @@ public class StorageProxy implements StorageProxyMBean
     public static PartitionIterator fetchRows(List<SinglePartitionReadCommand> commands,
                                                ConsistencyLevel consistencyLevel,
                                                ReadCoordinator coordinator,
-                                               Dispatcher.RequestTime requestTime)
+                                               Dispatcher.RequestTime requestTime,
+                                               QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
         int cmdCount = commands.size();
@@ -2666,12 +3258,14 @@ public class StorageProxy implements StorageProxyMBean
         // for type of speculation we'll use in this read
         for (int i=0; i<cmdCount; i++)
         {
-            reads[i] = AbstractReadExecutor.getReadExecutor(metadata, commands.get(i), consistencyLevel, coordinator, requestTime);
+            SinglePartitionReadCommand command = commands.get(i);
+            reads[i] = AbstractReadExecutor.getReadExecutor(metadata, command, consistencyLevel, coordinator, requestTime, readTracker);
 
+            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace);
             if (reads[i].hasLocalRead())
-                readMetrics.localRequests.mark();
+                metrics.readMetrics.localRequests.mark();
             else
-                readMetrics.remoteRequests.mark();
+                metrics.readMetrics.remoteRequests.mark();
         }
 
         // sends a data request to the closest replica, and a digest request to the others. If we have a speculating
@@ -2681,7 +3275,7 @@ public class StorageProxy implements StorageProxyMBean
             reads[i].executeAsync();
         }
 
-        // if we have a speculating read executor and it looks like we may not receive a response from the initial
+        // if we have a speculating read executor, and it looks like we may not receive a response from the initial
         // set of replicas we sent messages to, speculatively send an additional messages to an un-contacted replica
         for (int i=0; i<cmdCount; i++)
         {
@@ -2754,6 +3348,7 @@ public class StorageProxy implements StorageProxyMBean
                 command.setMonitoringTime(requestTime.startedAtNanos(), false, deadline - requestTime.startedAtNanos(), DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
 
                 ReadResponse response;
+                long readStartNanos = nanoTime();
                 try (ReadExecutionController controller = command.executionController(trackRepairedStatus);
                      UnfilteredPartitionIterator iterator = command.executeLocally(controller))
                 {
@@ -2772,7 +3367,7 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     if (!command.isTrackingWarnings())
                         throw e;
-                    
+
                     response = command.createEmptyResponse();
                     readRejected = true;
                 }
@@ -2783,6 +3378,11 @@ public class StorageProxy implements StorageProxyMBean
                     cancelled = true;
                     Preconditions.checkState(!command.isCompleted(), "Local read marked as completed despite being aborted by timeout to table %s", command.metadata());
                 }
+                long readElapsedNanos = nanoTime() - readStartNanos;
+
+                Context context = Context.from(command);
+                handler.accumulateExecutionTimeSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
+
 
                 if (command.complete())
                 {
@@ -2829,14 +3429,15 @@ public class StorageProxy implements StorageProxyMBean
         @Override
         public String description()
         {
-            return command.toCQLString();
+            return command.toRedactedCQLString();
         }
     }
 
     public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
                                                   ConsistencyLevel consistencyLevel,
                                                   ReadCoordinator readCoordinator,
-                                                  Dispatcher.RequestTime requestTime)
+                                                  Dispatcher.RequestTime requestTime,
+                                                  ClientState clientState)
     {
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
         {
@@ -2850,7 +3451,34 @@ public class StorageProxy implements StorageProxyMBean
                                                                 tokens));
             }
         }
-        return RangeCommands.partitions(command, consistencyLevel, readCoordinator, requestTime);
+        QueryInfoTracker.ReadTracker readTracker = queryTracker().onRangeRead(clientState,
+                                                                              command.metadata(),
+                                                                              command,
+                                                                              consistencyLevel);
+        // Request sensors are utilized to track usages from replicas serving a range request
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
+        Context context = Context.from(command);
+        sensors.registerSensor(context, Type.READ_BYTES);
+        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        RequestTracker.instance.set(sensors);
+
+        PartitionIterator partitions = RangeCommands.partitions(command, consistencyLevel, readCoordinator, requestTime, readTracker);
+        partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
+
+        // Range reads are lazy: compute cost sensors once the iterator is fully consumed.
+        return PartitionIterators.doOnClose(partitions, () -> {
+            try
+            {
+                CostCalculator.populateCostSensors(sensors);
+            }
+            finally
+            {
+                readTracker.onDone();
+            }
+        });
     }
 
     public Map<String, List<String>> getSchemaVersions()
@@ -3066,9 +3694,11 @@ public class StorageProxy implements StorageProxyMBean
      * @param keyspace
      * @param cfname
      * @throws UnavailableException If some of the hosts in the ring are down.
-     * @throws TimeoutException
+     * @throws TimeoutException If the truncate operation doesn't complete within the truncation timeout limit.
+     * @throws TruncateException If the truncate operation fails on some replica.
      */
-    public static void truncateBlocking(String keyspace, String cfname) throws UnavailableException, TimeoutException
+    public void truncateBlocking(String keyspace, String cfname)
+    throws UnavailableException, TimeoutException, TruncateException
     {
         logger.debug("Starting a blocking truncate operation on keyspace {}, CF {}", keyspace, cfname);
         if (isAnyStorageHostDown())
@@ -3082,7 +3712,27 @@ public class StorageProxy implements StorageProxyMBean
         }
 
         Set<InetAddressAndPort> allEndpoints = StorageService.instance.getLiveRingMembers(true);
+        truncateBlocking(allEndpoints, keyspace, cfname);
+    }
 
+    /**
+     * Performs the truncate operatoin, which effectively deletes all data from
+     * the column family cfname.
+     * This method sends truncate requests and waits for the answers. It assumes taht all endpoints
+     * are live. This is either enforced by {@link StorageProxy#truncateBlocking(String, String)} or by the CNDB
+     * override.
+     *
+     * @param allEndpoints All endpoints where to send truncate requests.
+     * @param keyspace
+     * @param cfname
+     * @throws UnavailableException If some of the hosts in the ring are down (all nodes need to be up to perform
+     *                              a truncate operation).
+     * @throws TimeoutException If the truncate operation doesn't complete within the truncation timeout limit.
+     * @throws TruncateException If the truncate operation fails on some replica.
+     */
+    public void truncateBlocking(Set<InetAddressAndPort> allEndpoints, String keyspace, String cfname)
+    throws UnavailableException, TimeoutException, TruncateException
+    {
         int blockFor = allEndpoints.size();
         final TruncateResponseHandler responseHandler = new TruncateResponseHandler(blockFor);
 
@@ -3127,16 +3777,19 @@ public class StorageProxy implements StorageProxyMBean
      */
     private static class ViewWriteMetricsWrapped extends BatchlogResponseHandler<IMutation>
     {
-        public ViewWriteMetricsWrapped(AbstractWriteResponseHandler<IMutation> writeHandler, int i, BatchlogCleanup cleanup, Dispatcher.RequestTime requestTime)
+        ClientRequestsMetrics metrics;
+
+        public ViewWriteMetricsWrapped(AbstractWriteResponseHandler<IMutation> writeHandler, int i, BatchlogCleanup cleanup, Dispatcher.RequestTime requestTime, ClientRequestsMetrics metrics)
         {
             super(writeHandler, i, cleanup, requestTime);
-            viewWriteMetrics.viewReplicasAttempted.inc(candidateReplicaCount());
+            this.metrics = metrics;
+            metrics.viewWriteMetrics.viewReplicasAttempted.inc(candidateReplicaCount());
         }
 
         public void onResponse(Message<IMutation> msg)
         {
             super.onResponse(msg);
-            viewWriteMetrics.viewReplicasSuccess.inc();
+            metrics.viewWriteMetrics.viewReplicasSuccess.inc();
         }
     }
 
@@ -3258,7 +3911,7 @@ public class StorageProxy implements StorageProxyMBean
                          () -> new Object[]
                                {
                                    exception.getMessage(),
-                                   commands.stream().map(ReadCommand::toCQLString).collect(Collectors.joining("; "))
+                                   commands.stream().map(ReadCommand::toRedactedCQLString).collect(Collectors.joining("; "))
                                });
     }
 
@@ -3483,6 +4136,66 @@ public class StorageProxy implements StorageProxyMBean
         ConsistencyLevel newCL = ConsistencyLevel.valueOf(toUpperCaseLocalized(cl.trim()));
         DatabaseDescriptor.setIdealConsistencyLevel(newCL);
         return String.format("Updating ideal consistency level new value: %s old value %s", newCL, original.toString());
+    }
+
+    @Override
+    public int getNonIndexMemtableFlushPeriodInSeconds()
+    {
+        return CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.getInt();
+    }
+
+    @Override
+    public void setNonIndexMemtableFlushPeriodInSeconds(int flushPeriodInSeconds)
+    {
+        CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.setInt(flushPeriodInSeconds);
+    }
+
+    @Override
+    public int getVectorIndexMemtableFlushPeriodInSecond()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS.getInt();
+    }
+
+    @Override
+    public void setVectorMemtableFlushPeriodInSecond(int flushPeriodInSecond)
+    {
+        CassandraRelevantProperties.SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS.setInt(flushPeriodInSecond);
+    }
+
+    @Override
+    public int getNonVectorIndexMemtableFlushPeriodInSecond()
+    {
+        return CassandraRelevantProperties.SAI_NON_VECTOR_FLUSH_PERIOD_IN_MILLIS.getInt();
+    }
+
+    @Override
+    public void setNonVectorMemtableFlushPeriodInSecond(int flushPeriodInSecond)
+    {
+        CassandraRelevantProperties.SAI_NON_VECTOR_FLUSH_PERIOD_IN_MILLIS.setInt(flushPeriodInSecond);
+    }
+
+    @Override
+    public int getVectorIndexMemtableFlushMaxRows()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS.getInt();
+    }
+
+    @Override
+    public void setVectorMemtableFlushMaxRows(int threshold)
+    {
+        CassandraRelevantProperties.SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS.setInt(threshold);
+    }
+
+    @Override
+    public int getNonVectorIndexMemtableFlushMaxRows()
+    {
+        return CassandraRelevantProperties.SAI_NON_VECTOR_FLUSH_THRESHOLD_MAX_ROWS.getInt();
+    }
+
+    @Override
+    public void setNonVectorMemtableFlushPeriodMaxRows(int threshold)
+    {
+        CassandraRelevantProperties.SAI_NON_VECTOR_FLUSH_THRESHOLD_MAX_ROWS.setInt(threshold);
     }
 
     /** @deprecated See CASSANDRA-15066 */
@@ -3892,4 +4605,5 @@ public class StorageProxy implements StorageProxyMBean
     {
         DatabaseDescriptor.setClientRequestSizeMetricsEnabled(enabled);
     }
+
 }

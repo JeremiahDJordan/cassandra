@@ -29,7 +29,6 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
-import java.util.function.Function;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -41,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -85,8 +85,10 @@ import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeConditio
 /**
  * Dispatches a single hints file to a specified node in a batched manner.
  *
- * Uses either {@link HintMessage.Encoded} - when dispatching hints into a node with the same messaging version as the hints file,
- * or {@link HintMessage}, when conversion is required.
+ * For hints stored at the current messaging version, endpoint writability is checked by peeking at the
+ * first few bytes of the buffer to extract the keyspace (via {@link Hint.Serializer#getKeyspaceFromBuffer})
+ * rather than fully deserializing the hint. Full deserialization is only performed when the file's messaging
+ * version differs from the current one and re-encoding is required.
  */
 final class HintsDispatcher implements AutoCloseable
 {
@@ -122,9 +124,13 @@ final class HintsDispatcher implements AutoCloseable
         this.abortRequested = abortRequested;
     }
 
-    static HintsDispatcher create(File file, RateLimiter rateLimiter, @Nullable InetAddressAndPort address, UUID hostId, BooleanSupplier abortRequested)
+    static HintsDispatcher create(File file,
+                                  RateLimiter rateLimiter,
+                                  @Nullable InetAddressAndPort address,
+                                  UUID hostId,
+                                  int messagingVersion,
+                                  BooleanSupplier abortRequested)
     {
-        int messagingVersion = address == null ? MessagingService.current_version : MessagingService.instance().versions.get(address);
         HintsDispatcher dispatcher = new HintsDispatcher(HintsReader.open(file, rateLimiter), hostId, address, messagingVersion, abortRequested);
         HintDiagnostics.dispatcherCreated(dispatcher);
         return dispatcher;
@@ -208,12 +214,14 @@ final class HintsDispatcher implements AutoCloseable
          * the same retry on different system error.
          */
         boolean isBatchLogHints = hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID);
-        boolean sendEncodedHints = reader.descriptor().messagingVersion() == messagingVersion && !isBatchLogHints && hintsFilter == null;
+        int fileVersion = reader.descriptor().messagingVersion();
+        boolean sendEncodedHints = fileVersion == messagingVersion && !isBatchLogHints && hintsFilter == null;
         // If the hints filter is set then splitting the hints is needed and encoded hints can't do that
         checkState(!sendEncodedHints || hintsFilter == null, "Should not send encoded hints if hints filter is set");
+        // Peek at the buffer to get the keyspace without deserializing the hint.
         Action action = sendEncodedHints
-                      ? sendHints(page.buffersIterator(), null, callbacks, this::sendEncodedHint)
-                      : sendHints(page.hintsIterator(), hintsFilter, callbacks, this::sendHint);
+                      ? sendHints(page.buffersIterator(), null, callbacks, this::sendEncodedHint, buffer -> Hint.serializer.getKeyspaceFromBuffer(buffer, fileVersion))
+                      : sendHints(page.hintsIterator(), hintsFilter, callbacks, this::sendHint, hint -> hint.mutation().getKeyspaceName());
 
         if (action == Action.ABORT)
             return action;
@@ -327,8 +335,13 @@ final class HintsDispatcher implements AutoCloseable
     /*
      * Sending hints in compatibility mode.
      */
-    private <T> Action sendHints(Iterator<T> hints, @Nullable BitSet hintsFilter, Collection<Callback> callbacks, Function<T, Callback> sendFunction)
+    private <T> Action sendHints(Iterator<T> hints,
+                                 @Nullable BitSet hintsFilter,
+                                 Collection<Callback> callbacks,
+                                 Function<T, Callback> sendFunction,
+                                 Function<T, String> keyspaceFunction)
     {
+        List<T> hintsToSend = new ArrayList<>();
         int hintIndex = -1;
         while (hints.hasNext())
         {
@@ -343,9 +356,30 @@ final class HintsDispatcher implements AutoCloseable
             if (hintsFilter != null && !hintsFilter.get(hintIndex))
                 continue;
 
+            // Hints from the batch log have no destination to check the write affinity of.
+            String keyspace = keyspaceFunction.apply(hint);
+            if (address != null && keyspace != null && !isWritable(keyspace))
+                return Action.ABORT;
+
+            hintsToSend.add(hint);
+        }
+
+        for (T hint : hintsToSend)
+        {
+            if (abortRequested.getAsBoolean())
+            {
+                HintDiagnostics.abortRequested(this);
+                return Action.ABORT;
+            }
+
             callbacks.add(sendFunction.apply(hint));
         }
         return Action.CONTINUE;
+    }
+
+    private boolean isWritable(String keyspace)
+    {
+        return DatabaseDescriptor.getEndpointSnitch().filterByAffinityForWrites(keyspace).test(address);
     }
 
     private Callback sendHint(Hint hint)

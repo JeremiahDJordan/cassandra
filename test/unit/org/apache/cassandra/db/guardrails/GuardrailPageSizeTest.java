@@ -154,7 +154,7 @@ public class GuardrailPageSizeTest extends ThresholdTester
         QueryOptions options = QueryOptions.create(ConsistencyLevel.ONE,
                                                    Collections.emptyList(),
                                                    false,
-                                                   pageSize,
+                                                   PageSize.inRows(pageSize),
                                                    null,
                                                    null,
                                                    ProtocolVersion.CURRENT,

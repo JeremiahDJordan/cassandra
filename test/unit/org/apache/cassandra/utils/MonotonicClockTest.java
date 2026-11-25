@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.utils;
 
+import org.junit.Assert;
 import org.junit.Test;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -53,5 +54,14 @@ public class MonotonicClockTest
 
             lastConverted = convertedNow;
         }
+    }
+
+    @Test
+    public void testTimestampOverflowComparison()
+    {
+        MonotonicClock clock = MonotonicClock.Global.preciseTime;
+
+        Assert.assertTrue("Overflown long (now) should be after long close to max",
+                          clock.isAfter(Long.MIN_VALUE + 1, Long.MAX_VALUE));
     }
 }

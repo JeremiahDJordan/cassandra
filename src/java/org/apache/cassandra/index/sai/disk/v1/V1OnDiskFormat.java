@@ -20,12 +20,15 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.CRC32;
 
 import com.codahale.metrics.Gauge;
-import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
@@ -34,356 +37,376 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.disk.PerColumnIndexWriter;
-import org.apache.cassandra.index.sai.disk.PerSSTableIndexWriter;
+import org.apache.cassandra.index.sai.disk.EmptyIndex;
+import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
-import org.apache.cassandra.index.sai.disk.RowMapping;
-import org.apache.cassandra.index.sai.disk.SSTableIndex;
+import org.apache.cassandra.index.sai.disk.SearchableIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentBuilder;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 
+/**
+ * The original SAI OnDiskFormat, found in DSE.  Because it has a simple token -> offsets map, queries
+ * against "wide partitions" are slow in proportion to the partition size, since we have to read
+ * the whole partition and post-filter the rows
+ */
 public class V1OnDiskFormat implements OnDiskFormat
 {
-    private static final Logger logger = LoggerFactory.getLogger(V1OnDiskFormat.class);
+    private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
-    @VisibleForTesting
-    public static final Set<IndexComponent> SKINNY_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponent.GROUP_COMPLETION_MARKER,
-                                                                                       IndexComponent.GROUP_META,
-                                                                                       IndexComponent.ROW_TO_TOKEN,
-                                                                                       IndexComponent.ROW_TO_PARTITION,
-                                                                                       IndexComponent.PARTITION_KEY_BLOCKS,
-                                                                                       IndexComponent.PARTITION_KEY_BLOCK_OFFSETS);
+    private static final Set<IndexComponentType> PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponentType.GROUP_COMPLETION_MARKER,
+                                                                                     IndexComponentType.GROUP_META,
+                                                                                     IndexComponentType.TOKEN_VALUES,
+                                                                                     IndexComponentType.OFFSETS_VALUES);
 
-    @VisibleForTesting
-    public static final Set<IndexComponent> WIDE_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponent.GROUP_COMPLETION_MARKER,
-                                                                                     IndexComponent.GROUP_META,
-                                                                                     IndexComponent.ROW_TO_TOKEN,
-                                                                                     IndexComponent.ROW_TO_PARTITION,
-                                                                                     IndexComponent.PARTITION_TO_SIZE,
-                                                                                     IndexComponent.PARTITION_KEY_BLOCKS,
-                                                                                     IndexComponent.PARTITION_KEY_BLOCK_OFFSETS,
-                                                                                     IndexComponent.CLUSTERING_KEY_BLOCKS,
-                                                                                     IndexComponent.CLUSTERING_KEY_BLOCK_OFFSETS);
+    private static final Set<IndexComponentType> LITERAL_COMPONENTS = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER,
+                                                                                 IndexComponentType.META,
+                                                                                 IndexComponentType.TERMS_DATA,
+                                                                                 IndexComponentType.POSTING_LISTS);
 
-    @VisibleForTesting
-    public static final Set<IndexComponent> LITERAL_COMPONENTS = EnumSet.of(IndexComponent.COLUMN_COMPLETION_MARKER,
-                                                                            IndexComponent.META,
-                                                                            IndexComponent.TERMS_DATA,
-                                                                            IndexComponent.POSTING_LISTS);
-    @VisibleForTesting
-    public static final Set<IndexComponent> NUMERIC_COMPONENTS = EnumSet.of(IndexComponent.COLUMN_COMPLETION_MARKER,
-                                                                            IndexComponent.META,
-                                                                            IndexComponent.BALANCED_TREE,
-                                                                            IndexComponent.POSTING_LISTS);
-
-    @VisibleForTesting
-    public static final Set<IndexComponent> VECTOR_COMPONENTS = EnumSet.of(IndexComponent.COLUMN_COMPLETION_MARKER,
-                                                                           IndexComponent.META,
-                                                                           IndexComponent.COMPRESSED_VECTORS,
-                                                                           IndexComponent.TERMS_DATA,
-                                                                           IndexComponent.POSTING_LISTS);
-
-    /**
-     * Per-column components whose files are written in append mode with one SAI codec footer
-     * per segment (see {@link org.apache.cassandra.index.sai.disk.v1.bbtree.NumericIndexWriter},
-     * {@link org.apache.cassandra.index.sai.disk.v1.trie.TrieTermsDictionaryWriter},
-     * {@link org.apache.cassandra.index.sai.disk.v1.postings.PostingsWriter}, and
-     * {@link org.apache.cassandra.index.sai.disk.v1.vector.OnHeapGraph}).
-     */
-    private static final Set<IndexComponent> SEGMENTED_COMPONENTS = EnumSet.of(IndexComponent.BALANCED_TREE,
-                                                                               IndexComponent.POSTING_LISTS,
-                                                                               IndexComponent.TERMS_DATA,
-                                                                               IndexComponent.COMPRESSED_VECTORS);
+    public static final Set<IndexComponentType> NUMERIC_COMPONENTS = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER,
+                                                                                IndexComponentType.META,
+                                                                                IndexComponentType.KD_TREE,
+                                                                                IndexComponentType.KD_TREE_POSTING_LISTS);
 
     /**
      * Global limit on heap consumed by all index segment building that occurs outside the context of Memtable flush.
-     * <p>
-     * Note that to avoid flushing small index segments, a segment is only flushed when
+     *
+     * Note that to avoid flushing extremely small index segments, a segment is only flushed when
      * both the global size of all building segments has breached the limit and the size of the
-     * segment in question reaches (segment_write_buffer_space_mb / # currently building column indexes).
-     * <p>
-     * ex. If there is only one column index building, it can buffer up to segment_write_buffer_space_mb.
-     * <p>
+     * segment in question reaches (segment_write_buffer_size / # currently building column indexes).
+     *
+     * ex. If there is only one column index building, it can buffer up to segment_write_buffer_size.
+     *
      * ex. If there is one column index building per table across 8 compactors, each index will be
-     *     eligible to flush once it reaches (segment_write_buffer_space_mb / 8) MBs.
+     *     eligible to flush once it reaches (segment_write_buffer_size / 8) MBs.
      */
-    public static final long SEGMENT_BUILD_MEMORY_LIMIT = DatabaseDescriptor.getSAISegmentWriteBufferSpace().toBytes();
+    public static final long SEGMENT_BUILD_MEMORY_LIMIT = 1024L * 1024L * DatabaseDescriptor.getSAISegmentWriteBufferSpace();
 
-    public static final NamedMemoryLimiter SEGMENT_BUILD_MEMORY_LIMITER = new NamedMemoryLimiter(SEGMENT_BUILD_MEMORY_LIMIT,
-                                                                                                 "Storage Attached Index Segment Builder");
+    public static final NamedMemoryLimiter SEGMENT_BUILD_MEMORY_LIMITER =
+    new NamedMemoryLimiter(SEGMENT_BUILD_MEMORY_LIMIT, "SSTable-attached Index Segment Builder");
 
     static
     {
+        logger.debug("Segment build memory limit set to {} bytes", prettyPrintMemory(SEGMENT_BUILD_MEMORY_LIMIT));
+
         CassandraMetricsRegistry.MetricName bufferSpaceUsed = DefaultNameFactory.createMetricName(AbstractMetrics.TYPE, "SegmentBufferSpaceUsedBytes", null);
         CassandraMetricsRegistry.Metrics.register(bufferSpaceUsed, (Gauge<Long>) SEGMENT_BUILD_MEMORY_LIMITER::currentBytesUsed);
 
         CassandraMetricsRegistry.MetricName bufferSpaceLimit = DefaultNameFactory.createMetricName(AbstractMetrics.TYPE, "SegmentBufferSpaceLimitBytes", null);
         CassandraMetricsRegistry.Metrics.register(bufferSpaceLimit, (Gauge<Long>) () -> SEGMENT_BUILD_MEMORY_LIMIT);
 
+        // Note: The active builder count starts at 1 to avoid dividing by zero.
         CassandraMetricsRegistry.MetricName buildsInProgress = DefaultNameFactory.createMetricName(AbstractMetrics.TYPE, "ColumnIndexBuildsInProgress", null);
-        CassandraMetricsRegistry.Metrics.register(buildsInProgress, (Gauge<Integer>) SegmentBuilder::getActiveBuilderCount);
+        CassandraMetricsRegistry.Metrics.register(buildsInProgress, (Gauge<Long>) () -> SegmentBuilder.ACTIVE_BUILDER_COUNT.get() - 1);
     }
 
     public static final V1OnDiskFormat instance = new V1OnDiskFormat();
+
+    private static final IndexFeatureSet v1IndexFeatureSet = new IndexFeatureSet()
+    {
+        @Override
+        public boolean isRowAware()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean hasTermsHistogram()
+        {
+            return false;
+        }
+    };
 
     protected V1OnDiskFormat()
     {}
 
     @Override
-    public PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexDescriptor indexDescriptor, SSTableReader sstable)
+    public IndexFeatureSet indexFeatureSet()
     {
-        return indexDescriptor.hasClustering() ? new WidePrimaryKeyMap.Factory(indexDescriptor, sstable)
-                                               : new SkinnyPrimaryKeyMap.Factory(indexDescriptor);
+        return v1IndexFeatureSet;
     }
 
     @Override
-    public SSTableIndex newSSTableIndex(SSTableContext sstableContext, StorageAttachedIndex index)
+    public PrimaryKey.Factory newPrimaryKeyFactory(ClusteringComparator comparator)
     {
-        return new V1SSTableIndex(sstableContext, index);
+        return new PartitionAwarePrimaryKeyFactory();
     }
 
     @Override
-    public PerSSTableIndexWriter newPerSSTableIndexWriter(IndexDescriptor indexDescriptor) throws IOException
+    public PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexComponents.ForRead perSSTableComponents, PrimaryKey.Factory primaryKeyFactory, SSTableReader sstable) throws IOException
     {
-        return new SSTableComponentsWriter(indexDescriptor);
+        return new PartitionAwarePrimaryKeyMap.PartitionAwarePrimaryKeyMapFactory(perSSTableComponents, sstable, primaryKeyFactory);
     }
 
     @Override
-    public PerColumnIndexWriter newPerColumnIndexWriter(StorageAttachedIndex index,
-                                                        IndexDescriptor indexDescriptor,
-                                                        ILifecycleTransaction txn,
-                                                        RowMapping rowMapping)
+    public SearchableIndex newSearchableIndex(SSTableContext sstableContext, IndexComponents.ForRead perIndexComponents)
     {
-        // If we're not flushing, or we haven't yet started the initialization build, flush from SSTable contents.
-        if (txn.opType() != OperationType.FLUSH || !index.isInitBuildStarted())
+        return perIndexComponents.isEmpty()
+               ? new EmptyIndex()
+               : new V1SearchableIndex(sstableContext, perIndexComponents);
+    }
+
+    @Override
+    public IndexSearcher newIndexSearcher(SSTableContext sstableContext,
+                                          IndexContext indexContext,
+                                          PerIndexFiles indexFiles,
+                                          SegmentMetadata segmentMetadata) throws IOException
+    {
+        if (indexContext.isLiteral())
+            // We filter because the CA format wrote maps according to a different order than their abstract type.
+            return new InvertedIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext, Version.AA, true);
+        return new KDTreeIndexSearcher(sstableContext.primaryKeyMapFactory(), indexFiles, segmentMetadata, indexContext);
+    }
+
+    @Override
+    public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor) throws IOException
+    {
+        return new V1SSTableComponentsWriter(indexDescriptor.newPerSSTableComponentsForWrite());
+    }
+
+    @Override
+    public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index,
+                                            IndexDescriptor indexDescriptor,
+                                            LifecycleNewTracker tracker,
+                                            RowMapping rowMapping,
+                                            long keyCount)
+    {
+        IndexContext context = index.getIndexContext();
+        IndexComponents.ForWrite perIndexComponents = indexDescriptor.newPerIndexComponentsForWrite(context);
+        // If we're not flushing or we haven't yet started the initialization build, flush from SSTable contents.
+        if (tracker.opType() != OperationType.FLUSH || !index.canFlushFromMemtableIndex())
         {
             NamedMemoryLimiter limiter = SEGMENT_BUILD_MEMORY_LIMITER;
-            logger.info(index.identifier().logMessage("Starting a compaction index build. Global segment memory usage: {}"),
-                        prettyPrintMemory(limiter.currentBytesUsed()));
+            logger.debug(index.getIndexContext().logMessage("Starting a compaction index build. Global segment memory usage: {}"),
+                         prettyPrintMemory(limiter.currentBytesUsed()));
 
-            return new SSTableIndexWriter(indexDescriptor, index, limiter, index.isIndexValid());
+            return new SSTableIndexWriter(perIndexComponents, limiter, index.isDropped(), index.isUnloaded(), keyCount);
         }
 
-        return new MemtableIndexWriter(index.memtableIndexManager().getPendingMemtableIndex(txn),
-                                       indexDescriptor,
-                                       index.termType(),
-                                       index.identifier(),
-                                       index.indexMetrics(),
-                                       rowMapping);
+        return new MemtableIndexWriter(context.getPendingMemtableIndex(tracker),
+                                       perIndexComponents,
+                                       context.keyFactory(),
+                                       rowMapping,
+                                       index.isDropped());
     }
 
-    @Override
-    public boolean isPerSSTableIndexBuildComplete(IndexDescriptor indexDescriptor)
+    protected Version getExpectedEarliestVersion(IndexContext context, IndexComponentType indexComponentType)
     {
-        return indexDescriptor.hasComponent(IndexComponent.GROUP_COMPLETION_MARKER);
-    }
-
-    @Override
-    public boolean isPerColumnIndexBuildComplete(IndexDescriptor indexDescriptor, IndexIdentifier indexIdentifier)
-    {
-        return indexDescriptor.hasComponent(IndexComponent.GROUP_COMPLETION_MARKER) &&
-               indexDescriptor.hasComponent(IndexComponent.COLUMN_COMPLETION_MARKER, indexIdentifier);
-    }
-
-    @Override
-    public void validatePerSSTableIndexComponents(IndexDescriptor indexDescriptor, boolean checksum)
-    {
-        for (IndexComponent indexComponent : perSSTableIndexComponents(indexDescriptor.hasClustering()))
+        Version earliest = Version.EARLIEST;
+        if (isVectorDataComponent(context, indexComponentType))
         {
-            if (isNotBuildCompletionMarker(indexComponent))
-            {
-                validateIndexComponent(indexDescriptor, null, indexComponent, checksum);
-            }
+            if (!context.version().onOrAfter(Version.VECTOR_EARLIEST))
+                throw new IllegalStateException("Configured current version " + context.version() + " is not compatible with vector index");
+            earliest = Version.VECTOR_EARLIEST;
         }
+        return earliest;
     }
 
     @Override
-    public void validatePerColumnIndexComponents(IndexDescriptor indexDescriptor, IndexTermType indexTermType, IndexIdentifier indexIdentifier, boolean checksum)
+    public void validateIndexComponent(IndexComponent.ForRead component, boolean checksum)
     {
-        // determine if the index is empty, which would be encoded in the column completion marker
-        boolean isEmptyIndex = false;
-        if (indexDescriptor.hasComponent(IndexComponent.COLUMN_COMPLETION_MARKER, indexIdentifier))
-        {
-            // first validate the file...
-            validateIndexComponent(indexDescriptor, indexIdentifier, IndexComponent.COLUMN_COMPLETION_MARKER, checksum);
-
-            // ...then read to check if the index is empty
-            try
-            {
-                isEmptyIndex = ColumnCompletionMarkerUtil.isEmptyIndex(indexDescriptor, indexIdentifier);
-            }
-            catch (IOException e)
-            {
-                rethrowIOException(e);
-            }
-        }
-
-        if (isEmptyIndex)
+        if (component.isCompletionMarker())
             return;
 
-        // Safely read the segment metadata so we can validate per-segment checksums below...
-        List<SegmentMetadata> segments = null;
-        if (checksum)
+        IndexContext context = component.parent().context();
+        boolean isVectorData = isVectorDataComponent(context, component.componentType());
+        // The vector components only have headers and footers from version CA (jvector) on
+        if (isVectorData && !component.parent().version().onOrAfter(Version.JVECTOR_EARLIEST))
+            return;
+
+        Version earliest = getExpectedEarliestVersion(context, component.componentType());
+        try (IndexInput input = component.openInput())
         {
-            validateIndexComponent(indexDescriptor, indexIdentifier, IndexComponent.META, true);
-            try
-            {
-                segments = SegmentMetadata.load(MetadataSource.loadColumnMetadata(indexDescriptor, indexIdentifier), indexDescriptor.primaryKeyFactory);
-            }
-            catch (IOException e)
-            {
-                rethrowIOException(e);
-            }
-        }
-
-        for (IndexComponent indexComponent : perColumnIndexComponents(indexTermType))
-        {
-            if (isNotBuildCompletionMarker(indexComponent))
-            {
-                // META was validated up-front in CHECKSUM mode; don't validate it twice.
-                if (checksum && indexComponent == IndexComponent.META)
-                    continue;
-
-                if (checksum && SEGMENTED_COMPONENTS.contains(indexComponent))
-                {
-                    assert segments != null : "No segment metadata available!";
-                    validateSegmentedIndexComponent(indexDescriptor, indexIdentifier, indexComponent, segments, indexTermType.isVector());
-                }
-                else
-                    validateIndexComponent(indexDescriptor, indexIdentifier, indexComponent, checksum);
-            }
-        }
-    }
-
-    private static void validateSegmentedIndexComponent(IndexDescriptor indexDescriptor,
-                                                        IndexIdentifier indexIdentifier,
-                                                        IndexComponent indexComponent,
-                                                        List<SegmentMetadata> segments,
-                                                        boolean payloadOnlyMetadata)
-    {
-        try (IndexInput input = indexDescriptor.openPerIndexInput(indexComponent, indexIdentifier))
-        {
-            long fileLength = input.length();
-            long frameStart = 0;
-
-            for (SegmentMetadata segment : segments)
-            {
-                SegmentMetadata.ComponentMetadata cm = segment.componentMetadatas.get(indexComponent);
-
-                // Non-vector writers record offsets as the codec-framed segment starts (before
-                // the header) and length as the full framed length (through the footer). The vector
-                // writer (OnHeapGraph#writeData) instead records the offset as the payload start (after
-                // the header) and length as just the payload length, because vector readers seek
-                // directly at the payload. Segments are written contiguously in append mode, so we can
-                // recover the vector-path frame extent by walking segment ends and adding the trailing
-                // 16-byte codec footer.
-                long frameEnd = payloadOnlyMetadata ? cm.offset + cm.length + CodecUtil.footerLength() : cm.offset + cm.length;
-
-                if (frameEnd > fileLength || frameEnd < frameStart)
-                    throw new CorruptIndexException(String.format("Segment frame [%d, %d) is inconsistent with component file length %d",
-                                                                  frameStart, frameEnd, fileLength),
-                                                    indexComponent.name + '@' + frameStart);
-
-                IndexInput slice = input.slice(indexComponent.name + '@' + frameStart, frameStart, frameEnd - frameStart);
-                SAICodecUtils.validateChecksum(slice);
-                frameStart = frameEnd;
-            }
-
-            if (frameStart != fileLength)
-                throw new CorruptIndexException(String.format("Component file length %d does not match combined frame length of all segments %d",
-                                                              fileLength, frameStart),
-                                                indexComponent.name);
-        }
-        catch (Exception e)
-        {
-            logger.warn(indexDescriptor.logMessage("Segmented checksum validation failed for index component {} on SSTable {}"),
-                        indexComponent, indexDescriptor.sstableDescriptor);
-            rethrowIOException(e);
-        }
-    }
-
-    private static void validateIndexComponent(IndexDescriptor indexDescriptor,
-                                               IndexIdentifier indexContext,
-                                               IndexComponent indexComponent,
-                                               boolean checksum)
-    {
-        try (IndexInput input = indexContext == null
-                                ? indexDescriptor.openPerSSTableInput(indexComponent)
-                                : indexDescriptor.openPerIndexInput(indexComponent, indexContext))
-        {
-            if (checksum)
-                SAICodecUtils.validateChecksum(input);
+            if (checksum && isVectorData && component.componentType() == IndexComponentType.TERMS_DATA)
+                validateGraphChecksums(component, input, earliest);
+            else if (checksum)
+                SAICodecUtils.validateChecksum(input, earliest);
             else
-                SAICodecUtils.validate(input);
+                SAICodecUtils.validate(input, earliest);
         }
         catch (Exception e)
         {
-            logger.warn(indexDescriptor.logMessage("{} failed for index component {} on SSTable {}"),
-                        checksum ? "Checksum validation" : "Validation", indexComponent, indexDescriptor.sstableDescriptor);
-            rethrowIOException(e);
+            logger.warn(component.parent().logMessage("{} failed for index component {} on SSTable {}"),
+                        (checksum ? "Checksum validation" : "Validation"),
+                        component,
+                        component.parent().descriptor(),
+                        e);
+
+            if (e instanceof IOException)
+                throw new UncheckedIOException((IOException) e);
+            if (e.getCause() instanceof IOException)
+                throw new UncheckedIOException((IOException) e.getCause());
+            throw Throwables.unchecked(e);
         }
     }
 
-    private static void rethrowIOException(Exception e)
+    @Override
+    public Set<IndexComponentType> perSSTableComponentTypes(boolean hasClustering)
     {
-        if (e instanceof IOException)
-            throw new UncheckedIOException((IOException) e);
-        if (e.getCause() instanceof IOException)
-            throw new UncheckedIOException((IOException) e.getCause());
-        throw Throwables.unchecked(e);
+        return PER_SSTABLE_COMPONENTS;
     }
 
     @Override
-    public Set<IndexComponent> perSSTableIndexComponents(boolean hasClustering)
+    public Set<IndexComponentType> perIndexComponentTypes(AbstractType<?> validator)
     {
-        return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS : SKINNY_PER_SSTABLE_COMPONENTS;
+        if (TypeUtil.isLiteral(validator))
+            return LITERAL_COMPONENTS;
+        return NUMERIC_COMPONENTS;
     }
 
     @Override
-    public Set<IndexComponent> perColumnIndexComponents(IndexTermType indexTermType)
+    public int openFilesPerSSTable(boolean hasClustering)
     {
-        return indexTermType.isVector() ? VECTOR_COMPONENTS : indexTermType.isLiteral() ? LITERAL_COMPONENTS : NUMERIC_COMPONENTS;
-    }
-
-    @Override
-    public int openFilesPerSSTableIndex(boolean hasClustering)
-    {
-        // For the V1 format the number of open files depends on whether the table has clustering. For wide tables
-        // the number of open files will be 6 per SSTable - token values, partition sizes index, partition key blocks,
-        // partition key block offsets, clustering key blocks & clustering key block offsets and for skinny tables
-        // the number of files will be 4 per SSTable - token values, partition key sizes, partition key blocks &
-        // partition key block offsets.
-        return hasClustering ? 6 : 4;
-    }
-
-    @Override
-    public int openFilesPerColumnIndex()
-    {
-        // For the V1 format there are always 2 open files per index - index (balanced tree or terms) + auxiliary postings
-        // for the balanced tree and postings for the literal terms
         return 2;
     }
 
-    protected boolean isNotBuildCompletionMarker(IndexComponent indexComponent)
+    @Override
+    public int openFilesPerIndex(IndexContext indexContext)
     {
-        return indexComponent != IndexComponent.GROUP_COMPLETION_MARKER &&
-               indexComponent != IndexComponent.COLUMN_COMPLETION_MARKER;
+        // For the V1 format there are always 2 open files per index:
+        // - index (balanced tree or terms)
+        // - auxiliary postings for the balanced tree and postings for the literal terms
+        return 2;
+    }
+
+    @Override
+    public ByteOrder byteOrderFor(IndexComponentType indexComponentType, IndexContext context)
+    {
+        return ByteOrder.BIG_ENDIAN;
+    }
+
+    @Override
+    public ByteComparable encodeForTrie(ByteBuffer input, AbstractType<?> type)
+    {
+        return TypeUtil.isLiteral(type) ? v -> ByteSource.preencoded(input)
+                                        : TypeUtil.asComparableBytes(input, type);
+    }
+
+    @Override
+    public ByteBuffer decodeFromTrie(ByteComparable value, AbstractType<?> type)
+    {
+        return TypeUtil.isLiteral(type)
+               ? ByteBuffer.wrap(ByteSourceInverse.readBytes(TypeUtil.termBytes(value)))
+               : TypeUtil.fromComparableBytes(TypeUtil.termBytes(value), type, ByteComparable.Version.OSS41);
+    }
+
+    /**
+     * Validates each segment of the graph file (TERMS_DATA) of a vector index. The graph writer gives each segment its
+     * own header and footer, and the checksum of its footer covers only the graph of the segment, between them (see
+     * {@code CassandraOnHeapGraph#flush}). Before version EC, a footer may instead have the checksum of the file up to
+     * it, as the other components have, which the graph writers of earlier releases wrote.
+     */
+    private static void validateGraphChecksums(IndexComponent.ForRead component, IndexInput input, Version earliest) throws IOException
+    {
+        IndexComponents.ForRead parent = component.parent();
+        List<SegmentMetadata> segments = SegmentMetadata.loadWithoutFullResolutionBounds(MetadataSource.loadMetadata(parent),
+                                                                                       parent.context());
+        boolean acceptFileChecksum = !parent.version().onOrAfter(Version.EC);
+        long fileLength = input.length();
+        CRC32 fileChecksum = new CRC32();
+        byte[] buffer = new byte[64 * 1024];
+        long segmentStart = 0;
+        for (int i = 0; i < segments.size(); i++)
+        {
+            long graphStart = graphOffset(segments.get(i));
+            long segmentEnd = i + 1 < segments.size() ? graphOffset(segments.get(i + 1)) - SAICodecUtils.headerSize() : fileLength;
+            long footerStart = segmentEnd - CodecUtil.footerLength();
+            if (graphStart - SAICodecUtils.headerSize() != segmentStart || footerStart < graphStart || segmentEnd > fileLength)
+                throw new CorruptIndexException(String.format("Segment %d of the graph at [%d, %d) is inconsistent with the previous " +
+                                                              "segment, which ends at %d, or with the file length %d",
+                                                              i, graphStart, segmentEnd, segmentStart, fileLength),
+                                                input);
+
+            input.seek(segmentStart);
+            SAICodecUtils.checkHeader(input, earliest);
+            if (input.getFilePointer() != graphStart)
+                throw new CorruptIndexException("Unexpected header length " + (input.getFilePointer() - segmentStart) + " of segment " + i, input);
+
+            // the checksum of the graph, and the checksum of the file up to the footer's checksum
+            input.seek(segmentStart);
+            CRC32 graphChecksum = new CRC32();
+            long checksumStart = footerStart + 8;
+            for (long position = segmentStart; position < checksumStart; )
+            {
+                int length = (int) Math.min(buffer.length, checksumStart - position);
+                input.readBytes(buffer, 0, length);
+                fileChecksum.update(buffer, 0, length);
+                if (position + length > graphStart && position < footerStart)
+                {
+                    int from = (int) Math.max(0, graphStart - position);
+                    int to = (int) Math.min(length, footerStart - position);
+                    graphChecksum.update(buffer, from, to - from);
+                }
+                position += length;
+            }
+
+            input.seek(footerStart);
+            SAICodecUtils.validateFooter(input, true);
+            long expected = SAICodecUtils.readChecksum(input);
+            if (expected != graphChecksum.getValue() && !(acceptFileChecksum && expected == fileChecksum.getValue()))
+                throw new CorruptIndexException(String.format("Checksum failed for segment %d of the graph: expected %x, actual %x",
+                                                              i, expected, graphChecksum.getValue()),
+                                                input);
+
+            // the checksum of the file up to the next segment's footer includes this footer's checksum
+            input.seek(checksumStart);
+            input.readBytes(buffer, 0, 8);
+            fileChecksum.update(buffer, 0, 8);
+            segmentStart = segmentEnd;
+        }
+
+        if (segmentStart != fileLength)
+            throw new CorruptIndexException("The segments of the graph end at " + segmentStart + ", before the end of the file at " + fileLength, input);
+    }
+
+    private static long graphOffset(SegmentMetadata segment)
+    {
+        return segment.componentMetadatas.get(IndexComponentType.TERMS_DATA).offset;
+    }
+
+    /** vector data components (that did not have checksums before v3) */
+    private boolean isVectorDataComponent(IndexContext context, IndexComponentType indexComponentType)
+    {
+        if (context == null || !context.isVector())
+            return false;
+
+        return indexComponentType == IndexComponentType.VECTOR ||
+               indexComponentType == IndexComponentType.PQ ||
+               indexComponentType == IndexComponentType.TERMS_DATA ||
+               indexComponentType == IndexComponentType.POSTING_LISTS;
+    }
+
+    @Override
+    public int jvectorFileFormatVersion()
+    {
+        throw new UnsupportedOperationException("JVector is not supported in V2OnDiskFormat");
     }
 }

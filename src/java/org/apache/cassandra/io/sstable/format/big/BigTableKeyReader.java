@@ -76,8 +76,27 @@ public class BigTableKeyReader implements KeyReader
         }
     }
 
-    @SuppressWarnings({ "resource", "RedundantSuppression" }) // iFile and reader are closed in the BigTableKeyReader#close method
+    public static BigTableKeyReader create(FileHandle indexFile, IndexSerializer serializer) throws IOException
+    {
+        return create(indexFile, serializer, false, false);
+    }
+
     public static BigTableKeyReader create(FileHandle indexFile, IndexSerializer serializer, boolean detailed) throws IOException
+    {
+        return create(indexFile, serializer, false, detailed);
+    }
+
+    /**
+     * Creates a key reader for a pass over the whole file: it reads the index through a scan reader, which bypasses the
+     * chunk cache unless read prefetching is enabled.
+     */
+    public static BigTableKeyReader createForScan(FileHandle indexFile, IndexSerializer serializer) throws IOException
+    {
+        return create(indexFile, serializer, true, false);
+    }
+
+    @SuppressWarnings({ "resource", "RedundantSuppression" }) // iFile and reader are closed in the BigTableKeyReader#close method
+    private static BigTableKeyReader create(FileHandle indexFile, IndexSerializer serializer, boolean forScan, boolean detailed) throws IOException
     {
         FileHandle iFile = null;
         RandomAccessReader reader = null;
@@ -85,7 +104,7 @@ public class BigTableKeyReader implements KeyReader
         try
         {
             iFile = indexFile.sharedCopy();
-            reader = iFile.createReader();
+            reader = forScan ? iFile.createReaderForScan() : iFile.createReader();
             iterator = new BigTableKeyReader(iFile, reader, serializer, detailed);
             iterator.advance();
             return iterator;

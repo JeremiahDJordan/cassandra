@@ -82,6 +82,9 @@ public final class HintsServiceMetrics
                                                                                                .executor(ImmediateExecutor.INSTANCE)
                                                                                                .build(address -> Metrics.histogram(factory.createMetricName("Hint_delays-"+address.toString().replace(':', '.')), false));
 
+    public static final Counter hintsOnDisk = Metrics.counter(factory.createMetricName("HintsOnDisk"));
+    public static final Counter corruptedHintsOnDisk = Metrics.counter(factory.createMetricName("CorruptedHintsOnDisk"));
+
     // because at the time of static hintsFileSize being initialized,
     // HintsService.instance is null / is not initialized yet so usage of method reference is not possible,
     // so this is the workaround.

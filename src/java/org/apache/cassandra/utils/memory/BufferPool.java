@@ -33,6 +33,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -60,6 +61,7 @@ import sun.nio.ch.DirectBuffer;
 import static com.google.common.collect.ImmutableList.of;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.UNSAFE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BUFFERPOOL_DISABLE_COMBINED_ALLOCATION;
 import static org.apache.cassandra.utils.ExecutorUtils.shutdownAndWait;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 import static org.apache.cassandra.utils.Shared.Scope.SIMULATION;
@@ -138,6 +140,7 @@ public class BufferPool
     private static final Logger logger = LoggerFactory.getLogger(BufferPool.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 15L, TimeUnit.MINUTES);
     private static final ByteBuffer EMPTY_BUFFER = ByteBuffer.allocateDirect(0);
+    private static final boolean DISABLE_COMBINED_ALLOCATION = BUFFERPOOL_DISABLE_COMBINED_ALLOCATION.getBoolean();
 
     private volatile Debug debug = Debug.NO_OP;
     private volatile DebugLeaks debugLeaks = DebugLeaks.NO_OP;
@@ -194,7 +197,7 @@ public class BufferPool
         this.memoryUsageThreshold = memoryUsageThreshold;
         this.readableMemoryUsageThreshold = prettyPrintMemory(memoryUsageThreshold);
         this.globalPool = new GlobalPool();
-        this.metrics = new BufferPoolMetrics(name, this);
+        this.metrics = BufferPoolMetrics.create(name, this);
         this.recyclePartially = recyclePartially;
         this.localPoolCleaner = executorFactory().infiniteLoop("LocalPool-Cleaner-" + name, this::cleanupOneReference, UNSAFE);
     }
@@ -223,6 +226,44 @@ public class BufferPool
             return localPool.get().getAtLeast(size);
     }
 
+
+    /// Allocate the given amount of memory, where the caller can accept either of:
+    /// - a single buffer that can fit the whole region;
+    /// - multiple buffers of the given `chunkSize`.
+    ///
+    /// The total size must be a multiple of the chunk size.
+    ///
+    /// @param totalSize the total size to be allocated
+    /// @param chunkSize the size of each buffer returned, if the space cannot be allocated as one buffer
+    ///
+    /// @return an array of allocated buffers
+    public ByteBuffer[] getMultiple(int totalSize, int chunkSize, BufferType bufferType)
+    {
+        if (bufferType == BufferType.ON_HEAP)
+            return new ByteBuffer[] { allocate(totalSize, bufferType) };
+
+        // Try to find a buffer to fit the full request. Fragmentation can make this impossible even if we are below
+        // the limits.
+        LocalPool pool = localPool.get();
+        if (!DISABLE_COMBINED_ALLOCATION)
+        {
+            ByteBuffer full = pool.tryGet(totalSize, false);
+            if (full != null)
+                return new ByteBuffer[]{ full };
+        }
+
+        // If we don't get a whole buffer, allocate buffers of the requested chunk size.
+        int numBuffers = totalSize / chunkSize;
+        assert totalSize == chunkSize * numBuffers
+            : "Total size " + totalSize + " is not a multiple of chunk size " + chunkSize;
+        ByteBuffer[] buffers = new ByteBuffer[numBuffers];
+
+        for (int idx = 0; idx < numBuffers; ++idx)
+            buffers[idx] = pool.get(chunkSize);
+
+        return buffers;
+    }
+
     /** Unlike the get methods, this will return null if the pool is exhausted */
     public ByteBuffer tryGet(int size)
     {
@@ -248,6 +289,17 @@ public class BufferPool
             localPool.get().put(buffer);
         else
             updateOverflowMemoryUsage(-buffer.capacity());
+    }
+
+    /**
+     * Bulk release multiple buffers.
+     *
+     * @param buffers The buffers to be released.
+     */
+    public void putMultiple(ByteBuffer[] buffers)
+    {
+        for (ByteBuffer buffer : buffers)
+            put(buffer);
     }
 
     public void putUnusedPortion(ByteBuffer buffer)
@@ -755,9 +807,9 @@ public class BufferPool
             clearForEach(Chunk::release);
         }
 
-        private void unsafeRecycle()
+        private void unsafeRecycle(boolean forceEvicted)
         {
-            clearForEach(Chunk::unsafeRecycle);
+            clearForEach(chunk -> Chunk.unsafeRecycle(chunk, forceEvicted));
         }
     }
 
@@ -941,19 +993,19 @@ public class BufferPool
             }
             else if (size > NORMAL_CHUNK_SIZE)
             {
-                metrics.misses.mark();
+                metrics.markMissed();
                 return null;
             }
 
             ByteBuffer ret = pool.tryGetInternal(size, sizeIsLowerBound);
             if (ret != null)
             {
-                metrics.hits.mark();
+                metrics.markHit();
                 memoryInUse.inc(ret.capacity());
             }
             else
             {
-                metrics.misses.mark();
+                metrics.markMissed();
             }
             return ret;
         }
@@ -1048,9 +1100,9 @@ public class BufferPool
         }
 
         @VisibleForTesting
-        void unsafeRecycle()
+        void unsafeRecycle(boolean forceEvicted)
         {
-            chunks.unsafeRecycle();
+            chunks.unsafeRecycle(forceEvicted);
         }
 
         @VisibleForTesting
@@ -1548,7 +1600,7 @@ public class BufferPool
         @Override
         public String toString()
         {
-            return String.format("[slab %s, slots bitmap %s, capacity %d, free %d]", slab, Long.toBinaryString(freeSlots), capacity(), free());
+            return String.format("[slab %s, slots bitmap %s, capacity %d, free %d, owner %s, recycler %s]", slab, Long.toBinaryString(freeSlots), capacity(), free(), owner, recycler);
         }
 
         @VisibleForTesting
@@ -1571,12 +1623,14 @@ public class BufferPool
             }
         }
 
-        static void unsafeRecycle(Chunk chunk)
+        static void unsafeRecycle(Chunk chunk, boolean forceRecycle)
         {
             if (chunk != null)
             {
                 chunk.owner = null;
                 chunk.freeSlots = 0L;
+                if (forceRecycle && !chunk.recycler.canRecyclePartially())
+                    chunk.setEvicted();
                 chunk.recycleFully();
             }
         }
@@ -1633,10 +1687,15 @@ public class BufferPool
     @VisibleForTesting
     public void unsafeReset()
     {
+        unsafeReset(false);
+    }
+    @VisibleForTesting
+    public void unsafeReset(boolean forceEvicted)
+    {
         overflowMemoryUsage.reset();
         memoryInUse.reset();
         memoryAllocated.set(0);
-        localPool.get().unsafeRecycle();
+        localPool.get().unsafeRecycle(forceEvicted);
         globalPool.unsafeFree();
     }
 

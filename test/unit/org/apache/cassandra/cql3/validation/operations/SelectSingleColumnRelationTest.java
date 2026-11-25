@@ -21,12 +21,22 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import com.datastax.driver.core.BoundStatement;
+import com.datastax.driver.core.Session;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.transport.ProtocolVersion;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class SelectSingleColumnRelationTest extends CQLTester
 {
@@ -55,7 +65,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testInvalidCollectionNonEQRelation() throws Throwable
+    public void testInvalidCollectionNonEQRelation()
     {
         createTable("CREATE TABLE %s (a int PRIMARY KEY, b set<int>, c int)");
         createIndex("CREATE INDEX ON %s (c)");
@@ -181,7 +191,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testPartitionKeyColumnRelations() throws Throwable
+    public void testPartitionKeyColumnRelations()
     {
         createTable("CREATE TABLE %s (a text, b int, c int, d int, primary key((a, b), c))");
         execute("insert into %s (a, b, c, d) values (?, ?, ?, ?)", "first", 1, 1, 1);
@@ -257,7 +267,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testAllowFilteringWithClusteringColumn() throws Throwable
+    public void testAllowFilteringWithClusteringColumn()
     {
         createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
 
@@ -303,7 +313,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testAllowFilteringWithIndexedColumn() throws Throwable
+    public void testAllowFilteringWithIndexedColumn()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int)");
         createIndex("CREATE INDEX ON %s(a)");
@@ -374,7 +384,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testIndexOnClusteringColumns() throws Throwable
+    public void testIndexOnClusteringColumns()
     {
         createTable("CREATE TABLE %s (id1 int, id2 int, author text, time bigint, v1 text, v2 text, PRIMARY KEY ((id1, id2), author, time))");
         createIndex("CREATE INDEX ON %s(time)");
@@ -399,11 +409,22 @@ public class SelectSingleColumnRelationTest extends CQLTester
 
         assertRows(execute("SELECT v1 FROM %s WHERE time = 1"), row("B"), row("E"));
 
-        // Checks that IN restrictions are not used for index queries
-        assertInvalidMessage("PRIMARY KEY column \"time\" cannot be restricted as preceding column \"author\" is not restricted",
-                            "SELECT v1 FROM %s WHERE time IN (1, 2)");
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
-                             "SELECT v1 FROM %s WHERE id2 IN (0, 2)");
+        if (DatabaseDescriptor.getDefaultSecondaryIndex().equals(CassandraIndex.NAME))
+        {
+            // Checks that IN restrictions are not used for legacy index queries
+            assertInvalidMessage("PRIMARY KEY column \"time\" cannot be restricted as preceding column \"author\" is not restricted",
+                                 "SELECT v1 FROM %s WHERE time IN (1, 2)");
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT v1 FROM %s WHERE id2 IN (0, 2)");
+        }
+        else
+        {
+            // SAI, the default index in test-latest, supports IN restrictions
+            assertRows(execute("SELECT v1 FROM %s WHERE time IN (1, 2)"), row("B"), row("C"), row("E"));
+            assertRows(execute("SELECT v1 FROM %s WHERE id2 IN (0, 2)"), row("A"), row("B"), row("D"));
+        }
+        assertRows(execute("SELECT v1 FROM %s WHERE id2 = 0 and time IN (1, 2) ALLOW FILTERING"),
+                   row("B"));
 
         // Checks that the IN queries works with filtering
         assertRows(execute("SELECT v1 FROM %s WHERE time IN (1, 2) ALLOW FILTERING"), row("B"), row("C"), row("E"));
@@ -445,7 +466,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testRangeQueryOnIndex() throws Throwable
+    public void testRangeQueryOnIndex()
     {
         createTable("CREATE TABLE %s (id int primary key, row int, setid int);");
         createIndex("CREATE INDEX ON %s (setid)");
@@ -503,7 +524,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testMultiplePartitionKeyWithIndex() throws Throwable
+    public void testMultiplePartitionKeyWithIndex()
     {
         Util.assumeLegacySecondaryIndex(); // SAI does not allow multi-column slice restrictions
 
@@ -543,18 +564,18 @@ public class SelectSingleColumnRelationTest extends CQLTester
                 row(0, 0, 1, 1, 1, 5),
                 row(0, 0, 2, 0, 0, 5));
 
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, 'c'),
                              "SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND f = ?", 0, 0, 1, 5);
         assertRows(execute("SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND f = ? ALLOW FILTERING", 0, 1, 3, 5),
                    row(0, 0, 1, 1, 1, 5));
 
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, 'c'),
                              "SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND f = ?", 0, 1, 2, 5);
         assertRows(execute("SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND f = ? ALLOW FILTERING", 0, 1, 2, 5),
                    row(0, 0, 1, 1, 1, 5),
                    row(0, 0, 2, 0, 0, 5));
 
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, 'c'),
                              "SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND d IN (?) AND f = ?", 0, 1, 3, 0, 3);
         assertRows(execute("SELECT * FROM %s WHERE a = ? AND c IN (?, ?) AND d IN (?) AND f = ? ALLOW FILTERING", 0, 1, 3, 0, 3),
                    row(0, 0, 1, 0, 0, 3));
@@ -565,7 +586,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
                 row(0, 0, 1, 1, 1, 5),
                 row(0, 0, 2, 0, 0, 5));
 
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, 'c'),
                              "SELECT * FROM %s WHERE a = ? AND c >= ? AND f = ?", 0, 1, 5);
         assertRows(execute("SELECT * FROM %s WHERE a = ? AND b = ? AND c >= ? AND f = ?", 0, 0, 1, 5),
                    row(0, 0, 1, 1, 1, 5),
@@ -593,7 +614,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testFunctionCallWithUnset() throws Throwable
+    public void testFunctionCallWithUnset()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, s text, i int)");
 
@@ -616,7 +637,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testWithUnsetValues() throws Throwable
+    public void testWithUnsetValues()
     {
         createTable("CREATE TABLE %s (k int, i int, j int, s text, PRIMARY KEY(k,i,j))");
         createIndex("CREATE INDEX s_index ON %s (s)");
@@ -633,6 +654,9 @@ public class SelectSingleColumnRelationTest extends CQLTester
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i IN ?", unset());
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i IN(?)", unset());
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i IN(?,?)", 1, unset());
+        assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i NOT IN ?", unset());
+        assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i NOT IN(?)", unset());
+        assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i NOT IN(?,?)", 1, unset());
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE i = ? ALLOW FILTERING", unset());
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i NOT IN ?", unset());
         assertInvalidMessage("Invalid unset value for column i", "SELECT * from %s WHERE k = 1 AND i NOT IN(?)", unset());
@@ -645,7 +669,41 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testInvalidSliceRestrictionOnPartitionKey() throws Throwable
+    public void testInRestrictionsWithUnsetElementsAndAllowFiltering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 int, c2 int, v int, t text, s int static, PRIMARY KEY (pk, c1, c2))");
+        execute("INSERT INTO %s (pk, c1, c2, v, t, s) VALUES (1, 1, 1, 1, 'a', 1)");
+        execute("INSERT INTO %s (pk, c1, c2, v, t, s) VALUES (2, 2, blobAsInt(0x), blobAsInt(0x), '', blobAsInt(0x))");
+
+        // an unset element is rejected, as an unset value of EQ, instead of matching the empty values
+        assertInvalidMessage("Invalid unset value for column v",
+                             "SELECT pk FROM %s WHERE v IN (?, ?) ALLOW FILTERING", unset(), 1);
+        assertInvalidMessage("Invalid unset value for column t",
+                             "SELECT pk FROM %s WHERE t IN (?, ?) ALLOW FILTERING", "a", unset());
+        assertInvalidMessage("Invalid unset value for column s",
+                             "SELECT pk FROM %s WHERE s IN (?, ?) ALLOW FILTERING", unset(), 1);
+        assertInvalidMessage("Invalid unset value for column c2",
+                             "SELECT pk FROM %s WHERE c2 IN (?, ?) ALLOW FILTERING", unset(), 1);
+        assertInvalidMessage("Invalid unset value for tuple field number 0",
+                             "SELECT pk FROM %s WHERE (c2) IN ((?), (?)) ALLOW FILTERING", unset(), 1);
+
+        // since protocol v4, the driver sends a marker that is not bound as unset
+        for (ProtocolVersion version : PROTOCOL_VERSIONS)
+        {
+            if (version.isSmallerThan(ProtocolVersion.V4))
+                continue;
+
+            Session session = sessionNet(version);
+            BoundStatement statement = session.prepare(formatQuery("SELECT pk FROM %s WHERE v IN (?, ?) ALLOW FILTERING"))
+                                              .bind()
+                                              .setInt(1, 1);
+            assertThatThrownBy(() -> session.execute(statement)).isInstanceOf(InvalidQueryException.class)
+                                                                 .hasMessage("Invalid unset value for column v");
+        }
+    }
+
+    @Test
+    public void testInvalidSliceRestrictionOnPartitionKey()
     {
         createTable("CREATE TABLE %s (a int PRIMARY KEY, b int, c text)");
         assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
@@ -657,7 +715,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testInvalidMulticolumnSliceRestrictionOnPartitionKey() throws Throwable
+    public void testInvalidMulticolumnSliceRestrictionOnPartitionKey()
     {
         createTable("CREATE TABLE %s (a int, b int, c text, PRIMARY KEY ((a, b)))");
         assertInvalidMessage("Multi-column relations can only be applied to clustering columns but was applied to: a",
@@ -677,7 +735,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testInvalidColumnNames() throws Throwable
+    public void testInvalidColumnNames()
     {
         createTable("CREATE TABLE %s (a int, b int, c map<int, int>, PRIMARY KEY (a, b))");
         assertInvalidMessage("Undefined column name d", "SELECT * FROM %s WHERE d = 0");
@@ -700,10 +758,10 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
-    public void testInvalidNonFrozenUDTRelation() throws Throwable
+    public void testInvalidNonFrozenUDTRelation()
     {
         String type = createType("CREATE TYPE %s (a int)");
-        createTable("CREATE TABLE %s (a int PRIMARY KEY, b " + type + ")");
+        createTable("CREATE TABLE %s (a int PRIMARY KEY, b " + type + ')');
         Object udt = userType("a", 1);
 
         // All operators
@@ -718,19 +776,16 @@ public class SelectSingleColumnRelationTest extends CQLTester
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b NOT IN (?)", udt);
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b LIKE ?", udt);
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b != {a: 0}", udt);
-        assertInvalidMessage(msg, "SELECT * FROM %s WHERE b != {a: 0}", udt);
         assertInvalidMessage("Unsupported restriction: b IS NOT NULL",
                              "SELECT * FROM %s WHERE b IS NOT NULL", udt);
         assertInvalidMessage("Cannot use CONTAINS on non-collection column b",
                              "SELECT * FROM %s WHERE b CONTAINS ?", udt);
         assertInvalidMessage("Cannot use NOT CONTAINS on non-collection column b",
                              "SELECT * FROM %s WHERE b NOT CONTAINS ?", udt);
-        assertInvalidMessage("Cannot use NOT CONTAINS on non-collection column b",
-                             "SELECT * FROM %s WHERE b NOT CONTAINS ?", udt);
     }
 
     @Test
-    public void testInRestrictionWithClusteringColumn() throws Throwable
+    public void testInRestrictionWithClusteringColumn()
     {
         createTable("CREATE TABLE %s (key int, c1 int, c2 int, s1 text static, PRIMARY KEY ((key, c1), c2))");
 
@@ -1282,7 +1337,80 @@ public class SelectSingleColumnRelationTest extends CQLTester
                    row(1, 1, 1),
                    row(1, 4, 4),
                    row(1, 5, 5));
+
     }
+
+    @Test
+    public void testNotInRestrictionsWithOrAndAllowFiltering()
+    {
+        createTable("CREATE TABLE %s (pk int, c int, v int, PRIMARY KEY(pk, c))");
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 1, 1);
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 2, 2);
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 3, 3);
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 4, 4);
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 5, 5);
+
+        assertRows(execute("SELECT * FROM %s WHERE v = ? OR v not in ? ALLOW FILTERING", 0, list()),
+                   row(1, 1, 1),
+                   row(1, 2, 2),
+                   row(1, 3, 3),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+
+        assertRows(execute("SELECT * FROM %s WHERE v NOT IN ? OR v NOT IN ? ALLOW FILTERING", list(), list(1, 2)),
+                   row(1, 1, 1),
+                   row(1, 2, 2),
+                   row(1, 3, 3),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+
+        assertRows(execute("SELECT * FROM %s WHERE v = ? OR v NOT IN ? ALLOW FILTERING", 0, list(1, 2, 3)),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+
+        assertRows(execute("SELECT * FROM %s WHERE v = ? OR v NOT IN ? ALLOW FILTERING", 1, list(1, 2, 3)),
+                   row(1, 1, 1),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+
+        // Multiple NOT IN:
+        assertRows(execute("SELECT * FROM %s WHERE v NOT IN ? OR v NOT IN ? ALLOW FILTERING", list(1, 2), list(3, 4)),
+                   row(1, 1, 1),
+                   row(1, 2, 2),
+                   row(1, 3, 3),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+        assertRows(execute("SELECT * FROM %s WHERE v NOT IN ? OR v NOT IN ? ALLOW FILTERING", list(1, 2, 3, 4), list()),
+                   row(1, 1, 1),
+                   row(1, 2, 2),
+                   row(1, 3, 3),
+                   row(1, 4, 4),
+                   row(1, 5, 5));
+
+
+        // Mixed IN / NOT IN with AND and OR:
+        assertRows(execute("SELECT * FROM %s WHERE v IN ? OR v NOT IN ? AND v NOT IN ? ALLOW FILTERING", list(1), list(1, 2, 3), list(2, 3, 4)),
+                   row(1, 1, 1),
+                   row(1, 5, 5));
+
+        assertRows(execute("SELECT * FROM %s WHERE v NOT IN ? AND (v IN ? OR v NOT IN ?) ALLOW FILTERING", list(), list(3), list(5)),
+                   row(1, 1, 1),
+                   row(1, 2, 2),
+                   row(1, 3, 3),
+                   row(1, 4, 4));
+
+        assertRows(execute("SELECT * FROM %s WHERE v NOT IN ? AND (v IN ? OR v NOT IN ?) ALLOW FILTERING", list(1, 2), list(3), list(5)),
+                   row(1, 3, 3),
+                   row(1, 4, 4));
+
+        assertRows(execute("SELECT * FROM %s WHERE v IN ? AND (v IN ? OR v NOT IN ?) ALLOW FILTERING", list(1, 3), list(5), list(3)),
+                   row(1, 1, 1));
+
+        assertRows(execute("SELECT * FROM %s WHERE v IN ? AND (v IN ? OR v NOT IN ?) ALLOW FILTERING", list(1, 3), list(5), list()),
+                   row(1, 1, 1),
+                   row(1, 3, 3));
+    }
+
 
     @Test
     public void testNonEqualsRelationWithFiltering()
@@ -1367,6 +1495,62 @@ public class SelectSingleColumnRelationTest extends CQLTester
                        row(0, 2, 2, "MA"));
 
             assertEmpty(execute("SELECT * FROM %s WHERE c2 BETWEEN 3 AND 2 ALLOW FILTERING"));
+        });
+    }
+
+    @Test
+    public void testInRestrictionsWithNullElementsAndAllowFiltering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 int, c2 int, v int, PRIMARY KEY (pk, c1, c2))");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (2, 2, 2, 2)");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (3, 3, 3, 3)");
+
+        // A single-column IN restriction rejects null elements, but (c) IN ((x), (y)) is filtered as c IN (x, y) with
+        // its null elements
+        beforeAndAfterFlush(() -> {
+            // A null element matches no row, and the elements after it are still matched
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((null), (1)) ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((1), (null), (2)) ALLOW FILTERING"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((null), (null), (3)) ALLOW FILTERING"), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((2), (null)) ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((?), (?), (?)) ALLOW FILTERING", 2, null, 3), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ? ALLOW FILTERING", list(tuple(new Object[]{ null }), tuple(1), tuple(3))),
+                                    row(1), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE pk = 1 AND (c2) IN ((null), (1)) ALLOW FILTERING"), row(1));
+        });
+    }
+
+    @Test
+    public void testFilteredInRestrictionWithNullElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (p1 int, p2 int, c1 int, c2 int, s int static, u int, v int, PRIMARY KEY ((p1, p2), c1, c2))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (p1, p2, c1, c2, s, u, v) VALUES (1, 1, 1, 1, 1, 1, 1)");
+
+        beforeAndAfterFlush(() -> {
+            // a filtered IN, on a partition key component, a clustering column, a static column, a regular column
+            // and an indexed column, ignores a null element, which matches nothing
+            for (String column : new String[]{ "p1", "c2", "s", "u", "v" })
+            {
+                String select = "SELECT * FROM %s WHERE " + column;
+                assertRows(execute(select + " IN (1, null) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (null, 1) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (?, ?) ALLOW FILTERING", 1, null), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN ? ALLOW FILTERING", list(1, null)), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (null, null) ALLOW FILTERING"));
+                assertRows(execute(select + " IN (1, 2) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+            }
+
+            // the index serves IN without ALLOW FILTERING
+            assertRows(execute("SELECT * FROM %s WHERE v IN (1, null)"), row(1, 1, 1, 1, 1, 1, 1));
+            assertRows(execute("SELECT * FROM %s WHERE v IN (?, ?)", null, 1), row(1, 1, 1, 1, 1, 1, 1));
+
+            // where IN selects the clustering, a null element is rejected
+            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+                                      "SELECT * FROM %s WHERE c1 IN (1, null) ALLOW FILTERING");
+            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+                                      "SELECT * FROM %s WHERE p1 = 1 AND p2 = 1 AND c1 IN (1, null)");
         });
     }
 }

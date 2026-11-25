@@ -34,6 +34,7 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -113,7 +114,8 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
             InetAddressAndPort to = header.respondTo() != null ? header.respondTo() : header.from;
             Message<RequestFailure> response = Message.failureResponse(header.id,
                                                                        header.expiresAtNanos,
-                                                                       RequestFailure.forException(failure));
+                                                                       RequestFailure.forException(failure),
+                                                                       header.verb);
             messaging.send(response, to);
         }
     }
@@ -127,6 +129,10 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
         catch (Throwable t)
         {
             fail(message.header, t);
+
+            // The site throwing AbortedOperationException is responsible for logging it.
+            if (t instanceof AbortedOperationException)
+                return;
 
             if (t instanceof NotCMSException || t instanceof CoordinatorBehindException)
             {

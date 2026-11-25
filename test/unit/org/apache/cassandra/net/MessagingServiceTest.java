@@ -32,7 +32,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,18 +50,24 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.auth.IInternodeAuthenticator;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.Builder;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.MessagingMetrics;
+import org.apache.cassandra.schema.MockSchema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
@@ -187,7 +192,7 @@ public class MessagingServiceTest
     public void testDCLatency()
     {
         int latency = 100;
-        ConcurrentHashMap<String, MessagingMetrics.DCLatencyRecorder> dcLatency = MessagingService.instance().metrics.dcLatency;
+        Map<String, MessagingMetrics.DCLatencyRecorder> dcLatency = MessagingService.instance().metrics.dcLatency;
         dcLatency.clear();
 
         long now = System.currentTimeMillis();
@@ -203,7 +208,8 @@ public class MessagingServiceTest
     @Test
     public void testNegativeDCLatency()
     {
-        MessagingMetrics.DCLatencyRecorder updater = MessagingService.instance().metrics.internodeLatencyRecorder(InetAddressAndPort.getLocalHost());
+        MessagingMetrics.DCLatencyRecorder updater =
+        (MessagingMetrics.DCLatencyRecorder) MessagingService.instance().metrics.internodeLatencyRecorder(InetAddressAndPort.getLocalHost());
 
         // if clocks are off should just not track anything
         int latency = -100;
@@ -212,7 +218,7 @@ public class MessagingServiceTest
         long sentAt = now - latency;
 
         long count = updater.dcLatency.getCount();
-        updater.accept(now - sentAt, MILLISECONDS);
+        updater.accept(Verb.READ_REQ, now - sentAt, MILLISECONDS);
         // negative value shoudln't be recorded
         assertEquals(count, updater.dcLatency.getCount());
     }
@@ -224,7 +230,7 @@ public class MessagingServiceTest
         Verb verb = Verb.MUTATION_REQ;
 
         Map<Verb, Timer> queueWaitLatency = MessagingService.instance().metrics.internalLatency;
-        MessagingService.instance().metrics.recordInternalLatency(verb, latency, MILLISECONDS);
+        MessagingService.instance().metrics.recordInternalLatency(verb, InetAddressAndPort.getLocalHost(), latency, MILLISECONDS);
         assertEquals(1, queueWaitLatency.get(verb).getCount());
         long expectedBucket = bucketOffsets[Math.abs(Arrays.binarySearch(bucketOffsets, MILLISECONDS.toMicros(latency))) - 1];
         assertEquals(expectedBucket, queueWaitLatency.get(verb).getSnapshot().getMax());
@@ -240,13 +246,13 @@ public class MessagingServiceTest
         queueWaitLatency.clear();
 
         assertNull(queueWaitLatency.get(verb));
-        MessagingService.instance().metrics.recordInternalLatency(verb, latency, MILLISECONDS);
+        MessagingService.instance().metrics.recordInternalLatency(verb, InetAddressAndPort.getLocalHost(), latency, MILLISECONDS);
         assertNull(queueWaitLatency.get(verb));
     }
 
     private static void addDCLatency(long sentAt, long nowTime)
     {
-        MessagingService.instance().metrics.internodeLatencyRecorder(InetAddressAndPort.getLocalHost()).accept(nowTime - sentAt, MILLISECONDS);
+        MessagingService.instance().metrics.internodeLatencyRecorder(InetAddressAndPort.getLocalHost()).accept(Verb.READ_REQ, nowTime - sentAt, MILLISECONDS);
     }
 
     /**
@@ -516,4 +522,246 @@ public class MessagingServiceTest
 //
 //        Assert.assertEquals(privateIp, ms.getPreferredRemoteAddr(remote));
 //    }
+
+    private static class PostSinkFilter
+    {
+        private Verb verb;
+        public int count;
+
+        PostSinkFilter(Verb verb)
+        {
+            this.verb = verb;
+        }
+
+        public void accept(Message<?> message, InetAddressAndPort to)
+        {
+            // Count all the messages seen for our verb
+            if (message.verb() == verb)
+            {
+                count++;
+            }
+        }
+    }
+
+    @Test
+    public void runPostSinkHookVerbFilter() throws UnknownHostException
+    {
+        PostSinkFilter echoSink = new PostSinkFilter(Verb.ECHO_REQ);
+        MessagingService.instance().outboundSink.addPost((message, to) -> echoSink.accept(message, to));
+
+        int numOfMessages = 3;
+        // echoRecorder should see all ECHO_REQ messages
+        sendMessages(numOfMessages, Verb.ECHO_REQ);
+        assertEquals(numOfMessages, echoSink.count);
+
+        PostSinkFilter hintSink = new PostSinkFilter(Verb.HINT_REQ);
+        MessagingService.instance().outboundSink.addPost((message, to) -> hintSink.accept(message, to));
+
+        // hintRecorder should not see any ECHO_REQ messages
+        sendMessages(numOfMessages, Verb.ECHO_REQ);
+        assertEquals(0, hintSink.count);
+    }
+
+    public static class TestMessagingMetrics extends MessagingMetrics {}
+
+    @Test
+    public void testCreatingCustomMessagingMetrics()
+    {
+        String originalValue = CassandraRelevantProperties.CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.getString();
+        try
+        {
+            CassandraRelevantProperties.CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.setString(TestMessagingMetrics.class.getName());
+            MessagingService testMessagingService = new MessagingService(true);
+            assertTrue(testMessagingService.metrics instanceof TestMessagingMetrics);
+        }
+        finally
+        {
+            if (originalValue == null)
+                System.clearProperty(CassandraRelevantProperties.CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.getKey());
+            else
+                CassandraRelevantProperties.CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.setString(originalValue);
+        }
+    }
+
+    private static void sendMessages(int numOfMessages, Verb verb) throws UnknownHostException
+    {
+        InetAddressAndPort address = InetAddressAndPort.getByName("127.0.0.253");
+
+        for (int i = 0; i < numOfMessages; i++)
+        {
+            MessagingService.instance().send(Message.out(verb, noPayload), address);
+        }
+    }
+
+    @Test
+    public void testDroppedMutationsTrackedByTable()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        // Create table metadata for a test table with unique name
+        TableMetadata metadata = MockSchema.newTableMetadata("test_ks_drops", "test_table_drops");
+        String tableKey = metadata.keyspace + "." + metadata.name;
+
+        // Create a mutation for the table
+        Mutation mutation = new RowUpdateBuilder(metadata, 0, "key1")
+                            .clustering("col1")
+                            .add("value", "test_value")
+                            .build();
+
+        // Create a message with the mutation
+        Message<Mutation> message = Message.builder(Verb.MUTATION_REQ, mutation).build();
+
+        // Record the mutation as dropped
+        messagingService.metrics.recordDroppedMessage(message, 100, MILLISECONDS);
+
+        // Verify the table-specific metric was updated
+        Map<String, Long> droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+        assertNotNull(droppedByTable);
+        assertEquals(Long.valueOf(1L), droppedByTable.get(tableKey));
+
+        // Drop another mutation for the same table
+        messagingService.metrics.recordDroppedMessage(message, 200, MILLISECONDS);
+
+        // Verify the counter accumulated
+        droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+        assertEquals(Long.valueOf(2L), droppedByTable.get(tableKey));
+    }
+
+    @Test
+    public void testMultipleTablesTrackedIndependently()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        // Create metadata for multiple tables
+        TableMetadata table1 = MockSchema.newTableMetadata("ks1", "table1");
+        TableMetadata table2 = MockSchema.newTableMetadata("ks1", "table2");
+        TableMetadata table3 = MockSchema.newTableMetadata("ks2", "table1");
+
+        String tableKey1 = table1.keyspace + "." + table1.name;
+        String tableKey2 = table2.keyspace + "." + table2.name;
+        String tableKey3 = table3.keyspace + "." + table3.name;
+
+        // Create mutations for each table
+        Mutation mutation1 = new RowUpdateBuilder(table1, 0, "key1").clustering("col1").add("value", "val1").build();
+        Mutation mutation2 = new RowUpdateBuilder(table2, 0, "key2").clustering("col1").add("value", "val2").build();
+        Mutation mutation3 = new RowUpdateBuilder(table3, 0, "key3").clustering("col1").add("value", "val3").build();
+
+        // Drop mutations for different tables
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation1).build(), 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation1).build(), 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation2).build(), 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation3).build(), 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation3).build(), 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(Message.builder(Verb.MUTATION_REQ, mutation3).build(), 100, MILLISECONDS);
+
+        // Verify each table tracked independently
+        Map<String, Long> droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+        assertEquals(Long.valueOf(2L), droppedByTable.get(tableKey1));
+        assertEquals(Long.valueOf(1L), droppedByTable.get(tableKey2));
+        assertEquals(Long.valueOf(3L), droppedByTable.get(tableKey3));
+    }
+
+    @Test
+    public void testCrossNodeVsInternalLatencyPerTable()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        TableMetadata metadata = MockSchema.newTableMetadata("test_ks", "test_table");
+        String tableKey = metadata.keyspace + "." + metadata.name;
+
+        Mutation mutation = new RowUpdateBuilder(metadata, 0, "key1")
+                            .clustering("col1")
+                            .add("value", "test_value")
+                            .build();
+
+        Message<Mutation> crossNodeMessage = Message.builder(Verb.MUTATION_REQ, mutation)
+                                                     .from(InetAddressAndPort.getLocalHost())
+                                                     .build();
+        Message<Mutation> internalMessage = Message.builder(Verb.MUTATION_REQ, mutation).build();
+
+        // Record cross-node dropped mutations
+        messagingService.metrics.recordDroppedMessage(crossNodeMessage, 100, MILLISECONDS);
+        messagingService.metrics.recordDroppedMessage(crossNodeMessage, 150, MILLISECONDS);
+
+        // Record internal dropped mutations
+        messagingService.metrics.recordDroppedMessage(internalMessage, 50, MILLISECONDS);
+
+        // Verify the table-specific metric was updated for both types
+        Map<String, Long> droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+        assertEquals(Long.valueOf(3L), droppedByTable.get(tableKey));
+    }
+
+    @Test
+    public void testMultiplePartitionUpdatesInSingleMutation()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        // Create two different tables in the same keyspace with unique names
+        TableMetadata table1 = MockSchema.newTableMetadata("ks_multi_part", "table1_multi");
+        TableMetadata table2 = MockSchema.newTableMetadata("ks_multi_part", "table2_multi");
+
+        String tableKey1 = table1.keyspace + "." + table1.name;
+        String tableKey2 = table2.keyspace + "." + table2.name;
+
+        // Create mutations for each table with the same partition key
+        Mutation mutation1 = new RowUpdateBuilder(table1, 0, "key1").clustering("col1").add("value", "val1").build();
+        Mutation mutation2 = new RowUpdateBuilder(table2, 0, "key1").clustering("col1").add("value", "val2").build();
+
+        // Merge mutations into a single batch mutation (requires same keyspace and key)
+        Mutation batchMutation = Mutation.merge(Arrays.asList(mutation1, mutation2));
+
+        // Drop the batch mutation
+        Message<Mutation> message = Message.builder(Verb.MUTATION_REQ, batchMutation).build();
+        messagingService.metrics.recordDroppedMessage(message, 100, MILLISECONDS);
+
+        // Verify both tables are tracked (each partition update counted)
+        Map<String, Long> droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+        assertEquals(Long.valueOf(1L), droppedByTable.get(tableKey1));
+        assertEquals(Long.valueOf(1L), droppedByTable.get(tableKey2));
+    }
+
+    @Test
+    public void testMBeanExposesDroppedMutationsByTable()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        // Create table metadata with unique name
+        TableMetadata metadata = MockSchema.newTableMetadata("test_ks_mbean", "test_table_mbean");
+        String tableKey = metadata.keyspace + "." + metadata.name;
+
+        // Create and drop a mutation
+        Mutation mutation = new RowUpdateBuilder(metadata, 0, "key1")
+                            .clustering("col1")
+                            .add("value", "test_value")
+                            .build();
+        Message<Mutation> message = Message.builder(Verb.MUTATION_REQ, mutation).build();
+        messagingService.metrics.recordDroppedMessage(message, 100, MILLISECONDS);
+
+        // Access via MBean interface
+        MessagingServiceMBean mbean = new MessagingServiceMBeanImpl(true, messagingService.versions, messagingService.metrics);
+        Map<String, Long> droppedByTable = mbean.getDroppedMutationsByTable();
+
+        // Verify the data is accessible through MBean
+        assertNotNull(droppedByTable);
+        assertEquals(Long.valueOf(1L), droppedByTable.get(tableKey));
+    }
+
+    @Test
+    public void testEmptyDroppedMutationsByTableMap()
+    {
+        // Reset metrics to ensure clean state
+        messagingService.metrics.resetDroppedMessages();
+
+        // Get dropped mutations by table when no mutations have been dropped
+        Map<String, Long> droppedByTable = messagingService.metrics.getDroppedMutationsByTable();
+
+        // Verify it returns an empty map (not null)
+        assertNotNull(droppedByTable);
+        assertEquals(0, droppedByTable.size());
+    }
 }

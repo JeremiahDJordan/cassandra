@@ -74,11 +74,13 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
-import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.apache.cassandra.net.Verb.READ_RSP;
+import static org.apache.cassandra.net.Verb.RANGE_RSP;
 
 /**
  * Base class for testing various components which deal with read responses
@@ -252,7 +254,7 @@ public abstract class AbstractReadResponseTest extends CassandraTestBase
         ReadResponse response = isDigestResponse
                                 ? ReadResponse.createDigestResponse(data, command)
                                 : ReadResponse.createRemoteDataResponse(data, repairedDataDigest, hasPendingRepair, command, fromVersion);
-        return Message.builder(READ_REQ, response)
+        return Message.builder(command.isRangeRequest() ? RANGE_RSP : READ_RSP, response)
                       .from(from)
                       .withEpoch(ClusterMetadata.current().epoch)
                       .build();
@@ -348,5 +350,10 @@ public abstract class AbstractReadResponseTest extends CassandraTestBase
             }
         };
         return new SingletonUnfilteredPartitionIterator(rowIter);
+    }
+
+    public QueryInfoTracker.ReadTracker noopReadTracker()
+    {
+        return QueryInfoTracker.ReadTracker.NOOP;
     }
 }

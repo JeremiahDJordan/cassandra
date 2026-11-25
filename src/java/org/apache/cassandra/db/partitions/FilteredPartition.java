@@ -50,6 +50,12 @@ public class FilteredPartition extends ImmutableBTreePartition
         return BTree.findByIndex(holder.tree, idx);
     }
 
+    @Override
+    public RowIterator rowIterator()
+    {
+        return rowIterator(false);
+    }
+
     public RowIterator rowIterator(boolean reverse)
     {
         final Iterator<Row> iter = iterator(reverse);

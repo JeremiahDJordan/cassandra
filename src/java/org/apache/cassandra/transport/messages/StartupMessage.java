@@ -40,6 +40,8 @@ import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.ServerConnection;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import io.netty.buffer.ByteBuf;
 
@@ -58,7 +60,10 @@ public class StartupMessage extends Message.Request
     public static final String DRIVER_NAME = "DRIVER_NAME";
     public static final String DRIVER_VERSION = "DRIVER_VERSION";
     public static final String THROW_ON_OVERLOAD = "THROW_ON_OVERLOAD";
+    public static final String EMULATE_DBAAS_DEFAULTS = "EMULATE_DBAAS_DEFAULTS";
     public static final String PAGE_UNIT = "PAGE_UNIT";
+    public static final String SERVER_VERSION = "SERVER_VERSION";
+    public static final String PRODUCT_TYPE = "PRODUCT_TYPE";
 
     public static final Message.Codec<StartupMessage> codec = new Message.Codec<StartupMessage>()
     {
@@ -105,7 +110,12 @@ public class StartupMessage extends Message.Request
     }
 
     @Override
-    protected Message.Response execute(QueryState state, Dispatcher.RequestTime requestTime, boolean traceRequest)
+    protected Future<Response> maybeExecuteAsync(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest)
+    {
+        return ImmediateFuture.success(executeSync(queryState, requestTime, traceRequest));
+    }
+
+    private Message.Response executeSync(QueryState state, Dispatcher.RequestTime requestTime, boolean traceRequest)
     {
         // The envelope limit derived by maxEncodedSize() budgets the option map alone. A custom payload precedes the
         // map in the body and would eat into that budget, and STARTUP has no use for one, so refuse it outright.

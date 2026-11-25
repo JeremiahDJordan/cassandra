@@ -22,8 +22,7 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -36,7 +35,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
 
 import javax.management.StandardMBean;
 import javax.management.remote.JMXConnectorServer;
@@ -83,6 +81,7 @@ import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.security.ThreadAwareSecurityManager;
@@ -100,11 +99,11 @@ import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.JMXServerUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.Mx4jTool;
-import org.apache.cassandra.utils.NativeLibrary;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.logging.AbstractVirtualTableAppender;
@@ -260,13 +259,25 @@ public class CassandraDaemon
 
         maybeInitJmx();
 
+        // Fail fast on a misconfigured cassandra.custom_nodetool_server_extension_classes; the extensions are set up
+        // just before the node joins the ring, see below.
+        List<NodeToolServerExtension> nodeToolServerExtensions = Collections.emptyList();
+        try
+        {
+            nodeToolServerExtensions = NodeToolServerExtensions.load();
+        }
+        catch (ConfigurationException e)
+        {
+            exitOrFail(1, "Fatal configuration error", e);
+        }
+
         Mx4jTool.maybeLoad();
 
         ThreadAwareSecurityManager.install();
 
         logSystemInfo(logger);
 
-        NativeLibrary.tryMlockall();
+        INativeLibrary.instance.tryMlockall();
 
         AsyncProfilerService.instance();
 
@@ -359,7 +370,7 @@ public class CassandraDaemon
         // replay the log if necessary
         try
         {
-            CommitLog.instance.recoverSegmentsOnDisk();
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
             NodeId self = ClusterMetadata.current().myNodeId();
             if (self != NodeId.UNREGISTERED)
                 AccordService.localStartup(self);
@@ -368,6 +379,8 @@ public class CassandraDaemon
         {
             throw new RuntimeException(e);
         }
+
+        Nodes.getInstance().reload();
 
         try
         {
@@ -397,6 +410,11 @@ public class CassandraDaemon
         setCompactionStrategyOverrides(Schema.instance.getKeyspaces());
         // re-enable auto-compaction after replay, so correct disk boundaries are used
         enableAutoCompaction(Schema.instance.getKeyspaces());
+
+        // Server-side half of the nodetool extensions (see NodeToolServerExtension): typically registers the MBeans
+        // that the commands contributed through NodeToolExtension talk to. Runs before the node joins the ring, so
+        // that those commands are available while it bootstraps, like the built-in ones.
+        NodeToolServerExtensions.setupAll(nodeToolServerExtensions);
 
         // start server internals
         StorageService.instance.registerDaemon(this);
@@ -489,45 +507,41 @@ public class CassandraDaemon
         //     the system keyspace location configured by the user (upgrade to 4.0)
         //  3) The system data are stored in the first data location and need to be moved to
         //     the system keyspace location configured by the user (system_data_file_directory has been configured)
-        Path target = File.getPath(DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0]);
+        File target = DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0];
 
-        String[] nonLocalSystemKeyspacesFileLocations = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
-        String[] sources = DatabaseDescriptor.useSpecificLocationForLocalSystemData() ? nonLocalSystemKeyspacesFileLocations
+        File[] nonLocalSystemKeyspacesFileLocations = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File[] sources = DatabaseDescriptor.useSpecificLocationForLocalSystemData() ? nonLocalSystemKeyspacesFileLocations
                                                                                       : Arrays.copyOfRange(nonLocalSystemKeyspacesFileLocations,
                                                                                                            1,
                                                                                                            nonLocalSystemKeyspacesFileLocations.length);
 
-        for (String source : sources)
+        for (File dataFileLocation : sources)
         {
-            Path dataFileLocation = File.getPath(source);
-
-            if (!Files.exists(dataFileLocation))
+            if (!dataFileLocation.exists())
                 continue;
 
-            try (Stream<Path> locationChildren = Files.list(dataFileLocation))
+            List<File> keyspaceDirectories = new ArrayList<>();
+            dataFileLocation.forEach(f -> {
+                if (SchemaConstants.isLocalSystemKeyspace(f.name()))
+                    keyspaceDirectories.add(f);
+            });
+
+            for (File keyspaceDirectory : keyspaceDirectories)
             {
-                Path[] keyspaceDirectories = locationChildren.filter(p -> SchemaConstants.isLocalSystemKeyspace(p.getFileName().toString()))
-                                                             .toArray(Path[]::new);
+                List<File> tableDirectories = new ArrayList<>();
+                keyspaceDirectory.forEach(f -> {
+                    if (f.isDirectory() && SystemKeyspace.TABLES_SPLIT_ACROSS_MULTIPLE_DISKS.stream().noneMatch(t -> f.name().startsWith(t + '-')))
+                        tableDirectories.add(f);
+                });
 
-                for (Path keyspaceDirectory : keyspaceDirectories)
+                for (File tableDirectory : tableDirectories)
                 {
-                    try (Stream<Path> keyspaceChildren = Files.list(keyspaceDirectory))
-                    {
-                        Path[] tableDirectories = keyspaceChildren.filter(Files::isDirectory)
-                                                                  .filter(p -> SystemKeyspace.TABLES_SPLIT_ACROSS_MULTIPLE_DISKS.stream().noneMatch(t -> p.getFileName().toString().startsWith(t + '-')))
-                                                                  .toArray(Path[]::new);
+                    FileUtils.moveRecursively(tableDirectory, target.resolve(dataFileLocation.relativize(tableDirectory)));
+                }
 
-                        for (Path tableDirectory : tableDirectories)
-                        {
-                            FileUtils.moveRecursively(tableDirectory,
-                                                      target.resolve(dataFileLocation.relativize(tableDirectory)));
-                        }
-
-                        if (!SchemaConstants.SYSTEM_KEYSPACE_NAME.equals(keyspaceDirectory.getFileName().toString()))
-                        {
-                            FileUtils.deleteDirectoryIfEmpty(keyspaceDirectory);
-                        }
-                    }
+                if (!SchemaConstants.SYSTEM_KEYSPACE_NAME.equals(keyspaceDirectory.name()))
+                {
+                    FileUtils.deleteDirectoryIfEmpty(keyspaceDirectory);
                 }
             }
         }
@@ -560,7 +574,7 @@ public class CassandraDaemon
                 for (final ColumnFamilyStore store : cfs.concatWithIndexes())
                 {
                     store.reload(store.metadata()); //reload CFs in case there was a change of disk boundaries
-                    if (store.getCompactionStrategyManager().shouldBeEnabled())
+                    if (store.compactionShouldBeEnabled())
                     {
                         if (DatabaseDescriptor.getAutocompactionOnStartupEnabled())
                         {
@@ -722,11 +736,11 @@ public class CassandraDaemon
                         FBUtilities.prettyPrintMemory(Runtime.getRuntime().maxMemory()));
 
 	        for(MemoryPoolMXBean pool: ManagementFactory.getMemoryPoolMXBeans())
-	            logger.info("{} {}: {}", pool.getName(), pool.getType(), pool.getPeakUsage());
+	            logger.debug("{} {}: {}", pool.getName(), pool.getType(), pool.getPeakUsage());
 
-	        logger.info("Classpath: {}", JAVA_CLASS_PATH.getString());
+	        logger.debug("Classpath: {}", JAVA_CLASS_PATH.getString());
 
-            logger.info("JVM Arguments: {}", ManagementFactory.getRuntimeMXBean().getInputArguments());
+            logger.debug("JVM Arguments: {}", ManagementFactory.getRuntimeMXBean().getInputArguments());
     	}
     }
 
@@ -1029,12 +1043,12 @@ public class CassandraDaemon
     {
         public boolean isAvailable()
         {
-            return NativeLibrary.isAvailable();
+            return INativeLibrary.instance.isAvailable();
         }
 
         public boolean isMemoryLockable()
         {
-            return NativeLibrary.jnaMemoryLockable();
+            return INativeLibrary.instance.jnaMemoryLockable();
         }
     }
 

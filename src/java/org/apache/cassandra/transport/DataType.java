@@ -44,7 +44,6 @@ import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MapType;
-import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.ShortType;
 import org.apache.cassandra.db.marshal.SimpleDateType;
@@ -252,8 +251,7 @@ public enum DataType
     {
         // For CQL3 clients, ReversedType is an implementation detail and they
         // shouldn't have to care about it.
-        if (type instanceof ReversedType)
-            type = ((ReversedType)type).baseType;
+        type = type.unwrap();
 
         // For compatibility sake, we still return DateType as the timestamp type in resultSet metadata (#5723)
         if (type instanceof DateType)

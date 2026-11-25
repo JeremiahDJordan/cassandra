@@ -27,16 +27,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import accord.utils.Invariants;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 import org.apache.cassandra.exceptions.UnknownColumnException;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.metadata.IMetadataComponentSerializer;
@@ -45,6 +52,8 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -52,6 +61,8 @@ import org.apache.cassandra.utils.btree.BTree;
 
 public class SerializationHeader
 {
+    private final static Logger logger = LoggerFactory.getLogger(SerializationHeader.class);
+
     public static final Serializer serializer = new Serializer();
 
     private final boolean isForSSTable;
@@ -65,6 +76,7 @@ public class SerializationHeader
     private final Map<ByteBuffer, AbstractType<?>> typeMap;
 
     private final boolean columnsMayChanged;
+    private volatile DropTimes dropTimes;
 
     private SerializationHeader(boolean isForSSTable,
                                 AbstractType<?> keyType,
@@ -106,21 +118,66 @@ public class SerializationHeader
         // kind of ok because those stats are only used for optimizing the underlying storage format and so we
         // just have to strive for as good as possible. Currently, we stick to a relatively naive merge of existing
         // global stats because it's simple and probably good enough in most situation but we could probably
-        // improve our marging of inaccuracy through the use of more fine-grained stats in the future.
+        // improve our margin of inaccuracy through the use of more fine-grained stats in the future.
         // Note however that to avoid seeing our accuracy degrade through successive compactions, we don't base
         // our stats merging on the compacted files headers, which as we just said can be somewhat inaccurate,
         // but rather on their stats stored in StatsMetadata that are fully accurate.
         EncodingStats.Collector stats = new EncodingStats.Collector();
         RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
+        Collection<SSTableReader> ordered = orderByDescendingGeneration(sstables);
+        // Even the most recent sstable's header can have an earlier type of a column (see Component.toHeader), so a
+        // merge stores each column under the schema's version of it.
+        boolean merging = ordered.size() > 1;
         // We need to order the SSTables by descending generation to be sure that we use latest column metadata.
-        for (SSTableReader sstable : orderByDescendingGeneration(sstables))
+        for (SSTableReader sstable : ordered)
         {
             stats.updateTimestamp(sstable.getMinTimestamp());
             stats.updateLocalDeletionTime(sstable.getMinLocalDeletionTime());
             stats.updateTTL(sstable.getMinTTL());
-            columns.addAll(sstable.header.columns());
+            for (ColumnMetadata column : sstable.header.columns())
+            {
+                // no cell of a deprecated system column survives a read, so the result doesn't need the column
+                if (!isDeprecatedSystemColumn(metadata, column))
+                    columns.add(merging ? schemaVersion(metadata, column) : column);
+            }
         }
         return new SerializationHeader(true, metadata, columns.build(), stats.get());
+    }
+
+    /**
+     * The header of an sstable written with {@code columns}, such as by a flush. A deprecated system column is left
+     * out, as in {@link #make(TableMetadata, Collection)}.
+     */
+    public static SerializationHeader make(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+    {
+        RegularAndStaticColumns written = columns;
+        for (ColumnMetadata column : columns)
+        {
+            if (isDeprecatedSystemColumn(metadata, column))
+                written = written.without(column);
+        }
+        return new SerializationHeader(true, metadata, written, stats);
+    }
+
+    private static boolean isDeprecatedSystemColumn(TableMetadata metadata, ColumnMetadata column)
+    {
+        // not checked against the columns: the metadata of a trie memtable's flush has its dropped columns as columns
+        if (!SchemaConstants.isLocalSystemKeyspace(metadata.keyspace))
+            return false;
+        DroppedColumn dropped = metadata.droppedColumns.get(column.name.bytes);
+        return dropped != null && dropped.droppedTime == Long.MAX_VALUE;
+    }
+
+    /**
+     * The schema's version of an sstable header column: the live column or its drop record, whose type can read every
+     * earlier one. {@code column} itself if there is none or it differs in kind or complexity.
+     */
+    private static ColumnMetadata schemaVersion(TableMetadata metadata, ColumnMetadata column)
+    {
+        ColumnMetadata current = metadata.getColumn(column.name);
+        if (current == null || current.kind != column.kind)
+            current = metadata.getDroppedColumn(column.name.bytes, column.isStatic());
+        return current != null && current.kind == column.kind && current.isComplex() == column.isComplex() ? current : column;
     }
 
     private static Collection<SSTableReader> orderByDescendingGeneration(Collection<SSTableReader> sstables)
@@ -165,6 +222,89 @@ public class SerializationHeader
     public RegularAndStaticColumns columns()
     {
         return columns;
+    }
+
+    /**
+     * Whether a column of this header has a drop record in {@code metadata} with a drop time at or after
+     * {@code timestamp}, so that data at or after {@code timestamp} can be data of a dropped column that the drop
+     * removes.
+     */
+    public boolean hasColumnDroppedAtOrAfter(TableMetadata metadata, long timestamp)
+    {
+        DropTimes times = dropTimes(metadata);
+        return times != null && times.latest >= timestamp;
+    }
+
+    /**
+     * Whether a column of this header that {@code filter} does not fetch, although it fetches all columns, has a drop
+     * record in {@code metadata} with a drop time before {@code timestamp}, so that data at or before
+     * {@code timestamp} can have cells of it that are newer than the drop.
+     */
+    public boolean hasDroppedColumnNotFetched(TableMetadata metadata, long timestamp, ColumnFilter filter)
+    {
+        DropTimes times = dropTimes(metadata);
+        if (times == null || times.earliest >= timestamp)
+            return false;
+
+        for (int i = 0; i < times.columns.length; i++)
+        {
+            ColumnMetadata column = times.columns[i];
+            if (times.droppedTimes[i] < timestamp
+                && filter.fetchesAllColumns(column.isStatic())
+                && !filter.fetchedColumns().contains(column))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * The drop times of the columns of this header that have a drop record in {@code metadata}, or null if there are
+     * none. Computed once for each table metadata instance.
+     */
+    private DropTimes dropTimes(TableMetadata metadata)
+    {
+        if (metadata.droppedColumns.isEmpty())
+            return null;
+
+        DropTimes times = dropTimes;
+        if (times == null || times.metadata != metadata)
+            dropTimes = times = new DropTimes(metadata, columns);
+        return times.any ? times : null;
+    }
+
+    private static final class DropTimes
+    {
+        final TableMetadata metadata;
+        final boolean any;
+        final ColumnMetadata[] columns;
+        final long[] droppedTimes;
+        final long earliest;
+        final long latest;
+
+        DropTimes(TableMetadata metadata, RegularAndStaticColumns columns)
+        {
+            List<ColumnMetadata> withDrop = new ArrayList<>();
+            for (ColumnMetadata column : columns)
+            {
+                if (metadata.droppedColumns.containsKey(column.name.bytes))
+                    withDrop.add(column);
+            }
+
+            this.metadata = metadata;
+            this.any = !withDrop.isEmpty();
+            this.columns = withDrop.toArray(new ColumnMetadata[0]);
+            this.droppedTimes = new long[this.columns.length];
+            long earliest = Long.MAX_VALUE;
+            long latest = Long.MIN_VALUE;
+            for (int i = 0; i < this.columns.length; i++)
+            {
+                droppedTimes[i] = metadata.droppedColumns.get(this.columns[i].name.bytes).droppedTime;
+                earliest = Math.min(earliest, droppedTimes[i]);
+                latest = Math.max(latest, droppedTimes[i]);
+            }
+            this.earliest = earliest;
+            this.latest = latest;
+        }
     }
 
     public boolean hasStatic()
@@ -226,7 +366,13 @@ public class SerializationHeader
     public void writeDeletionTime(DeletionTime dt, DataOutputPlus out) throws IOException
     {
         writeTimestamp(dt.markedForDeleteAt(), out);
-        writeLocalDeletionTime(dt.localDeletionTime(), out);
+        // LIVE DeletionTime has localDeletionTime=Long.MAX_VALUE which overflows the 32-bit delta encoding
+        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Write a zero delta instead;
+        // the read side recognizes LIVE by markedForDeleteAt == Long.MIN_VALUE.
+        if (dt.isLive())
+            writeLocalDeletionTime(stats.minLocalDeletionTime, out);
+        else
+            writeLocalDeletionTime(dt.localDeletionTime(), out);
     }
 
     public long readTimestamp(DataInputPlus in) throws IOException
@@ -248,6 +394,11 @@ public class SerializationHeader
     {
         long markedAt = readTimestamp(in);
         long localDeletionTime = readLocalDeletionTime(in);
+        // markedForDeleteAt == Long.MIN_VALUE means LIVE (no deletion). The localDeletionTime may be corrupt
+        // due to a 32-bit overflow bug in the delta encoding of Long.MAX_VALUE (CASSANDRA-14227), so we
+        // ignore it and return LIVE directly. This handles both old (broken) and new (fixed) sstables.
+        if (markedAt == Long.MIN_VALUE)
+            return DeletionTime.LIVE;
         return DeletionTime.build(markedAt, localDeletionTime);
     }
 
@@ -277,7 +428,7 @@ public class SerializationHeader
     public long deletionTimeSerializedSize(DeletionTime dt)
     {
         return timestampSerializedSize(dt.markedForDeleteAt())
-             + localDeletionTimeSerializedSize(dt.localDeletionTime());
+               + localDeletionTimeSerializedSize(dt.isLive() ? stats.minLocalDeletionTime : dt.localDeletionTime());
     }
 
     public void skipTimestamp(DataInputPlus in) throws IOException
@@ -303,8 +454,8 @@ public class SerializationHeader
 
     public Component toComponent()
     {
-        Map<ByteBuffer, AbstractType<?>> staticColumns = new LinkedHashMap<>();
-        Map<ByteBuffer, AbstractType<?>> regularColumns = new LinkedHashMap<>();
+        LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns = new LinkedHashMap<>();
+        LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns = new LinkedHashMap<>();
         for (ColumnMetadata column : columns.statics)
             staticColumns.put(column.name.bytes, column.type);
         for (ColumnMetadata column : columns.regulars)
@@ -326,14 +477,14 @@ public class SerializationHeader
     {
         private final AbstractType<?> keyType;
         private final AbstractType<?>[] clusteringTypes;
-        private final Map<ByteBuffer, AbstractType<?>> staticColumns;
-        private final Map<ByteBuffer, AbstractType<?>> regularColumns;
+        private final LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns;
+        private final LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns;
         private final EncodingStats stats;
 
         private Component(AbstractType<?> keyType,
                           AbstractType<?>[] clusteringTypes,
-                          Map<ByteBuffer, AbstractType<?>> staticColumns,
-                          Map<ByteBuffer, AbstractType<?>> regularColumns,
+                          LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns,
+                          LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns,
                           EncodingStats stats)
         {
             this.keyType = keyType;
@@ -343,12 +494,189 @@ public class SerializationHeader
             this.stats = stats;
         }
 
+        /**
+         * <em>Only</em> exposed for {@link org.apache.cassandra.io.sstable.SSTableHeaderFix}.
+         */
+        public static Component buildComponentForTools(AbstractType<?> keyType,
+                                                       List<AbstractType<?>> clusteringTypes,
+                                                       LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns,
+                                                       LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns,
+                                                       EncodingStats stats)
+        {
+            return new Component(keyType, clusteringTypes.toArray(new AbstractType<?>[0]), staticColumns, regularColumns, stats);
+        }
+
         public MetadataType getType()
         {
             return MetadataType.HEADER;
         }
 
-        public SerializationHeader toHeader(TableMetadata metadata) throws UnknownColumnException
+        private static AbstractType<?> validateAndMaybeFixColumnType(String description,
+                                                                     TableMetadata metadata,
+                                                                     ByteBuffer columnName,
+                                                                     boolean isPrimaryKeyColumn,
+                                                                     AbstractType<?> type,
+                                                                     boolean allowImplicitlyFrozenTuples,
+                                                                     boolean isForOfflineTool)
+        {
+            // A regular or static column of the sstable can have the name of a primary key column, renamed to the name
+            // of a dropped column by an earlier version. Its data is the dropped column's.
+            boolean dropped = !isPrimaryKeyColumn && metadata.getDroppedColumn(columnName) != null;
+
+            try
+            {
+                type.validateForColumn(columnName, isPrimaryKeyColumn, metadata.isCounter(), dropped, isForOfflineTool, true);
+                return type;
+            }
+            catch (InvalidColumnTypeException e)
+            {
+                // Always try to fix tuple types regardless of allowImplicitlyFrozenTuples. Tuples are
+                // always implicitly frozen in CQL, so a multi-cell tuple indicates old data that needs fixing.
+                // The allowImplicitlyFrozenTuples flag controls whether to allow implicit freezing for OTHER types
+                // (like UDTs), but tuples must always be frozen to ensure consistent column ordering.
+                boolean shouldTryFix = allowImplicitlyFrozenTuples || isForOfflineTool || type.isTuple();
+                AbstractType<?> fixed = shouldTryFix ? tryFix(type, columnName, isPrimaryKeyColumn, metadata.isCounter(), dropped, isForOfflineTool) : null;
+                if (fixed == null)
+                {
+                    // We don't know how to fix. We throw an error here because reading such table may result in corruption
+                    String msg = String.format("Error reading SSTable header %s, the type for column %s in %s is %s, which is invalid (%s); " +
+                                               "The type could not be automatically fixed.",
+                                               description, ColumnIdentifier.toCQLString(columnName), metadata, type.asCQL3Type().toSchemaString(),
+                                               e.getMessage());
+                    throw new IllegalArgumentException(msg, e);
+                }
+                else
+                {
+                    // For dropped tuple columns, use the schema's dropped column type to determine the correct
+                    // isMultiCell. We cannot rely on the SSTable header's isMultiCell because old SSTable formats
+                    // (e.g. C41) may incorrectly record plain tuples (TupleType, not UserType) as multi-cell
+                    // even though they were always implicitly frozen (single-cell) in CQL. The schema's dropped
+                    // column type is the authoritative source because it preserves the original column type at
+                    // drop time: plain tuples are recorded
+                    // as frozen<tuple<...>> (single-cell), while non-frozen UDTs are recorded as the UDT type
+                    // (multi-cell). If the schema entry is missing, we keep the tryFix default (frozen for tuples).
+                    if (dropped && fixed.isTuple())
+                    {
+                        ColumnMetadata droppedColumn = metadata.getDroppedColumn(columnName);
+                        if (droppedColumn != null && droppedColumn.type.isMultiCell() != fixed.isMultiCell())
+                        {
+                            logger.debug("Adjusting dropped column {} isMultiCell from {} to {} to match schema",
+                                         ColumnIdentifier.toCQLString(columnName), fixed.isMultiCell(), droppedColumn.type.isMultiCell());
+                            fixed = fixed.with(fixed.subTypes(), droppedColumn.type.isMultiCell());
+                        }
+                    }
+                    logger.debug("Error reading SSTable header {}, the type for column {} in {} is {}, which is " +
+                                 "invalid ({}); The type has been automatically fixed to {}, but please contact " +
+                                 "support if this is incorrect",
+                                 description, ColumnIdentifier.toCQLString(columnName), metadata, type.asCQL3Type().toSchemaString(),
+                                 e.getMessage(), fixed.asCQL3Type().toSchemaString());
+                    return fixed;
+                }
+            }
+        }
+
+        /**
+         * Attempts to return a "fixed" (and thus valid) version of the type. Doing is so is only possible in restrained
+         * case where we know why the type is invalid and are confident we know what it should be.
+         *
+         * @return if we know how to auto-magically fix the invalid type that triggered this exception, the hopefully
+         * fixed version of said type. Otherwise, {@code null}.
+         */
+        public static AbstractType<?> tryFix(AbstractType<?> invalidType, ByteBuffer name, boolean isPrimaryKeyColumn, boolean isCounterTable, boolean isDroppedColumn, boolean isForOfflineTool)
+        {
+            AbstractType<?> fixed = tryFixInternal(invalidType, isPrimaryKeyColumn, isDroppedColumn);
+            if (fixed != null)
+            {
+                try
+                {
+                    // Make doubly sure the fixed type is valid before returning it.
+                    fixed.validateForColumn(name, isPrimaryKeyColumn, isCounterTable, isDroppedColumn, isForOfflineTool, true);
+                    return fixed;
+                }
+                catch (InvalidColumnTypeException e2)
+                {
+                    // Continue as if we hadn't been able to fix, since we haven't
+                }
+            }
+            return null;
+        }
+
+        private static AbstractType<?> tryFixInternal(AbstractType<?> invalidType, boolean isPrimaryKeyColumn, boolean isDroppedColumn)
+        {
+            if (isPrimaryKeyColumn)
+            {
+                // The only issue we have a fix to in that case if the type is not frozen; we can then just freeze it.
+                if (invalidType.isMultiCell())
+                    return invalidType.freeze();
+            }
+            else
+            {
+                // Here again, it's mainly issues of frozen-ness that are fixable, namely multi-cell types that either:
+                // - are plain tuples (TupleType, not UserType) which _should_ be frozen. In which case we freeze it.
+                // - has non-frozen subtypes. In which case, we just freeze all subtypes.
+                if (invalidType.isMultiCell())
+                {
+                    // For tuples, default to frozen (isMultiCell=false) since plain tuples (TupleType) in CQL are
+                    // always implicitly frozen. For dropped columns, validateAndMaybeFixColumnType will adjust
+                    // the isMultiCell to match the schema's dropped column type, which preserves the original
+                    // frozen status from before the column was dropped.
+                    boolean isMultiCell = !invalidType.isTuple();
+                    return invalidType.with(AbstractType.freeze(invalidType.subTypes()), isMultiCell);
+                }
+
+            }
+            // In other case, we don't know how to fix (at least somewhat auto-magically) and will have to fail.
+            return null;
+        }
+
+        private static AbstractType<?> validateAndMaybeFixPartitionKeyType(String descriptor,
+                                                                           TableMetadata metadata,
+                                                                           AbstractType<?> fullType,
+                                                                           boolean allowImplicitlyFrozenTuples,
+                                                                           boolean isForOfflineTool)
+        {
+            List<ColumnMetadata> pkColumns = metadata.partitionKeyColumns();
+            int pkCount = pkColumns.size();
+
+            if (pkCount == 1)
+                return validateAndMaybeFixColumnType(descriptor, metadata, pkColumns.get(0).name.bytes, true, fullType, allowImplicitlyFrozenTuples, isForOfflineTool);
+
+            List<AbstractType<?>> subTypes = fullType.subTypes();
+            assert fullType instanceof CompositeType && subTypes.size() == pkCount
+            : String.format("In %s, got %s as table %s partition key type but partition key is %s",
+                            descriptor, fullType, metadata, pkColumns);
+
+            return CompositeType.getInstance(validateAndMaybeFixPKTypes(descriptor, metadata, pkColumns, subTypes, allowImplicitlyFrozenTuples, isForOfflineTool));
+        }
+
+        private static List<AbstractType<?>> validateAndMaybeFixPKTypes(String descriptor,
+                                                                        TableMetadata table,
+                                                                        List<ColumnMetadata> pkColumns,
+                                                                        List<AbstractType<?>> pkTypes,
+                                                                        boolean allowImplicitlyFrozenTuples,
+                                                                        boolean isForOfflineTool)
+        {
+            int count = pkTypes.size();
+            List<AbstractType<?>> updated = new ArrayList<>(count);
+            for (int i = 0; i < count; i++)
+            {
+                updated.add(validateAndMaybeFixColumnType(descriptor,
+                                                          table,
+                                                          pkColumns.get(i).name.bytes,
+                                                          true,
+                                                          pkTypes.get(i),
+                                                          allowImplicitlyFrozenTuples,
+                                                          isForOfflineTool));
+            }
+            return updated;
+        }
+
+        public SerializationHeader toHeader(Descriptor descriptor, TableMetadata metadata) throws UnknownColumnException
+        {
+            return toHeader(descriptor.toString(), metadata, descriptor.version, false);
+        }
+
+        public SerializationHeader toHeader(String descriptor, TableMetadata metadata, Version sstableVersion, boolean isForOfflineTool) throws UnknownColumnException
         {
             Map<ByteBuffer, AbstractType<?>> typeMap = new HashMap<>(staticColumns.size() + regularColumns.size());
             boolean hasTypeMismatch = false;
@@ -360,13 +688,13 @@ public class SerializationHeader
                 for (Map.Entry<ByteBuffer, AbstractType<?>> e : map.entrySet())
                 {
                     ByteBuffer name = e.getKey();
-                    AbstractType<?> diskType = e.getValue();
-                    AbstractType<?> other = typeMap.put(name, diskType);
-                    if (other != null && !other.equals(diskType))
-                        throw new IllegalStateException("Column " + name + " occurs as both regular and static with types " + other + "and " + diskType);
+                    AbstractType<?> type = validateAndMaybeFixColumnType(descriptor, metadata, name, false, e.getValue(), sstableVersion.hasImplicitlyFrozenTuples(), isForOfflineTool);
+                    AbstractType<?> other = typeMap.put(name, type);
+                    if (other != null && !other.equals(type))
+                        throw new IllegalStateException("Column " + name + " occurs as both regular and static with types " + other + "and " + e.getValue());
 
                     ColumnMetadata column = metadata.getColumn(name);
-                    if (column == null || column.isStatic() != isStatic)
+                    if (column == null || column.isPrimaryKeyColumn() || column.isStatic() != isStatic)
                     {
                         // TODO: this imply we don't read data for a column we don't yet know about, which imply this is theoretically
                         // racy with column addition. Currently, it is up to the user to not write data before the schema has propagated
@@ -375,16 +703,40 @@ public class SerializationHeader
 
                         // If we don't find the definition, it could be we have data for a dropped column, and we shouldn't
                         // fail deserialization because of that. So we grab a "fake" ColumnDefinition that ensure proper
-                        // deserialization. The column will be ignore later on anyway.
-                        column = metadata.getDroppedColumn(name, isStatic);
-                        if (column == null)
+                        // deserialization. The column will be ignored later on anyway.
+                        ColumnMetadata droppedColumn = metadata.getDroppedColumn(name, isStatic);
+                        if (droppedColumn == null)
                             throw new UnknownColumnException("Unknown column " + UTF8Type.instance.getString(name) + " during deserialization");
+
+                        // Use the SSTable's validated type for the dropped column metadata instead of the
+                        // schema's type. This is critical because column ordering depends on isComplex() which depends
+                        // on the type's isMultiCell(). The SSTable's type has been validated and adjusted above
+                        // (via tryFix + schema-based isMultiCell correction for tuples), so it reflects the correct
+                        // frozen status for deserialization. Using the schema's type directly could have a different
+                        // isMultiCell, causing column order mismatches and data corruption.
+                        // We must also expand user types since droppedColumn() asserts that the type has no UDT refs.
+                        // expandUserTypes() preserves the isMultiCell() property which is what we need.
+                        AbstractType<?> expandedType = type.expandUserTypes();
+                        column = ColumnMetadata.droppedColumn(droppedColumn.ksName,
+                                                              droppedColumn.cfName,
+                                                              droppedColumn.name,
+                                                              expandedType,
+                                                              droppedColumn.kind,
+                                                              droppedColumn.getMask());
                     }
-                    if (!diskType.equals(column.type))
+                    if (!type.equals(column.type))
                         hasTypeMismatch = true;
                     builder.add(column);
                 }
             }
+
+            AbstractType<?> keyType = validateAndMaybeFixPartitionKeyType(descriptor, metadata, this.keyType, sstableVersion.hasImplicitlyFrozenTuples(), isForOfflineTool);
+            AbstractType<?>[] clusteringTypes = validateAndMaybeFixPKTypes(descriptor,
+                                                                           metadata,
+                                                                           metadata.clusteringColumns(),
+                                                                           Arrays.asList(this.clusteringTypes),
+                                                                           sstableVersion.hasImplicitlyFrozenTuples(),
+                                                                           isForOfflineTool).toArray(new AbstractType<?>[0]);
 
             // if all on-disk types match the current schema then we can use
             // fast column.type path on every cell read instead of doing a map lookup.
@@ -443,6 +795,28 @@ public class SerializationHeader
         {
             return stats;
         }
+
+        @SuppressWarnings("unused")
+        public Component withMigratedKeyspaces(Map<String, String> keyspaceMapping)
+        {
+            if (keyspaceMapping.isEmpty())
+                return this;
+
+            AbstractType<?> newKeyType = keyType.overrideKeyspace(ks -> keyspaceMapping.getOrDefault(ks, ks));
+            AbstractType<?>[] clusteringTypes = Arrays.stream(this.clusteringTypes).map(t -> t.overrideKeyspace(ks -> keyspaceMapping.getOrDefault(ks, ks))).toArray(AbstractType<?>[]::new);
+            LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns = this.staticColumns.entrySet().stream().collect(Collectors.toMap(
+                    Map.Entry::getKey,
+                    e -> e.getValue().overrideKeyspace(ks -> keyspaceMapping.getOrDefault(ks, ks)),
+                    (a, b) -> { throw new IllegalArgumentException("Duplicate key"); },
+                    LinkedHashMap::new));
+            LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns = this.regularColumns.entrySet().stream().collect(Collectors.toMap(
+                    Map.Entry::getKey,
+                    e -> e.getValue().overrideKeyspace(ks -> keyspaceMapping.getOrDefault(ks, ks)),
+                    (a, b) -> { throw new IllegalArgumentException("Duplicate key"); },
+                    LinkedHashMap::new));
+            return new Component(newKeyType, clusteringTypes, staticColumns, regularColumns, stats);
+        }
+
     }
 
     public interface ParameterizedSerializer<P>
@@ -627,8 +1001,8 @@ public class SerializationHeader
             AbstractType<?> keyType = typeSerializer.deserialize(in);
             AbstractType<?>[] clusteringTypes = typeSerializer.deserializeArray(in);
 
-            Map<ByteBuffer, AbstractType<?>> staticColumns = readColumnsWithType(in);
-            Map<ByteBuffer, AbstractType<?>> regularColumns = readColumnsWithType(in);
+            LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns = readColumnsWithType(in);
+            LinkedHashMap<ByteBuffer, AbstractType<?>> regularColumns = readColumnsWithType(in);
 
             return new Component(keyType, clusteringTypes, staticColumns, regularColumns, stats);
         }
@@ -667,10 +1041,10 @@ public class SerializationHeader
             return size;
         }
 
-        private Map<ByteBuffer, AbstractType<?>> readColumnsWithType(DataInputPlus in) throws IOException
+        private LinkedHashMap<ByteBuffer, AbstractType<?>> readColumnsWithType(DataInputPlus in) throws IOException
         {
             int length =  in.readUnsignedVInt32();
-            Map<ByteBuffer, AbstractType<?>> typeMap = new LinkedHashMap<>(length);
+            LinkedHashMap<ByteBuffer, AbstractType<?>> typeMap = new LinkedHashMap<>(length);
             for (int i = 0; i < length; i++)
             {
                 ByteBuffer name = ByteBufferUtil.readWithVIntLength(in);

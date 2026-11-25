@@ -20,8 +20,10 @@
  */
 package org.apache.cassandra.index;
 
+import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.Set;
@@ -53,6 +55,7 @@ import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -90,6 +93,12 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
+        public Collection<Index> listNotExcludedIndexes(IndexHints hints)
+        {
+            return Collections.emptyList();
+        }
+
+        @Override
         public Collection<Index.Group> listIndexGroups()
         {
             return Collections.emptySet();
@@ -108,7 +117,13 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
-        public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints indexHints)
+        public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
+        {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
         {
             return Optional.empty();
         }
@@ -150,11 +165,7 @@ public interface IndexRegistry extends Iterable<Index>
             @Override
             public void register(IndexRegistry registry)
             {
-            }
 
-            @Override
-            public void unregister(IndexRegistry registry)
-            {
             }
 
             @Override
@@ -264,13 +275,19 @@ public interface IndexRegistry extends Iterable<Index>
 
             @Nullable
             @Override
-            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata)
+            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount)
             {
                 return null;
             }
 
             @Override
-            public Set<Component> getComponents()
+            public Set<Component> componentsForNewSSTable()
+            {
+                return null;
+            }
+
+            @Override
+            public Set<Component> activeComponents(SSTableReader sstable)
             {
                 return null;
             }
@@ -281,7 +298,6 @@ public interface IndexRegistry extends Iterable<Index>
         {
         }
 
-        @Override
         public void unregisterIndex(Index index, Index.Group.Key groupKey)
         {
         }
@@ -305,13 +321,27 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
+        public Collection<Index> listNotExcludedIndexes(IndexHints hints)
+        {
+            return hints.excludes(index)
+                   ? Collections.emptyList()
+                   : Collections.singletonList(index);
+        }
+
+        @Override
         public Collection<Index.Group> listIndexGroups()
         {
             return Collections.singletonList(group);
         }
 
         @Override
-        public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints indexHints)
+        public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
+        {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
         {
             return Optional.empty();
         }
@@ -326,11 +356,8 @@ public interface IndexRegistry extends Iterable<Index>
     {
         registerIndex(index, new Index.Group.Key(index), () -> new SingletonIndexGroup(index));
     }
-
     void registerIndex(Index index, Index.Group.Key groupKey, Supplier<Index.Group> groupSupplier);
-
     void unregisterIndex(Index index, Index.Group.Key groupKey);
-
     Collection<Index.Group> listIndexGroups();
 
     Index getIndex(IndexMetadata indexMetadata);
@@ -346,13 +373,60 @@ public interface IndexRegistry extends Iterable<Index>
         return listIndexes().iterator();
     }
 
-    Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints hints);
+    /**
+     * Lists the indexes in this registry, minus the ones excluded by the specified {@link IndexHints}.
+     *
+     * @param hints the index hints with the indexes to exclude.
+     * @return the indexes in this registry that are not excluded by the hints.
+     */
+    Collection<Index> listNotExcludedIndexes(IndexHints hints);
 
     default boolean supportsMultipleIndexExpressions()
     {
         return false;
     }
 
+    default Optional<Index.Analyzer> getAnalyzerFor(ColumnMetadata column, Operator operator, ByteBuffer value)
+    {
+        for (Index index : listIndexes())
+        {
+            if (index.supportsExpression(column, operator))
+            {
+                Optional<Index.Analyzer> analyzer = index.getAnalyzer(value);
+                if (analyzer.isPresent())
+                    return analyzer;
+            }
+        }
+        return Optional.empty();
+    }
+
+    default Optional<Index.Analyzer> getAnalyzerFor(ColumnMetadata column, Operator operator, ByteBuffer value, IndexHints hints)
+    {
+        // != is the negation of =: although no index serves it on an analyzed column, it uses the analyzer of the
+        // indexes that serve = as a match (see getEqBehavior), and compares raw values otherwise, also where = is
+        // ambiguous, and on primary key columns, as = does where it restricts the key
+        if (operator == Operator.NEQ)
+        {
+            if (column.isPrimaryKeyColumn() || getEqBehavior(column, hints).behavior != EqBehavior.MATCH)
+                return Optional.empty();
+            operator = Operator.EQ;
+        }
+        return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(value));
+    }
+
+    Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator);
+
+    default Optional<Index> getBestIndexFor(RowFilter.Expression expression)
+    {
+        return getBestIndexFor(expression.column(), expression.operator());
+    }
+
+    Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints);
+
+    default Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints hints)
+    {
+        return getBestIndexFor(expression.column(), expression.operator(), hints);
+    }
     /**
      * Called at write time to ensure that values present in the update
      * are valid according to the rules of all registered indexes which
@@ -384,5 +458,91 @@ public interface IndexRegistry extends Iterable<Index>
             return EMPTY;
 
         return vtable.indexes();
+    }
+
+    enum EqBehavior
+    {
+        EQ,
+        MATCH,
+        AMBIGUOUS
+    }
+
+    class EqBehaviorIndexes
+    {
+        public EqBehavior behavior;
+        public final Collection<Index> eqIndexes;
+        public final Collection<Index> matchIndexes;
+
+        private EqBehaviorIndexes(Collection<Index> eqIndexes, Collection<Index> matchIndexes, EqBehavior behavior)
+        {
+            this.eqIndexes = eqIndexes;
+            this.matchIndexes = matchIndexes;
+            this.behavior = behavior;
+        }
+
+        public static EqBehaviorIndexes eq(Collection<Index> eqIndexes)
+        {
+            return new EqBehaviorIndexes(eqIndexes, null, EqBehavior.EQ);
+        }
+
+        public static EqBehaviorIndexes match(Collection<Index> eqAndMatchIndexes)
+        {
+            return new EqBehaviorIndexes(eqAndMatchIndexes, eqAndMatchIndexes, EqBehavior.MATCH);
+        }
+
+        public static EqBehaviorIndexes ambiguous(Collection<Index> firstEqIndexes, Collection<Index> secondEqIndexes)
+        {
+            return new EqBehaviorIndexes(firstEqIndexes, secondEqIndexes, EqBehavior.AMBIGUOUS);
+        }
+    }
+
+    /**
+     * @return
+     * - AMBIGUOUS if an index that is not excluded by the hints supports EQ and a different one, also not excluded by
+     *   the hints, supports both EQ and ANALYZER_MATCHES. If one of the indexes is included by the hints, the behavior
+     *   is not AMBIGUOUS.
+     * - MATCHES if it's not AMBIGUOUS and an index supports both EQ and ANALYZER_MATCHES
+     * - otherwise EQ
+     */
+    default EqBehaviorIndexes getEqBehavior(ColumnMetadata cm, IndexHints hints)
+    {
+        Set<Index> eqOnlyIndexes = new HashSet<>();
+        Set<Index> eqAndMatchIndexes = new HashSet<>();
+
+        for (Index index : listNotExcludedIndexes(hints))
+        {
+            boolean supportsEq = index.supportsExpression(cm, Operator.EQ);
+            boolean supportsMatches = index.supportsExpression(cm, Operator.ANALYZER_MATCHES);
+            // This is an edge case due to the NON_DAEMON IndexRegistry, which doesn't have index metadata and
+            // which uses regular equality by convention.
+            boolean hasIndexMetadata = index.getIndexMetadata() != null;
+
+            // Categorize indexes based on their capabilities
+            if (supportsEq && supportsMatches && hasIndexMetadata)
+                eqAndMatchIndexes.add(index);
+            else if (supportsEq)
+                eqOnlyIndexes.add(index);
+        }
+
+        // we should consider the user-provided index hints, which can be used to disambiguate EQ queries
+        boolean prefersEq = hints.includesAnyOf(eqOnlyIndexes);
+        boolean prefersMatch = hints.includesAnyOf(eqAndMatchIndexes);
+
+        // If we have indexes supporting only EQ and indexes supporting both, return AMBIGUOUS,
+        // unless the index hints prefer one index over the other.
+        if (!eqOnlyIndexes.isEmpty() && !eqAndMatchIndexes.isEmpty())
+        {
+            if (prefersMatch == prefersEq)
+                return EqBehaviorIndexes.ambiguous(eqOnlyIndexes, eqAndMatchIndexes);
+
+            return prefersMatch ? EqBehaviorIndexes.match(eqAndMatchIndexes) : EqBehaviorIndexes.eq(eqOnlyIndexes);
+        }
+
+        // If we have indexes supporting both EQ and MATCHES, return MATCHES
+        if (!eqAndMatchIndexes.isEmpty())
+            return EqBehaviorIndexes.match(eqAndMatchIndexes);
+
+        // Otherwise return EQ
+        return EqBehaviorIndexes.eq(eqOnlyIndexes);
     }
 }

@@ -54,6 +54,7 @@
                  <exclude name="pylib/cqlshlib/test/config/sslhandling*.config"/>
                  <exclude NAME="src/resources/org/apache/cassandra/cql3/reserved_keywords.txt"/>
                  <exclude NAME="src/resources/org/apache/cassandra/index/sasi/analyzer/filter/*.txt"/>
+                 <exclude name="test/conf/bigtable.yaml"/>
                  <exclude name="test/conf/cdc.yaml"/>
                  <exclude name="test/conf/commitlog*.yaml"/>
                  <exclude name="test/conf/system_keyspaces_directory.yaml"/>
@@ -61,6 +62,9 @@
                  <exclude name="test/conf/unit-test-conf/test-native-port.yaml"/>
                  <exclude name="test/resources/data/config/YamlConfigurationLoaderTest/*.yaml"/>
                  <exclude name="test/resources/nodetool/help/**"/>
+                 <exclude name="test/resources/mockito-extensions/org.mockito.plugins.MockMaker"/>
+                 <exclude name="test/resources/schema/schema_validation_tests/**/*.crc32"/>
+                 <exclude name="test/resources/schema/schema_validation_tests/**/*.db"/>
                  <exclude name="tools/cqlstress-*.yaml"/>
                  <!-- test data -->
                  <exclude name="pylib/cqlshlib/test/test_authproviderhandling_config/*"/>
@@ -73,8 +77,10 @@
                  <exclude name="test/data/**/*.bin"/>
                  <exclude name="test/data/**/*.db"/>
                  <exclude name="test/data/**/*.sha1"/>
+                 <exclude name="test/data/**/*.keep"/>
                  <exclude name="test/data/CASSANDRA-15313/lz4-jvm-crash-failure.txt"/>
                  <exclude name="test/data/jmxdump/cassandra-*-jmx.yaml"/>
+                 <exclude name=".github/**"/>
                  <!-- Documentation files -->
                  <exclude name=".github/pull_request_template.md"/>
                  <exclude name=".github/workflows/**.yaml"/>
@@ -85,6 +91,8 @@
                  <exclude NAME="CASSANDRA-14092.txt"/>
                  <exclude NAME="debian/TODO"/>
                  <exclude NAME="accord_demo.txt"/>
+                 <exclude NAME="doc/unified_compaction_level_formula.svg"/>
+                 <exclude NAME="src/java/org/apache/cassandra/db/compaction/unified/*.svg"/>
                  <!-- legal files -->
                  <exclude NAME="NOTICE.txt"/>
                  <exclude NAME="LICENSE.txt"/>
@@ -99,6 +107,9 @@
                  <exclude NAME="debian/control"/>
                  <exclude NAME="debian/dirs"/>
                  <exclude NAME="debian/patches/series"/>
+                 <exclude NAME="update-history/**"/>
+                 <exclude NAME="tools/analytics/plot_adaptive.gnu"/>
+                 <exclude NAME="tools/analytics/plot_static.gnu"/>
             </fileset>
         </rat:report>
         <exec executable="grep" outputproperty="rat.failed.files" failifexecutionfails="false">

@@ -18,14 +18,11 @@
 
 package org.apache.cassandra.service.reads;
 
-
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.transform.MorePartitions;
 import org.apache.cassandra.db.transform.Transformation;
-import org.apache.cassandra.locator.Replica;
-import org.apache.cassandra.transport.Dispatcher;
 
 /**
  * We have a potential short read if the result from a given node contains the requested number of rows
@@ -39,27 +36,41 @@ import org.apache.cassandra.transport.Dispatcher;
  */
 public class ShortReadProtection
 {
-    public static UnfilteredPartitionIterator extend(Replica source,
-                                                     Runnable preFetchCallback,
-                                                     UnfilteredPartitionIterator partitions,
-                                                     ReadCommand command,
-                                                     DataLimits.Counter mergedResultCounter,
-                                                     ReadCoordinator coordinator,
-                                                     Dispatcher.RequestTime requestTime,
-                                                     boolean enforceStrictLiveness)
+    // the most rows or partitions that a growing request asks a replica for (see fetchSize)
+    static final int MAX_NON_STRICT_FETCH_SIZE = 4096;
+
+    /**
+     * Returns the number of rows or partitions that short read protection should request from a replica. For reads that
+     * grow their requests (see {@link #growsFetches}), each request asks for twice as many as the previous one, up to
+     * {@link #MAX_NON_STRICT_FETCH_SIZE}, and never fewer than are missing, as asking for the missing rows only would
+     * take a round trip per that many rows. Requests keep the byte and per-partition limits of the read.
+     */
+    static int fetchSize(ReadCommand command, int missing, int previous)
     {
-        DataLimits.Counter singleResultCounter = command.limits().newCounter(command.nowInSec(),
-                                                                             false,
-                                                                             command.selectsFullPartition(),
-                                                                             enforceStrictLiveness).onlyCount();
+        if (previous <= 0 || !growsFetches(command))
+            return missing;
 
-        ShortReadPartitionsProtection protection = new ShortReadPartitionsProtection(coordinator, command,
-                                                                                     source,
-                                                                                     preFetchCallback,
-                                                                                     singleResultCounter,
-                                                                                     mergedResultCounter,
-                                                                                     requestTime);
+        return Math.max(missing, (int) Math.min(MAX_NON_STRICT_FETCH_SIZE, 2L * previous));
+    }
 
+    /**
+     * Whether short read protection grows its requests for the given read (see {@link #fetchSize}): if its row filter
+     * isn't strict, or if it has a row filter and replica filtering protection would read whole partitions from every
+     * replica (this tests the row filter, so reads that skip replica filtering protection grow their requests too).
+     */
+    static boolean growsFetches(ReadCommand command)
+    {
+        if (!command.rowFilter().isStrict())
+            return true;
+
+        return !command.rowFilter().isEmpty() && ReplicaFilteringProtection.consumesEntirePartitions(command);
+    }
+
+    public static UnfilteredPartitionIterator extend(UnfilteredPartitionIterator partitions,
+                                                     ReadCommand command,
+                                                     ShortReadPartitionsProtection protection,
+                                                     DataLimits.Counter singleResultCounter)
+    {
         /*
          * The order of extention and transformations is important here. Extending with more partitions has to happen
          * first due to the way BaseIterator.hasMoreContents() works: only transformations applied after extension will

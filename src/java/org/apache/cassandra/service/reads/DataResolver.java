@@ -50,7 +50,9 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.reads.repair.RepairedDataTracker;
@@ -65,18 +67,25 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private final boolean enforceStrictLiveness;
     public final ReadRepair<E, P> readRepair;
     private final boolean trackRepairedStatus;
+    protected final QueryInfoTracker.ReadTracker readTracker;
 
-    public DataResolver(ReadCoordinator coordinator, ReadCommand command, Supplier<? extends P> replicaPlan, ReadRepair<E, P> readRepair, Dispatcher.RequestTime requestTime)
+    public DataResolver(ReadCoordinator coordinator,
+                        ReadCommand command,
+                        Supplier<? extends P> replicaPlan,
+                        ReadRepair<E, P> readRepair,
+                        Dispatcher.RequestTime requestTime,
+                        QueryInfoTracker.ReadTracker readTracker)
     {
-        this(coordinator, command, replicaPlan, readRepair, requestTime, false);
+        this(coordinator, command, replicaPlan, readRepair, requestTime, false, readTracker);
     }
 
-    public DataResolver(ReadCoordinator coordinator, ReadCommand command, Supplier<? extends P> replicaPlan, ReadRepair<E, P> readRepair, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus)
+    public DataResolver(ReadCoordinator coordinator, ReadCommand command, Supplier<? extends P> replicaPlan, ReadRepair<E, P> readRepair, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus, QueryInfoTracker.ReadTracker readTracker)
     {
         super(coordinator, command, replicaPlan, requestTime);
         this.enforceStrictLiveness = command.metadata().enforceStrictLiveness();
         this.readRepair = readRepair;
         this.trackRepairedStatus = trackRepairedStatus;
+        this.readTracker = readTracker;
     }
 
     public PartitionIterator getData()
@@ -120,17 +129,19 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             });
         }
 
-        if (usesReplicaFilteringProtection())
-            return resolveWithReplicaFilteringProtection(replicas, repairedDataTracker);
+        if (!needsReplicaFilteringProtection())
+        {
+            ResolveContext context = new ResolveContext(replicas, true);
+            return resolveWithReadRepair(context,
+                                         i -> shortReadProtectedResponse(i, context, runOnShortRead),
+                                         UnaryOperator.identity(),
+                                         repairedDataTracker);
+        }
 
-        ResolveContext context = new ResolveContext(replicas, true);
-        return resolveWithReadRepair(context,
-                                     i -> shortReadProtectedResponse(i, context, runOnShortRead),
-                                     UnaryOperator.identity(),
-                                     repairedDataTracker);
+        return resolveWithReplicaFilteringProtection(replicas, repairedDataTracker);
     }
 
-    private boolean usesReplicaFilteringProtection()
+    private boolean needsReplicaFilteringProtection()
     {
         if (command.rowFilter().isEmpty())
             return false;
@@ -139,15 +150,19 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             return false;
 
         Index.QueryPlan queryPlan = command.indexQueryPlan();
-        if (queryPlan == null)
+        IndexMetadata indexMetadata = queryPlan == null ? null : queryPlan.getFirst().getIndexMetadata();
+
+        if (indexMetadata == null || !indexMetadata.isCustom())
+        {
             return true;
+        }
 
         return queryPlan.supportsReplicaFilteringProtection(command.rowFilter());
     }
 
-    private class ResolveContext
+    protected class ResolveContext
     {
-        private final E replicas;
+        public final E replicas;
         private final DataLimits.Counter mergedResultCounter;
 
         /**
@@ -162,35 +177,43 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                                                                    command.selectsFullPartition(),
                                                                    enforceStrictLiveness);
 
-            // In case of top-k query, do not trim reconciled rows here because QueryPlan#postProcessor()
-            // needs to compare all rows. Also avoid enforcing the limit if explicitly requested.
+            // In case of top-k query, do not trim reconciled rows here because QueryPlan#postProcessor() needs to compare all rows
             if (command.isTopK() || !enforceLimits)
                 this.mergedResultCounter.onlyCount();
         }
 
         private boolean needsReadRepair()
         {
-            // Each replica may return different estimated top-K rows, it doesn't mean data is not replicated.
-            // Even though top-K queries are limited to CL ONE & LOCAL-ONE, they use the ScanAllRangesCommandIterator
-            // that combines the separate replica plans of each data range into a single replica plan. This is an
-            // optimisation but can result in the number of replicas being > 1.
+            // each replica may return different estimated top-K rows, it doesn't mean data is not replicated.
             if (command.isTopK())
                 return false;
 
             return replicas.size() > 1;
         }
 
-        private boolean needShortReadProtection()
+        public DataLimits.Counter mergedResultCounter()
+        {
+            return mergedResultCounter;
+        }
+
+        public boolean needShortReadProtection()
         {
             // SRP doesn't make sense for top-k which needs to re-query replica with larger limit instead of fetching more partitions
             if (command.isTopK())
                 return false;
 
-            // If we have only one result, there is no read repair to do, and we can't get short reads
-            // Also, so-called "short reads" stems from nodes returning only a subset of the results they have for a
-            // partition due to the limit, but that subset not being enough post-reconciliation. So if we don't have limit,
-            // don't bother protecting against short reads.
-            return replicas.size() > 1 && !command.limits().isUnlimited();
+            // So-called "short reads" stem from nodes returning only a subset of the results they have for a
+            // partition due to the limit, but that subset not being enough post-reconciliation. So if we don't have
+            // a limit, don't bother protecting against short reads.
+            if (command.limits().isUnlimited())
+                return false;
+
+            // A single result needs no reconciliation, so it can't be short, unless the replica returned rows that
+            // don't match the row filter for us to filter out (CASSANDRA-19018): it stopped at the limit counting
+            // them, so it can have more matching rows, which we have to ask for. This happens when the consistency
+            // level needs reconciliation but reads a single replica, such as LOCAL_QUORUM in a datacenter with one
+            // replica.
+            return replicas.size() > 1 || command.returnsCandidateRows();
         }
     }
 
@@ -200,20 +223,26 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         UnfilteredPartitionIterator getResponse(int i);
     }
 
-    private UnfilteredPartitionIterator shortReadProtectedResponse(int i, ResolveContext context, @Nullable Runnable onShortRead)
+    protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, ResolveContext context, @Nullable Runnable onShortRead)
     {
         UnfilteredPartitionIterator originalResponse = responses.get(i).payload.makeIterator(command);
 
-        return context.needShortReadProtection()
-               ? ShortReadProtection.extend(context.replicas.get(i),
-                                            () -> { responses.clearUnsafe(i); if (onShortRead != null) onShortRead.run(); },
-                                            originalResponse,
-                                            command,
-                                            context.mergedResultCounter,
-                                            coordinator,
-                                            requestTime,
-                                            enforceStrictLiveness)
-               : originalResponse;
+        if (context.needShortReadProtection())
+        {
+            DataLimits.Counter singleResultCounter = command.createLimitedCounter(false);
+            return ShortReadProtection.extend(originalResponse,
+                                              command,
+                                              new ShortReadPartitionsProtection(coordinator,
+                                                                                command,
+                                                                                context.replicas.get(i),
+                                                                                originalResponse,
+                                                                                () -> { responses.clearUnsafe(i); if (onShortRead != null) onShortRead.run(); },
+                                                                                singleResultCounter,
+                                                                                context.mergedResultCounter(),
+                                                                                requestTime),
+                                              singleResultCounter);
+        }
+        return originalResponse;
     }
 
     private PartitionIterator resolveWithReadRepair(ResolveContext context,
@@ -228,7 +257,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             listener = wrapMergeListener(readRepair.getMergeListener(sources), sources, repairedDataTracker);
         }
 
-        return resolveInternal(context, listener, responseProvider, preCountFilter);
+        return resolveInternal(context, listener, responseProvider, preCountFilter, readTracker);
     }
 
     private PartitionIterator resolveWithReplicaFilteringProtection(E replicas, RepairedDataTracker repairedDataTracker)
@@ -250,26 +279,31 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         //   3) After a "complete" row is materialized, it must pass the row filter supplied by the original query
         //      before it counts against the limit. If this "pre-count" filter causes a short read, additional rows
         //      will be fetched from the first-phase iterator.
+        // The first phase doesn't apply its merged result counter; replica filtering protection counts in it the rows
+        // that the second phase returns as they are (see ReplicaFilteringProtection.CompleteRows).
 
+        ResolveContext firstPhaseContext = new ResolveContext(replicas, false);
+        UnaryOperator<PartitionIterator> filter = preCountFilterForReplicaFilteringProtection();
         ReplicaFilteringProtection<E> rfp = new ReplicaFilteringProtection<>(coordinator, replicaPlan().keyspace(),
                                                                              command,
                                                                              replicaPlan().consistencyLevel(),
                                                                              requestTime,
                                                                              replicas,
+                                                                             filter,
                                                                              DatabaseDescriptor.getCachedReplicaRowsWarnThreshold(),
-                                                                             DatabaseDescriptor.getCachedReplicaRowsFailThreshold());
+                                                                             DatabaseDescriptor.getCachedReplicaRowsFailThreshold(),
+                                                                             firstPhaseContext.mergedResultCounter);
 
-        // We need separate contexts, as each context has his own counter
-        ResolveContext firstPhaseContext = new ResolveContext(replicas, false);
         PartitionIterator firstPhasePartitions = resolveInternal(firstPhaseContext,
                                                                  rfp.mergeController(),
                                                                  i -> shortReadProtectedResponse(i, firstPhaseContext, null),
-                                                                 null);
+                                                                 null,
+                                                                 QueryInfoTracker.ReadTracker.NOOP);
 
         ResolveContext secondPhaseContext = new ResolveContext(replicas, true);
         PartitionIterator completedPartitions = resolveWithReadRepair(secondPhaseContext,
                                                                       i -> rfp.queryProtectedPartitions(firstPhasePartitions, i),
-                                                                      preCountFilterForReplicaFilteringProtection(),
+                                                                      filter,
                                                                       repairedDataTracker);
 
         // Ensure that the RFP instance has a chance to record metrics when the iterator closes.
@@ -282,19 +316,18 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         if (!command.rowFilter().hasNonKeyExpression())
             return results -> results;
 
-        return results -> {
-            Index.Searcher searcher = command.indexSearcher();
-            // in case of "ALLOW FILTERING" without index
-            if (searcher == null)
-                return command.rowFilter().filter(results, command.metadata(), command.nowInSec());
-            return searcher.filterReplicaFilteringProtection(results);
-        };
+        return results -> command.rowFilter().filter(results, command.metadata(), command.nowInSec());
     }
 
+    /**
+     * Uses the provided {@link org.apache.cassandra.service.QueryInfoTracker.ReadTracker} as internal calls
+     * may be not tracked, e.g. the first phase of RFP.
+     */
     private PartitionIterator resolveInternal(ResolveContext context,
                                               UnfilteredPartitionIterators.MergeListener mergeListener,
                                               ResponseProvider responseProvider,
-                                              @Nullable UnaryOperator<PartitionIterator> preCountFilter)
+                                              @Nullable UnaryOperator<PartitionIterator> preCountFilter,
+                                              QueryInfoTracker.ReadTracker resolveReadTracker)
     {
         int count = context.replicas.size();
         List<UnfilteredPartitionIterator> results = new ArrayList<>(count);
@@ -316,6 +349,10 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
          */
 
         UnfilteredPartitionIterator merged = UnfilteredPartitionIterators.merge(results, mergeListener);
+        if (!QueryInfoTracker.ReadTracker.NOOP.equals(resolveReadTracker) && !QueryInfoTracker.LWTWriteTracker.NOOP.equals(resolveReadTracker))
+        {
+            merged = Transformation.apply(merged, new ReadTrackingTransformation(resolveReadTracker));
+        }
         Filter filter = new Filter(command.nowInSec(), command.metadata().enforceStrictLiveness());
         FilteredPartitions filtered = FilteredPartitions.filter(merged, filter);
 

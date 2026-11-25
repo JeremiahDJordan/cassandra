@@ -18,8 +18,8 @@
 package org.apache.cassandra.repair.messages;
 
 import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +29,7 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterators;
 
 import org.slf4j.Logger;
@@ -45,6 +46,8 @@ import org.apache.cassandra.metrics.RepairMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.INodeInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.service.WaitStrategy;
@@ -54,6 +57,8 @@ import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.REPAIR_ALWAYS_CONSIDER_TIMEOUTS_SUPPORTED;
+
 /**
  * Base class of all repair related request/response messages.
  *
@@ -61,12 +66,13 @@ import org.apache.cassandra.utils.concurrent.Future;
  */
 public abstract class RepairMessage
 {
-    private enum ErrorHandling { NONE, TIMEOUT, RETRY }
+    @VisibleForTesting
+    enum ErrorHandling { NONE, TIMEOUT, RETRY }
     @VisibleForTesting
     static final CassandraVersion SUPPORTS_RETRY = new CassandraVersion("5.0.0-alpha2.SNAPSHOT");
     private static final Map<Verb, CassandraVersion> VERB_TIMEOUT_VERSIONS;
     public static final Set<Verb> ALLOWS_RETRY;
-    private static final Set<Verb> SUPPORTS_RETRY_WITHOUT_VERSION_CHECK = Collections.unmodifiableSet(EnumSet.of(Verb.CLEANUP_MSG));
+    private static final Set<Verb> SUPPORTS_RETRY_WITHOUT_VERSION_CHECK = Collections.unmodifiableSet(ImmutableSet.of(Verb.CLEANUP_MSG));
     public static final RequestCallback<Object> NOOP_CALLBACK = new RequestCallback<>()
     {
         @Override
@@ -83,7 +89,7 @@ public abstract class RepairMessage
     static
     {
         CassandraVersion timeoutVersion = new CassandraVersion("4.0.7-SNAPSHOT");
-        EnumMap<Verb, CassandraVersion> map = new EnumMap<>(Verb.class);
+        HashMap<Verb, CassandraVersion> map = new HashMap<>();
         map.put(Verb.VALIDATION_REQ, timeoutVersion);
         map.put(Verb.SYNC_REQ, timeoutVersion);
         map.put(Verb.VALIDATION_RSP, SUPPORTS_RETRY);
@@ -97,7 +103,7 @@ public abstract class RepairMessage
         map.put(Verb.FAILED_SESSION_MSG, SUPPORTS_RETRY);
         VERB_TIMEOUT_VERSIONS = Collections.unmodifiableMap(map);
 
-        EnumSet<Verb> allowsRetry = EnumSet.noneOf(Verb.class);
+        Set<Verb> allowsRetry = new HashSet<>();
         allowsRetry.add(Verb.PREPARE_MSG);
         allowsRetry.add(Verb.VALIDATION_REQ);
         allowsRetry.add(Verb.VALIDATION_RSP);
@@ -129,6 +135,12 @@ public abstract class RepairMessage
     public TimeUUID parentRepairSession()
     {
         return desc.parentSessionId;
+    }
+
+    @Override
+    public String toString()
+    {
+        return getClass().getSimpleName() + (desc != null ? "{desc=" + desc + '}' : "{}");
     }
 
     public interface RepairFailureCallback
@@ -271,15 +283,24 @@ public abstract class RepairMessage
         sendMessageWithRetries(ctx, allowRetry, request, verb, endpoint, callback);
     }
 
-    private static ErrorHandling errorHandlingSupported(SharedContext ctx, InetAddressAndPort from, Verb verb, TimeUUID parentSessionId)
+    @VisibleForTesting
+    static ErrorHandling errorHandlingSupported(SharedContext ctx, InetAddressAndPort from, Verb verb, TimeUUID parentSessionId)
     {
         if (SUPPORTS_RETRY_WITHOUT_VERSION_CHECK.contains(verb))
             return ErrorHandling.RETRY;
         // Repair in mixed mode isn't fully supported, but also not activally blocked... so in the common case all participants
         // will be on the same version as this instance, so can avoid the lookup from gossip
-        CassandraVersion remoteVersion = ctx.gossiper().getReleaseVersion(from);
+        CassandraVersion remoteVersion = Nodes.localOrPeerInfoOpt(from).map(INodeInfo::getReleaseVersion).orElse(null);
         if (remoteVersion == null)
         {
+            /*
+             * In CNDB, repair services won't be added to the Nodes.peers() map, so there's no clear way
+             * to check the version of the remote peer. This is the reason why a system property is introduced
+             * to skip the version check, in case it's known that the deployed C* version supports repair message
+             * timeouts.
+             */
+            if (areTimeoutsAlwaysSupported())
+                return ErrorHandling.RETRY;
             if (VERB_TIMEOUT_VERSIONS.containsKey(verb))
             {
                 logger.warn("[#{}] Not failing repair due to remote host {} not supporting repair message timeouts (version is unknown)", parentSessionId, from);
@@ -290,7 +311,7 @@ public abstract class RepairMessage
         if (remoteVersion.compareTo(SUPPORTS_RETRY) >= 0)
             return ErrorHandling.RETRY;
         CassandraVersion timeoutVersion = VERB_TIMEOUT_VERSIONS.get(verb);
-        if (timeoutVersion == null || remoteVersion.compareTo(timeoutVersion) >= 0)
+        if (timeoutVersion == null || remoteVersion.compareTo(timeoutVersion, true) >= 0)
             return ErrorHandling.TIMEOUT;
         return ErrorHandling.NONE;
     }
@@ -304,5 +325,10 @@ public abstract class RepairMessage
     public static void sendAck(SharedContext ctx, Message<? extends RepairMessage> message)
     {
         ctx.messaging().send(message.emptyResponse(), message.from());
+    }
+
+    private static boolean areTimeoutsAlwaysSupported()
+    {
+        return REPAIR_ALWAYS_CONSIDER_TIMEOUTS_SUPPORTED.getBoolean();
     }
 }

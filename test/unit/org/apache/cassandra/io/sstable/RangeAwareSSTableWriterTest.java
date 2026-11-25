@@ -26,10 +26,12 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -47,8 +49,11 @@ public class RangeAwareSSTableWriterTest
     @BeforeClass
     public static void defineSchema() throws Exception
     {
-        DatabaseDescriptor.daemonInitialization();
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
+        DatabaseDescriptor.daemonInitialization(() -> {
+            Config config = DatabaseDescriptor.loadConfig();
+            config.partitioner = Murmur3Partitioner.class.getName();
+            return config;
+        });
         SchemaLoader.cleanupAndLeaveDirs();
         ServerTestUtils.prepareServerNoRegister();
         SchemaLoader.createKeyspace(KEYSPACE1,
@@ -68,7 +73,7 @@ public class RangeAwareSSTableWriterTest
         SchemaLoader.insertData(KEYSPACE1, CF_STANDARD, 0, 1);
         Util.flush(cfs);
 
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         RangeAwareSSTableWriter writer = new RangeAwareSSTableWriter(cfs,
                                                                      0,
@@ -76,6 +81,7 @@ public class RangeAwareSSTableWriterTest
                                                                      null,
                                                                      false,
                                                                      DatabaseDescriptor.getSelectedSSTableFormat(),
+                                                                     IntervalSet.empty(),
                                                                      0,
                                                                      0,
                                                                      txn,

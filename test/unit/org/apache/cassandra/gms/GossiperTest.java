@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -47,22 +48,35 @@ import org.quicktheories.impl.Constraint;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.gms.VersionedValue.VersionedValueFactory;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.CassandraGenerators;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.when;
 import static org.quicktheories.QuickTheory.qt;
 
 public class GossiperTest
@@ -82,6 +96,9 @@ public class GossiperTest
         GOSSIP_DISABLE_THREAD_VALIDATION.setBoolean(true);
         CommitLog.instance.start();
     }
+
+    final VersionedValueFactory factory = new VersionedValueFactory(null);
+
 
     @Before
     public void setup()
@@ -168,8 +185,8 @@ public class GossiperTest
     @Test
     public void testDuplicatedStateUpdate() throws Exception
     {
-        VersionedValue.VersionedValueFactory valueFactory =
-            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+        VersionedValueFactory valueFactory =
+        new VersionedValueFactory(DatabaseDescriptor.getPartitioner());
 
         SimpleStateChangeListener stateChangeListener = null;
         Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
@@ -331,8 +348,8 @@ public class GossiperTest
     @Test
     public void testNotFireDuplicatedNotificationsWithUpdateContainsOldAndNewState() throws UnknownHostException
     {
-        VersionedValue.VersionedValueFactory valueFactory =
-            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+        VersionedValueFactory valueFactory =
+        new VersionedValueFactory(DatabaseDescriptor.getPartitioner());
 
         Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
         for (InetAddressAndPort host : hosts)
@@ -540,6 +557,204 @@ public class GossiperTest
         {
             assert(false);
             return new ArrayList<>();
+        }
+    }
+
+    @Test
+    public void testShutdownMarksNodeAsDead() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+
+            EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            HeartBeatState initialRemoteHeartBeat = initialRemoteState.getHeartBeatState();
+
+            // Util.createInitialRing should have initialized remoteHost's HeartBeatState's generation to 1
+            assertEquals(initialRemoteHeartBeat.getGeneration(), 1);
+
+            VersionedValueFactory factory = new VersionedValueFactory(null);
+            HeartBeatState proposedRemoteHeartBeat = new HeartBeatState(initialRemoteHeartBeat.getGeneration() + Gossiper.MAX_GENERATION_DIFFERENCE + 1);
+            EndpointState proposedRemoteState = new EndpointState(proposedRemoteHeartBeat);
+            proposedRemoteState.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+
+            assertTrue(Gossiper.instance.isAlive(remoteHostAddress));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, proposedRemoteState));
+            assertFalse(Gossiper.instance.isAlive(remoteHostAddress));
+        }
+        finally
+        {
+            // clean up the gossip states
+            Gossiper.instance.endpointStateMap.clear();
+        }
+
+    }
+
+    @Test
+    public void testShutdownStateIsWiredToNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+
+            UUID schemaAtShutdown = UUID.randomUUID();
+            EndpointState shutdownState = new EndpointState(new HeartBeatState(initialRemoteState.getHeartBeatState().getGeneration()));
+            shutdownState.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+            shutdownState.addApplicationState(ApplicationState.SCHEMA, factory.schema(schemaAtShutdown));
+            Gossiper.instance.markAsShutdown(remoteHostAddress, shutdownState);
+
+            assertFalse(Gossiper.instance.isAlive(remoteHostAddress));
+            // the state from the shutdown message reaches Nodes...
+            assertEquals(schemaAtShutdown, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // ...and so do later changes to it
+            UUID laterSchema = UUID.randomUUID();
+            Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress).addApplicationState(ApplicationState.SCHEMA, factory.schema(laterSchema));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // while the state it replaced no longer updates Nodes
+            initialRemoteState.addApplicationState(ApplicationState.SCHEMA, factory.schema(UUID.randomUUID()));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+        }
+        finally
+        {
+            // clean up the gossip states
+            Gossiper.instance.endpointStateMap.clear();
+        }
+    }
+
+    @Test
+    public void testShutdownStateOfRemovedEndpointStaysOutOfNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        InetAddressAndPort remoteHostAddress = hosts.get(1);
+        try
+        {
+            EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            assertTrue(Nodes.peers().get(remoteHostAddress).isExisting());
+
+            // what StorageService.removeEndpoint does: keep the gossip state but unwire it, and remove the peer
+            Gossiper.instance.removeEndpoint(remoteHostAddress);
+            SystemKeyspace.removeEndpoint(remoteHostAddress);
+            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
+            assertNotNull(Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress));
+
+            EndpointState shutdownState = new EndpointState(new HeartBeatState(initialRemoteState.getHeartBeatState().getGeneration()));
+            shutdownState.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+            shutdownState.addApplicationState(ApplicationState.HOST_ID, factory.hostId(hostIds.get(1)));
+            shutdownState.addApplicationState(ApplicationState.SCHEMA, factory.schema(UUID.randomUUID()));
+            Gossiper.instance.markAsShutdown(remoteHostAddress, shutdownState);
+
+            // the shutdown state of a removed endpoint doesn't bring the peer back into Nodes
+            assertFalse(Gossiper.instance.isAlive(remoteHostAddress));
+            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
+        }
+        finally
+        {
+            // clean up the gossip states and the quarantine left by removeEndpoint
+            Gossiper.instance.endpointStateMap.clear();
+            Gossiper.instance.unsafeAnnulEndpoint(remoteHostAddress);
+        }
+    }
+
+    @Test
+    public void testTokenRemovedStateOfRemovedEndpointStaysOutOfNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        InetAddressAndPort remoteHostAddress = hosts.get(1);
+        try
+        {
+            assertTrue(Nodes.peers().get(remoteHostAddress).isExisting());
+
+            // what StorageService.removeNode does: excise the endpoint, which keeps the gossip state but unwires it
+            // and removes the peer...
+            Gossiper.instance.removeEndpoint(remoteHostAddress);
+            SystemKeyspace.removeEndpoint(remoteHostAddress);
+            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
+
+            // ...then advertise the removal
+            Gossiper.instance.advertiseTokenRemoved(remoteHostAddress, hostIds.get(1));
+
+            // the removed state is gossiped, but doesn't bring the peer back into Nodes, nor its tokens into the ring
+            // that is loaded on restart
+            EndpointState removedState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            assertEquals(VersionedValue.REMOVED_TOKEN, removedState.getStatus());
+            assertFalse(removedState.hasUpdater());
+            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
+            assertFalse(SystemKeyspace.loadTokens().containsKey(remoteHostAddress));
+        }
+        finally
+        {
+            // clean up the gossip states and the quarantine left by removeEndpoint
+            Gossiper.instance.endpointStateMap.clear();
+            Gossiper.instance.unsafeAnnulEndpoint(remoteHostAddress);
+        }
+    }
+
+    @Test
+    public void testTokenRemovedStateOfRingMemberStaysWiredToNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        InetAddressAndPort remoteHostAddress = hosts.get(1);
+        try
+        {
+            // what StorageService.forceRemoveCompletion does: advertise the removal before excising the endpoint
+            Gossiper.instance.advertiseTokenRemoved(remoteHostAddress, hostIds.get(1));
+
+            EndpointState removedState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            assertEquals(VersionedValue.REMOVED_TOKEN, removedState.getStatus());
+            assertTrue(removedState.hasUpdater());
+            assertTrue(Nodes.peers().get(remoteHostAddress).isExisting());
+
+            // the excise that follows removes the peer
+            Gossiper.instance.removeEndpoint(remoteHostAddress);
+            SystemKeyspace.removeEndpoint(remoteHostAddress);
+            assertFalse(removedState.hasUpdater());
+            assertFalse(Nodes.peers().get(remoteHostAddress).isExisting());
+        }
+        finally
+        {
+            // clean up the gossip states and the quarantine left by removeEndpoint
+            Gossiper.instance.endpointStateMap.clear();
+            Gossiper.instance.unsafeAnnulEndpoint(remoteHostAddress);
+        }
+    }
+
+    /**
+     * {@link Gossiper#announceShutdown()} (used by a replacing node that gives up because it can't contact any seed)
+     * must send a GOSSIP_SHUTDOWN that the verb's serializer accepts (see {@code Gossiper.shutdownMessage}).
+     */
+    @Test
+    public void testAnnounceShutdownSendsGossipShutdownPayload() throws Exception
+    {
+        Gossiper.instance.start(0);
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        Gossiper.instance.liveEndpoints.add(peer);
+        List<Message<?>> sent = new CopyOnWriteArrayList<>();
+        MessagingService.instance().outboundSink.add((message, to) -> {
+            if (message.verb() == Verb.GOSSIP_SHUTDOWN && to.equals(peer))
+                sent.add(message);
+            return false;
+        });
+        try (WithProperties properties = new WithProperties().set(SHUTDOWN_ANNOUNCE_DELAY_IN_MS, 0))
+        {
+            Gossiper.instance.announceShutdown();
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.clear();
+            Gossiper.instance.liveEndpoints.remove(peer);
+        }
+
+        assertEquals(1, sent.size());
+        Message<?> message = sent.get(0);
+        assertTrue("payload: " + message.payload, message.payload instanceof GossipShutdown);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(message, out, MessagingService.current_version);
         }
     }
 }

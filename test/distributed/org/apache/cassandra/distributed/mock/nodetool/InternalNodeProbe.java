@@ -22,6 +22,8 @@ import java.lang.management.ManagementFactory;
 import java.util.Iterator;
 import java.util.Map;
 
+import javax.management.MBeanServerConnection;
+
 import com.google.common.collect.Multimap;
 
 import org.apache.cassandra.batchlog.BatchlogManager;
@@ -39,6 +41,7 @@ import org.apache.cassandra.locator.EndpointSnitchInfo;
 import org.apache.cassandra.locator.EndpointSnitchInfoMBean;
 import org.apache.cassandra.locator.SnitchAdapter;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
+import org.apache.cassandra.metrics.CompactionMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.AsyncProfilerService;
@@ -52,6 +55,7 @@ import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.streaming.StreamManager;
 import org.apache.cassandra.tcm.CMSOperations;
 import org.apache.cassandra.tools.NodeProbe;
+import org.apache.cassandra.utils.MBeanWrapper;
 
 public class InternalNodeProbe extends NodeProbe
 {
@@ -98,6 +102,17 @@ public class InternalNodeProbe extends NodeProbe
     public void close()
     {
         StorageService.instance.skipNotificationListeners = previousSkipNotificationListeners;
+    }
+
+    /**
+     * The MBean server of the instance, if it has one ({@code Feature.JMX}), for the commands that need the raw
+     * connection: the ones of a {@link org.apache.cassandra.tools.NodeToolExtension}, and the built-in {@code sjk}.
+     * The other built-in commands keep going through the proxies set by {@link #connect()}.
+     */
+    @Override
+    public MBeanServerConnection getMbeanServerConn()
+    {
+        return MBeanWrapper.instance.getMBeanServer();
     }
 
     @Override
@@ -171,7 +186,36 @@ public class InternalNodeProbe extends NodeProbe
     @Override
     public Object getCompactionMetric(String metricName)
     {
-        throw new UnsupportedOperationException();
+        CompactionMetrics metrics = CompactionManager.instance.getMetrics();
+        switch(metricName)
+        {
+            case "BytesCompacted":
+                return metrics.bytesCompacted;
+            case "CompressedBytesCompacted":
+                return metrics.compressedBytesCompacted;
+            case "CompletedTasks":
+                return metrics.completedTasks.getValue();
+            case "CompactionsAborted":
+                return metrics.compactionsAborted;
+            case "CompactionsReduced":
+                return metrics.compactionsReduced;
+            case "PendingTasks":
+                return metrics.pendingTasks.getValue();
+            case "PendingTasksByTableName":
+                return metrics.pendingTasksByTableName.getValue();
+            case "WriteAmplificationByTableName":
+                return metrics.writeAmplificationByTableName.getValue();
+            case "AggregateCompactions":
+                return metrics.aggregateCompactions.getValue();
+            case "MaxOverlapsMap":
+                return metrics.overlapsMap.getValue();
+            case "SSTablesDroppedFromCompaction":
+                return metrics.sstablesDropppedFromCompactions;
+            case "TotalCompactionsCompleted":
+                return metrics.totalCompactionsCompleted;
+            default:
+                throw new RuntimeException("Unknown compaction metric: " + metricName);
+        }
     }
 
     @Override

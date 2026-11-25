@@ -26,17 +26,19 @@ import com.google.common.collect.Iterables;
 
 import org.apache.commons.lang3.tuple.Pair;
 
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
-import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.MultiPartitionPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
@@ -158,6 +160,19 @@ public interface SinglePartitionReadQuery extends ReadQuery
         return rowFilter().clusteringKeyRestrictionsAreSatisfiedBy(clustering);
     }
 
+    default void appendCQLWhereClause(CqlBuilder builder, Redaction redaction)
+    {
+        builder.append(" WHERE ");
+
+        // Append the partition key restrictions.
+        TableMetadata metadata = metadata();
+        builder.append(partitionKey().toCQLString(metadata, redaction));
+
+        // Append the clustering index filter and the row filter.
+        String filter = clusteringIndexFilter().toCQLString(metadata(), rowFilter(), redaction);
+        builder.appendRestrictions(filter, true);
+    }
+
     /**
      * Groups multiple single partition read queries.
      */
@@ -167,6 +182,7 @@ public interface SinglePartitionReadQuery extends ReadQuery
         private final DataLimits limits;
         private final long nowInSec;
         private final boolean selectsFullPartitions;
+        private final boolean isTopK;
 
         public Group(List<T> queries, DataLimits limits)
         {
@@ -176,21 +192,23 @@ public interface SinglePartitionReadQuery extends ReadQuery
             T firstQuery = queries.get(0);
             this.nowInSec = firstQuery.nowInSec();
             this.selectsFullPartitions = firstQuery.selectsFullPartition();
-            for (int i = 1; i < queries.size(); i++)
+            this.isTopK = firstQuery.isTopK();
+
+            for (int i = 0; i < queries.size(); i++)
             {
-                assert queries.get(i).nowInSec() == nowInSec;
-                assert queries.get(i).limits() == DataLimits.NONE || queries.get(i).limits().equals(limits) : String.format("Limits set on individual queries should be either undefined or the same as the limits passed to this constructor: query(%d).limits=%s != %s", i, queries.get(i).limits(), limits);
+                T query = queries.get(i);
+                assert query.nowInSec() == nowInSec;
+                assert query.selectsFullPartition() == selectsFullPartitions;
+                assert query.isTopK() == isTopK;
+                assert query.limits() == DataLimits.NONE || query.limits().equals(limits) : String.format("Limits set on individual queries should be either undefined or the same as the limits passed to this constructor: query(%d).limits=%s != %s", i, query.limits(), limits);
             }
         }
 
         @Override
-        public void maybeValidateIndex(SelectOptions selectOptions)
+        public void maybeValidateIndexes()
         {
             for (ReadQuery query : queries)
-            {
-                query.maybeValidateIndex(selectOptions);
-                selectOptions.validate(metadata(), IndexRegistry.obtain(metadata()), query.indexQueryPlan());
-            }
+                query.maybeValidateIndexes();
         }
 
         public long nowInSec()
@@ -212,6 +230,21 @@ public interface SinglePartitionReadQuery extends ReadQuery
         public boolean selectsFullPartition()
         {
             return selectsFullPartitions;
+        }
+
+        @Override
+        public boolean isTopK()
+        {
+            return isTopK;
+        }
+
+        @Override
+        public void validateSelectOptions(SelectOptions selectOptions, ClientState state)
+        {
+            for (T query : queries)
+            {
+                query.validateSelectOptions(selectOptions, state);
+            }
         }
 
         public ReadExecutionController executionController()

@@ -37,6 +37,7 @@ import org.junit.runner.RunWith;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
@@ -44,6 +45,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MockFailureDetector;
 
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
@@ -89,7 +91,7 @@ public class HintServiceBytemanTest
 
         failureDetector.isAlive = true;
 
-        HintsService.instance = new HintsService(failureDetector);
+        HintsService.instance = new HintsService(e -> failureDetector.isAlive);
 
         HintsService.instance.startDispatch();
     }
@@ -116,6 +118,10 @@ public class HintServiceBytemanTest
             assertEquals(StorageService.instance.getLocalHostUUID(), info.hostId);
             assertEquals(1, info.totalFiles);
             assertEquals(info.oldestTimestamp, info.newestTimestamp); // there is 1 descriptor with only 1 timestamp
+
+            // Set the endpoint version for the HintsDispatchExecutor to be able to dispatch the hints
+            InetAddressAndPort knownEndpointAddress = FBUtilities.getBroadcastAddressAndPort();
+            MessagingService.instance().versions.set(knownEndpointAddress, MessagingService.current_version);
 
             // JDK21 genZGC uncovered some flakiness / hanging here waiting on Condition
             spy.interceptMessageOut(20000).get(60, TimeUnit.SECONDS);

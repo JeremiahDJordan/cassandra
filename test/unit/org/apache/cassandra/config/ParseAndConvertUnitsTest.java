@@ -41,12 +41,12 @@ public class ParseAndConvertUnitsTest
         //Confirm duration parameters were successfully parsed with the default values in cassandra.yaml
         assertEquals(new DurationSpec.IntMillisecondsBound(10800000), config.max_hint_window);
         assertEquals(new DurationSpec.LongMillisecondsBound(0), config.native_transport_idle_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(10000), config.request_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(5000), config.read_request_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(10000), config.range_request_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(2000), config.write_request_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(5000), config.counter_write_request_timeout);
-        assertEquals(new DurationSpec.LongMillisecondsBound(1800), config.cas_contention_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.request_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.read_request_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.range_request_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.write_request_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.counter_write_request_timeout);
+        assertEquals(new DurationSpec.LongMillisecondsBound(20000), config.cas_contention_timeout);
         assertEquals(new DurationSpec.LongMillisecondsBound(60000), config.truncate_request_timeout);
         assertEquals(new DurationSpec.IntSecondsBound(300), config.streaming_keep_alive_period);
         assertEquals(new DurationSpec.LongMillisecondsBound(500), config.slow_query_log_timeout);
@@ -75,6 +75,7 @@ public class ParseAndConvertUnitsTest
         assertEquals(new DurationSpec.LongMillisecondsBound(1500), config.user_defined_functions_fail_timeout);
         assertEquals(new DurationSpec.LongMillisecondsBound(500), config.user_defined_functions_warn_timeout);
         assertEquals(new DurationSpec.IntSecondsBound(3600), config.validation_preview_purge_head_start);
+        assertEquals(new DurationSpec.LongMillisecondsBound(12000), config.native_transport_timeout);
 
         //Confirm space parameters were successfully parsed with the default values in cassandra.yaml
         assertNull(config.memtable_heap_space);

@@ -45,6 +45,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -91,6 +92,10 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     protected final String language;
     protected final String body;
 
+    protected final boolean deterministic;
+    protected final boolean monotonic;
+    protected final List<ColumnIdentifier> monotonicOn;
+
     protected final List<UDFDataType> argumentTypes;
     protected final UDFDataType resultType;
     protected final boolean calledOnNullInput;
@@ -115,6 +120,8 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     "com/google/common/reflect/TypeToken",
     "java/io/IOException.class",
     "java/io/Serializable.class",
+    "java/io/ObjectOutputStream.class",
+    "java/io/ObjectInputStream.class",
     "java/lang/",
     "java/math/",
     "java/net/InetAddress.class",
@@ -219,13 +226,19 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                          AbstractType<?> returnType,
                          boolean calledOnNullInput,
                          String language,
-                         String body)
+                         String body,
+                         boolean deterministic,
+                         boolean monotonic,
+                         List<ColumnIdentifier> monotonicOn)
     {
         super(name, argTypes, returnType);
         assert new HashSet<>(argNames).size() == argNames.size() : "duplicate argument names";
         this.argNames = argNames;
         this.language = language;
         this.body = body;
+        this.deterministic = deterministic;
+        this.monotonic = monotonic;
+        this.monotonicOn = monotonicOn;
         this.argumentTypes = UDFDataType.wrap(argTypes, !calledOnNullInput);
         this.resultType = UDFDataType.wrap(returnType, !calledOnNullInput);
         this.calledOnNullInput = calledOnNullInput;
@@ -244,15 +257,18 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                                        AbstractType<?> returnType,
                                        boolean calledOnNullInput,
                                        String language,
-                                       String body)
+                                       String body,
+                                       boolean deterministic,
+                                       boolean monotonic,
+                                       List<ColumnIdentifier> monotonicOn)
     {
         try
         {
-            return create(name, argNames, argTypes, returnType, calledOnNullInput, language, body);
+            return create(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn);
         }
         catch (InvalidRequestException e)
         {
-            return createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, e);
+            return createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn, e);
         }
     }
 
@@ -262,11 +278,14 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                                     AbstractType<?> returnType,
                                     boolean calledOnNullInput,
                                     String language,
-                                    String body)
+                                    String body,
+                                    boolean deterministic,
+                                    boolean monotonic,
+                                    List<ColumnIdentifier> monotonicOn)
     {
         assertUdfsEnabled(language);
 
-        return new JavaBasedUDFunction(name, argNames, argTypes, returnType, calledOnNullInput, body);
+        return new JavaBasedUDFunction(name, argNames, argTypes, returnType, calledOnNullInput, body, deterministic, monotonic, monotonicOn);
     }
 
     /**
@@ -285,9 +304,12 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                                                   boolean calledOnNullInput,
                                                   String language,
                                                   String body,
+                                                  boolean deterministic,
+                                                  boolean monotonic,
+                                                  List<ColumnIdentifier> monotonicOn,
                                                   InvalidRequestException reason)
     {
-        return new UDFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body)
+        return new UDFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn)
         {
             protected ExecutorService executor()
             {
@@ -351,8 +373,17 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                .append(" ON NULL INPUT")
                .newLine()
                .append("RETURNS ")
-               .append(toCqlString(returnType()))
-               .newLine()
+               .append(toCqlString(returnType()));
+
+        if (deterministic)
+            builder.newLine().append("DETERMINISTIC");
+
+        if (monotonic)
+            builder.newLine().append("MONOTONIC");
+        else if (!monotonicOn.isEmpty())
+            builder.newLine().append("MONOTONIC ON ").append(monotonicOn.get(0).toCQLString());
+
+        builder.newLine()
                .append("LANGUAGE ")
                .append(language())
                .newLine()
@@ -364,10 +395,40 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     }
 
     @Override
-    public boolean isPure()
+    public boolean isDeterministic()
     {
-        // Right now, we have no way to check if an UDF is pure. Due to that we consider them as non pure to avoid any risk.
-        return false;
+        return deterministic;
+    }
+
+    @Override
+    public boolean isMonotonic()
+    {
+        return monotonic;
+    }
+
+    public List<ColumnIdentifier> monotonicOn()
+    {
+        return monotonicOn;
+    }
+
+    @Override
+    public boolean isPartialApplicationMonotonic(List<ByteBuffer> partialParameters)
+    {
+        assert partialParameters.size() == argNames.size();
+        if (!monotonic)
+        {
+            for (int i = 0; i < partialParameters.size(); i ++)
+            {
+                ByteBuffer partialParameter = partialParameters.get(i);
+                if (partialParameter == Function.UNRESOLVED)
+                {
+                    ColumnIdentifier unresolvedArgumentName = argNames.get(i);
+                    if (!monotonicOn.contains(unresolvedArgumentName))
+                        return false;
+                }
+            }
+        }
+        return true;
     }
 
     @Override
@@ -436,6 +497,10 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
 
     public static void assertUdfsEnabled(String language)
     {
+        if (CassandraRelevantProperties.DISABLE_USER_DEFINED_FUNCTIONS.getBoolean())
+            throw new InvalidRequestException("User-defined functions are disabled. " +
+                                              "The system property cassandra.disable_user_defined_functions is set to true.");
+
         if (!DatabaseDescriptor.enableUserDefinedFunctions())
             throw new InvalidRequestException("User-defined functions are disabled in cassandra.yaml - set user_defined_functions_enabled=true to enable");
         if (!"java".equalsIgnoreCase(language))
@@ -632,7 +697,24 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                          returnType.withUpdatedUserType(udt),
                          calledOnNullInput,
                          language,
-                         body);
+                         body,
+                         deterministic,
+                         monotonic,
+                         monotonicOn);
+    }
+
+    public UDFunction withNewKeyspace(String newKeyspace, Types types)
+    {
+        return tryCreate(new FunctionName(newKeyspace, name.name),
+                         argNames,
+                         Lists.newArrayList(transform(argTypes, t -> t.withUpdatedUserTypes(types))),
+                         returnType.withUpdatedUserTypes(types),
+                         calledOnNullInput,
+                         language,
+                         body,
+                         deterministic,
+                         monotonic,
+                         monotonicOn);
     }
 
     @Override
@@ -654,7 +736,10 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             && argNames.equals(other.argNames)
             && body.equals(other.body)
             && language.equals(other.language)
-            && calledOnNullInput == other.calledOnNullInput;
+            && calledOnNullInput == other.calledOnNullInput
+            && deterministic == other.deterministic
+            && monotonic == other.monotonic
+            && monotonicOn.equals(other.monotonicOn);
     }
 
     @Override

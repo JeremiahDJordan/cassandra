@@ -45,6 +45,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -52,15 +53,18 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SelectionReason;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SkippingReason;
+import org.apache.cassandra.io.sstable.format.AbstractKeyFetcher;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 
+import static org.apache.cassandra.io.sstable.CorruptSSTableException.maybeWrapInCorruptSSTableException;
 import static org.apache.cassandra.io.sstable.format.SSTableReader.Operator.EQ;
 import static org.apache.cassandra.io.sstable.format.SSTableReader.Operator.GE;
 import static org.apache.cassandra.io.sstable.format.SSTableReader.Operator.GT;
@@ -82,9 +86,10 @@ public class BtiTableReader extends SSTableReaderWithFilter
         super(builder, owner);
         this.rowIndexFile = builder.getRowIndexFile();
         this.partitionIndex = builder.getPartitionIndex();
+        this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
 
-    protected final Builder unbuildTo(Builder builder, boolean sharedCopy)
+    public final Builder unbuildTo(Builder builder, boolean sharedCopy)
     {
         Builder b = super.unbuildTo(builder, sharedCopy);
         if (builder.getPartitionIndex() == null)
@@ -110,17 +115,20 @@ public class BtiTableReader extends SSTableReaderWithFilter
      */
     protected boolean filterFirst()
     {
-        return openReason == OpenReason.MOVED_START;
+        return openReason == OpenReason.MOVED_START || sstableMetadata.zeroCopyMetadata.exists();
     }
 
     /**
-     * Whether to filter out data after {@link #last}. Early-open sstables may contain data beyond the switch point
-     * (because an early-opened sstable is not ready until buffers have been flushed), and leaving that data visible
-     * will give a redundant copy with all associated overheads.
+     * Whether to filter out data after {@link #last}. We only do this for zero-copy-streamed sstables where the index
+     * contains more keys than we have streamed.
+     *
+     * Early-open sstables may contain data beyond the switch point, but the partition index is created in a way that
+     * does not surface that data.
      */
-    protected boolean filterLast()
+    @VisibleForTesting
+    public boolean filterLast()
     {
-        return openReason == OpenReason.EARLY && partitionIndex instanceof PartitionIndexEarly;
+        return sstableMetadata.zeroCopyMetadata.exists();
     }
 
     public long estimatedKeys()
@@ -163,20 +171,98 @@ public class BtiTableReader extends SSTableReaderWithFilter
             try (PartitionIndex.Reader reader = partitionIndex.openReader())
             {
                 TrieIndexEntry rie = reader.ceiling(searchKey, (pos, assumeNoMatch, compareKey) -> retrieveEntryIfAcceptable(searchOp, compareKey, pos, assumeNoMatch));
-                if (rie != null)
-                    notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, operator, updateStats, rie);
-                else
-                    notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, operator, updateStats);
+                notifyIndexEntryLookup(rie, listener, operator, updateStats);
                 return rie;
             }
-            catch (IOException e)
+            catch (IOException | CorruptSSTableException e)
             {
+                // CorruptSSTableException: e.g. a chunk of an encrypted index failing its checksum or decryption
                 markSuspect();
-                throw new CorruptSSTableException(e, rowIndexFile.path());
+                throw maybeWrapInCorruptSSTableException(e, rowIndexFile.path());
             }
         }
 
         throw new IllegalArgumentException("Invalid op: " + operator);
+    }
+
+    private void notifyIndexEntryLookup(TrieIndexEntry rie, SSTableReadsListener listener, Operator operator, boolean updateStats)
+    {
+        if (rie != null)
+            notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, operator, updateStats, rie);
+        else
+            notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, operator, updateStats);
+    }
+
+    private TrieIndexEntry getApproximatePosition(PartitionPosition key, Operator op, boolean isLeftBound)
+    {
+        assert op == GT || op == GE;
+        // We currently only need this method in contexts where neither early opening nor zero copy transfer are used,
+        // which means we don't have to worry about `filterFirst`/`filterLast`. We could expand that method to support
+        // those, but it's unclear it will ever be needed, and this would require proper testing, so leaving aside for now.
+        assert openReason != OpenReason.MOVED_START : "Early opening is not supported with this method";
+        assert !sstableMetadata.zeroCopyMetadata.exists() : "SSTables with zero copy metadata are not supported";
+
+        try (PartitionIndex.Reader reader = partitionIndex.openReader())
+        {
+            return reader.ceiling(key, (pos, assumeNoMatch, compareKey) -> {
+                // The goal of the overall method, compared to `getPosition`, is to avoid reading the data file. If
+                // whatever partition we look at has a row index (`pos >= 0`), then `retrieveEntryIfAcceptable` may
+                // read the row index file, but it will never read the data file, so we can use it like in `getPosition`.
+                if (pos >= 0)
+                    return retrieveEntryIfAcceptable(op, compareKey, pos, assumeNoMatch);
+
+                // If `assumeNoMatch == false`, then it means we've matched a prefix of the searched key. This means
+                // `pos` points to a key `K` in the sstable that is "the closest on" to `searchKey`, but it may be
+                // before, equal or after `searchKey`. In `getPosition`, `retrieveEntryIfAcceptable` reads the
+                // actual key in data file to decide which case we're on, and base on that whether we want that entry,
+                // or the one after that (in order). But here, we explicitly want to avoid that read to the data file,
+                // so:
+                // - if it is a left bound, we eagerly accept a prefix entry. If `K > searchKey`, then that's the
+                //   "best" answer anyway. If `K < searchKey`, then returning the "next" key would have been "best",
+                //   but returning `K` is only "one off" and still covers `searchKey`, so it is acceptable.
+                // - if it is a right bound, then we do not accept a prefix. Whatever `K` is, we will only accept the
+                //   "next" key (`assumeNoMatch` will then be `true`). If it happened that `K < searchKey`, then
+                //   we were right to not return `K` and the "next" key is the best choice. If `K > searchKey`,
+                //   then we're again "one off" compared to the best option, but as we cover `searchKey`, it is
+                //   acceptable.
+                // We didn't mention `K = searchKey` above because whether it falls in the camp of `>` or `<` in the
+                // cases above depend on whether `searchOp` is GT or GE, but the overall resonable extend there
+                // otherwise.
+                return isLeftBound || assumeNoMatch ? new TrieIndexEntry(~pos) : null;
+            });
+        }
+        catch (IOException | CorruptSSTableException e)
+        {
+            // CorruptSSTableException: e.g. a chunk of an encrypted index failing its checksum or decryption
+            markSuspect();
+            throw maybeWrapInCorruptSSTableException(e, rowIndexFile.path());
+        }
+    }
+
+    @Override
+    public PartitionPositionBounds getApproximatePositionsForBounds(AbstractBounds<PartitionPosition> bounds)
+    {
+        TrieIndexEntry rieLeft = getApproximatePosition(bounds.left, bounds.inclusiveLeft() ? Operator.GE : Operator.GT, true);
+        if (rieLeft == null) // empty range
+            return null;
+        long left = rieLeft.position;
+
+        TrieIndexEntry rieRight = bounds.right.isMinimum()
+                                 ? null
+                                 : getApproximatePosition(bounds.right, bounds.inclusiveRight() ? Operator.GT : Operator.GE, false);
+        long right;
+        if (rieRight != null)
+            right = rieRight.position;
+        else // right is beyond end
+            right = uncompressedLength();   // this should also be correct for EARLY readers
+
+        if (left >= right)
+        {
+            // empty range
+            return null;
+        }
+
+        return new PartitionPositionBounds(left, right);
     }
 
     /**
@@ -193,7 +279,15 @@ public class BtiTableReader extends SSTableReaderWithFilter
             try (FileDataInput in = rowIndexFile.createReader(pos))
             {
                 if (assumeNoMatch)
-                    ByteBufferUtil.skipShortLength(in);
+                {
+                    int skip = ByteBufferUtil.readShortLength(in);
+                    // TrieIndexEntry.deserialize below needs getFilePointer() to be exactly the position the writer
+                    // recorded after the key (rowIndexWriter.position()), which is where reading the key would
+                    // leave it. RandomAccessReader.skipBytes guarantees that also for encrypted index files, where a
+                    // key ending at the usable end of a chunk leaves the pointer at the start of the chunk's hole
+                    // rather than at the start of the next chunk (see ReaderFileProxy.positionForSkip).
+                    in.skipBytesFully(skip);
+                }
                 else
                 {
                     ByteBuffer indexKey = ByteBufferUtil.readWithShortLength(in);
@@ -222,15 +316,16 @@ public class BtiTableReader extends SSTableReaderWithFilter
     }
 
     @Override
-    public DecoratedKey keyAtPositionFromSecondaryIndex(long keyPositionFromSecondaryIndex) throws IOException
+    public IKeyFetcher openKeyFetcher(boolean isForSASI)
     {
-        try (RandomAccessReader reader = openDataReader())
+        return new AbstractKeyFetcher(openDataReader(ReadPattern.RANDOM))
         {
-            reader.seek(keyPositionFromSecondaryIndex);
-            if (reader.isEOF())
-                return null;
-            return decorateKey(ByteBufferUtil.readWithShortLength(reader));
-        }
+            @Override
+            public DecoratedKey readKey(RandomAccessReader reader) throws IOException
+            {
+                return decorateKey(ByteBufferUtil.readWithShortLength(reader));
+            }
+        };
     }
 
     /**
@@ -289,11 +384,13 @@ public class BtiTableReader extends SSTableReaderWithFilter
             return ExactPosition.NOT_FOUND;
         }
 
-        if (!isPresentInFilter(dk))
+        if (!inBloomFilter(dk))
         {
             notifySkipped(SkippingReason.BLOOM_FILTER, listener, EQ, updateStats);
             return ExactPosition.NOT_FOUND;
         }
+
+        listener.onSSTablePartitionIndexAccessed(this);
 
         try (PartitionIndex.Reader reader = partitionIndex.openReader())
         {
@@ -332,10 +429,11 @@ public class BtiTableReader extends SSTableReaderWithFilter
                     in.close();
             }
         }
-        catch (IOException | IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError e)
+        catch (IOException | IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
         {
+            // CorruptSSTableException: e.g. a chunk of an encrypted index failing its checksum or decryption
             markSuspect();
-            throw new CorruptSSTableException(e, rowIndexFile.path());
+            throw maybeWrapInCorruptSSTableException(e, rowIndexFile.path());
         }
     }
 
@@ -366,6 +464,12 @@ public class BtiTableReader extends SSTableReaderWithFilter
     public PartitionIterator keyReader(boolean detailed) throws IOException
     {
         return PartitionIterator.create(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
+    }
+
+    @Override
+    public PartitionIterator keyReaderForScan() throws IOException
+    {
+        return PartitionIterator.createForScan(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
     }
 
     @Override
@@ -463,7 +567,9 @@ public class BtiTableReader extends SSTableReaderWithFilter
     @Override
     public BtiTableReader cloneAndReplace(IFilter filter)
     {
-        return unbuildTo(new Builder(descriptor).setFilter(filter), true).build(owner().orElse(null), true, true);
+        BtiTableReader replacement = unbuildTo(new Builder(descriptor).setFilter(filter), true).build(owner().orElse(null), true, true);
+        replacement.approximateBloomFilterMemorySize = approximateBloomFilterMemorySize;
+        return replacement;
     }
 
     @Override
@@ -497,10 +603,12 @@ public class BtiTableReader extends SSTableReaderWithFilter
      */
     private BtiTableReader cloneAndReplace(DecoratedKey newFirst, OpenReason reason)
     {
-        return unbuildTo(new Builder(descriptor), true)
+        BtiTableReader replacement = unbuildTo(new Builder(descriptor), true)
                .setFirst(newFirst)
                .setOpenReason(reason)
                .build(owner().orElse(null), true, true);
+        replacement.approximateBloomFilterMemorySize = approximateBloomFilterMemorySize;
+        return replacement;
     }
 
     @Override
@@ -564,7 +672,7 @@ public class BtiTableReader extends SSTableReaderWithFilter
     @Override
     public IVerifier getVerifier(ColumnFamilyStore cfs, OutputHandler outputHandler, boolean isOffline, IVerifier.Options options)
     {
-        Preconditions.checkArgument(cfs.metadata().equals(metadata()));
+        Preconditions.checkArgument(cfs == null || cfs.metadata().equals(metadata()));
         return new BtiTableVerifier(cfs, this, outputHandler, isOffline, options);
     }
 

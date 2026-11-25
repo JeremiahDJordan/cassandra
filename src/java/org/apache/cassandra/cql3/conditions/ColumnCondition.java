@@ -65,6 +65,8 @@ import static org.apache.cassandra.utils.ByteBufferUtil.nullableByteBufferSerial
  */
 public final class ColumnCondition
 {
+    public static final String ANALYZER_MATCHES_ERROR = "LWT Conditions do not support the : operator";
+
     /**
      * The columns expression to which the condition applies.
      */
@@ -552,6 +554,10 @@ public final class ColumnCondition
 
             if (receiver.type instanceof CounterColumnType)
                 throw invalidRequest("Conditions on counters are not supported");
+
+            // Analyzer matches operator is only supported on SAI indexes for now
+            if (operator == Operator.ANALYZER_MATCHES)
+                throw invalidRequest(ANALYZER_MATCHES_ERROR);
 
             validateOperationOnDurations(receiver.type);
             return new ColumnCondition(expression, operator, prepareTerms(table.keyspace, receiver));

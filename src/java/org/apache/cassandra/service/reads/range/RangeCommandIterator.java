@@ -46,11 +46,14 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.txn.TxnResult;
@@ -68,35 +71,63 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 
 import static com.google.common.base.Preconditions.checkState;
+import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetrics;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetricsForLevel;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 @VisibleForTesting
-public class RangeCommandIterator extends AbstractIterator<RowIterator> implements PartitionIterator
+public abstract class RangeCommandIterator extends AbstractIterator<RowIterator> implements PartitionIterator
 {
     private static final Logger logger = LoggerFactory.getLogger(RangeCommandIterator.class);
+    private static final boolean ENDPOINT_GROUPING_ENABLED = RANGE_READ_ENDPOINT_GROUPING_ENABLED.getBoolean();
 
-    public static final ClientRangeRequestMetrics rangeMetrics = new ClientRangeRequestMetrics("RangeSlice");
+    @VisibleForTesting
+    public final ClientRangeRequestMetrics rangeMetrics;
 
+    final Dispatcher.RequestTime requestTime;
     final CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans;
     final int totalRangeCount;
     final PartitionRangeReadCommand command;
     final boolean enforceStrictLiveness;
-    final Dispatcher.RequestTime requestTime;
     final ReadCoordinator readCoordinator;
 
-    int rangesQueried;
-    int batchesRequested = 0;
-
-    private DataLimits.Counter counter;
+    protected DataLimits.Counter counter;
     private PartitionIterator sentQueryIterator;
+    protected QueryInfoTracker.ReadTracker readTracker;
 
     private final int maxConcurrencyFactor;
-    private int concurrencyFactor;
+    protected int concurrencyFactor;
     // The two following "metric" are maintained to improve the concurrencyFactor
     // when it was not good enough initially.
     private int liveReturned;
+    int rangesQueried;
+    int batchesRequested = 0;
+
+    @SuppressWarnings("resource")
+    public static RangeCommandIterator create(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
+                                              PartitionRangeReadCommand command,
+                                              int concurrencyFactor,
+                                              int maxConcurrencyFactor,
+                                              int totalRangeCount,
+                                              Dispatcher.RequestTime requestTime,
+                                              QueryInfoTracker.ReadTracker readTracker)
+    {
+        return ENDPOINT_GROUPING_ENABLED && supportsEndpointGrouping(command) ? new EndpointGroupingRangeCommandIterator(replicaPlans,
+                                                                                            command,
+                                                                                            concurrencyFactor,
+                                                                                            maxConcurrencyFactor,
+                                                                                            totalRangeCount,
+                                                                                            requestTime,
+                                                                                            readTracker)
+                                                 : new NonGroupingRangeCommandIterator(replicaPlans,
+                                                                                       command,
+                                                                                       concurrencyFactor,
+                                                                                       maxConcurrencyFactor,
+                                                                                       totalRangeCount,
+                                                                                       requestTime,
+                                                                                       readTracker);
+    }
 
     RangeCommandIterator(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                          PartitionRangeReadCommand command,
@@ -104,8 +135,10 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
                          int concurrencyFactor,
                          int maxConcurrencyFactor,
                          int totalRangeCount,
-                         Dispatcher.RequestTime requestTime)
+                         Dispatcher.RequestTime requestTime,
+                         QueryInfoTracker.ReadTracker readTracker)
     {
+        this.rangeMetrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace).rangeMetrics;
         this.replicaPlans = replicaPlans;
         this.command = command;
         this.readCoordinator = readCoordinator;
@@ -113,6 +146,8 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
         this.maxConcurrencyFactor = maxConcurrencyFactor;
         this.totalRangeCount = totalRangeCount;
         this.requestTime = requestTime;
+        this.readTracker = readTracker;
+
         enforceStrictLiveness = command.metadata().enforceStrictLiveness();
     }
 
@@ -130,7 +165,6 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
                 // else, sends the next batch of concurrent queries (after having close the previous iterator)
                 if (sentQueryIterator != null)
                 {
-                    liveReturned += counter.counted();
                     sentQueryIterator.close();
 
                     // It's not the first batch of queries and we're not done, so we we can use what has been
@@ -173,6 +207,24 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
         concurrencyFactor = computeConcurrencyFactor(totalRangeCount, rangesQueried, maxConcurrencyFactor, command.limits().count(), liveReturned);
     }
 
+    private static boolean supportsEndpointGrouping(ReadCommand command)
+    {
+        // With endpoint grouping, ranges executed on each endpoint are different, digest is unlikely to match.
+        if (command.isDigestQuery())
+            return false;
+
+        // A single partition is in a single range, so grouping ranges by endpoint has nothing to gain. Moreover,
+        // endpoint grouping doesn't do read repair, which partition-restricted reads must honor as single-partition
+        // reads do. Those are the partition-restricted SAI queries that replicas can't strictly filter (see
+        // SelectStatement), which are range reads on a single partition.
+        if (command.isLimitedToOnePartition())
+            return false;
+
+        // Endpoint grouping is currently only supported by SAI
+        Index.QueryPlan queryPlan = command.indexQueryPlan();
+        return queryPlan != null && queryPlan.supportsMultiRangeReadCommand();
+    }
+
     @VisibleForTesting
     static int computeConcurrencyFactor(int totalRangeCount, int rangesQueried, int maxConcurrencyFactor, int limit, int liveReturned)
     {
@@ -195,14 +247,14 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
         return concurrencyFactor;
     }
 
-    private PartitionIterator executeAccord(ClusterMetadata cm, PartitionRangeReadCommand rangeCommand, ConsistencyLevel cl)
+    protected PartitionIterator executeAccord(ClusterMetadata cm, PartitionRangeReadCommand rangeCommand, ConsistencyLevel cl)
     {
         //TODO (expected): https://issues.apache.org/jira/browse/CASSANDRA-20210 More efficient reads across command stores
         IAccordService.IAccordResult<TxnResult> result = StorageProxy.readWithAccord(cm, rangeCommand, rangeCommand.dataRange().keyRange(), cl, requestTime);
         return new AccordRangeResponse(result, rangeCommand.isReversed());
     }
 
-    private SingleRangeResponse executeNormal(ReplicaPlan.ForRangeRead replicaPlan, PartitionRangeReadCommand rangeCommand, ReadCoordinator readCoordinator)
+    protected SingleRangeResponse executeNormal(ReplicaPlan.ForRangeRead replicaPlan, PartitionRangeReadCommand rangeCommand, ReadCoordinator readCoordinator)
     {
         rangeCommand = (PartitionRangeReadCommand) readCoordinator.maybeAllowOutOfRangeReads(rangeCommand, replicaPlan.consistencyLevel());
         // If enabled, request repaired data tracking info from full replicas, but
@@ -214,7 +266,7 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
         ReadRepair<EndpointsForRange, ReplicaPlan.ForRangeRead> readRepair =
         ReadRepair.create(readCoordinator, command, sharedReplicaPlan, requestTime);
         DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver =
-        new DataResolver<>(readCoordinator, rangeCommand, sharedReplicaPlan, readRepair, requestTime, trackRepairedStatus);
+        new DataResolver<>(readCoordinator, rangeCommand, sharedReplicaPlan, readRepair, requestTime, trackRepairedStatus, readTracker);
         ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler =
         new ReadCallback<>(resolver, rangeCommand, sharedReplicaPlan, requestTime);
 
@@ -245,7 +297,7 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
      * {@code DataLimits}) may have "state" information and that state may only be valid for the first query (in
      * that it's the query that "continues" whatever we're previously queried).
      */
-    private PartitionIterator query(ClusterMetadata cm, ReplicaPlan.ForRangeRead replicaPlan, ReadCoordinator readCoordinator, List<ReadRepair<?, ?>> readRepairs, boolean isFirst)
+    protected PartitionIterator query(ClusterMetadata cm, ReplicaPlan.ForRangeRead replicaPlan, ReadCoordinator readCoordinator, List<ReadRepair<?, ?>> readRepairs, boolean isFirst)
     {
         PartitionRangeReadCommand rangeCommand = command.forSubRange(replicaPlan.range(), isFirst);
 
@@ -329,54 +381,10 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
                                        command.metadata().enforceStrictLiveness());
     }
 
-    PartitionIterator sendNextRequests()
-    {
-        List<PartitionIterator> concurrentQueries = new ArrayList<>(concurrencyFactor);
-        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(concurrencyFactor);
-
-        ClusterMetadata cm = ClusterMetadata.current();
-        try
-        {
-            for (int i = 0; i < concurrencyFactor && replicaPlans.hasNext(); )
-            {
-                ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-                boolean isFirst = i == 0;
-                PartitionIterator response;
-                // Only add the retry wrapper to reroute for the top level coordinator execution
-                // not Accord's interop execution
-                if (readCoordinator.isEventuallyConsistent())
-                {
-                    Function<ClusterMetadata, PartitionIterator> querySupplier = clusterMetadata -> query(clusterMetadata, replicaPlan, readCoordinator, readRepairs, isFirst);
-                    response = retryingPartitionIterator(querySupplier, replicaPlan.consistencyLevel());
-                }
-                else
-                {
-                    response = query(cm, replicaPlan, readCoordinator, readRepairs, isFirst);
-                }
-                concurrentQueries.add(response);
-                // due to RangeMerger, coordinator may fetch more ranges than required by concurrency factor.
-                rangesQueried += replicaPlan.vnodeCount();
-                i += replicaPlan.vnodeCount();
-            }
-            batchesRequested++;
-        }
-        catch (Throwable t)
-        {
-            for (PartitionIterator response : concurrentQueries)
-                response.close();
-            throw t;
-        }
-
-        Tracing.trace("Submitted {} concurrent range requests", concurrentQueries.size());
-        // We want to count the results for the sake of updating the concurrency factor (see updateConcurrencyFactor)
-        // but we don't want to enforce any particular limit at this point (this could break code than rely on
-        // postReconciliationProcessing), hence the DataLimits.NONE.
-        counter = DataLimits.NONE.newCounter(command.nowInSec(), true, command.selectsFullPartition(), enforceStrictLiveness);
-        return counter.applyTo(StorageProxy.concatAndBlockOnRepair(concurrentQueries, readRepairs));
-    }
+    protected abstract PartitionIterator sendNextRequests();
 
     // Wrap the iterator to retry if request routing is incorrect
-    private PartitionIterator retryingPartitionIterator(Function<ClusterMetadata, PartitionIterator> attempt, ConsistencyLevel cl)
+    protected PartitionIterator retryingPartitionIterator(Function<ClusterMetadata, PartitionIterator> attempt, ConsistencyLevel cl)
     {
         return new PartitionIterator()
         {
@@ -438,11 +446,12 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
         }
         finally
         {
+            rangeMetrics.roundTrips.update(batchesRequested);
             // We track latency based on request processing time, since the amount of time that request spends in the queue
             // is not a representative metric of replica performance.
             long latency = nanoTime() - requestTime.startedAtNanos();
-            rangeMetrics.addNano(latency);
-            rangeMetrics.roundTrips.update(batchesRequested);
+            rangeMetrics.executionTimeMetrics.addNano(latency);
+            rangeMetrics.serviceTimeMetrics.addNano(latency);
             Keyspace.openAndGetStore(command.metadata()).metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }

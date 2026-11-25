@@ -198,6 +198,13 @@ public class DecimalType extends NumberType<BigDecimal>
     }
 
     @Override
+    public boolean decodesComparableBytesExactly()
+    {
+        // The byte-comparable form drops the scale, and decoding gives one with an even number of fractional digits.
+        return false;
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
         if (comparableBytes == null)
@@ -234,7 +241,7 @@ public class DecimalType extends NumberType<BigDecimal>
         // but when decoding we don't need that property on the transient mantissa value.
         BigInteger mantissa = BigInteger.ZERO;
         int curr = comparableBytes.next();
-        while (curr != DECIMAL_LAST_BYTE)
+        while (curr > DECIMAL_LAST_BYTE)
         {
             // The mantissa value is constructed by a standard positional notation value calculation.
             // The value of the next digit is the next most-significant mantissa byte as an unsigned integer,
@@ -267,7 +274,15 @@ public class DecimalType extends NumberType<BigDecimal>
             mantissa = mantissa.multiply(BigInteger.TEN.pow(exponentReduction));
             base10NonBigDecimalFormatExp = Integer.MAX_VALUE;
         }
-        assert base10NonBigDecimalFormatExp >= Integer.MIN_VALUE && base10NonBigDecimalFormatExp <= Integer.MAX_VALUE;
+        else if (base10NonBigDecimalFormatExp < -Integer.MAX_VALUE)
+        {
+            // A decimal whose scale is Integer.MAX_VALUE once trailing zeros are stripped is encoded with a trailing
+            // zero digit (the digits come in pairs and that scale is odd), so its base-10 exponent decodes as
+            // Integer.MIN_VALUE, whose negation doesn't fit in the scale. Drop that zero from the mantissa instead.
+            mantissa = mantissa.divide(BigInteger.TEN);
+            base10NonBigDecimalFormatExp = -Integer.MAX_VALUE;
+        }
+        assert base10NonBigDecimalFormatExp >= -Integer.MAX_VALUE && base10NonBigDecimalFormatExp <= Integer.MAX_VALUE;
         // Here we negate the exponent, as we are not using BigDecimal.scaleByPowerOfTen, where a positive number means
         // "multiplying by a positive power of 10", but to BigDecimal's internal scale representation, where a positive
         // number means "dividing by a positive power of 10".
@@ -338,7 +353,7 @@ public class DecimalType extends NumberType<BigDecimal>
      * @param number the value to convert
      * @return the converted value
      */
-    protected BigDecimal toBigDecimal(Number number)
+    public BigDecimal toBigDecimal(Number number)
     {
         if (number instanceof BigDecimal)
             return (BigDecimal) number;

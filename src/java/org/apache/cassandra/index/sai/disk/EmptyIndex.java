@@ -22,31 +22,22 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.QueryContext;
-import org.apache.cassandra.index.sai.SSTableContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.disk.v1.vector.PrimaryKeyWithScore;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.CloseableIterator;
 
-/**
- * A placeholder index for when there is no on-disk index.
- *
- * Currenly only used by vector indexes becasue ANN queries require a complete view of the table's sstables, even if
- * the associated sstable does not have any data indexed for the column.
- */
-public class EmptyIndex extends SSTableIndex
+public class EmptyIndex implements SearchableIndex
 {
-    public EmptyIndex(SSTableContext sstableContext, StorageAttachedIndex index)
-    {
-        super(sstableContext, index);
-    }
-
     @Override
     public long indexFileCacheSize()
     {
@@ -55,6 +46,12 @@ public class EmptyIndex extends SSTableIndex
 
     @Override
     public long getRowCount()
+    {
+        return 0;
+    }
+
+    @Override
+    public long getApproximateTermCount()
     {
         return 0;
     }
@@ -84,38 +81,68 @@ public class EmptyIndex extends SSTableIndex
     }
 
     @Override
-    public AbstractBounds<PartitionPosition> bounds()
+    public DecoratedKey minKey()
     {
         return null;
     }
 
     @Override
-    public List<KeyRangeIterator> search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    public DecoratedKey maxKey()
+    {
+        return null;
+    }
+
+    @Override
+    public KeyRangeIterator search(Expression expression,
+                                   AbstractBounds<PartitionPosition> keyRange,
+                                   QueryContext context,
+                                   boolean defer) throws IOException
+    {
+        return KeyRangeIterator.empty();
+    }
+
+    @Override
+    public List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer,
+                                                                  Expression slice,
+                                                                  AbstractBounds<PartitionPosition> keyRange,
+                                                                  QueryContext context,
+                                                                  int limit,
+                                                                  long totalRows) throws IOException
     {
         return List.of();
     }
 
     @Override
-    public List<CloseableIterator<PrimaryKeyWithScore>> orderBy(Expression orderer, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    public List<Segment> getSegments()
     {
         return List.of();
     }
 
     @Override
-    public List<CloseableIterator<PrimaryKeyWithScore>> orderResultsBy(QueryContext context, List<PrimaryKey> results, Expression orderer) throws IOException
+    public void populateSystemView(SimpleDataSet dataSet, SSTableReader sstable)
+    {
+        // Empty indexes are not visible in the system view,
+        // as they don't really exist on disk (are not built).
+        // This is to keep backwards compatibility – before introducing
+        // this class, empty indexes weren't even included in the SAI View,
+        // so they did not appear in the system view as well.
+    }
+
+    @Override
+    public long estimateMatchingRowsCount(Expression predicate)
+    {
+        return 0;
+    }
+
+    @Override
+    public void close() throws IOException
+    {
+        // EmptyIndex does not hold any resources
+    }
+
+    @Override
+    public List<CloseableIterator<PrimaryKeyWithSortKey>> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit, long totalRows) throws IOException
     {
         return List.of();
-    }
-
-    @Override
-    public void populateSegmentView(SimpleDataSet dataSet)
-    {
-
-    }
-
-    @Override
-    protected void internalRelease()
-    {
-
     }
 }

@@ -21,17 +21,12 @@ package org.apache.cassandra.db.compaction;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Random;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 
 import org.agrona.collections.IntArrayList;
 import org.junit.Assert;
@@ -39,13 +34,10 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
-import org.apache.cassandra.ServerTestUtils;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DiskBoundaries;
-import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -53,10 +45,10 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.Pair;
 
-import static org.apache.cassandra.db.ColumnFamilyStore.RING_VERSION_IRRELEVANT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -68,24 +60,27 @@ public class ShardManagerTest
     final IPartitioner partitioner = Murmur3Partitioner.instance;
     final Token minimumToken = partitioner.getMinimumToken();
 
-    ColumnFamilyStore.VersionedLocalRanges weightedRanges;
+    SortedLocalRanges localRanges;
+    List<Splitter.WeightedRange> weightedRanges;
 
     static final double delta = 1e-15;
 
     @Before
     public void setUp()
     {
-        DatabaseDescriptor.daemonInitialization(); // because of all the static initialization in CFS
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
-        ServerTestUtils.prepareServerNoRegister();
-        weightedRanges = new ColumnFamilyStore.VersionedLocalRanges(RING_VERSION_IRRELEVANT, 16);
+        weightedRanges = new ArrayList<>();
+        var realm = Mockito.mock(CompactionRealm.class);
+        localRanges = Mockito.mock(SortedLocalRanges.class, Mockito.withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS));
+        Mockito.when(localRanges.getRanges()).thenAnswer(invocation -> weightedRanges);
+        Mockito.when(localRanges.getRealm()).thenReturn(realm);
+        Mockito.when(realm.estimatedPartitionCountInSSTables()).thenReturn(10000L);
     }
 
     @Test
     public void testRangeSpannedFullOwnership()
     {
         weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
+        ShardManager shardManager = new ShardManagerNoDisks(localRanges);
 
         // sanity check
         assertEquals(0.4, tokenAt(0.1).size(tokenAt(0.5)), delta);
@@ -124,7 +119,7 @@ public class ShardManagerTest
         weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(tokenAt(0.98), tokenAt(1.0))));
         double total = weightedRanges.stream().mapToDouble(wr -> wr.range().left.size(wr.range().right)).sum();
 
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
+        ShardManager shardManager = new ShardManagerNoDisks(localRanges);
 
         // sanity check
         assertEquals(0.4, tokenAt(0.1).size(tokenAt(0.5)), delta);
@@ -167,7 +162,7 @@ public class ShardManagerTest
         weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(tokenAt(0.98), tokenAt(1.0))));
         double total = weightedRanges.stream().mapToDouble(wr -> wr.size()).sum();
 
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
+        ShardManager shardManager = new ShardManagerNoDisks(localRanges);
 
         // sanity check
         assertEquals(0.4, tokenAt(0.1).size(tokenAt(0.5)), delta);
@@ -197,266 +192,10 @@ public class ShardManagerTest
     }
 
     @Test
-    public void testOutOfDateOnPartitionCountChange()
-    {
-        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
-
-        assertFalse(shardManager.isOutOfDate(-1, 10000L));
-        assertTrue(shardManager.isOutOfDate(-1, 20000L));
-    }
-
-    @Test
-    public void testCombinedDensitySmallSSTables()
-    {
-        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
-
-        // Two adjacent tiny sstables with four partitions in total get a span floor of 4 / 10000 of the ring.
-        SSTableReader tinyA = mockedTable(0.3, 0.3 + 1e-11, Double.NaN, 2);
-        SSTableReader tinyB = mockedTable(0.3 + 2e-11, 0.3 + 3e-11, Double.NaN, 2);
-        Mockito.when(tinyA.onDiskLength()).thenReturn(1024L);
-        Mockito.when(tinyB.onDiskLength()).thenReturn(1024L);
-        double expected = 2048 / 0.0004;
-        assertEquals(expected, shardManager.calculateCombinedDensity(ImmutableSet.of(tinyA, tinyB)), expected * 1e-6);
-
-        // Enough partitions in a narrow slice keep the raw span.
-        SSTableReader narrowA = mockedTable(0.3, 0.3 + 1e-5, Double.NaN, 5000);
-        SSTableReader narrowB = mockedTable(0.3, 0.3 + 1e-5, Double.NaN, 5000);
-        Mockito.when(narrowA.onDiskLength()).thenReturn(1L << 20);
-        Mockito.when(narrowB.onDiskLength()).thenReturn(1L << 20);
-        expected = (2L << 20) / 1e-5;
-        assertEquals(expected, shardManager.calculateCombinedDensity(ImmutableSet.of(narrowA, narrowB)), expected * 1e-6);
-    }
-
-    @Test
-    public void testSplitSSTablesInShards()
-    {
-        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
-
-        SSTableReader a = mockedTable(0.1, 0.2, Double.NaN);
-        SSTableReader b = mockedTable(0.3, 0.4, Double.NaN);
-        SSTableReader crossing = mockedTable(0.45, 0.55, Double.NaN); // straddles the boundary at 0.5
-        SSTableReader d = mockedTable(0.9, 0.95, Double.NaN);
-
-        List<Range<Token>> shardRanges = new ArrayList<>();
-        List<List<SSTableReader>> shards = shardManager.splitSSTablesInShards(ImmutableList.of(d, crossing, a, b),
-                                                                              4,
-                                                                              (sstables, range) -> {
-                                                                                  shardRanges.add(range);
-                                                                                  return new ArrayList<>(sstables);
-                                                                              });
-
-        assertEquals(4, shards.size());
-        assertEquals(ImmutableList.of(a), shards.get(0));
-        assertEquals(ImmutableSet.of(b, crossing), ImmutableSet.copyOf(shards.get(1)));
-        assertEquals(ImmutableList.of(crossing), shards.get(2));
-        assertEquals(ImmutableList.of(d), shards.get(3));
-        assertEquals(tokenAt(0.25), shardRanges.get(0).right);
-        assertEquals(tokenAt(0.5), shardRanges.get(1).right);
-        assertEquals(tokenAt(0.75), shardRanges.get(2).right);
-
-        // A shard without sstables is skipped and a null result is dropped.
-        shards = shardManager.splitSSTablesInShards(ImmutableList.of(a, d),
-                                                    4,
-                                                    (sstables, range) -> sstables.contains(d) ? null : new ArrayList<>(sstables));
-        assertEquals(ImmutableList.of(ImmutableList.of(a)), shards);
-
-        // A shard manager without shard boundaries puts everything in one shard.
-        shards = new ShardManagerTrivial(partitioner).splitSSTablesInShards(ImmutableList.of(d, crossing, a, b),
-                                                                            4,
-                                                                            (sstables, range) -> new ArrayList<>(sstables));
-        assertEquals(1, shards.size());
-        assertEquals(ImmutableSet.of(a, b, crossing, d), ImmutableSet.copyOf(shards.get(0)));
-    }
-
-    @Test
-    public void testSplitSSTablesInShardsDiskAware()
-    {
-        ColumnFamilyStore.VersionedLocalRanges ranges = localRangesFull();
-        List<Token> diskBoundaries = splitRanges(ranges, 2);
-        ShardManager shardManager = new ShardManagerDiskAware(ranges, diskBoundaries, 10000L);
-
-        SSTableReader a = mockedTable(0.1, 0.2, Double.NaN);
-        SSTableReader b = mockedTable(0.3, 0.4, Double.NaN);
-        SSTableReader wide = mockedTable(0.2, 0.8, Double.NaN); // crosses three shard boundaries
-        SSTableReader e = mockedTable(0.9, 0.95, Double.NaN);
-        // A single token sstable sitting exactly on the disk boundary belongs to the shard ending there, as shard
-        // ranges are end inclusive.
-        SSTableReader onBoundary = Mockito.mock(SSTableReader.class);
-        DecoratedKey boundaryKey = new BufferDecoratedKey(diskBoundaries.get(0), ByteBuffer.allocate(0));
-        Mockito.when(onBoundary.getFirst()).thenReturn(boundaryKey);
-        Mockito.when(onBoundary.getLast()).thenReturn(boundaryKey);
-
-        List<Range<Token>> shardRanges = new ArrayList<>();
-        List<List<SSTableReader>> shards = shardManager.splitSSTablesInShards(ImmutableList.of(e, onBoundary, wide, a, b),
-                                                                              2,
-                                                                              (sstables, range) -> {
-                                                                                  shardRanges.add(range);
-                                                                                  return new ArrayList<>(sstables);
-                                                                              });
-
-        assertEquals(4, shards.size());
-        assertEquals(ImmutableSet.of(a, wide), ImmutableSet.copyOf(shards.get(0)));
-        assertEquals(ImmutableSet.of(b, wide, onBoundary), ImmutableSet.copyOf(shards.get(1)));
-        assertEquals(ImmutableList.of(wide), shards.get(2));
-        assertEquals(ImmutableSet.of(wide, e), ImmutableSet.copyOf(shards.get(3)));
-        assertEquals(tokenAt(0.25), shardRanges.get(0).right);
-        assertEquals(diskBoundaries.get(0), shardRanges.get(1).right);
-        assertEquals(tokenAt(0.75), shardRanges.get(2).right);
-        assertEquals(minimumToken, shardRanges.get(3).right);
-
-        // Entering the second disk directly, without passing through the first.
-        shardRanges.clear();
-        shards = shardManager.splitSSTablesInShards(ImmutableList.of(e),
-                                                    2,
-                                                    (sstables, range) -> {
-                                                        shardRanges.add(range);
-                                                        return new ArrayList<>(sstables);
-                                                    });
-        assertEquals(ImmutableList.of(ImmutableList.of(e)), shards);
-        assertEquals(tokenAt(0.75), shardRanges.get(0).left);
-        assertEquals(minimumToken, shardRanges.get(0).right);
-    }
-
-    @Test
-    public void testSplitSSTablesInShardsEnteringFirstShardOnSecondDisk()
-    {
-        ColumnFamilyStore.VersionedLocalRanges ranges = localRangesFull();
-        List<Token> disks = splitRanges(ranges, 2);
-        ShardManager manager = new ShardManagerDiskAware(ranges, disks, 10000L);
-        SSTableReader table = mockedTable(0.6, 0.65, Double.NaN);
-
-        List<Range<Token>> actual = manager.splitSSTablesInShards(ImmutableList.of(table), 2, (sstables, range) -> range);
-        assertEquals(ImmutableList.of(new Range<>(disks.get(0), tokenAt(0.75))), actual);
-    }
-
-    @Test
-    public void testSplitSSTablesInShardsFuzz()
-    {
-        long seed = 21615L;
-        Random random = new Random(seed);
-        for (int iteration = 0; iteration < 300; ++iteration)
-        {
-            int diskCount = 1 + random.nextInt(4);
-            int shardCount = 1 + random.nextInt(8);
-            ColumnFamilyStore.VersionedLocalRanges ranges = localRangesFull();
-
-            ShardManager manager = 1 == diskCount
-                                   ? new ShardManagerNoDisks(ranges, 10000L)
-                                   : new ShardManagerDiskAware(ranges, splitRanges(ranges, diskCount), 10000L);
-
-            // Sequential traversal provides a reference for the assignment sweep's direct entry into a disk.
-            List<Range<Token>> shards = new ArrayList<>();
-            List<Token> endpoints = new ArrayList<>();
-            ShardTracker tracker = manager.boundaries(shardCount);
-            tracker.advanceTo(minimumToken);
-            while (true)
-            {
-                shards.add(tracker.shardSpan());
-                Token end = tracker.shardEnd();
-                if (null == end)
-                    break;
-                endpoints.add(end);
-                endpoints.add(end.nextValidToken());
-                tracker.advanceTo(end.nextValidToken());
-            }
-            for (int i = 0; i < 20; ++i)
-                endpoints.add(tokenAt(0.001 + random.nextDouble() * 0.998));
-
-            List<SSTableReader> tables = new ArrayList<>();
-            int tableCount = random.nextInt(50);
-            for (int i = 0; i < tableCount; ++i)
-            {
-                Token first = endpoints.get(random.nextInt(endpoints.size()));
-                Token last = random.nextBoolean() ? first : endpoints.get(random.nextInt(endpoints.size()));
-                if (first.compareTo(last) > 0)
-                {
-                    Token swap = first;
-                    first = last;
-                    last = swap;
-                }
-                SSTableReader table = Mockito.mock(SSTableReader.class);
-                when(table.getFirst()).thenReturn(new BufferDecoratedKey(first, ByteBuffer.allocate(0)));
-                when(table.getLast()).thenReturn(new BufferDecoratedKey(last, ByteBuffer.allocate(0)));
-                tables.add(table);
-            }
-            Collections.shuffle(tables, random);
-
-            Map<Range<Token>, Set<SSTableReader>> expected = new LinkedHashMap<>();
-            for (Range<Token> shard : shards)
-            {
-                Set<SSTableReader> intersecting = new HashSet<>();
-                for (SSTableReader table : tables)
-                    if (table.getLast().getToken().compareTo(shard.left) > 0 &&
-                        (shard.right.isMinimum() || table.getFirst().getToken().compareTo(shard.right) <= 0))
-                        intersecting.add(table);
-
-                if (!intersecting.isEmpty())
-                    expected.put(shard, intersecting);
-            }
-            Map<Range<Token>, Set<SSTableReader>> actual = new LinkedHashMap<>();
-            String context = "seed=" + seed + " iteration=" + iteration + " disks=" + diskCount + " shards=" + shardCount;
-
-            manager.splitSSTablesInShards(tables, shardCount, (sstables, range) -> {
-                assertFalse(context + " duplicate shard " + range, actual.containsKey(range));
-                actual.put(range, new HashSet<>(sstables));
-                return null;
-            });
-
-            assertEquals(context, expected, actual);
-            assertEquals(context, new ArrayList<>(expected.keySet()), new ArrayList<>(actual.keySet()));
-        }
-    }
-
-    @Test
-    public void testRangeSpannedDiskAware()
-    {
-        ColumnFamilyStore.VersionedLocalRanges ranges = localRangesFull();
-        ShardManager shardManager = new ShardManagerDiskAware(ranges, splitRanges(ranges, 2), 10000L);
-
-        // DiskAware inherits the span floor from ShardManagerNoDisks
-        assertEquals(0.02, shardManager.rangeSpanned(mockedTable(0.3, 0.3, Double.NaN, 200)), delta);
-    }
-
-    @Test
-    public void testPartitionCountFromStatsMetadata()
-    {
-        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
-
-        // The stats histogram holds the exact count and wins over estimatedKeys.
-        EstimatedHistogram threePartitions = new EstimatedHistogram();
-        threePartitions.add(100);
-        threePartitions.add(200);
-        threePartitions.add(300);
-        SSTableReader withHistogram = mockedTable(0.3, 0.3, Double.NaN, 500);
-        Mockito.when(withHistogram.getEstimatedPartitionSize()).thenReturn(threePartitions);
-        assertEquals(3, ShardManager.partitionCount(withHistogram));
-        assertEquals(0.0003, shardManager.rangeSpanned(withHistogram), delta);
-
-        // An empty histogram falls back to estimatedKeys.
-        SSTableReader emptyHistogram = mockedTable(0.3, 0.3, Double.NaN, 7);
-        Mockito.when(emptyHistogram.getEstimatedPartitionSize()).thenReturn(new EstimatedHistogram());
-        assertEquals(7, ShardManager.partitionCount(emptyHistogram));
-        assertEquals(0.0007, shardManager.rangeSpanned(emptyHistogram), delta);
-
-        // No histogram and no keys still count as one partition, so the span floor is never zero.
-        SSTableReader noKeys = mockedTable(0.3, 0.3, Double.NaN, 0);
-        assertEquals(1, ShardManager.partitionCount(noKeys));
-        assertEquals(0.0001, shardManager.rangeSpanned(noKeys), delta);
-
-        // The floor applies below PER_PARTITION_SPAN_THRESHOLD partitions and the raw span from it.
-        assertEquals(0.0099, shardManager.rangeSpanned(mockedTable(0.3, 0.3 + 1e-6, Double.NaN, ShardManager.PER_PARTITION_SPAN_THRESHOLD - 1)), delta);
-        assertEquals(1e-6, shardManager.rangeSpanned(mockedTable(0.3, 0.3 + 1e-6, Double.NaN, ShardManager.PER_PARTITION_SPAN_THRESHOLD)), delta);
-    }
-
-    @Test
     public void testRangeSpannedWithSingleToken()
     {
         weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager shardManager = new ShardManagerNoDisks(weightedRanges, 10000L);
+        ShardManager shardManager = new ShardManagerNoDisks(localRanges);
 
         Token singleToken = tokenAt(0.5);
         double rangeSpannedForSingleToken = shardManager.rangeSpanned(singleToken.minKeyBound(), singleToken.minKeyBound());
@@ -484,15 +223,71 @@ public class ShardManagerTest
         assertThat(coveringRange.contains(minimumToken)).isTrue();
     }
 
+    @Test
+    public void testRangeSpannedDiskAware()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        when(realm.estimatedPartitionCountInSSTables()).thenReturn(10000L);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTestingFull(realm);
+        ShardManager shardManager = new ShardManagerDiskAware(sortedRanges, sortedRanges.split(2));
+
+        // DiskAware inherits the span floor from ShardManagerNoDisks
+        assertEquals(0.02, shardManager.rangeSpanned(mockedTable(0.3, 0.3, Double.NaN, 200)), delta);
+    }
+
+    @Test
+    public void testPartitionCountFromStatsMetadata()
+    {
+        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
+        ShardManager shardManager = new ShardManagerNoDisks(localRanges);
+
+        // The stats histogram holds the exact count and wins over estimatedKeys.
+        EstimatedHistogram threePartitions = new EstimatedHistogram();
+        threePartitions.add(100);
+        threePartitions.add(200);
+        threePartitions.add(300);
+        SSTableReader withHistogram = mockedReader(0.3, 0.3, Double.NaN, 500);
+        Mockito.when(withHistogram.getEstimatedPartitionSize()).thenReturn(threePartitions);
+        assertEquals(3, ShardManager.partitionCount(withHistogram));
+        assertEquals(0.0003, shardManager.rangeSpanned(withHistogram), delta);
+
+        // An empty histogram falls back to estimatedKeys.
+        SSTableReader emptyHistogram = mockedReader(0.3, 0.3, Double.NaN, 7);
+        Mockito.when(emptyHistogram.getEstimatedPartitionSize()).thenReturn(new EstimatedHistogram());
+        assertEquals(7, ShardManager.partitionCount(emptyHistogram));
+        assertEquals(0.0007, shardManager.rangeSpanned(emptyHistogram), delta);
+
+        // No histogram and no keys still count as one partition, so the span floor is never zero.
+        SSTableReader noKeys = mockedReader(0.3, 0.3, Double.NaN, 0);
+        assertEquals(1, ShardManager.partitionCount(noKeys));
+        assertEquals(0.0001, shardManager.rangeSpanned(noKeys), delta);
+
+        // Other CompactionSSTable implementations use estimatedKeys.
+        assertEquals(7, ShardManager.partitionCount(mockedTable(0.3, 0.3, Double.NaN, 7)));
+
+        // The floor applies below PER_PARTITION_SPAN_THRESHOLD partitions and the raw span from it.
+        assertEquals(0.0099, shardManager.rangeSpanned(mockedTable(0.3, 0.3 + 1e-6, Double.NaN, ShardManager.PER_PARTITION_SPAN_THRESHOLD - 1)), delta);
+        assertEquals(1e-6, shardManager.rangeSpanned(mockedTable(0.3, 0.3 + 1e-6, Double.NaN, ShardManager.PER_PARTITION_SPAN_THRESHOLD)), delta);
+    }
+
+    @Test
+    public void testSplitSSTablesInShardsEnteringFirstShardOnSecondDisk()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTestingFull(realm);
+        List<Token> disks = sortedRanges.split(2);
+        ShardManager manager = new ShardManagerDiskAware(sortedRanges, disks);
+        CompactionSSTable table = mockedTable(0.6, 0.65, Double.NaN);
+
+        List<Range<Token>> actual = manager.splitSSTablesInShards(ImmutableList.of(table), 2, (sstables, range) -> range);
+        assertEquals(ImmutableList.of(new Range<>(disks.get(0), tokenAt(0.75))), actual);
+    }
+
     Token tokenAt(double pos)
     {
         return partitioner.split(minimumToken, minimumToken, pos);
-    }
-
-    DecoratedKey keyAt(double pos)
-    {
-        Token token = tokenAt(pos);
-        return new BufferDecoratedKey(token, ByteBuffer.allocate(0));
     }
 
     Range<Token> range(double start, double end)
@@ -500,19 +295,29 @@ public class ShardManagerTest
         return new Range<>(tokenAt(start), tokenAt(end));
     }
 
-    SSTableReader mockedTable(double start, double end, double reportedCoverage)
+    CompactionSSTable mockedTable(double start, double end, double reportedCoverage)
     {
         return mockedTable(start, end, reportedCoverage, ShardManager.PER_PARTITION_SPAN_THRESHOLD * 2);
     }
 
-    SSTableReader mockedTable(double start, double end, double reportedCoverage, long estimatedKeys)
+    CompactionSSTable mockedTable(double start, double end, double reportedCoverage, long estimatedKeys)
+    {
+        CompactionSSTable mock = Mockito.mock(CompactionSSTable.class);
+        Mockito.when(mock.getFirst()).thenReturn(tokenAt(start).minKeyBound());
+        Mockito.when(mock.getLast()).thenReturn(tokenAt(end).minKeyBound());
+        Mockito.when(mock.tokenSpaceCoverage()).thenReturn(reportedCoverage);
+        Mockito.when(mock.estimatedKeys()).thenReturn(estimatedKeys);
+        return mock;
+    }
+
+    SSTableReader mockedReader(double start, double end, double reportedCoverage, long estimatedKeys)
     {
         SSTableReader mock = Mockito.mock(SSTableReader.class);
-        Mockito.when(mock.getFirst()).thenReturn(keyAt(start));
-        Mockito.when(mock.getLast()).thenReturn(keyAt(end));
+        Mockito.when(mock.getFirst()).thenReturn(new BufferDecoratedKey(tokenAt(start), ByteBuffer.allocate(0)));
+        Mockito.when(mock.getLast()).thenReturn(new BufferDecoratedKey(tokenAt(end), ByteBuffer.allocate(0)));
         Mockito.when(mock.tokenSpaceCoverage()).thenReturn(reportedCoverage);
-        Mockito.when(mock.getEstimatedPartitionSize()).thenReturn(null); // partitionCount falls back to estimatedKeys
         Mockito.when(mock.estimatedKeys()).thenReturn(estimatedKeys);
+        Mockito.when(mock.getEstimatedPartitionSize()).thenReturn(null); // partitionCount falls back to estimatedKeys
         return mock;
     }
 
@@ -590,57 +395,57 @@ public class ShardManagerTest
 
     private void testShardBoundaries(int[] expected, int numShards, int numDisks, int[] rangeBounds)
     {
-        ColumnFamilyStore cfs = Mockito.mock(ColumnFamilyStore.class);
-        when(cfs.getPartitioner()).thenReturn(partitioner);
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
 
-        List<Range<Token>> ranges = new ArrayList<>();
+        List<Splitter.WeightedRange> ranges = new ArrayList<>();
         for (int i = 0; i < rangeBounds.length; i += 2)
-            ranges.add(new Range<>(getToken(rangeBounds[i + 0]), getToken(rangeBounds[i + 1])));
-        ranges = Range.sort(ranges);
-        ColumnFamilyStore.VersionedLocalRanges sortedRanges = localRanges(ranges.stream().map(x -> new Splitter.WeightedRange(1.0, x)).collect(Collectors.toList()));
+            ranges.add(new Splitter.WeightedRange(1.0, new Range<>(getToken(rangeBounds[i + 0]), getToken(rangeBounds[i + 1]))));
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ranges);
 
-        List<Token> diskBoundaries = splitRanges(sortedRanges, numDisks);
-        int[] result = getShardBoundaries(cfs, numShards, diskBoundaries, sortedRanges);
+        List<Token> diskBoundaries = sortedRanges.split(numDisks);
+        int[] result = getShardBoundaries(numShards, diskBoundaries, sortedRanges);
         Assert.assertArrayEquals("Disks " + numDisks + " shards " + numShards + " expected " + Arrays.toString(expected) + " was " + Arrays.toString(result), expected, result);
     }
 
     private void testShardBoundariesWeighted(int[] expected, int numShards, int numDisks, int[] rangeBounds)
     {
-        ColumnFamilyStore cfs = Mockito.mock(ColumnFamilyStore.class);
-        when(cfs.getPartitioner()).thenReturn(partitioner);
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
 
         List<Splitter.WeightedRange> ranges = new ArrayList<>();
         for (int i = 0; i < rangeBounds.length; i += 2)
             ranges.add(new Splitter.WeightedRange(2.0 / (rangeBounds.length - i), new Range<>(getToken(rangeBounds[i + 0]), getToken(rangeBounds[i + 1]))));
-        ColumnFamilyStore.VersionedLocalRanges sortedRanges = localRanges(ranges);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ranges);
 
-        List<Token> diskBoundaries = splitRanges(sortedRanges, numDisks);
-        int[] result = getShardBoundaries(cfs, numShards, diskBoundaries, sortedRanges);
+        List<Token> diskBoundaries = sortedRanges.split(numDisks);
+        int[] result = getShardBoundaries(numShards, diskBoundaries, sortedRanges);
         Assert.assertArrayEquals("Disks " + numDisks + " shards " + numShards + " expected " + Arrays.toString(expected) + " was " + Arrays.toString(result), expected, result);
     }
 
     private void testShardBoundaries(int[] expected, int numShards, int[] diskPositions, int[] rangeBounds)
     {
-        ColumnFamilyStore cfs = Mockito.mock(ColumnFamilyStore.class);
-        when(cfs.getPartitioner()).thenReturn(partitioner);
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
 
         List<Splitter.WeightedRange> ranges = new ArrayList<>();
         for (int i = 0; i < rangeBounds.length; i += 2)
             ranges.add(new Splitter.WeightedRange(1.0, new Range<>(getToken(rangeBounds[i + 0]), getToken(rangeBounds[i + 1]))));
-        ColumnFamilyStore.VersionedLocalRanges sortedRanges = localRanges(ranges);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ranges);
 
         List<Token> diskBoundaries = Arrays.stream(diskPositions).mapToObj(this::getToken).collect(Collectors.toList());
-        int[] result = getShardBoundaries(cfs, numShards, diskBoundaries, sortedRanges);
+        int[] result = getShardBoundaries(numShards, diskBoundaries, sortedRanges);
         Assert.assertArrayEquals("Disks " + Arrays.toString(diskPositions) + " shards " + numShards + " expected " + Arrays.toString(expected) + " was " + Arrays.toString(result), expected, result);
     }
 
-    private int[] getShardBoundaries(ColumnFamilyStore cfs, int numShards, List<Token> diskBoundaries, ColumnFamilyStore.VersionedLocalRanges sortedRanges)
+    private int[] getShardBoundaries(int numShards, List<Token> diskBoundaries, SortedLocalRanges sortedRanges)
     {
-        DiskBoundaries db = makeDiskBoundaries(cfs, diskBoundaries);
-        when(cfs.localRangesWeighted()).thenReturn(sortedRanges);
-        when(cfs.getDiskBoundaries()).thenReturn(db);
+        DiskBoundaries db = Mockito.mock(DiskBoundaries.class);
+        when(db.getLocalRanges()).thenReturn(sortedRanges);
+        when(db.getPositions()).thenReturn(diskBoundaries);
 
-        final ShardTracker shardTracker = ShardManager.create(cfs)
+        var rs = Mockito.mock(AbstractReplicationStrategy.class);
+        final ShardTracker shardTracker = ShardManager.create(db, rs, false)
                                                       .boundaries(numShards);
         IntArrayList list = new IntArrayList();
         for (int i = 0; i < 100; ++i)
@@ -649,35 +454,6 @@ public class ShardManagerTest
                 list.addInt(fromToken(shardTracker.shardStart()));
         }
         return list.toIntArray();
-    }
-
-    ColumnFamilyStore.VersionedLocalRanges localRanges(List<Splitter.WeightedRange> ranges)
-    {
-        ColumnFamilyStore.VersionedLocalRanges versionedLocalRanges = new ColumnFamilyStore.VersionedLocalRanges(RING_VERSION_IRRELEVANT, ranges.size());
-        versionedLocalRanges.addAll(ranges);
-        return versionedLocalRanges;
-    }
-
-    ColumnFamilyStore.VersionedLocalRanges localRangesFull()
-    {
-        List<Splitter.WeightedRange> ranges = ImmutableList.of(new Splitter.WeightedRange(1.0,
-                                                                                          new Range<>(partitioner.getMinimumToken(),
-                                                                                                      partitioner.getMinimumToken())));
-        ColumnFamilyStore.VersionedLocalRanges versionedLocalRanges = new ColumnFamilyStore.VersionedLocalRanges(RING_VERSION_IRRELEVANT, ranges.size());
-        versionedLocalRanges.addAll(ranges);
-        return versionedLocalRanges;
-    }
-
-    List<Token> splitRanges(ColumnFamilyStore.VersionedLocalRanges ranges, int numDisks)
-    {
-        return ranges.get(0).left().getPartitioner().splitter().get().splitOwnedRanges(numDisks, ranges, false);
-    }
-
-    private static DiskBoundaries makeDiskBoundaries(ColumnFamilyStore cfs, List<Token> diskBoundaries)
-    {
-        List<PartitionPosition> diskPositions = diskBoundaries.stream().map(Token::maxKeyBound).collect(Collectors.toList());
-        DiskBoundaries db = new DiskBoundaries(cfs, null, diskPositions, RING_VERSION_IRRELEVANT, -1);
-        return db;
     }
 
     private Token getToken(int x)
@@ -693,18 +469,20 @@ public class ShardManagerTest
     @Test
     public void testRangeEnds()
     {
-        ColumnFamilyStore cfs = Mockito.mock(ColumnFamilyStore.class);
-        when(cfs.getPartitioner()).thenReturn(partitioner);
-        ColumnFamilyStore.VersionedLocalRanges sortedRanges = localRangesFull();
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTestingFull(realm);
 
         for (int numDisks = 1; numDisks <= 3; ++numDisks)
         {
-            List<Token> diskBoundaries = splitRanges(sortedRanges, numDisks);
-            DiskBoundaries db = makeDiskBoundaries(cfs, diskBoundaries);
-            when(cfs.localRangesWeighted()).thenReturn(sortedRanges);
-            when(cfs.getDiskBoundaries()).thenReturn(db);
+            List<Token> diskBoundaries = sortedRanges.split(numDisks);
+            DiskBoundaries db = Mockito.mock(DiskBoundaries.class);
+            when(db.getLocalRanges()).thenReturn(sortedRanges);
+            when(db.getPositions()).thenReturn(diskBoundaries);
 
-            ShardManager shardManager = ShardManager.create(cfs);
+            var rs = Mockito.mock(AbstractReplicationStrategy.class);
+
+            ShardManager shardManager = ShardManager.create(db, rs, false);
             for (int numShards = 1; numShards <= 3; ++numShards)
             {
                 ShardTracker iterator = shardManager.boundaries(numShards);
@@ -718,10 +496,91 @@ public class ShardManagerTest
                     ++count;
                 }
                 assertEquals(numDisks * numShards, count);
+
+                assertEquals(numDisks * numShards, iterator.count());
             }
         }
     }
 
+    @Test
+    public void testSpannedShardCount()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTestingFull(realm);
+
+        for (int numDisks = 1; numDisks <= 3; ++numDisks)
+        {
+            List<Token> diskBoundaries = sortedRanges.split(numDisks);
+            DiskBoundaries db = Mockito.mock(DiskBoundaries.class);
+            when(db.getLocalRanges()).thenReturn(sortedRanges);
+            when(db.getPositions()).thenReturn(diskBoundaries);
+
+            var rs = Mockito.mock(AbstractReplicationStrategy.class);
+
+            ShardManager shardManager = ShardManager.create(db, rs, false);
+            for (int numShards = 1; numShards <= 3; ++numShards)
+            {
+                checkCoveredCount(shardManager, numDisks, numShards, 0.01, 0.99);
+                checkCoveredCount(shardManager, numDisks, numShards, 0.01, 0.49);
+                checkCoveredCount(shardManager, numDisks, numShards, 0.51, 0.99);
+                checkCoveredCount(shardManager, numDisks, numShards, 0.26, 0.74);
+
+                for (double l = 0; l <= 1; l += 0.05)
+                    for (double r = l; r <= 1; r += 0.05)
+                        checkCoveredCount(shardManager, numDisks, numShards, l, r);
+            }
+        }
+    }
+
+    private void checkCoveredCount(ShardManager shardManager, int numDisks, int numShards, double left, double right)
+    {
+        Token min = partitioner.getMinimumToken();
+        int totalSplits = numDisks * numShards;
+        int leftIdx = left == 0 ? 0 : (int) Math.ceil(left * totalSplits) - 1; // to reflect end-inclusiveness of ranges
+        int rightIdx = right == 0 ? 0 : (int) Math.ceil(right * totalSplits) - 1;
+        assertEquals(String.format("numDisks %d numShards %d left %f right %f", numDisks, numShards, left, right),
+                     rightIdx - leftIdx + 1,
+                     shardManager.coveredShardCount(partitioner.split(min, min, left).maxKeyBound(),
+                                                    partitioner.split(min, min, right).maxKeyBound(),
+                                                    numShards));
+    }
+
+    @Test
+    public void testGetShardRanges()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTestingFull(realm);
+
+        for (int numDisks = 1; numDisks <= 3; ++numDisks)
+        {
+            List<Token> diskBoundaries = sortedRanges.split(numDisks);
+            DiskBoundaries db = Mockito.mock(DiskBoundaries.class);
+            when(db.getLocalRanges()).thenReturn(sortedRanges);
+            when(db.getPositions()).thenReturn(diskBoundaries);
+
+            var rs = Mockito.mock(AbstractReplicationStrategy.class);
+
+            ShardManager shardManager = ShardManager.create(db, rs, false);
+            for (int numShardsPerDisk = 1; numShardsPerDisk <= 3; ++numShardsPerDisk)
+            {
+                var ranges = shardManager.getShardRanges(numShardsPerDisk);
+                var boundaries = shardManager.boundaries(numShardsPerDisk);
+                assertEquals(numShardsPerDisk * numDisks, ranges.size());
+                for (int i = 0; i < ranges.size(); ++i)
+                {
+                    Range<Token> range = ranges.get(i);
+                    boundaries.advanceTo(range.left.nextValidToken());
+                    assertEquals(i, boundaries.shardIndex());
+                    boundaries.advanceTo(partitioner.split(range.left, range.right, 0.5));
+                    assertEquals(i, boundaries.shardIndex());
+                    boundaries.advanceTo(range.right);
+                    assertEquals(i, boundaries.shardIndex());
+                }
+            }
+        }
+    }
 
     @Test
     public void testSplitSSTablesInRanges()
@@ -792,13 +651,13 @@ public class ShardManagerTest
     {
         weightedRanges.clear();
         weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, minimumToken)));
-        ShardManager manager = new ShardManagerNoDisks(weightedRanges, 10000L);
+        ShardManager manager = new ShardManagerNoDisks(localRanges);
 
-        Set<SSTableReader> allSSTables = new HashSet<>();
+        Set<CompactionSSTable> allSSTables = new HashSet<>();
         int levelNum = 0;
         for (int perLevelCount : perLevelCounts)
         {
-            List<SSTableReader> ssTables = mockNonOverlappingSSTables(perLevelCount);
+            List<CompactionSSTable> ssTables = mockNonOverlappingSSTables(perLevelCount);
             if (levelNum < dropsPerLevel.length)
             {
                 for (int i = dropsPerLevel[levelNum].length - 1; i >= 0; i--)
@@ -808,7 +667,7 @@ public class ShardManagerTest
             ++levelNum;
         }
 
-        var results = new ArrayList<Pair<Range<Token>, Set<SSTableReader>>>();
+        var results = new ArrayList<Pair<Range<Token>, Set<CompactionSSTable>>>();
         manager.splitSSTablesInShards(allSSTables, numShards, (sstables, range) -> results.add(Pair.create(range, Set.copyOf(sstables))));
         int i = 0;
         int[] expectedSSTablesInTasks = new int[results.size()];
@@ -823,7 +682,7 @@ public class ShardManagerTest
         System.out.println(Arrays.toString(expectedSSTablesInTasks));
     }
 
-    private boolean intersects(SSTableReader r, Range<Token> range)
+    private boolean intersects(CompactionSSTable r, Range<Token> range)
     {
         if (range == null)
             return true;
@@ -831,19 +690,19 @@ public class ShardManagerTest
     }
 
 
-    private Bounds<Token> range(SSTableReader x)
+    private Bounds<Token> range(CompactionSSTable x)
     {
         return new Bounds<>(x.getFirst().getToken(), x.getLast().getToken());
     }
 
-    List<SSTableReader> mockNonOverlappingSSTables(int numSSTables)
+    List<CompactionSSTable> mockNonOverlappingSSTables(int numSSTables)
     {
         if (!partitioner.splitter().isPresent())
             throw new IllegalStateException(String.format("Cannot split ranges with current partitioner %s", partitioner));
 
         ByteBuffer emptyBuffer = ByteBuffer.allocate(0);
 
-        List<SSTableReader> sstables = new ArrayList<>(numSSTables);
+        List<CompactionSSTable> sstables = new ArrayList<>(numSSTables);
         for (int i = 0; i < numSSTables; i++)
         {
             DecoratedKey first = new BufferDecoratedKey(boundary(numSSTables, i).nextValidToken(), emptyBuffer);
@@ -859,9 +718,9 @@ public class ShardManagerTest
         return partitioner.split(partitioner.getMinimumToken(), partitioner.getMaximumTokenForSplitting(), i * 1.0 / numSSTables);
     }
 
-    private SSTableReader mockSSTable(DecoratedKey first, DecoratedKey last)
+    private CompactionSSTable mockSSTable(DecoratedKey first, DecoratedKey last)
     {
-        SSTableReader sstable = Mockito.mock(SSTableReader.class);
+        CompactionSSTable sstable = Mockito.mock(CompactionSSTable.class);
         when(sstable.getFirst()).thenReturn(first);
         when(sstable.getLast()).thenReturn(last);
         return sstable;

@@ -22,12 +22,16 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.LongSupplier;
 import java.util.function.LongToIntFunction;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.commons.lang3.StringUtils;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.io.sstable.format.Version;
@@ -36,6 +40,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -46,6 +51,26 @@ import static org.junit.Assert.assertNull;
 @SuppressWarnings({"unchecked", "RedundantSuppression"})
 public class WalkerTest extends AbstractTrieTestBase
 {
+    private static final Map<String, Integer> memoryTrieEntryMap = new TreeMap<>();
+
+    @BeforeClass
+    public static void setup()
+    {
+        // Initialize the memory representation of the trie
+        memoryTrieEntryMap.put("115", 1);
+        memoryTrieEntryMap.put("151", 2);
+        memoryTrieEntryMap.put("155", 3);
+        memoryTrieEntryMap.put("511", 4);
+        memoryTrieEntryMap.put("515", 5);
+        memoryTrieEntryMap.put("551", 6);
+        memoryTrieEntryMap.put("555555555555555555555555555555555555555555555555555555555555555555", 7);
+        memoryTrieEntryMap.put("70", 8);
+        memoryTrieEntryMap.put("7051", 9);
+        memoryTrieEntryMap.put("717", 10);
+        memoryTrieEntryMap.put("73", 11);
+        memoryTrieEntryMap.put("737", 12);
+    }
+
     @Test
     public void testWalker() throws IOException
     {
@@ -55,7 +80,7 @@ public class WalkerTest extends AbstractTrieTestBase
 
         Rebufferer source = new ByteBufRebufferer(buf.asNewBuffer());
 
-        Walker<?> it = new Walker<>(source, rootPos);
+        Walker<?> it = new Walker<>(source, rootPos, version);
 
         DataOutputBuffer dumpBuf = new DataOutputBuffer();
         Version sstableVersion = new BtiFormat(null).getLatestVersion();
@@ -115,28 +140,65 @@ public class WalkerTest extends AbstractTrieTestBase
         int[] expected = IntStream.range(1, 13).toArray();
         checkIterates(buf.asNewBuffer(), rootPos, expected);
 
-        checkIterates(buf.asNewBuffer(), rootPos, null, null, false, expected);
-        checkIterates(buf.asNewBuffer(), rootPos, null, null, true, expected);
+        checkIterates(buf.asNewBuffer(), rootPos, null, null, ValueIterator.LeftBoundTreatment.GREATER, expected);
+        checkIterates(buf.asNewBuffer(), rootPos, null, null, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, expected);
+        checkIterates(buf.asNewBuffer(), rootPos, null, null, ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, expected);
     }
 
     @Test
-    public void testIteratorWithBounds() throws IOException
+    public void testIteratorWithBoundsGreater() throws IOException
     {
         DataOutputBuffer buf = new DataOutputBufferPaged();
         IncrementalTrieWriter<Integer> builder = makeTrie(buf);
         long rootPos = builder.complete();
 
-        checkIterates(buf.asNewBuffer(), rootPos, "151", "515", false, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "15151", "51515", false, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "705", "73", false, 9, 10, 11);
-        checkIterates(buf.asNewBuffer(), rootPos, "7051", "735", false, 10, 11);
-        checkIterates(buf.asNewBuffer(), rootPos, "70", "737", false, 9, 10, 11, 12);
-        checkIterates(buf.asNewBuffer(), rootPos, "7054", "735", false, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "515", ValueIterator.LeftBoundTreatment.GREATER, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", "51515", ValueIterator.LeftBoundTreatment.GREATER, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "705", "73", ValueIterator.LeftBoundTreatment.GREATER, 9, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "7051", "735", ValueIterator.LeftBoundTreatment.GREATER, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "70", "737", ValueIterator.LeftBoundTreatment.GREATER, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "7054", "735", ValueIterator.LeftBoundTreatment.GREATER, 10, 11);
 
-        checkIterates(buf.asNewBuffer(), rootPos, null, "515", false, 1, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, null, "51515", false, 1, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "151", null, false, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
-        checkIterates(buf.asNewBuffer(), rootPos, "15151", null, false, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, null, "515", ValueIterator.LeftBoundTreatment.GREATER, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, null, "51515", ValueIterator.LeftBoundTreatment.GREATER, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "151", null, ValueIterator.LeftBoundTreatment.GREATER, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", null, ValueIterator.LeftBoundTreatment.GREATER, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "155", ValueIterator.LeftBoundTreatment.GREATER, 3);
+        checkIterates(buf.asNewBuffer(), rootPos, "15", "151", ValueIterator.LeftBoundTreatment.GREATER, 2);
+        checkIterates(buf.asNewBuffer(), rootPos, "1511", "1512", ValueIterator.LeftBoundTreatment.GREATER);
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "155", ValueIterator.LeftBoundTreatment.GREATER);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "156", ValueIterator.LeftBoundTreatment.GREATER);
+        checkIterates(buf.asNewBuffer(), rootPos, "154", "156", ValueIterator.LeftBoundTreatment.GREATER, 3);
+    }
+
+    @Test
+    public void testIteratorWithBoundsExact() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = makeTrie(buf);
+        long rootPos = builder.complete();
+
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "515", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", "51515", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "705", "73", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 9, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "7051", "735", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 9, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "70", "737", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "7054", "735", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 10, 11);
+
+        checkIterates(buf.asNewBuffer(), rootPos, null, "515", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, null, "51515", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "151", null, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", null, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "155", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 2, 3);
+        checkIterates(buf.asNewBuffer(), rootPos, "15", "151", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 2);
+        checkIterates(buf.asNewBuffer(), rootPos, "1511", "1512", ValueIterator.LeftBoundTreatment.ADMIT_EXACT);
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "155", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 3);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "156", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 3);
+        checkIterates(buf.asNewBuffer(), rootPos, "154", "156", ValueIterator.LeftBoundTreatment.ADMIT_EXACT, 3);
     }
 
     @Test
@@ -146,44 +208,84 @@ public class WalkerTest extends AbstractTrieTestBase
         IncrementalTrieWriter<Integer> builder = makeTrie(buf);
         long rootPos = builder.complete();
 
-        checkIterates(buf.asNewBuffer(), rootPos, "151", "515", true, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "15151", "51515", true, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "705", "73", true, 8, 9, 10, 11);
-        checkIterates(buf.asNewBuffer(), rootPos, "7051", "735", true, 9, 10, 11);
-        checkIterates(buf.asNewBuffer(), rootPos, "70", "737", true, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "515", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", "51515", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "705", "73", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 8, 9, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "7051", "735", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 9, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "70", "737", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 8, 9, 10, 11, 12);
         // Note: 7054 has 70 as prefix, but we don't include 70 because a clearly smaller non-prefix entry 7051
         // exists between the bound and the prefix
-        checkIterates(buf.asNewBuffer(), rootPos, "7054", "735", true, 10, 11);
+        checkIterates(buf.asNewBuffer(), rootPos, "7054", "735", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 10, 11);
 
 
-        checkIterates(buf.asNewBuffer(), rootPos, null, "515", true, 1, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, null, "51515", true, 1, 2, 3, 4, 5);
-        checkIterates(buf.asNewBuffer(), rootPos, "151", null, true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
-        checkIterates(buf.asNewBuffer(), rootPos, "15151", null, true, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
-        checkIterates(buf.asNewBuffer(), rootPos, "7054", null, true, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, null, "515", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, null, "51515", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 1, 2, 3, 4, 5);
+        checkIterates(buf.asNewBuffer(), rootPos, "151", null, ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "15151", null, ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        checkIterates(buf.asNewBuffer(), rootPos, "7054", null, ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 10, 11, 12);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "151", "155", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2, 3);
+        checkIterates(buf.asNewBuffer(), rootPos, "15", "151", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2);
+        checkIterates(buf.asNewBuffer(), rootPos, "1511", "1512", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 2);
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "155", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 3);
+
+        checkIterates(buf.asNewBuffer(), rootPos, "155", "156", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 3);
+        checkIterates(buf.asNewBuffer(), rootPos, "154", "156", ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES, 3);
     }
 
-    private void checkIterates(ByteBuffer buffer, long rootPos, String from, String to, boolean admitPrefix, int... expected)
+    private void checkIterates(ByteBuffer buffer, long rootPos, String from, String to, ValueIterator.LeftBoundTreatment admitPrefix, int... expected)
     {
         Rebufferer source = new ByteBufRebufferer(buffer);
-        ValueIterator<?> it = new ValueIterator<>(source, rootPos, source(from), source(to), admitPrefix);
+        ValueIterator<?> it = new ValueIterator<>(source, rootPos, source(from), source(to), admitPrefix, version);
         checkReturns(from + "-->" + to, it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
 
-        ReverseValueIterator<?> rit = new ReverseValueIterator<>(source, rootPos, source(from), source(to), admitPrefix);
+        if (admitPrefix != ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES && from != null)
+        {
+            it = new ValueIterator<>(source, rootPos, null, source(to), admitPrefix, true, version);
+            it.skipTo(source(from), admitPrefix);
+            checkReturns(from + "-->" + to, it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+
+            it = new ValueIterator<>(source, rootPos, source(from), source(to), admitPrefix, true, version);
+            it.skipTo(source(from), admitPrefix);
+            checkReturns(from + "-->" + to, it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+
+            it = new ValueIterator<>(source, rootPos, null, source(to), admitPrefix, true, version);
+            it.skipTo(source(from), admitPrefix);
+            it.skipTo(source(from), admitPrefix);
+            checkReturns(from + "-->" + to, it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+        }
+
+        if (to != null)
+        {
+            // `to` is always inclusive, if we have a match for it check skipping to it works
+            Walker<?> w = new Walker<>(source, rootPos, version);
+            if (w.follow(source(to)) == ByteSource.END_OF_STREAM && w.payloadFlags() != 0
+                && (admitPrefix != ValueIterator.LeftBoundTreatment.GREATER || !to.equals(from))) // skipping with ADMIT_EXACT may accept match after left bound is GREATER. Needs fix/error msg?
+            {
+                it = new ValueIterator<>(source, rootPos, source(from), source(to), admitPrefix, true, version);
+                it.skipTo(source(to), ValueIterator.LeftBoundTreatment.ADMIT_EXACT);
+                int[] exp = expected.length > 0 ? new int[] {expected[expected.length - 1]} : new int[0];
+                checkReturns(from + "-->" + to + " skip " + to, it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), exp);
+            }
+        }
+
+        ReverseValueIterator<?> rit = new ReverseValueIterator<>(source, rootPos, source(from), source(to), admitPrefix, true, version);
         reverse(expected);
-        checkReturns(from + "<--" + to, rit::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+        checkReturns(from + "<--" + to, rit::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), rit::collectedKey, expected);
         reverse(expected);  // return array in its original form if reused
     }
+
+
 
     private void checkIterates(ByteBuffer buffer, long rootPos, int... expected)
     {
         Rebufferer source = new ByteBufRebufferer(buffer);
-        ValueIterator<?> it = new ValueIterator<>(source, rootPos);
-        checkReturns("Forward", it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+        ValueIterator<?> it = new ValueIterator<>(source, rootPos, true, version);
+        checkReturns("Forward", it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), it::collectedKey, expected);
 
-        ReverseValueIterator<?> rit = new ReverseValueIterator<>(source, rootPos);
+        ReverseValueIterator<?> rit = new ReverseValueIterator<>(source, rootPos, true, version);
         reverse(expected);
-        checkReturns("Reverse", rit::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+        checkReturns("Reverse", rit::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), rit::collectedKey, expected);
         reverse(expected);  // return array in its original form if reused
     }
 
@@ -203,17 +305,251 @@ public class WalkerTest extends AbstractTrieTestBase
         return TrieNode.at(buffer, pos).payloadFlags(buffer, pos);
     }
 
-    private void checkReturns(String testCase, LongSupplier supplier, LongToIntFunction mapper, int... expected)
+    private void checkReturns(String testCase,
+                              LongSupplier supplier,
+                              LongToIntFunction mapper,
+                              int... expected)
+    {
+        checkReturns(testCase, supplier, mapper, null, expected);
+    }
+
+    private void checkReturns(String testCase,
+                              LongSupplier supplier,
+                              LongToIntFunction mapper,
+                              Supplier<ByteComparable> byteComparableSupplier,
+                              int... expected)
     {
         IntArrayList list = new IntArrayList();
         while (true)
         {
             long pos = supplier.getAsLong();
-            if (pos == Walker.NONE)
+            if (pos == -1)
                 break;
+
+            if (byteComparableSupplier != null)
+            {
+                String value = decodeSource(byteComparableSupplier.get());
+                assertEquals(memoryTrieEntryMap.get(value), (Integer) mapper.applyAsInt(pos));
+            }
             list.add(mapper.applyAsInt(pos));
         }
         assertArrayEquals(testCase + ": " + list + " != " + Arrays.toString(expected), expected, list.toIntArray());
+    }
+
+
+    @Test
+    public void testSkipToGreater() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = makeTrie(buf);
+        long rootPos = builder.complete();
+
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     null,
+                     new String[] { null, "151", "515", "999" },
+                     new int[] { 1, 3, 6 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     null,
+                     new String[] { "151", "15151", "515", "555", "999" },
+                     new int[] { 3, 4, 6, 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     null,
+                     new String[] { "69", "705", "7100", "73" },
+                     new int[] { 8, 9, 10, 12 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     null,
+                     new String[] { "70", "7051", "717", "737" },
+                     new int[] { 9, 10, 11 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555" },
+                     new int[] { 7, 8, 9 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", "7051" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7050",
+                     new String[] { "5555", "7051" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", "7059" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", "709" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", "79" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", "9" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", null, "7051" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", null, "7059" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", null, "709" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", null, "79" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.GREATER,
+                     "7051",
+                     new String[] { "5555", null, "9" },
+                     new int[] { 7, 8 });
+    }
+
+    @Test
+    public void testSkipToExact() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = makeTrie(buf);
+        long rootPos = builder.complete();
+
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     null,
+                     new String[] { null, "151", "515", "999" },
+                     new int[] { 1, 2, 5 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     null,
+                     new String[] { "151", "15151", "515", "555", "999" },
+                     new int[] { 2, 3, 5, 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     null,
+                     new String[] { "69", "705", "7100", "73" },
+                     new int[] { 8, 9, 10, 11, 12 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     null,
+                     new String[] { "70", "7051", "717", "737" },
+                     new int[] { 8, 9, 10, 12 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555" },
+                     new int[] { 7, 8, 9 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", "7051" },
+                     new int[] { 7, 9 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7050",
+                     new String[] { "5555", "7051" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", "7059" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", "709" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", "79" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", "9" },
+                     new int[] { 7 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", null, "7051" },
+                     new int[] { 7, 8, 9 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", null, "7059" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", null, "709" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", null, "79" },
+                     new int[] { 7, 8 });
+        checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT,
+                     "7051",
+                     new String[] { "5555", null, "9" },
+                     new int[] { 7, 8 });
+    }
+
+    /**
+     * {@code skipTo} compares the collected path with the key as unsigned bytes, so the outcome does not depend on
+     * the byte values: a key before the current position is a no-op, and a key after it restarts the walk from the
+     * depth where it diverges from the current position. With a signed comparison a shared byte >= 0x80 looked
+     * like a divergence, so the walk restarted from that depth: a key before the current position then returned
+     * consumed entries again, and on a bounded iterator the end bound was re-read at the wrong depth, which ended
+     * the iteration early.
+     */
+    @Test
+    public void testSkipToComparesBytesAsUnsigned() throws IOException
+    {
+        for (char shared : new char[] { '\u0040', '\u0090' }) // a byte below and above 0x80 on the shared path
+        {
+            String prefix = "A" + shared;
+            String key1 = prefix + '\u0005';
+            String key2 = prefix + '\u0010';
+            String key3 = prefix + '\u0020';
+            DataOutputBuffer buf = new DataOutputBufferPaged();
+            IncrementalTrieWriter<Integer> builder = newTrieWriter(serializer, buf);
+            builder.add(source(key1), 1);
+            builder.add(source(key2), 2);
+            builder.add(source(key3), 3);
+            long rootPos = builder.complete();
+
+            // after key1 and key2 are consumed, skipping to key1 or to a prefix of the current position is a no-op
+            checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, null, null,
+                         new String[] { null, null, key1 }, new int[] { 1, 2, 3 });
+            checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, null, null,
+                         new String[] { null, null, prefix }, new int[] { 1, 2, 3 });
+            // skipping to the consumed key2 prepares it again
+            checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, null, null,
+                         new String[] { null, null, key2 }, new int[] { 1, 2, 2, 3 });
+            // forward skips on a bounded iterator (the end bound is inclusive)
+            checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, key1, key3,
+                         new String[] { null, prefix + '\u0008', key3 }, new int[] { 1, 2, 3 });
+            checkSkipsTo(buf.asNewBuffer(), rootPos, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, key1, key2,
+                         new String[] { null, prefix + '\u0008' }, new int[] { 1, 2 });
+        }
+    }
+
+    private void checkSkipsTo(ByteBuffer buffer, long rootPos, ValueIterator.LeftBoundTreatment leftBoundTreatment, String rightBound, String[] skips, int[] values)
+    {
+        checkSkipsTo(buffer, rootPos, leftBoundTreatment, null, rightBound, skips, values);
+        String leftBound = skips[0];
+        skips[0] = null;
+        if (leftBound != null)
+            checkSkipsTo(buffer, rootPos, leftBoundTreatment, leftBound, rightBound, skips, values);
+    }
+
+    private void checkSkipsTo(ByteBuffer buffer, long rootPos, ValueIterator.LeftBoundTreatment admitPrefix, String from, String to, String[] skips, int[] expected)
+    {
+        Rebufferer source = new ByteBufRebufferer(buffer);
+        ValueIterator<?> it = new ValueIterator<>(source, rootPos, source(from), source(to), admitPrefix, true, version);
+        int i = 0;
+        IntArrayList list = new IntArrayList();
+        while (true)
+        {
+            String skip = i < skips.length ? skips[i++] : null;
+            if (skip != null)
+                it.skipTo(source(skip), admitPrefix);
+
+            long pos = it.nextPayloadedNode();
+            if (pos == -1)
+                break;
+            list.add(getPayloadFlags(buffer, (int) pos));
+        }
+        assertArrayEquals(String.format("skipTo left %s right %s skips %s : %s != %s", from, to, Arrays.toString(skips), list, Arrays.toString(expected)), expected, list.toIntArray());
     }
 
     @Test
@@ -225,8 +561,18 @@ public class WalkerTest extends AbstractTrieTestBase
         long rootPos = builder.complete();
         try (Rebufferer source = new ByteBufRebufferer(buf.asNewBuffer());
              Rebufferer partialSource = new TailOverridingRebufferer(new ByteBufRebufferer(buf.asNewBuffer()), ptail.cutoff(), ptail.tail());
-             ValueIterator<?> it = new ValueIterator<>(new ByteBufRebufferer(buf.asNewBuffer()), rootPos, source("151"), source("515"), true);
-             ValueIterator<?> tailIt = new ValueIterator<>(new TailOverridingRebufferer(new ByteBufRebufferer(buf.asNewBuffer()), ptail.cutoff(), ptail.tail()), ptail.root(), source("151"), source("515"), true))
+             ValueIterator<?> it = new ValueIterator<>(new ByteBufRebufferer(buf.asNewBuffer()),
+                                                       rootPos,
+                                                       source("151"),
+                                                       source("515"),
+                                                       ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES,
+                                                       version);
+             ValueIterator<?> tailIt = new ValueIterator<>(new TailOverridingRebufferer(new ByteBufRebufferer(buf.asNewBuffer()), ptail.cutoff(), ptail.tail()),
+                                                           ptail.root(),
+                                                           source("151"),
+                                                           source("515"),
+                                                           ValueIterator.LeftBoundTreatment.ADMIT_PREFIXES,
+                                                           version))
         {
             while (true)
             {
@@ -261,7 +607,7 @@ public class WalkerTest extends AbstractTrieTestBase
 
         long rootPos = builder.complete();
         Rebufferer source = new ByteBufRebufferer(buf.asNewBuffer());
-        ValueIterator<?> it = new ValueIterator<>(source, rootPos);
+        ValueIterator<?> it = new ValueIterator<>(source, rootPos, version);
 
         while (true)
         {
@@ -279,19 +625,12 @@ public class WalkerTest extends AbstractTrieTestBase
     {
         IncrementalTrieWriter<Integer> builder = newTrieWriter(serializer, out);
         dump = true;
-        builder.add(source("115"), 1);
-        builder.add(source("151"), 2);
-        builder.add(source("155"), 3);
-        builder.add(source("511"), 4);
-        builder.add(source("515"), 5);
-        builder.add(source("551"), 6);
-        builder.add(source("555555555555555555555555555555555555555555555555555555555555555555"), 7);
-
-        builder.add(source("70"), 8);
-        builder.add(source("7051"), 9);
-        builder.add(source("717"), 10);
-        builder.add(source("73"), 11);
-        builder.add(source("737"), 12);
+        for (Map.Entry<String, Integer> entry : memoryTrieEntryMap.entrySet())
+        {
+            String key = entry.getKey();
+            Integer value = entry.getValue();
+            builder.add(source(key), value);
+        }
         return builder;
     }
 

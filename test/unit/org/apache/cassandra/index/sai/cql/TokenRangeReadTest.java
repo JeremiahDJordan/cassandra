@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
@@ -28,6 +29,12 @@ import static java.lang.String.format;
 
 public class TokenRangeReadTest extends SAITester
 {
+    @Before
+    public void setup()
+    {
+        requireNetwork();
+    }
+
     @Test
     public void testTokenRangeRead() throws Throwable
     {

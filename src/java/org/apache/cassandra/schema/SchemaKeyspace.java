@@ -89,13 +89,15 @@ import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Simulate;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_CORRUPTED_SCHEMA_TABLES;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FLUSH_LOCAL_SCHEMA_CHANGES;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
 import static org.apache.cassandra.schema.ColumnMetadata.NO_UNIQUE_ID;
@@ -130,7 +132,6 @@ public final class SchemaKeyspace
 
     private static final Logger logger = LoggerFactory.getLogger(SchemaKeyspace.class);
 
-    private static final boolean FLUSH_SCHEMA_TABLES = TEST_FLUSH_LOCAL_SCHEMA_CHANGES.getBoolean();
     private static final boolean IGNORE_CORRUPTED_SCHEMA_TABLES_PROPERTY_VALUE = IGNORE_CORRUPTED_SCHEMA_TABLES.getBoolean();
 
     /**
@@ -147,8 +148,45 @@ public final class SchemaKeyspace
               + "durable_writes boolean,"
               + "replication frozen<map<text, text>>,"
               + "fast_path frozen<map<text, text>>,"
+              + "graph_engine text,"
               + "PRIMARY KEY ((keyspace_name)))");
 
+    // CC4-compatible schema with memtable as frozen<map<text, text>>
+    // Used when storage_compatibility_mode is HCD_1 to support downgrade to CC4
+    private static final TableMetadata TablesLegacy =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "allow_auto_snapshot boolean,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "memtable frozen<map<text, text>>," // CC4 format for downgrade compatibility
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>," // SUPER, COUNTER, DENSE, COMPOUND
+              + "gc_grace_seconds int,"
+              + "incremental_backups boolean,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    // CC5 schema with memtable as text
+    // Used when storage_compatibility_mode is NONE (no downgrade support)
     private static final TableMetadata Tables =
         parse(TABLES,
               "table definitions",
@@ -161,7 +199,7 @@ public final class SchemaKeyspace
               + "comment text,"
               + "compaction frozen<map<text, text>>,"
               + "compression frozen<map<text, text>>,"
-              + "memtable text,"
+              + "memtable text," // CC5 format
               + "crc_check_chance double,"
               + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
               + "default_time_to_live int,"
@@ -173,6 +211,7 @@ public final class SchemaKeyspace
               + "max_index_interval int,"
               + "memtable_flush_period_in_ms int,"
               + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
               + "read_repair_chance double," // no longer used, left for drivers' sake
               + "speculative_retry text,"
               + "additional_write_policy text,"
@@ -194,6 +233,7 @@ public final class SchemaKeyspace
               + "kind text,"
               + "position int,"
               + "type text,"
+              + "required_for_liveness boolean,"
               + "PRIMARY KEY ((keyspace_name), table_name, column_name))");
 
     private static final TableMetadata ColumnMasks =
@@ -232,6 +272,44 @@ public final class SchemaKeyspace
               + "options frozen<map<text, text>>,"
               + "PRIMARY KEY ((keyspace_name), table_name, trigger_name))");
 
+    // CC4-compatible schema with memtable as frozen<map<text, text>>
+    private static final TableMetadata ViewsLegacy =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "allow_auto_snapshot boolean,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "memtable frozen<map<text, text>>," // CC4 format for downgrade compatibility
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "incremental_backups boolean,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "version int,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    // CC5 schema with memtable as text
     private static final TableMetadata Views =
         parse(VIEWS,
               "view definitions",
@@ -247,7 +325,7 @@ public final class SchemaKeyspace
               + "comment text,"
               + "compaction frozen<map<text, text>>,"
               + "compression frozen<map<text, text>>,"
-              + "memtable text,"
+              + "memtable text," // CC5 format
               + "crc_check_chance double,"
               + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
               + "default_time_to_live int,"
@@ -259,10 +337,12 @@ public final class SchemaKeyspace
               + "max_index_interval int,"
               + "memtable_flush_period_in_ms int,"
               + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
               + "read_repair_chance double," // no longer used, left for drivers' sake
               + "speculative_retry text,"
               + "additional_write_policy text,"
               + "cdc boolean,"
+              + "version int,"
               + "read_repair text,"
               + "auto_repair frozen<map<text, text>>,"
               + "PRIMARY KEY ((keyspace_name), view_name))");
@@ -300,6 +380,9 @@ public final class SchemaKeyspace
               + "language text,"
               + "return_type text,"
               + "called_on_null_input boolean,"
+              + "deterministic boolean,"
+              + "monotonic boolean,"
+              + "monotonic_on frozen<list<text>>,"
               + "PRIMARY KEY ((keyspace_name), function_name, argument_types))");
 
     private static final TableMetadata Aggregates =
@@ -314,33 +397,147 @@ public final class SchemaKeyspace
               + "return_type text,"
               + "state_func text,"
               + "state_type text,"
+              + "deterministic boolean,"
               + "PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))");
 
-    private static final List<TableMetadata> ALL_TABLE_METADATA = ImmutableList.of(Keyspaces,
-                                                                                   Tables,
-                                                                                   Columns,
-                                                                                   ColumnMasks,
-                                                                                   Triggers,
-                                                                                   DroppedColumns,
-                                                                                   Views,
-                                                                                   Types,
-                                                                                   Functions,
-                                                                                   Aggregates,
-                                                                                   Indexes);
+    // Cassandra 4.x and 5.0 schema, without the deterministic and monotonic columns
+    // Used when storage_compatibility_mode is CASSANDRA_4 to support downgrade to Cassandra. The columns are recorded
+    // as dropped, so cells written in other modes are ignored instead of failing deserialization
+    private static final TableMetadata FunctionsCassandra4 =
+        builder(FUNCTIONS,
+                "user defined function definitions",
+                "CREATE TABLE %s ("
+                + "keyspace_name text,"
+                + "function_name text,"
+                + "argument_types frozen<list<text>>,"
+                + "argument_names frozen<list<text>>,"
+                + "body text,"
+                + "language text,"
+                + "return_type text,"
+                + "called_on_null_input boolean,"
+                + "PRIMARY KEY ((keyspace_name), function_name, argument_types))")
+        .recordDeprecatedSystemColumn("deterministic", BooleanType.instance)
+        .recordDeprecatedSystemColumn("monotonic", BooleanType.instance)
+        .recordDeprecatedSystemColumn("monotonic_on", ListType.getInstance(UTF8Type.instance, false))
+        .build();
+
+    private static final TableMetadata AggregatesCassandra4 =
+        builder(AGGREGATES,
+                "user defined aggregate definitions",
+                "CREATE TABLE %s ("
+                + "keyspace_name text,"
+                + "aggregate_name text,"
+                + "argument_types frozen<list<text>>,"
+                + "final_func text,"
+                + "initcond text,"
+                + "return_type text,"
+                + "state_func text,"
+                + "state_type text,"
+                + "PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))")
+        .recordDeprecatedSystemColumn("deterministic", BooleanType.instance)
+        .build();
+
+    /**
+     * Returns the list of schema table metadata based on current storage compatibility mode.
+     */
+    private static List<TableMetadata> allTableMetadata()
+    {
+        return ImmutableList.of(Keyspaces,
+                                // Use legacy schema (frozen<map>) when in HCD_1 compatibility mode to support downgrade
+                                tablesTableMetadata(),
+                                Columns,
+                                ColumnMasks,
+                                Triggers,
+                                DroppedColumns,
+                                viewsTableMetadata(),
+                                Types,
+                                functionsTableMetadata(),
+                                aggregatesTableMetadata(),
+                                Indexes);
+    }
+
+    /**
+     * Returns the appropriate Tables schema table metadata based on current storage compatibility mode.
+     * Uses TablesLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, Tables (text for memtable) otherwise.
+     */
+    private static TableMetadata tablesTableMetadata()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+               ? TablesLegacy
+               : Tables;
+    }
+
+    /**
+     * Returns the appropriate Views schema table metadata based on current storage compatibility mode.
+     * Uses ViewsLegacy ({@code frozen<map>} for memtable) in HCD_1 mode, Views (text for memtable) otherwise.
+     */
+    private static TableMetadata viewsTableMetadata()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+               ? ViewsLegacy
+               : Views;
+    }
+
+    /**
+     * Returns the appropriate Functions schema table metadata based on current storage compatibility mode.
+     * Uses FunctionsCassandra4 (no deterministic and monotonic columns) in CASSANDRA_4 mode, Functions otherwise.
+     */
+    private static TableMetadata functionsTableMetadata()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4
+               ? FunctionsCassandra4
+               : Functions;
+    }
+
+    /**
+     * Returns the appropriate Aggregates schema table metadata based on current storage compatibility mode.
+     * Uses AggregatesCassandra4 (no deterministic column) in CASSANDRA_4 mode, Aggregates otherwise.
+     */
+    private static TableMetadata aggregatesTableMetadata()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4
+               ? AggregatesCassandra4
+               : Aggregates;
+    }
+
+    /**
+     * Whether the Functions and Aggregates schema tables of the current storage compatibility mode have the
+     * deterministic and monotonic columns.
+     */
+    public static boolean hasDeterminismColumns()
+    {
+        return isWritable(functionsTableMetadata(), "deterministic");
+    }
+
+    /**
+     * Whether the column can be written to the schema table: the table of the current storage compatibility mode has
+     * it, and so does the table the node started with.
+     */
+    private static boolean isWritable(TableMetadata schemaTable, String name)
+    {
+        if (schemaTable.getColumn(ByteBufferUtil.bytes(name)) == null)
+            return false;
+        TableMetadata current = Schema.instance.getTableMetadata(schemaTable.id);
+        return current == null || current.getColumn(ByteBufferUtil.bytes(name)) != null;
+    }
 
     private static TableMetadata parse(String name, String description, String cql)
+    {
+        return builder(name, description, cql).build();
+    }
+
+    private static TableMetadata.Builder builder(String name, String description, String cql)
     {
         return CreateTableStatement.parse(format(cql, name), SchemaConstants.SCHEMA_KEYSPACE_NAME)
                                    .id(TableId.forSystemTable(SchemaConstants.SCHEMA_KEYSPACE_NAME, name))
                                    .gcGraceSeconds((int) TimeUnit.DAYS.toSeconds(7))
                                    .memtableFlushPeriod((int) TimeUnit.HOURS.toMillis(1))
-                                   .comment(description)
-                                   .build();
+                                   .comment(description);
     }
 
     public static KeyspaceMetadata metadata()
     {
-        return KeyspaceMetadata.create(SchemaConstants.SCHEMA_KEYSPACE_NAME, KeyspaceParams.local(), org.apache.cassandra.schema.Tables.of(ALL_TABLE_METADATA));
+        return KeyspaceMetadata.create(SchemaConstants.SCHEMA_KEYSPACE_NAME, KeyspaceParams.local(), org.apache.cassandra.schema.Tables.of(allTableMetadata()));
     }
 
     public static Collection<Mutation> convertSchemaDiffToMutations(KeyspacesDiff diff, long timestamp)
@@ -413,7 +610,7 @@ public final class SchemaKeyspace
 
     private static void flush()
     {
-        if (!DatabaseDescriptor.isUnsafeSystem())
+        if (!UNSAFE_SYSTEM.getBoolean())
             ALL.forEach(table -> FBUtilities.waitOnFuture(getSchemaCFS(table).forceFlush(ColumnFamilyStore.FlushReason.INTERNALLY_FORCED)));
     }
 
@@ -569,7 +766,7 @@ public final class SchemaKeyspace
         Mutation.SimpleBuilder builder = Mutation.simpleBuilder(SchemaConstants.SCHEMA_KEYSPACE_NAME, decorate(Keyspaces, keyspace.name))
                                                  .timestamp(timestamp);
 
-        for (TableMetadata schemaTable : ALL_TABLE_METADATA)
+        for (TableMetadata schemaTable : allTableMetadata())
             builder.update(schemaTable).delete();
 
         return builder;
@@ -580,7 +777,7 @@ public final class SchemaKeyspace
         mutation.update(Types)
                 .row(type.getNameAsString())
                 .add("field_names", type.fieldNames().stream().map(FieldIdentifier::toString).collect(toList()))
-                .add("field_types", type.fieldTypes().stream().map(AbstractType::asCQL3Type).map(CQL3Type::toString).collect(toList()));
+                .add("field_types", type.fieldTypes().stream().map(AbstractType::asCQL3Type).map(CQL3Type::toSchemaString).collect(toList()));
     }
 
     private static void addDropTypeToSchemaMutation(UserType type, Mutation.SimpleBuilder builder)
@@ -599,7 +796,7 @@ public final class SchemaKeyspace
 
     private static void addTableToSchemaMutation(TableMetadata table, boolean withColumnsAndTriggers, Mutation.SimpleBuilder builder)
     {
-        Row.SimpleBuilder rowBuilder = builder.update(Tables)
+        Row.SimpleBuilder rowBuilder = builder.update(tablesTableMetadata())
                                               .row(table.name)
                                               .deletePrevious()
                                               .add("id", table.id.asUUID())
@@ -650,8 +847,14 @@ public final class SchemaKeyspace
 
         // As above, only add the memtable column if the table uses a non-default memtable configuration to avoid RTE
         // in mixed operation with pre-4.1 versioned node during upgrades.
+        // Write in CC4 format (map) in HCD_1 mode, CC5 format (text) otherwise
         if (params.memtable != MemtableParams.DEFAULT)
-            builder.add("memtable", params.memtable.configurationKey());
+        {
+            if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1)
+                builder.add("memtable", params.memtable.asSchemaValueMap());
+            else
+                builder.add("memtable", params.memtable.asSchemaValueText());
+        }
 
         // As above, only add the allow_auto_snapshot column if the value is not default (true) and
         // auto-snapshotting is enabled, to avoid RTE in pre-4.2 versioned node during upgrades
@@ -765,7 +968,7 @@ public final class SchemaKeyspace
 
     private static void addDropTableToSchemaMutation(TableMetadata table, Mutation.SimpleBuilder builder)
     {
-        builder.update(Tables).row(table.name).delete();
+        builder.update(tablesTableMetadata()).row(table.name).delete();
 
         for (ColumnMetadata column : table.columns())
             dropColumnFromSchemaMutation(table, column, builder);
@@ -782,9 +985,7 @@ public final class SchemaKeyspace
 
     private static void addColumnToSchemaMutation(TableMetadata table, ColumnMetadata column, Mutation.SimpleBuilder builder)
     {
-        AbstractType<?> type = column.type;
-        if (type instanceof ReversedType)
-            type = ((ReversedType<?>) type).baseType;
+        AbstractType<?> type = column.type.unwrap();
 
         builder.update(Columns)
                .row(table.name, column.name.toString())
@@ -792,7 +993,7 @@ public final class SchemaKeyspace
                .add("kind", toLowerCaseLocalized(column.kind.toString()))
                .add("position", column.position())
                .add("clustering_order", toLowerCaseLocalized(column.clusteringOrder().toString()))
-               .add("type", type.asCQL3Type().toString());
+               .add("type", type.asCQL3Type().toSchemaString());
 
         ColumnMask mask = column.getMask();
         if (SchemaConstants.isReplicatedSystemKeyspace(table.keyspace))
@@ -824,7 +1025,7 @@ public final class SchemaKeyspace
                 for (int i = 0; i < numArgs; i++)
                 {
                     AbstractType<?> argType = partialTypes.get(i);
-                    types.add(argType.asCQL3Type().toString());
+                    types.add(argType.asCQL3Type().toSchemaString());
 
                     ByteBuffer argValue = partialValues.get(i);
                     boolean isNull = argValue == null;
@@ -852,7 +1053,7 @@ public final class SchemaKeyspace
         builder.update(DroppedColumns)
                .row(table.name, column.column.name.toString())
                .add("dropped_time", new Date(TimeUnit.MICROSECONDS.toMillis(column.droppedTime)))
-               .add("type", column.column.type.asCQL3Type().toString())
+               .add("type", column.column.type.asCQL3Type().toSchemaString())
                .add("kind", toLowerCaseLocalized(column.column.kind.toString()));
     }
 
@@ -876,7 +1077,7 @@ public final class SchemaKeyspace
     private static void addViewToSchemaMutation(ViewMetadata view, boolean includeColumns, Mutation.SimpleBuilder builder)
     {
         TableMetadata table = view.metadata;
-        Row.SimpleBuilder rowBuilder = builder.update(Views)
+        Row.SimpleBuilder rowBuilder = builder.update(viewsTableMetadata())
                                               .row(view.name())
                                               .deletePrevious()
                                               .add("include_all_columns", view.includeAllColumns)
@@ -899,7 +1100,7 @@ public final class SchemaKeyspace
 
     private static void addDropViewToSchemaMutation(ViewMetadata view, Mutation.SimpleBuilder builder)
     {
-        builder.update(Views).row(view.name()).delete();
+        builder.update(viewsTableMetadata()).row(view.name()).delete();
 
         TableMetadata table = view.metadata;
         for (ColumnMetadata column : table.columns())
@@ -947,13 +1148,24 @@ public final class SchemaKeyspace
 
     private static void addFunctionToSchemaMutation(UDFunction function, Mutation.SimpleBuilder builder)
     {
-        builder.update(Functions)
-               .row(function.name().name, function.argumentsList())
-               .add("body", function.body())
-               .add("language", function.language())
-               .add("return_type", function.returnType().asCQL3Type().toString())
-               .add("called_on_null_input", function.isCalledOnNullInput())
-               .add("argument_names", function.argNames().stream().map((c) -> bbToString(c.bytes)).collect(toList()));
+        TableMetadata schemaTable = functionsTableMetadata();
+        boolean withDeterminism = isWritable(schemaTable, "deterministic");
+        Row.SimpleBuilder rowBuilder = builder.update(schemaTable).row(function.name().name, function.argumentsList());
+        // the row may have deterministic and monotonic cells of an earlier definition
+        if (!withDeterminism)
+            rowBuilder.deletePrevious();
+        rowBuilder.add("body", function.body())
+                  .add("language", function.language())
+                  .add("return_type", function.returnType().asCQL3Type().toSchemaString())
+                  .add("called_on_null_input", function.isCalledOnNullInput())
+                  .add("argument_names", function.argNames().stream().map((c) -> bbToString(c.bytes)).collect(toList()));
+        if (withDeterminism)
+        {
+            rowBuilder.add("deterministic", function.isDeterministic())
+                      .add("monotonic", function.isMonotonic())
+                      .add("monotonic_on", function.monotonicOn().stream().map((c) -> bbToString(c.bytes)).collect(toList()));
+        }
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, function, builder);
     }
 
     public static String bbToString(ByteBuffer bb)
@@ -970,26 +1182,81 @@ public final class SchemaKeyspace
 
     private static void addDropFunctionToSchemaMutation(UDFunction function, Mutation.SimpleBuilder builder)
     {
-        builder.update(Functions).row(function.name().name, function.argumentsList()).delete();
+        TableMetadata schemaTable = functionsTableMetadata();
+        builder.update(schemaTable).row(function.name().name, function.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, function, builder);
     }
 
     private static void addAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
     {
-        builder.update(Aggregates)
-               .row(aggregate.name().name, aggregate.argumentsList())
-               .add("return_type", aggregate.returnType().asCQL3Type().toString())
-               .add("state_func", aggregate.stateFunction().name().name)
-               .add("state_type", aggregate.stateType().asCQL3Type().toString())
-               .add("final_func", aggregate.finalFunction() != null ? aggregate.finalFunction().name().name : null)
-               .add("initcond", aggregate.initialCondition() != null
-                                // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
-                                ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition())
-                                : null);
+        TableMetadata schemaTable = aggregatesTableMetadata();
+        boolean withDeterminism = isWritable(schemaTable, "deterministic");
+        Row.SimpleBuilder rowBuilder = builder.update(schemaTable).row(aggregate.name().name, aggregate.argumentsList());
+        // the row may have a deterministic cell of an earlier definition
+        if (!withDeterminism)
+            rowBuilder.deletePrevious();
+        rowBuilder.add("return_type", aggregate.returnType().asCQL3Type().toSchemaString())
+                  .add("state_func", aggregate.stateFunction().name().name)
+                  .add("state_type", aggregate.stateType().asCQL3Type().toSchemaString())
+                  .add("final_func", aggregate.finalFunction() != null ? aggregate.finalFunction().name().name : null)
+                  .add("initcond", aggregate.initialCondition() != null
+                                   // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
+                                   ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition())
+                                   : null);
+        if (withDeterminism)
+            rowBuilder.add("deterministic", aggregate.isDeterministic());
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, aggregate, builder);
     }
 
     private static void addDropAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
     {
-        builder.update(Aggregates).row(aggregate.name().name, aggregate.argumentsList()).delete();
+        TableMetadata schemaTable = aggregatesTableMetadata();
+        builder.update(schemaTable).row(aggregate.name().name, aggregate.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, aggregate, builder);
+    }
+
+    /**
+     * Earlier versions wrote the elements of vectors in schema type strings without their {@code frozen<>}, for example
+     * {@code vector<tuple<int, int>, 2>} for {@code vector<frozen<tuple<int, int>>, 2>}. Function and aggregate rows are
+     * keyed by their argument types, so the row such a version may have written for the function is deleted too.
+     */
+    private static void addDropLegacyFunctionRowToSchemaMutation(TableMetadata table,
+                                                                 UserFunction function,
+                                                                 Mutation.SimpleBuilder builder)
+    {
+        List<String> legacyArguments = function.argTypes().stream()
+                                               .map(SchemaKeyspace::legacySchemaString)
+                                               .collect(toList());
+        if (!legacyArguments.equals(function.argumentsList()))
+            builder.update(table).row(function.name().name, legacyArguments).delete();
+    }
+
+    private static String legacySchemaString(AbstractType<?> type)
+    {
+        if (type instanceof ReversedType)
+            return legacySchemaString(((ReversedType<?>) type).baseType);
+
+        if (type.isVector())
+        {
+            VectorType<?> vector = (VectorType<?>) type;
+            return "vector<" + vector.elementType.asCQL3Type() + ", " + vector.dimension + '>';
+        }
+
+        String body;
+        if (type instanceof ListType)
+            body = "list<" + legacySchemaString(((ListType<?>) type).getElementsType()) + '>';
+        else if (type instanceof SetType)
+            body = "set<" + legacySchemaString(((SetType<?>) type).getElementsType()) + '>';
+        else if (type instanceof MapType)
+            body = "map<" + legacySchemaString(((MapType<?, ?>) type).getKeysType()) + ", " +
+                   legacySchemaString(((MapType<?, ?>) type).getValuesType()) + '>';
+        else if (type.isTuple() && !type.isUDT())
+            body = type.subTypes().stream()
+                       .map(SchemaKeyspace::legacySchemaString)
+                       .collect(Collectors.joining(", ", "tuple<", ">"));
+        else
+            return type.asCQL3Type().toSchemaString();
+        return type.isMultiCell() ? body : "frozen<" + body + '>';
     }
 
     /*
@@ -1103,28 +1370,28 @@ public final class SchemaKeyspace
         UntypedResultSet.Row row = rows.one();
 
         Set<TableMetadata.Flag> flags = TableMetadata.Flag.fromStringSet(row.getFrozenSet("flags", UTF8Type.instance));
+        boolean isCounter = flags.contains(TableMetadata.Flag.COUNTER);
         return TableMetadata.builder(keyspaceName, tableName, TableId.fromUUID(row.getUUID("id")))
                             .flags(flags)
-                            .params(createTableParamsFromRow(row))
-                            .addColumns(fetchColumns(keyspaceName, tableName, types, functions))
-                            .droppedColumns(fetchDroppedColumns(keyspaceName, tableName))
+                            .params(createTableParamsFromRow(row, keyspaceName, tableName))
+                            .addColumns(fetchColumns(keyspaceName, tableName, types, functions, isCounter))
+                            .droppedColumns(fetchDroppedColumns(keyspaceName, tableName, flags.contains(TableMetadata.Flag.COUNTER)))
                             .indexes(fetchIndexes(keyspaceName, tableName))
                             .triggers(fetchTriggers(keyspaceName, tableName))
                             .build();
     }
 
     @VisibleForTesting
-    static TableParams createTableParamsFromRow(UntypedResultSet.Row row)
+    static TableParams createTableParamsFromRow(UntypedResultSet.Row row, String keyspaceName, String tableName)
     {
-        TableParams.Builder builder = TableParams.builder()
+        TableParams.Builder builder = TableParams.builder(SchemaConstants.SCHEMA_KEYSPACE_NAME)
                                                  .bloomFilterFpChance(row.getDouble("bloom_filter_fp_chance"))
                                                  .caching(CachingParams.fromMap(row.getFrozenTextMap("caching")))
                                                  .comment(row.getString("comment"))
                                                  .compaction(CompactionParams.fromMap(row.getFrozenTextMap("compaction")))
-                                                 .compression(CompressionParams.fromMap(row.getFrozenTextMap("compression")))
-                                                 .memtable(MemtableParams.getWithFallback(row.has("memtable")
-                                                                                          ? row.getString("memtable")
-                                                                                          : null)) // memtable column was introduced in 4.1
+                                                 .compression(CompressionParams.fromStoredMap(row.getFrozenTextMap("compression"), keyspaceName, tableName))
+                                                 // Handles CC4 upgrade compatibility
+                                                 .memtable(MemtableParams.getWithCC4Fallback(row, "memtable"))
                                                  .defaultTimeToLive(row.getInt("default_time_to_live"))
                                                  .extensions(row.getFrozenMap("extensions", UTF8Type.instance, BytesType.instance))
                                                  .gcGraceSeconds(row.getInt("gc_grace_seconds"))
@@ -1157,7 +1424,7 @@ public final class SchemaKeyspace
         return builder.build();
     }
 
-    private static List<ColumnMetadata> fetchColumns(String keyspace, String table, Types types, UserFunctions functions)
+    private static List<ColumnMetadata> fetchColumns(String keyspace, String table, Types types, UserFunctions functions, boolean isCounterTable)
     {
         String query = format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, COLUMNS);
         UntypedResultSet columnRows = query(query, keyspace, table);
@@ -1165,7 +1432,7 @@ public final class SchemaKeyspace
             throw new MissingColumns("Columns not found in schema table for " + keyspace + '.' + table);
 
         List<ColumnMetadata> columns = new ArrayList<>();
-        columnRows.forEach(row -> columns.add(createColumnFromRow(row, types, functions)));
+        columnRows.forEach(row -> columns.add(createColumnFromRow(row, types, functions, isCounterTable)));
 
         if (columns.stream().noneMatch(ColumnMetadata::isPartitionKey))
             throw new MissingColumns("No partition key columns found in schema table for " + keyspace + "." + table);
@@ -1174,7 +1441,7 @@ public final class SchemaKeyspace
     }
 
     @VisibleForTesting
-    public static ColumnMetadata createColumnFromRow(UntypedResultSet.Row row, Types types, UserFunctions functions)
+    public static ColumnMetadata createColumnFromRow(UntypedResultSet.Row row, Types types, UserFunctions functions, boolean isCounterTable)
     {
         String keyspace = row.getString("keyspace_name");
         String table = row.getString("table_name");
@@ -1188,7 +1455,16 @@ public final class SchemaKeyspace
         if (order == ClusteringOrder.DESC)
             type = ReversedType.getInstance(type);
 
-        ColumnIdentifier name = new ColumnIdentifier(row.getBytes("column_name_bytes"), row.getString("column_name"));
+        ByteBuffer columnNameBytes = row.getBytes("column_name_bytes");
+        type.validateForColumn(columnNameBytes, kind.isPrimaryKeyKind(), isCounterTable, false, false, true);
+
+        ColumnIdentifier name = new ColumnIdentifier(columnNameBytes, row.getString("column_name"));
+        if (type.hasSortedDuration(kind.isPrimaryKeyKind()))
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, "sorted duration " + keyspace + '.' + table + '.' + name,
+                             1, TimeUnit.HOURS,
+                             "Column {}.{}.{} of type {} has a duration in a sorted position. The type is accepted " +
+                             "for existing data, but cannot be used in new schema.",
+                             keyspace, table, name, type.asCQL3Type());
 
         ColumnMask mask = null;
         String query = format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND table_name = ? AND column_name = ?",
@@ -1239,19 +1515,19 @@ public final class SchemaKeyspace
         return new ColumnMetadata(keyspace, table, name, type, NO_UNIQUE_ID, position, kind, mask);
     }
 
-    private static Map<ByteBuffer, DroppedColumn> fetchDroppedColumns(String keyspace, String table)
+    private static Map<ByteBuffer, DroppedColumn> fetchDroppedColumns(String keyspace, String table, boolean isCounterTable)
     {
         String query = format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, DROPPED_COLUMNS);
         Map<ByteBuffer, DroppedColumn> columns = new HashMap<>();
         for (UntypedResultSet.Row row : query(query, keyspace, table))
         {
-            DroppedColumn column = createDroppedColumnFromRow(row);
+            DroppedColumn column = createDroppedColumnFromRow(row, isCounterTable);
             columns.put(column.column.name.bytes, column);
         }
         return columns;
     }
 
-    private static DroppedColumn createDroppedColumnFromRow(UntypedResultSet.Row row)
+    private static DroppedColumn createDroppedColumnFromRow(UntypedResultSet.Row row, boolean isCounterTable)
     {
         String keyspace = row.getString("keyspace_name");
         String table = row.getString("table_name");
@@ -1261,14 +1537,17 @@ public final class SchemaKeyspace
          * them anymore), so before storing dropped columns in schema we expand UDTs to tuples. See expandUserTypes method.
          * Because of that, we can safely pass Types.none() to parse()
          */
-        AbstractType<?> type = CQLTypeParser.parse(keyspace, row.getString("type"), org.apache.cassandra.schema.Types.none());
+        AbstractType<?> type = CQLTypeParser.parseDroppedType(keyspace, row.getString("type"));
         ColumnMetadata.Kind kind = row.has("kind")
                                  ? ColumnMetadata.Kind.valueOf(toUpperCaseLocalized(row.getString("kind")))
                                  : ColumnMetadata.Kind.REGULAR;
         assert kind == ColumnMetadata.Kind.REGULAR || kind == ColumnMetadata.Kind.STATIC
             : "Unexpected dropped column kind: " + kind;
 
-        ColumnMetadata column = new ColumnMetadata(keyspace, table, ColumnIdentifier.getInterned(name, true), type, NO_UNIQUE_ID, ColumnMetadata.NO_POSITION, kind, null);
+        // Pass isForOfflineTool=true for dropped columns to allow historical types like non-frozen tuples
+        // that were valid in older SSTable formats but are no longer allowed in current schema
+        type.validateForColumn(UTF8Type.instance.decompose(name), false, isCounterTable, true, true, true);
+        ColumnMetadata column = ColumnMetadata.droppedColumn(keyspace, table, ColumnIdentifier.getInterned(name, true), type, kind, null);
         long droppedTime = TimeUnit.MILLISECONDS.toMicros(row.getLong("dropped_time"));
         return new DroppedColumn(column, droppedTime);
     }
@@ -1327,14 +1606,14 @@ public final class SchemaKeyspace
         boolean includeAll = row.getBoolean("include_all_columns");
         String whereClauseString = row.getString("where_clause");
 
-        List<ColumnMetadata> columns = fetchColumns(keyspaceName, viewName, types, functions);
+        List<ColumnMetadata> columns = fetchColumns(keyspaceName, viewName, types, functions, false);
 
         TableMetadata metadata =
             TableMetadata.builder(keyspaceName, viewName, TableId.fromUUID(row.getUUID("id")))
                          .kind(TableMetadata.Kind.VIEW)
                          .addColumns(columns)
-                         .droppedColumns(fetchDroppedColumns(keyspaceName, viewName))
-                         .params(createTableParamsFromRow(row))
+                         .droppedColumns(fetchDroppedColumns(keyspaceName, viewName, false))
+                         .params(createTableParamsFromRow(row, keyspaceName, viewName))
                          .build();
 
         WhereClause whereClause;
@@ -1388,6 +1667,15 @@ public final class SchemaKeyspace
         String language = row.getString("language");
         String body = row.getString("body");
         boolean calledOnNullInput = row.getBoolean("called_on_null_input");
+        boolean deterministic = row.has("deterministic") && row.getBoolean("deterministic");
+        boolean monotonic = row.has("monotonic") && row.getBoolean("monotonic");
+
+        List<ColumnIdentifier> monotonicOn = row.has("monotonic_on")
+                                             ? row.getFrozenList("monotonic_on", UTF8Type.instance)
+                                                  .stream()
+                                                  .map(arg -> new ColumnIdentifier(arg, true))
+                                                  .collect(toList())
+                                             : Collections.emptyList();
 
         /*
          * TODO: find a way to get rid of Schema.instance dependency; evaluate if the opimisation below makes a difference
@@ -1407,7 +1695,10 @@ public final class SchemaKeyspace
                 !udf.isAggregate() &&
                 udf.language().equals(language) &&
                 udf.body().equals(body) &&
-                udf.isCalledOnNullInput() == calledOnNullInput)
+                udf.isCalledOnNullInput() == calledOnNullInput &&
+                udf.isDeterministic() == deterministic &&
+                udf.isMonotonic() == monotonic &&
+                udf.monotonicOn().equals(monotonicOn))
             {
                 logger.trace("Skipping duplicate compilation of already existing UDF {}", name);
                 return udf;
@@ -1416,12 +1707,12 @@ public final class SchemaKeyspace
 
         try
         {
-            return UDFunction.create(name, argNames, argTypes, returnType, calledOnNullInput, language, body);
+            return UDFunction.create(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn);
         }
         catch (InvalidRequestException e)
         {
             logger.error(String.format("Cannot load function '%s' from schema: this function won't be available (on this node)", name), e);
-            return UDFunction.createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, e);
+            return UDFunction.createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn, e);
         }
     }
 
@@ -1462,8 +1753,9 @@ public final class SchemaKeyspace
         {
             initcond = null;
         }
+        boolean deterministic = row.has("deterministic") && row.getBoolean("deterministic");
 
-        return UDAggregate.create(functions, name, argTypes, returnType, stateFunc, finalFunc, stateType, initcond);
+        return UDAggregate.create(functions, name, argTypes, returnType, stateFunc, finalFunc, stateType, initcond, deterministic);
     }
 
     private static UntypedResultSet query(String query, Object... variables)
@@ -1489,8 +1781,7 @@ public final class SchemaKeyspace
     public static void applyChanges(Collection<Mutation> mutations)
     {
         mutations.forEach(Mutation::apply);
-        if (SchemaKeyspace.FLUSH_SCHEMA_TABLES)
-            SchemaKeyspace.flush();
+        SchemaKeyspace.flush();
     }
 
     static Keyspaces fetchKeyspaces(Set<String> toFetch)

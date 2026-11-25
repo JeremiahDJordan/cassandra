@@ -124,7 +124,7 @@ public class NativeCellTest extends CQLTester
         return new ColumnMetadata("",
                                   "",
                                   ColumnIdentifier.getInterned(uuid.toString(), false),
-                                    isComplex ? new SetType<>(BytesType.instance, true) : BytesType.instance,
+                                    isComplex ? SetType.getInstance(BytesType.instance, true) : BytesType.instance,
                                   ColumnMetadata.NO_UNIQUE_ID,
                                   -1,
                                   ColumnMetadata.Kind.REGULAR,
@@ -135,7 +135,7 @@ public class NativeCellTest extends CQLTester
     {
         long timestamp = rand.nextLong();
         int ttl = rand.nextInt();
-        long localDeletionTime = ThreadLocalRandom.current().nextLong(Cell.getVersionedMaxDeletionTime() + 1);
+        long localDeletionTime = ThreadLocalRandom.current().nextLong(CellData.getVersionedMaxDeletiontionTime() + 1);
         byte[] value = new byte[rand.nextInt(sanesize(expdecay()))];
         rand.nextBytes(value);
         CellPath path = null;

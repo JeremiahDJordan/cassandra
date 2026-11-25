@@ -39,15 +39,18 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
 import org.apache.cassandra.metrics.ClearableHistogram;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.fail;
@@ -63,13 +66,13 @@ public class KeyspaceTest extends CQLTester
     }
 
     @Override
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         return super.createTable(KEYSPACE_PER_TEST, query);
     }
 
     @Override
-    protected UntypedResultSet execute(String query, Object... values)
+    public UntypedResultSet execute(String query, Object... values)
     {
         return executeFormattedQuery(formatQuery(KEYSPACE_PER_TEST, query), values);
     }
@@ -462,7 +465,7 @@ public class KeyspaceTest extends CQLTester
             Util.flush(cfs);
         }
 
-        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.cf).clear();
+        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
 
         SinglePartitionReadCommand command = singlePartitionSlice(cfs, "0", slices(cfs, null, 1499, false), 1000);
         int[] expectedValues = new int[500];
@@ -470,16 +473,16 @@ public class KeyspaceTest extends CQLTester
             expectedValues[i] = i + 1000;
         assertRowsInResult(cfs, command, expectedValues);
 
-        assertEquals(5, cfs.metric.sstablesPerReadHistogram.cf.getSnapshot().getMax(), 0.1);
-        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.cf).clear();
+        assertEquals(5, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax(), 0.1);
+        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
 
         command = singlePartitionSlice(cfs, "0", slices(cfs, 1500, 2000, false), 1000);
         for (int i = 0; i < 500; i++)
             expectedValues[i] = i + 1500;
         assertRowsInResult(cfs, command, expectedValues);
 
-        assertEquals(5, cfs.metric.sstablesPerReadHistogram.cf.getSnapshot().getMax(), 0.1);
-        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.cf).clear();
+        assertEquals(5, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax(), 0.1);
+        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
 
         // reverse
         command = singlePartitionSlice(cfs, "0", slices(cfs, 1500, 2000, true), 1000);
@@ -529,6 +532,26 @@ public class KeyspaceTest extends CQLTester
         assertRowsInResult(cfs, command);
     }
 
+    @Test(expected = Keyspace.BarrierRejectionException.class)
+    public void testStopMutations() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a text, b int, c int, PRIMARY KEY (a, b))");
+        Keyspace keyspace = Keyspace.open(KEYSPACE_PER_TEST);
+        keyspace.stopMutations();
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", "0", 0, 0);
+        fail();
+    }
+
+    @Test
+    public void testSetUnsetInitialized()
+    {
+        // dumb test to make sonar happy
+        Keyspace.unsetInitialized();
+        assertThat(Keyspace.isInitialized()).isFalse();
+        Keyspace.setInitialized();
+        assertThat(Keyspace.isInitialized()).isTrue();
+    }
+
     @Test
     public void shouldThrowOnMissingKeyspace()
     {
@@ -537,5 +560,9 @@ public class KeyspaceTest extends CQLTester
         Assertions.assertThatThrownBy(() -> Keyspace.open(ksName))
                   .isInstanceOf(AssertionError.class)
                   .hasMessage("Unknown keyspace " + ksName);
+
+        Assertions.assertThatThrownBy(() -> Keyspace.open(ksName, Schema.instance, false))
+                  .isInstanceOf(UnknownKeyspaceException.class)
+                  .hasMessage("Could not find a keyspace " + ksName);
     }
 }

@@ -17,76 +17,123 @@
  */
 package org.apache.cassandra.index.sai.disk.v1.bitpack;
 
-import javax.annotation.concurrent.NotThreadSafe;
+import com.carrotsearch.hppc.IntObjectHashMap;
 
-import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.LongValues;
-import org.apache.lucene.util.packed.DirectReader;
 
-import org.apache.cassandra.index.sai.disk.io.SeekingRandomAccessInput;
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
+import org.apache.cassandra.index.sai.disk.oldlucene.LuceneCompat;
 import org.apache.cassandra.index.sai.disk.v1.LongArray;
+import org.apache.cassandra.index.sai.utils.SeekingRandomAccessInput;
 
-@NotThreadSafe
 public abstract class AbstractBlockPackedReader implements LongArray
 {
     private final int blockShift;
     private final int blockMask;
+    private final int blockSize;
     private final long valueCount;
-    private final byte[] blockBitsPerValue;
+    final byte[] blockBitsPerValue; // package protected for test access
     private final SeekingRandomAccessInput input;
+    private final IntObjectHashMap<LongValues> readers;
 
-    private long previousValue = Long.MIN_VALUE;
+    private long prevTokenValue = Long.MIN_VALUE;
     private long lastIndex; // the last index visited by token -> row ID searches
 
-    AbstractBlockPackedReader(IndexInput indexInput, byte[] blockBitsPerValue, int blockShift, int blockMask, long valueCount)
+    AbstractBlockPackedReader(IndexInput indexInput, byte[] blockBitsPerValue, int blockShift, int blockMask, long sstableRowId, long valueCount)
     {
         this.blockShift = blockShift;
         this.blockMask = blockMask;
+        this.blockSize = blockMask + 1;
         this.valueCount = valueCount;
         this.input = new SeekingRandomAccessInput(indexInput);
         this.blockBitsPerValue = blockBitsPerValue;
+        this.readers = new IntObjectHashMap<>();
+        // start searching tokens from current index segment
+        this.lastIndex = sstableRowId;
     }
 
     protected abstract long blockOffsetAt(int block);
 
     @Override
-    public long get(final long valueIndex)
+    public long get(final long index)
     {
-        if (valueIndex < 0 || valueIndex >= valueCount)
+        if (index < 0 || index >= valueCount)
         {
-            throw new IndexOutOfBoundsException(String.format("Index should be between [0, %d), but was %d.", valueCount, valueIndex));
+            throw new IndexOutOfBoundsException(String.format("Index should be between [0, %d), but was %d.", valueCount, index));
         }
 
-        int blockIndex = (int) (valueIndex >>> blockShift);
-        int inBlockIndex = (int) (valueIndex & blockMask);
-        byte bitsPerValue = blockBitsPerValue[blockIndex];
-        final LongValues subReader = bitsPerValue == 0 ? LongValues.ZEROES
-                                                       : DirectReader.getInstance(input, bitsPerValue, blockOffsetAt(blockIndex));
-        return delta(blockIndex, inBlockIndex) + subReader.get(inBlockIndex);
+        final int block = (int) (index >>> blockShift);
+        final int idx = (int) (index & blockMask);
+        return delta(block, idx) + getReader(block).get(idx);
+    }
+
+    private LongValues getReader(int block)
+    {
+        LongValues reader = readers.get(block);
+        if (reader == null)
+        {
+            reader = blockBitsPerValue[block] == 0 ? LongValues.ZEROES
+                                                   : LuceneCompat.directReaderGetInstance(input, blockBitsPerValue[block], blockOffsetAt(block));
+            readers.put(block, reader);
+        }
+        return reader;
     }
 
     @Override
-    public long length()
+    public long ceilingIndex(long targetValue)
     {
-        return valueCount;
-    }
-
-    @Override
-    public long indexOf(long value)
-    {
-        // If we are searching backwards, we need to reset the lastIndex. This is not normal since we normally move
-        // forwards when searching for tokens. We only (may) search backwards in vector searchs where we need the
-        // primary key ranges presented as row IDs.
-        if (value < previousValue)
-            lastIndex = 0;
-
         // already out of range
-        if (lastIndex >= valueCount)
+        if (isOutOfRangeState())
             return -1;
 
-        previousValue = value;
+        long index = findBlockIndex(targetValue);
+        lastIndex = index >= 0 ? index : ~index;
+        return isOutOfRangeState() ? -1 : lastIndex;
+    }
 
-        int blockIndex = binarySearchBlockMinValues(value);
+    /**
+     * Find the index of the largest value less than or equal to the target value.
+     * This is the floor operation, complementary to ceilingIndex.
+     *
+     * @param targetValue Value to search for
+     * @return The index of the floor value, or -1 if the target is smaller than all values
+     */
+    @Override
+    public long floorIndex(long targetValue)
+    {
+        // Check if we're before the start of the array
+        if (targetValue < get(0))
+            return -1;
+
+        return findBlockIndexForFloor(targetValue);
+    }
+
+    @Override
+    public long indexOf(long targetValue)
+    {
+        // already out of range
+        if (isOutOfRangeState())
+            return Long.MIN_VALUE;
+
+        long index = findBlockIndex(targetValue);
+        lastIndex = index >= 0 ? index : ~index;
+        return isOutOfRangeState() ? Long.MIN_VALUE : index;
+    }
+
+    private boolean isOutOfRangeState()
+    {
+        return lastIndex >= valueCount;
+    }
+
+    private long findBlockIndex(long targetValue)
+    {
+        // We keep track previous returned value in lastIndex, so searching backward will not return correct result.
+        // Also it's logically wrong to search backward during token iteration in PostingListKeyRangeIterator.
+        if (targetValue < prevTokenValue)
+            throw new IllegalArgumentException(String.format("%d is smaller than prev token value %d", targetValue, prevTokenValue));
+        prevTokenValue = targetValue;
+
+        int blockIndex = binarySearchBlockMinValues(targetValue);
 
         // We need to check next block's min value on an exact match.
         boolean exactMatch = blockIndex >= 0;
@@ -108,8 +155,20 @@ public abstract class AbstractBlockPackedReader implements LongArray
         }
 
         // Find the global (not block-specific) index of the target token, which is equivalent to its row ID:
-        lastIndex = findBlockRowID(value, blockIndex, exactMatch);
-        return lastIndex >= valueCount ? -1 : lastIndex;
+        return findBlockIndex(targetValue, blockIndex, exactMatch);
+    }
+
+    /**
+     * Find the block and index for floor operation.
+     * Similar to findBlockIndex but searches for the largest value <= target.
+     */
+    private long findBlockIndexForFloor(long targetValue)
+    {
+        int blockIndex = binarySearchBlockMaxValues(targetValue);
+
+        // blockIndex is now the block that might contain our floor value
+        // Search for the floor value within the identified block
+        return findBlockIndexForFloor(targetValue, blockIndex);
     }
 
     /**
@@ -136,9 +195,9 @@ public abstract class AbstractBlockPackedReader implements LongArray
             }
             else if (cmp < 0)
             {
-                // We're in the same block. Indicate a non-exact match, and this value will be both
-                // negated and then decremented to wind up at the current value of "low" here.
-                return -low - 1;
+                // We're in the same block. Indicate a non-exact match; the caller inverts this
+                // to recover the current value of "low".
+                return ~low;
             }
 
             // The target is greater than the next block's min value, so advance to that
@@ -179,7 +238,35 @@ public abstract class AbstractBlockPackedReader implements LongArray
         return -low; // no exact match found
     }
 
-    private long findBlockRowID(long targetValue, long blockIdx, boolean exactMatch)
+    /**
+     * Binary search block max values to find the block containing the floor.
+     * Searches the last value of each block (block max) to determine which block
+     * could contain the largest value <= target.
+     *
+     * @return positive block index for exact match on block max, negative for non-exact match
+     */
+    private int binarySearchBlockMaxValues(long targetValue)
+    {
+        int min = binarySearchBlockMinValues(targetValue);
+        int highest = Math.toIntExact(blockBitsPerValue.length) - 1;
+        if (min < 0)
+            min = -min;
+        if (min > highest)
+            min--;
+        // Check if the target value is smaller than the first value in min block
+        if (targetValue < delta(min, 0))
+            return Math.max(min - 1, 0);
+        int max = min;
+        // Check for duplicates in the next blocks
+        while (min <= highest && delta(min, 0) <= targetValue)
+        {
+            max = min;
+            min++;
+        }
+        return max;
+    }
+
+    private long findBlockIndex(long targetValue, long blockIdx, boolean exactMatch)
     {
         // Calculate the global offset for the selected block:
         long offset = blockIdx << blockShift;
@@ -188,15 +275,30 @@ public abstract class AbstractBlockPackedReader implements LongArray
         long low = Math.max(lastIndex, offset);
 
         // The high is either the last local index in the block, or something smaller if the block isn't full:
-        long high = Math.min(offset + blockMask + (exactMatch ? 1 : 0), valueCount - 1);
+        long high = Math.min(offset + blockSize - 1 + (exactMatch ? 1 : 0), valueCount - 1);
 
         return binarySearchBlock(targetValue, low, high);
     }
 
     /**
+     * Find the floor index within the specific block.
+     */
+    private long findBlockIndexForFloor(long targetValue, int blockIdx)
+    {
+        assert blockIdx >= 0 : "Block index cannot be negative";
+
+        // Calculate the global offset for the selected block
+        long offset = (long) blockIdx << blockShift;
+
+        // Search from the start of the block to the end of the block
+        long high = Math.min(offset + blockSize - 1, valueCount - 1);
+        return binarySearchBlockForFloor(targetValue, offset, high);
+    }
+
+    /**
      * binary search target value between low and high.
      *
-     * @return index if exact match is found, or *positive* insertion point if no exact match is found.
+     * @return index if exact match is found, or `-(insertion point) - 1` if no exact match is found.
      */
     private long binarySearchBlock(long target, long low, long high)
     {
@@ -233,7 +335,42 @@ public abstract class AbstractBlockPackedReader implements LongArray
         }
 
         // target not found
-        return low;
+        return -(low + 1);
+    }
+
+    /**
+     * Binary search for floor value between low and high indices.
+     *
+     * @return index of the largest value <= target, or -1 if all values > target
+     */
+    private long binarySearchBlockForFloor(long target, long low, long high)
+    {
+        long result = -1; // Track the best floor candidate found so far
+
+        while (low <= high)
+        {
+            long mid = low + ((high - low) >> 1);
+            long midVal = get(mid);
+
+            if (midVal <= target)
+            {
+                // This could be our floor, but there might be a larger one further right
+                result = mid;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        return result;
+    }
+
+    @Override
+    public long length()
+    {
+        return valueCount;
     }
 
     abstract long delta(int block, int idx);

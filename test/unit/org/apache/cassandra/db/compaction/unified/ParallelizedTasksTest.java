@@ -24,19 +24,22 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
-import org.junit.AfterClass;
-import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
-import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
-import org.apache.cassandra.db.compaction.ActiveCompactionsTracker;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionStrategyFactory;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.ShardManager;
 import org.apache.cassandra.db.compaction.ShardManagerNoDisks;
+import org.apache.cassandra.db.compaction.SharedCompactionObserver;
+import org.apache.cassandra.db.compaction.SharedCompactionProgress;
+import org.apache.cassandra.db.compaction.SharedTableOperation;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.lifecycle.CompositeLifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -45,80 +48,95 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
-import static org.apache.cassandra.db.ColumnFamilyStore.RING_VERSION_IRRELEVANT;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class ParallelizedTasksTest extends ShardingTestBase
 {
-    @Before
-    public void before()
-    {
-        // Disabling durable write since we don't care
-        schemaChange("CREATE KEYSPACE IF NOT EXISTS " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'} AND durable_writes=false");
-        schemaChange(String.format("CREATE TABLE IF NOT EXISTS %s.%s (k int, t int, v blob, PRIMARY KEY (k, t))", KEYSPACE, TABLE));
-    }
-
-    @AfterClass
-    public static void tearDownClass()
-    {
-        QueryProcessor.executeInternal("DROP KEYSPACE IF EXISTS " + KEYSPACE);
-    }
-
-    private ColumnFamilyStore getColumnFamilyStore()
-    {
-        return Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
-    }
-
     @Test
-    public void testOneSSTablePerShard() throws Throwable
+    public void testOneSSTablePerShardIterators() throws Throwable
     {
         int numShards = 5;
-        testParallelized(numShards, PARTITIONS, numShards, true);
+        testParallelized(numShards, PARTITIONS, numShards, true, false);
     }
 
     @Test
-    public void testMultipleInputSSTables() throws Throwable
+    public void testMultipleInputSSTablesIterators() throws Throwable
     {
         int numShards = 3;
-        testParallelized(numShards, PARTITIONS, numShards, false);
+        testParallelized(numShards, PARTITIONS, numShards, false, false);
     }
 
-    private void testParallelized(int numShards, int rowCount, int numOutputSSTables, boolean compact) throws Throwable
+    @Test
+    public void testOneSSTablePerShardCursors() throws Throwable
     {
+        int numShards = 5;
+        testParallelized(numShards, PARTITIONS, numShards, true, true);
+    }
+
+    @Test
+    public void testMultipleInputSSTablesCursors() throws Throwable
+    {
+        int numShards = 3;
+        testParallelized(numShards, PARTITIONS, numShards, false, true);
+    }
+
+    private void testParallelized(int numShards, int rowCount, int numOutputSSTables, boolean compact, boolean useCursors) throws Throwable
+    {
+        CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(useCursors);
         ColumnFamilyStore cfs = getColumnFamilyStore();
         cfs.disableAutoCompaction();
 
         populate(rowCount, compact);
 
-        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION);
+        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
 
-        ShardManager shardManager = new ShardManagerNoDisks(ColumnFamilyStore.fullWeightedRange(RING_VERSION_IRRELEVANT, cfs.getPartitioner()), 1 << 16);
+        ShardManager shardManager = new ShardManagerNoDisks(SortedLocalRanges.forTestingFull(cfs));
 
         Controller mockController = Mockito.mock(Controller.class);
-        UnifiedCompactionStrategy mockStrategy = Mockito.mock(UnifiedCompactionStrategy.class, Mockito.CALLS_REAL_METHODS);
-        Mockito.when(mockStrategy.getController()).thenReturn(mockController);
         Mockito.when(mockController.getNumShards(Mockito.anyDouble())).thenReturn(numShards);
+        Mockito.when(mockController.getScalingParameter(Mockito.anyInt(), Mockito.any())).thenCallRealMethod();
+        Mockito.when(mockController.getFanout(Mockito.anyInt(), Mockito.any())).thenCallRealMethod();
+        Mockito.when(mockController.getThreshold(Mockito.anyInt(), Mockito.any())).thenCallRealMethod();
+        Mockito.when(mockController.getMaxLevelDensity(Mockito.anyInt(), Mockito.anyDouble(), Mockito.any())).thenCallRealMethod();
 
         Collection<SSTableReader> sstables = transaction.originals();
         CompositeLifecycleTransaction compositeTransaction = new CompositeLifecycleTransaction(transaction);
 
+        UnifiedCompactionStrategy strategy = new UnifiedCompactionStrategy(new CompactionStrategyFactory(cfs), mockController);
+        UnifiedCompactionStrategy mockStrategy = strategy;
+        strategy.getCompactionLogger().enable();
+        SharedCompactionProgress sharedProgress = new SharedCompactionProgress(transaction.opId(), transaction.opType(), TableOperation.Unit.BYTES);
+        SharedCompactionObserver sharedObserver = new SharedCompactionObserver(transaction.opId(), strategy);
+        SharedTableOperation sharedOperation = new SharedTableOperation(sharedProgress);
+
         List<AbstractCompactionTask> tasks = shardManager.splitSSTablesInShards(
-        sstables,
-        numShards,
-        (rangeSSTables, range) ->
-        new UnifiedCompactionTask(cfs,
-                                  mockStrategy,
-                                  new PartialLifecycleTransaction(compositeTransaction),
-                                  0,
-                                  shardManager,
-                                  range,
-                                  rangeSSTables)
+            sstables,
+            numShards,
+            (rangeSSTables, range) ->
+            new UnifiedCompactionTask(cfs,
+                                      mockStrategy,
+                                      new PartialLifecycleTransaction(compositeTransaction),
+                                      0,
+                                      false,
+                                      shardManager,
+                                      new UnifiedCompactionStrategy.ShardingStats(rangeSSTables, shardManager, mockController),
+                                      range,
+                                      rangeSSTables,
+                                      sharedProgress,
+                                      sharedObserver,
+                                      sharedOperation)
         );
         compositeTransaction.completeInitialization();
         assertEquals(numOutputSSTables, tasks.size());
 
-        List<Future<?>> futures = tasks.stream().map(t -> ForkJoinPool.commonPool().submit(() -> t.execute(ActiveCompactionsTracker.NOOP))).collect(Collectors.toList());
+        List<Future<?>> futures = tasks.stream()
+                                       .map(t -> ForkJoinPool.commonPool()
+                                                             .submit(() -> {
+                                                                 t.execute(CompactionManager.instance.active);
+                                                             }))
+                                       .collect(Collectors.toList());
+
         FBUtilities.waitOnFutures(futures);
         assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
 

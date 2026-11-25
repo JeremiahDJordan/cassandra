@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.function.ToIntFunction;
 
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Streams;
 
 import org.junit.Test;
 
@@ -54,13 +55,13 @@ public class GcCompactionTest extends CQLTester
     // Test needs synchronous table drop to avoid flushes causing flaky failures
 
     @Override
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         return super.createTable(KEYSPACE_PER_TEST, query);
     }
 
     @Override
-    protected UntypedResultSet execute(String query, Object... values)
+    public UntypedResultSet execute(String query, Object... values)
     {
         return executeFormattedQuery(formatQuery(KEYSPACE_PER_TEST, query), values);
     }
@@ -209,7 +210,7 @@ public class GcCompactionTest extends CQLTester
                   "  PRIMARY KEY ((key), column)" +
                   ") WITH compaction = { 'class' : 'LeveledCompactionStrategy' };");
 
-      assertEquals("LeveledCompactionStrategy", getCurrentColumnFamilyStore().getCompactionStrategyManager().getName());
+      assertEquals("LeveledCompactionStrategy", getCurrentColumnFamilyStore().getCompactionStrategyContainer().getName());
 
       for (int i = 0; i < KEY_COUNT; ++i)
           for (int j = 0; j < CLUSTERING_COUNT; ++j)
@@ -535,7 +536,7 @@ public class GcCompactionTest extends CQLTester
 
     int countComplexCells(SSTableReader reader)
     {
-        return count(reader, x -> x.isRow() ? ((Row) x).columnData().stream().mapToInt(this::countComplex).sum() : 0, x -> 0);
+        return count(reader, x -> x.isRow() ? Streams.stream((Row) x).mapToInt(this::countComplex).sum() : 0, x -> 0);
     }
 
     int countComplex(ColumnData c)

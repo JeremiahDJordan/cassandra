@@ -18,9 +18,7 @@
 
 package org.apache.cassandra.index.sai.functional;
 
-import java.util.Collection;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.collect.Iterables;
 
@@ -28,13 +26,13 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.index.sai.disk.EmptyIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 
@@ -46,24 +44,26 @@ public class GroupComponentsTest extends SAITester
     @Test
     public void testInvalidateWithoutObsolete()
     {
-        createTable("CREATE TABLE %s (pk int primary key, value text)");
-        createIndex("CREATE INDEX ON %s(value) USING 'sai'");
+        createTable("CREATE TABLE %s (pk int primary key, value int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
         execute("INSERT INTO %s (pk) VALUES (1)");
         flush();
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
         assertNotNull(group);
-
-        StorageAttachedIndex index = (StorageAttachedIndex) group.getIndexes().iterator().next();
+        StorageAttachedIndex index = group.getIndexes().iterator().next();
         SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
 
-        Set<Component> components = StorageAttachedIndexGroup.getLiveComponents(sstable, getIndexesFromGroup(group));
-        assertEquals(Version.LATEST.onDiskFormat().perSSTableIndexComponents(false).size() + 1, components.size());
+        Set<Component> components = group.activeComponents(sstable);
+        assertEquals(Version.current(KEYSPACE).onDiskFormat()
+                            .perSSTableComponentTypes(currentTableMetadata().hasClustering())
+                            .size() + 1,
+                     components.size());
 
         // index files are released but not removed
         cfs.invalidate(true, false);
-        Assert.assertTrue(index.view().getIndexes().stream().allMatch(i -> i instanceof EmptyIndex));
+        Assert.assertTrue(index.getIndexContext().getView().getIndexes().isEmpty());
         for (Component component : components)
             Assert.assertTrue(sstable.descriptor.fileFor(component).exists());
     }
@@ -71,52 +71,72 @@ public class GroupComponentsTest extends SAITester
     @Test
     public void getLiveComponentsForEmptyIndex()
     {
-        createTable("CREATE TABLE %s (pk int primary key, value text)");
-        createIndex("CREATE INDEX ON %s(value) USING 'sai'");
+        createTable("CREATE TABLE %s (pk int primary key, value int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
         execute("INSERT INTO %s (pk) VALUES (1)");
         flush();
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
         assertNotNull(group);
-
         Set<SSTableReader> sstables = cfs.getLiveSSTables();
 
         assertEquals(1, sstables.size());
 
-        Set<Component> components = StorageAttachedIndexGroup.getLiveComponents(sstables.iterator().next(), getIndexesFromGroup(group));
+        Set<Component> components = group.activeComponents(sstables.iterator().next());
 
-        assertEquals(Version.LATEST.onDiskFormat().perSSTableIndexComponents(false).size() + 1, components.size());
+        assertEquals(Version.current(KEYSPACE).onDiskFormat()
+                            .perSSTableComponentTypes(currentTableMetadata().hasClustering())
+                            .size() + 1,
+                     components.size());
     }
 
     @Test
     public void getLiveComponentsForPopulatedIndex()
     {
-        createTable("CREATE TABLE %s (pk int primary key, value text)");
-
-        createIndex("CREATE INDEX ON %s(value) USING 'sai'");
-        IndexTermType indexTermType = createIndexTermType(UTF8Type.instance);
-
-        execute("INSERT INTO %s (pk, value) VALUES (1, '1')");
+        createTable("CREATE TABLE %s (pk int primary key, value int)");
+        IndexContext indexContext = createIndexContext(createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'"), Int32Type.instance);
+        execute("INSERT INTO %s (pk, value) VALUES (1, 1)");
         flush();
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
         assertNotNull(group);
-
         Set<SSTableReader> sstables = cfs.getLiveSSTables();
 
         assertEquals(1, sstables.size());
 
-        Set<Component> components = StorageAttachedIndexGroup.getLiveComponents(sstables.iterator().next(), getIndexesFromGroup(group));
+        Set<Component> components = group.activeComponents(sstables.iterator().next());
 
-        assertEquals(Version.LATEST.onDiskFormat().perSSTableIndexComponents(false).size() +
-                     Version.LATEST.onDiskFormat().perColumnIndexComponents(indexTermType).size(),
+        assertEquals(Version.current(KEYSPACE).onDiskFormat()
+                            .perSSTableComponentTypes(currentTableMetadata().hasClustering())
+                            .size()
+                     + Version.current(KEYSPACE).onDiskFormat().perIndexComponentTypes(indexContext).size(),
                      components.size());
     }
 
-    private Collection<StorageAttachedIndex> getIndexesFromGroup(StorageAttachedIndexGroup group)
+    @Test
+    public void testQueryMetricsAccessor()
     {
-        return group.getIndexes().stream().map(index -> (StorageAttachedIndex)index).collect(Collectors.toList());
+        createTable("CREATE TABLE %s (pk int primary key, value int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
+        
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        assertNotNull("StorageAttachedIndexGroup should not be null", group);
+        
+        TableQueryMetrics queryMetrics = group.queryMetrics();
+        assertNotNull("queryMetrics() should return a non-null TableQueryMetrics instance", queryMetrics);
+        
+        execute("INSERT INTO %s (pk, value) VALUES (1, 1)");
+        flush();
+        
+        execute("SELECT * FROM %s WHERE value = 1");
+        
+        long queriesCompleted = queryMetrics.perTableMetrics.get(TableQueryMetrics.QueryKind.ALL).totalQueriesCompleted.getCount();
+        assertEquals("TableQueryMetrics should track completed queries", 1L, queriesCompleted);
+        
+        TableQueryMetrics queryMetrics2 = group.queryMetrics();
+        assertEquals("queryMetrics() should return the same instance", queryMetrics, queryMetrics2);
     }
 }

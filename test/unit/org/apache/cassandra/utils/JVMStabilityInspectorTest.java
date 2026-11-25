@@ -21,10 +21,14 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.SocketException;
 import java.util.Arrays;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -37,6 +41,9 @@ import org.apache.cassandra.service.DiskErrorsHandlerService;
 import org.apache.cassandra.service.StorageService;
 
 import static java.util.Arrays.asList;
+
+import static org.apache.cassandra.utils.JVMStabilityInspector.getGlobalErrorHandler;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
@@ -55,11 +62,15 @@ public class JVMStabilityInspectorTest
     public void testKill() throws Exception
     {
         KillerForTests killerForTests = new KillerForTests();
-        JVMStabilityInspector.Killer originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
+        JVMKiller originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
 
         Config.DiskFailurePolicy oldPolicy = DatabaseDescriptor.getDiskFailurePolicy();
         Config.CommitFailurePolicy oldCommitPolicy = DatabaseDescriptor.getCommitFailurePolicy();
         DiskErrorsHandlerService.configure();
+
+        Consumer<Throwable> originalDiskErrorHandler = JVMStabilityInspector.getDiskErrorHandler();
+        Consumer<Throwable> diskErrorHandler = Mockito.mock(Consumer.class);
+        JVMStabilityInspector.setDiskErrorHandler(diskErrorHandler);
         try
         {
             CassandraDaemon daemon = new CassandraDaemon();
@@ -78,24 +89,32 @@ public class JVMStabilityInspectorTest
 
                     DatabaseDescriptor.setDiskFailurePolicy(Config.DiskFailurePolicy.die);
                     killerForTests.reset();
+                    Mockito.reset(diskErrorHandler);
                     JVMStabilityInspector.inspectThrowable(new FSReadError(new IOException(), "blah"));
                     assertTrue(killerForTests.wasKilled());
+                    Mockito.verify(diskErrorHandler).accept(ArgumentMatchers.any(FSReadError.class));
 
                     killerForTests.reset();
+                    Mockito.reset(diskErrorHandler);
                     JVMStabilityInspector.inspectThrowable(new FSWriteError(new IOException(), "blah"));
                     assertTrue(killerForTests.wasKilled());
+                    Mockito.verify(diskErrorHandler).accept(ArgumentMatchers.any(FSWriteError.class));
 
                     killerForTests.reset();
+                    Mockito.reset(diskErrorHandler);
                     JVMStabilityInspector.inspectThrowable(new CorruptSSTableException(new IOException(), "blah"));
                     assertTrue(killerForTests.wasKilled());
+                    Mockito.verify(diskErrorHandler).accept(ArgumentMatchers.any(CorruptSSTableException.class));
 
                     killerForTests.reset();
+                    Mockito.reset(diskErrorHandler);
                     JVMStabilityInspector.inspectThrowable(new RuntimeException(new CorruptSSTableException(new IOException(), "blah")));
                     assertTrue(killerForTests.wasKilled());
+                    Mockito.verify(diskErrorHandler).accept(ArgumentMatchers.any(CorruptSSTableException.class));
 
                     DatabaseDescriptor.setCommitFailurePolicy(Config.CommitFailurePolicy.die);
                     killerForTests.reset();
-                    JVMStabilityInspector.inspectCommitLogThrowable(new Throwable());
+                    JVMStabilityInspector.inspectCommitLogThrowable("testKill", new Throwable());
                     assertTrue(killerForTests.wasKilled());
 
                     killerForTests.reset();
@@ -114,6 +133,7 @@ public class JVMStabilityInspectorTest
             DatabaseDescriptor.setDiskFailurePolicy(oldPolicy);
             DatabaseDescriptor.setCommitFailurePolicy(oldCommitPolicy);
             StorageService.instance.registerDaemon(null);
+            JVMStabilityInspector.setDiskErrorHandler(originalDiskErrorHandler);
             DiskErrorsHandlerService.set(DiskErrorsHandler.NoOpDiskErrorHandler.NO_OP);
         }
     }
@@ -122,7 +142,7 @@ public class JVMStabilityInspectorTest
     public void testCallShutDownOnLoggerOnSpecificErrors() throws Exception
     {
         KillerForTests killerForTests = new KillerForTests();
-        JVMStabilityInspector.Killer originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
+        JVMKiller originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
 
         Config.DiskFailurePolicy oldPolicy = DatabaseDescriptor.getDiskFailurePolicy();
         Config.UserFunctionTimeoutPolicy oldUserFunctionTimeoutPolicy = DatabaseDescriptor.getUserFunctionTimeoutPolicy();
@@ -205,7 +225,7 @@ public class JVMStabilityInspectorTest
     public void fileHandleTest()
     {
         KillerForTests killerForTests = new KillerForTests();
-        JVMStabilityInspector.Killer originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
+        JVMKiller originalKiller = JVMStabilityInspector.replaceKiller(killerForTests);
 
         try
         {
@@ -230,7 +250,7 @@ public class JVMStabilityInspectorTest
             assertTrue(killerForTests.wasKilled());
 
             killerForTests.reset();
-            JVMStabilityInspector.inspectCommitLogThrowable(new FileNotFoundException("Too many open files"));
+            JVMStabilityInspector.inspectCommitLogThrowable("fileHandleTest", new FileNotFoundException("Too many open files"));
             assertTrue(killerForTests.wasKilled());
 
         }
@@ -238,5 +258,54 @@ public class JVMStabilityInspectorTest
         {
             JVMStabilityInspector.replaceKiller(originalKiller);
         }
+    }
+
+    @Test
+    public void testShutdownHookRemoved()
+    {
+        class TestShutdownHook {
+            boolean shutdownHookRemoved = false;
+            
+            private void onHookRemoved()
+            {
+                shutdownHookRemoved = true;
+            }
+
+            private void shutdownHook()
+            {
+            }
+        }
+        
+        TestShutdownHook testShutdownHook = new TestShutdownHook();
+        JVMStabilityInspector.registerShutdownHook(new Thread(() -> testShutdownHook.shutdownHook()), () -> testShutdownHook.onHookRemoved());
+        JVMStabilityInspector.removeShutdownHooks();
+        assertTrue(testShutdownHook.shutdownHookRemoved);
+    }
+
+    @Test
+    public void testSettingCustomGlobalHandler()
+    {
+        BiConsumer<Throwable,Boolean> globalHandler = Mockito.mock(BiConsumer.class);
+        BiConsumer<Throwable,Boolean> previous = getGlobalErrorHandler();
+        JVMStabilityInspector.setGlobalErrorHandler(globalHandler);
+
+        Throwable causeThrowable = new Throwable("cause");
+        Throwable topThrowable = new Throwable("hello", causeThrowable);
+        Throwable suppressedThrowable = new Throwable("suppressed");
+        topThrowable.addSuppressed(suppressedThrowable);
+
+        JVMStabilityInspector.inspectThrowable(topThrowable);
+
+        Mockito.verify(globalHandler).accept(Mockito.eq(topThrowable), Mockito.eq(false));
+        Mockito.verify(globalHandler).accept(Mockito.eq(suppressedThrowable), Mockito.eq(false));
+        Mockito.verify(globalHandler).accept(Mockito.eq(causeThrowable), Mockito.eq(false));
+        
+        JVMStabilityInspector.setGlobalErrorHandler(previous);
+    }
+
+    @Test
+    public void testInspectingNull()
+    {
+        JVMStabilityInspector.inspectThrowable(null);
     }
 }

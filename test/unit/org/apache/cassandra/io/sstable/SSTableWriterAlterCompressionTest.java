@@ -102,7 +102,7 @@ public class SSTableWriterAlterCompressionTest extends CQLTester
                                                         .addDefaultComponents(Collections.emptyList());
         alterTable("ALTER TABLE %s WITH compression = " + altered);
 
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
         try (SSTableWriter writer = builder.build(txn, cfs))
         {
             List<PartitionUpdate> partitions = new ArrayList<>();
@@ -113,7 +113,7 @@ public class SSTableWriterAlterCompressionTest extends CQLTester
             for (PartitionUpdate partition : partitions)
                 writer.append(partition.unfilteredIterator());
 
-            SSTableReader sstable = writer.finish(true);
+            SSTableReader sstable = writer.finish(true, null);
             try (ISSTableScanner scanner = sstable.getScanner())
             {
                 int rows = 0;

@@ -17,37 +17,40 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
-import com.google.common.base.Predicates;
 import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.filter.BloomFilterTracker;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -68,15 +71,19 @@ import static org.apache.cassandra.service.ActiveRepairService.UNREPAIRED_SSTABL
  */
 public abstract class SSTable
 {
+    static final Logger logger = LoggerFactory.getLogger(SSTable.class);
+
     public static final int TOMBSTONE_HISTOGRAM_BIN_SIZE = 100;
     public static final int TOMBSTONE_HISTOGRAM_SPOOL_SIZE = 100000;
     public static final int TOMBSTONE_HISTOGRAM_TTL_ROUND_SECONDS = CassandraRelevantProperties.STREAMING_HISTOGRAM_ROUND_SECONDS.getInt();
 
     public final Descriptor descriptor;
-    protected final Set<Component> components;
+    private volatile ImmutableSet<Component> components;
     public final boolean compression;
 
     protected final TableMetadataRef metadata;
+    // This field is null if the compaction metadata is not loaded yet, it can be a empty optional if the compaction metadata is not available
+    protected Optional<CompactionMetadata> compactionMetadata;
 
     public final ChunkCache chunkCache;
     public final IOOptions ioOptions;
@@ -92,7 +99,7 @@ public abstract class SSTable
 
         this.descriptor = builder.descriptor;
         this.ioOptions = builder.getIOOptions();
-        this.components = new CopyOnWriteArraySet<>(builder.getComponents());
+        this.components = ImmutableSet.copyOf(builder.getComponents());
         this.compression = components.contains(Components.COMPRESSION_INFO);
         this.metadata = builder.getTableMetadataRef();
         this.chunkCache = builder.getChunkCache();
@@ -153,16 +160,26 @@ public abstract class SSTable
                   .forEach(c -> FileUtils.createHardLinkWithoutConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
     }
 
-    public abstract DecoratedKey getFirst();
+    public abstract PartitionPosition getFirst();
 
-    public abstract DecoratedKey getLast();
+    public abstract PartitionPosition getLast();
 
     public abstract AbstractBounds<Token> getBounds();
 
-    @VisibleForTesting
-    public Set<Component> getComponents()
+    public ImmutableSet<Component> components()
     {
-        return ImmutableSet.copyOf(components);
+        return components;
+    }
+
+    public Optional<CompactionMetadata> getCompactionMetadata() throws IOException
+    {
+        // if compaction metadata is not loaded yet, load it
+        if (compactionMetadata == null)
+        {
+            logger.debug("Loading compaction metadata for {}", descriptor);
+            compactionMetadata = Optional.ofNullable((CompactionMetadata) descriptor.getMetadataSerializer().deserialize(descriptor, MetadataType.COMPACTION));
+        }
+        return compactionMetadata;
     }
 
     /**
@@ -180,6 +197,11 @@ public abstract class SSTable
         return metadata.get();
     }
 
+    public TableMetadataRef metadataRef()
+    {
+        return metadata;
+    }
+
     public IPartitioner getPartitioner()
     {
         return metadata().partitioner;
@@ -192,7 +214,12 @@ public abstract class SSTable
 
     public String getFilename()
     {
-        return descriptor.fileFor(Components.DATA).absolutePath();
+        return getDataFile().path();
+    }
+
+    public File getDataFile()
+    {
+        return descriptor.fileFor(Components.DATA);
     }
 
     public String getColumnFamilyName()
@@ -210,12 +237,9 @@ public abstract class SSTable
         return descriptor.id;
     }
 
-    public List<String> getAllFilePaths()
+    public int getComponentSize()
     {
-        List<String> ret = new ArrayList<>(components.size());
-        for (Component component : components)
-            ret.add(descriptor.fileFor(component).absolutePath());
-        return ret;
+        return components.size();
     }
 
     /**
@@ -326,9 +350,7 @@ public abstract class SSTable
      */
     public synchronized void addComponents(Collection<Component> newComponents)
     {
-        Collection<Component> componentsToAdd = Collections2.filter(newComponents, Predicates.not(Predicates.in(components)));
-        TOCComponent.updateTOC(descriptor, componentsToAdd);
-        components.addAll(componentsToAdd);
+        registerComponents(newComponents, null);
     }
 
     /**
@@ -339,15 +361,13 @@ public abstract class SSTable
     public synchronized void registerComponents(Collection<Component> newComponents, Tracker tracker)
     {
         Collection<Component> componentsToAdd = new HashSet<>(Collections2.filter(newComponents, x -> !components.contains(x)));
-        TOCComponent.updateTOC(descriptor, componentsToAdd);
-        components.addAll(componentsToAdd);
+        if (componentsToAdd.isEmpty())
+            return;
 
-        for (Component component : componentsToAdd)
-        {
-            File file = descriptor.fileFor(component);
-            if (file.exists())
-                tracker.updateLiveDiskSpaceUsed(file.length());
-        }
+        TOCComponent.updateTOC(descriptor, componentsToAdd);
+        components = ImmutableSet.<Component>builder().addAll(components).addAll(componentsToAdd).build();
+
+        updateComponentsTracking(componentsToAdd, tracker, 1);
     }
 
     /**
@@ -357,22 +377,69 @@ public abstract class SSTable
      */
     public synchronized void unregisterComponents(Collection<Component> removeComponents, Tracker tracker)
     {
-        Collection<Component> componentsToRemove = new HashSet<>(Collections2.filter(removeComponents, components::contains));
-        components.removeAll(componentsToRemove);
+        Set<Component> componentsToRemove = new HashSet<>(Collections2.filter(removeComponents, components::contains));
+        components = Sets.difference(components, componentsToRemove).immutableCopy();
         TOCComponent.rewriteTOC(descriptor, components);
 
-        for (Component component : componentsToRemove)
+        updateComponentsTracking(componentsToRemove, tracker, -1);
+    }
+
+    private void updateComponentsTracking(Collection<Component> toUpdate, Tracker tracker, long multiplier)
+    {
+        if (tracker == null)
+            return;
+
+        for (Component component : toUpdate)
         {
             File file = descriptor.fileFor(component);
             if (file.exists())
-                tracker.updateLiveDiskSpaceUsed(-file.length());
+                tracker.updateSizeTracking(multiplier * file.length());
         }
     }
 
+    /**
+     * Reads components from the TOC file and update the `components` set of this object accordindly.
+     * <p>
+     * Usually, components are added/removed through {@link #addComponents}, {@link #registerComponents} or
+     * {@link #unregisterComponents}, which both update this object component and update the TOC file accordingly, and
+     * this method should not be used. But some implementation of tiered storage may add components/rewrite the TOC
+     * "externally" (one reason can be offloading index rebuild) and need those change to be reflected to this object
+     * and this is where this method comes in.
+     * <p>
+     * If the TOC file does not exist, cannot be read, or does not at least contains the minimal components that all
+     * sstables should have when this is called, this method is a no-op.
+     */
+    public synchronized void reloadComponentsFromTOC(Tracker tracker)
+    {
+        try
+        {
+            Set<Component> tocComponents = TOCComponent.loadTOC(descriptor);
+            Set<Component> requiredComponents = descriptor.getFormat().requiredComponents();
+            if (!tocComponents.containsAll(requiredComponents))
+            {
+                logger.error("Cannot reload components from read TOC file for {}; the TOC does not contain all the required components for the sstable type and is like corrupted (components in TOC: {}, required by sstable format: {})",
+                             descriptor, tocComponents, requiredComponents);
+                return;
+            }
+
+            Set<Component> toAdd = Sets.difference(tocComponents, components);
+            Set<Component> toRemove = Sets.difference(components, tocComponents);
+            components = ImmutableSet.copyOf(tocComponents);
+
+            updateComponentsTracking(toAdd, tracker, 1);
+            updateComponentsTracking(toRemove, tracker, -1);
+
+        }
+        catch (IOException e)
+        {
+            logger.error("Failed to read TOC file for {}; ignoring component reload", descriptor, e);
+        }
+    }
+    
     public interface Owner
     {
         Double getCrcCheckChance();
-
+        BloomFilterTracker getBloomFilterTracker();
         OpOrder.Barrier newReadOrderingBarrier();
 
         TableMetrics getMetrics();

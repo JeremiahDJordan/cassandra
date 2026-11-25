@@ -35,7 +35,10 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.RetryStrategy;
 import org.apache.cassandra.service.TimeoutStrategy;
 import org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory;
@@ -55,8 +58,6 @@ import static org.apache.cassandra.config.DatabaseDescriptor.setPaxosContentionM
 import static org.apache.cassandra.config.DatabaseDescriptor.setPaxosContentionMinDelta;
 import static org.apache.cassandra.config.DatabaseDescriptor.setPaxosContentionMinWait;
 import static org.apache.cassandra.config.DatabaseDescriptor.setPaxosContentionWaitRandomizer;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casReadMetrics;
-import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.casWriteMetrics;
 import static org.apache.cassandra.service.TimeoutStrategy.parseInMicros;
 import static org.apache.cassandra.utils.Clock.waitUntil;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
@@ -94,7 +95,13 @@ public class ContentionStrategy extends RetryStrategy
     private static final String DEFAULT_MAX = "100ms";
     private static final String DEFAULT_SPREAD = "100ms";
     private static final String MAX_INT = "" + Integer.MAX_VALUE;
-    private static final LatencySourceFactory LATENCIES = new ReadWriteLatencySourceFactory(casReadMetrics, casWriteMetrics);
+    private static final LatencySourceFactory LATENCIES = latencies(ClientRequestsMetricsProvider.instance.metrics(null));
+
+    private static LatencySourceFactory latencies(ClientRequestsMetrics metrics)
+    {
+        return new ReadWriteLatencySourceFactory(metrics.casReadMetrics.executionTimeMetrics.latency::getSnapshot,
+                                                 metrics.casWriteMetrics.executionTimeMetrics.latency::getSnapshot);
+    }
 
     private static volatile ContentionStrategy current;
     private static volatile ParsedStrategy currentParsed;
@@ -152,7 +159,7 @@ public class ContentionStrategy extends RetryStrategy
     {
         if (attempts >= traceAfterAttempts && !Tracing.isTracing())
         {
-            Tracing.instance.newSession(Tracing.TraceType.QUERY);
+            Tracing.instance.newSession(ClientState.forInternalCalls(), Tracing.TraceType.QUERY);
             Tracing.instance.begin(type.traceTitle,
                                    ImmutableMap.of(
                                        "keyspace", table.keyspace,

@@ -18,7 +18,10 @@
 
 package org.apache.cassandra.service.paxos;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
@@ -29,6 +32,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InOurDc;
@@ -39,6 +43,15 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.ReplicaWarnings;
 import org.apache.cassandra.service.paxos.Paxos.Participants;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.concurrent.ConditionAsConsumer;
@@ -102,6 +115,10 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
     final int required;
     final OnDone onDone;
 
+    /** Coordinator-side sensors captured at construction; used to accumulate WRITE_EXECUTION_TIME from replica responses. */
+    private final RequestSensors requestSensors;
+    private final ExecutionTimeSensorAccumulator execTimeAccumulator;
+
     /**
      * packs two 32-bit integers;
      * bit 00-31: accepts
@@ -121,8 +138,27 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
         this.replicas = participants.all;
         this.onDone = onDone;
         this.required = participants.requiredFor(consistencyForCommit);
+        this.requestSensors = RequestTracker.instance.get();
+        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(required > 0 ? required : 1);
         if (required == 0)
             onDone.accept(status());
+    }
+
+    public TableMetadata getTableMetadata()
+    {
+        return commit.update.metadata();
+    }
+
+    @Override
+    public RequestSensors getRequestSensors()
+    {
+        return requestSensors;
+    }
+
+    @Override
+    public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+        execTimeAccumulator.accumulate(context, type, value);
     }
 
     /**
@@ -130,33 +166,61 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
      */
     static Paxos.Async<Status> commit(Agreed commit, Participants participants, ConsistencyLevel consistencyForConsensus, ConsistencyLevel consistencyForCommit, /** @deprecated See CASSANDRA-17164 */ @Deprecated(since = "4.1") boolean allowHints)
     {
-        // to avoid unnecessary object allocations we extend PaxosPropose to implements Paxos.Async
-        class Async extends PaxosCommit<ConditionAsConsumer<Status>> implements Paxos.Async<Status>
-        {
-            private Async(Agreed commit, boolean allowHints, ConsistencyLevel consistencyForConsensus, ConsistencyLevel consistencyForCommit, Participants participants)
-            {
-                super(commit, allowHints, consistencyForConsensus, consistencyForCommit, participants, newConditionAsConsumer());
-            }
-
-            public Status awaitUntil(long deadline)
-            {
-                try
-                {
-                    onDone.awaitUntil(deadline);
-                }
-                catch (InterruptedException e)
-                {
-                    Thread.currentThread().interrupt();
-                    return new Status(new Paxos.MaybeFailure(true, replicas.size(), required, 0, emptyMap()));
-                }
-
-                return status();
-            }
-        }
-
         Async async = new Async(commit, allowHints, consistencyForConsensus, consistencyForCommit, participants);
         async.start(participants, false);
         return async;
+    }
+
+    // to avoid unnecessary object allocations we extend PaxosCommit to implement Paxos.Async
+    private static final class Async extends PaxosCommit<ConditionAsConsumer<Status>> implements Paxos.Async<Status>
+    {
+        private static final AtomicReferenceFieldUpdater<Async, ReplicaWarnings.Received> replicaWarningsUpdater =
+            AtomicReferenceFieldUpdater.newUpdater(Async.class, ReplicaWarnings.Received.class, "replicaWarnings");
+        private volatile ReplicaWarnings.Received replicaWarnings;
+
+        private Async(Agreed commit, boolean allowHints, ConsistencyLevel consistencyForConsensus, ConsistencyLevel consistencyForCommit, Participants participants)
+        {
+            super(commit, allowHints, consistencyForConsensus, consistencyForCommit, participants, newConditionAsConsumer());
+        }
+
+        public Status awaitUntil(long deadline)
+        {
+            try
+            {
+                onDone.awaitUntil(deadline);
+                // the status counts replies that have added their warnings, so it's read before closing
+                return status();
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                return new Status(new Paxos.MaybeFailure(true, replicas.size(), required, 0, emptyMap()));
+            }
+            finally
+            {
+                ReplicaWarnings.publish(ReplicaWarnings.close(replicaWarningsUpdater, this));
+            }
+        }
+
+        @Override
+        protected void beforeDone()
+        {
+            ReplicaWarnings.seal(replicaWarningsUpdater, this);
+        }
+
+        @Override
+        public void addReplicaWarnings(Message<?> response)
+        {
+            byte[] encoded = ReplicaWarnings.encoded(response);
+            if (encoded != null && waitingFor(response.from()))
+                ReplicaWarnings.keep(replicaWarningsUpdater, this, encoded);
+        }
+
+        @Override
+        public void addReplicaWarnings(List<String> warnings)
+        {
+            ReplicaWarnings.keep(replicaWarningsUpdater, this, warnings);
+        }
     }
 
     /**
@@ -235,26 +299,19 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
     }
 
     /**
-     * Record a success response
-     */
-    public void onResponse(Message<NoPayload> response)
-    {
-        logger.trace("{} Success from {}", commit, response.from());
-
-        response(true, response.from());
-    }
-
-    /**
      * Execute locally and record response
      */
     public void executeOnSelf()
     {
-        executeOnSelf(commit, RequestHandler::execute);
+        executeOnSelf(commit, RequestHandler::execute, true);
     }
 
     @Override
     public void onResponse(NoPayload response, InetAddressAndPort from)
     {
+        logger.trace("{} Success from {}", commit, from);
+
+        execTimeAccumulator.onResponse(requestSensors);
         response(response != null, from);
     }
 
@@ -264,15 +321,36 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
      */
     private void response(boolean success, InetAddressAndPort from)
     {
-        if (consistencyForCommit.isDatacenterLocal() && !InOurDc.endpoints().test(from))
+        if (!waitingFor(from))
             return;
 
         long responses = responsesUpdater.addAndGet(this, success ? 0x1L : 0x100000000L);
         // next two clauses mutually exclusive to ensure we only invoke onDone once, when either failed or succeeded
         if (accepts(responses) == required) // if we have received _precisely_ the required accepts, we have succeeded
+        {
+            beforeDone();
             onDone.accept(status());
+        }
         else if (replicas.size() - failures(responses) == required - 1) // if we are _unable_ to receive the required accepts, we have failed
+        {
+            beforeDone();
             onDone.accept(status());
+        }
+    }
+
+    /**
+     * Whether the response of {@code from} counts for the consistency of the commit.
+     */
+    boolean waitingFor(InetAddressAndPort from)
+    {
+        return !consistencyForCommit.isDatacenterLocal() || InOurDc.endpoints().test(from);
+    }
+
+    /**
+     * Called on the thread of the response that gives the final outcome of the commit, right before {@code onDone}.
+     */
+    protected void beforeDone()
+    {
     }
 
     /**
@@ -307,20 +385,58 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
         @Override
         public void doVerb(Message<Agreed> message)
         {
-            NoPayload response = execute(message.payload, message.from());
-            // NOTE: for correctness, this must be our last action, so that we cannot throw an error and send both a response and a failure response
-            if (response == null)
-                MessagingService.instance().respondWithFailure(UNKNOWN, message);
+            // Initialize the sensor and set ExecutorLocals
+            RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(message.payload.update.metadata().keyspace));
+            Context context = Context.from(message.payload.update.metadata());
+
+            // Commit phase writes the proposal to the user table.
+            // INDEX_WRITE_BYTES tracks secondary index writes triggered by the commit.
+            sensors.registerSensor(context, Type.WRITE_BYTES);
+            sensors.registerSensor(context, Type.INDEX_WRITE_BYTES);
+            sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.INTERNODE_BYTES);
+            sensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
+            RequestTracker.instance.set(sensors);
+
+            // WRITE_EXECUTION_TIME is tracked in PaxosState.applyCommit (user-table apply) and
+            // SystemKeyspace.savePaxosCommit (system.paxos write) separately, covering the full commit work.
+            NoPayload response;
+            List<String> warnings;
+            Object previousWarnings = ReplicaWarnings.capture();
+            try
+            {
+                response = execute(message.payload, message.from());
+            }
+            finally
+            {
+                warnings = ReplicaWarnings.drain();
+                ReplicaWarnings.restore(previousWarnings);
+            }
+
+            if (response != null)
+            {
+                Message.Builder<NoPayload> reply = message.responseWithBuilder(response);
+                // no need to calculate outbound internode bytes because the response is NoPayload
+                sensors.syncAllSensors();
+                SensorsCustomParams.addSensorsToInternodeResponse(sensors, reply);
+                ReplicaWarnings.addToResponse(warnings, reply, message.from());
+                MessagingService.instance().send(reply.build(), message.from());
+            }
             else
-                MessagingService.instance().respond(response, message);
+            {
+                MessagingService.instance().respondWithFailure(UNKNOWN, message);
+            }
         }
 
-        private static NoPayload execute(Agreed agreed, InetAddressAndPort from)
+        static NoPayload execute(Agreed agreed, InetAddressAndPort from)
         {
             if (!Paxos.isInRangeAndShouldProcess(from, agreed.update.partitionKey(), agreed.update.metadata(), false))
                 return null;
 
-            PaxosState.commitDirect(agreed);
+            // Attribute the base-table apply to the peer that delivered the commit, so a secondary index
+            // can tell a commit from another datacenter apart from one proposed here. This covers every
+            // inbound PAXOS_COMMIT_REQ regardless of paxos_variant; the executeOnSelf path stays LOCAL.
+            PaxosState.commitDirect(agreed, WriteOrigin.fromPeer(from), c -> {});
             Tracing.trace("Enqueuing acknowledge to {}", from);
             return NoPayload.noPayload;
         }

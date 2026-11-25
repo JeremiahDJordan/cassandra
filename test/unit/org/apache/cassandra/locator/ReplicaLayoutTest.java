@@ -19,8 +19,11 @@
 package org.apache.cassandra.locator;
 
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 
@@ -32,6 +35,12 @@ import static org.apache.cassandra.locator.ReplicaUtils.R1;
 
 public class ReplicaLayoutTest
 {
+    @BeforeClass
+    public static void beforeClass()
+    {
+        DatabaseDescriptor.setConfig(new Config());
+    }
+
     @Test
     public void testConflictResolution()
     {

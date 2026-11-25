@@ -17,7 +17,9 @@
  */
 package org.apache.cassandra.service;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.apache.cassandra.concurrent.ExecutorLocals;
@@ -40,14 +42,26 @@ public class ClientWarn extends ExecutorLocals.Impl
     public void set(State value)
     {
         ExecutorLocals current = ExecutorLocals.current();
-        ExecutorLocals.Impl.set(current.traceState, value, current.eligibleForArtificialLatency);
+        ExecutorLocals.Impl.set(current.traceState, value, current.sensors, current.operationContext, current.eligibleForArtificialLatency);
     }
 
     public void warn(String text)
     {
+        warn(text, null);
+    }
+
+    /**
+     * Issue the given warning if this is the first time `key` is seen. While a replica applies a write, the warning
+     * goes to the coordinator instead, deduplicated by text (see {@link ReplicaWarnings}).
+     */
+    public void warn(String text, Object key)
+    {
+        if (ReplicaWarnings.add(text))
+            return;
+
         State state = get();
         if (state != null)
-            state.add(text);
+            state.add(text, key);
     }
 
     public void captureWarnings()
@@ -93,8 +107,9 @@ public class ClientWarn extends ExecutorLocals.Impl
         // This must be a thread-safe list. Even though it's wrapped in a ThreadLocal, it's propagated to each thread
         // from shared state, so multiple threads can reference the same State.
         private volatile List<String> warnings;
+        private final Set<Object> keysAdded = new HashSet<>();
 
-        private void add(String warning)
+        private void add(String warning, Object key)
         {
             if (warnings == null)
                 synchronized (this) {
@@ -103,7 +118,11 @@ public class ClientWarn extends ExecutorLocals.Impl
                     }
                 }
             if (collecting && warnings.size() < FBUtilities.MAX_UNSIGNED_SHORT)
+            {
+                if (key != null && !keysAdded.add(key))
+                    return;
                 warnings.add(maybeTruncate(warning));
+            }
         }
 
         private static String maybeTruncate(String warning)

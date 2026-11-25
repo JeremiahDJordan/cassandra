@@ -132,7 +132,7 @@ public abstract class ReadResponse
                                                         ReadCommand command,
                                                         int version)
     {
-        return new RemoteDataResponse(LocalDataResponse.build(data, command.columnFilter()),
+        return new RemoteDataResponse(LocalDataResponse.build(data, command.columnFilter(version)),
                                       repairedDataDigest,
                                       isRepairedDigestConclusive,
                                       version);
@@ -151,6 +151,18 @@ public abstract class ReadResponse
     public abstract boolean mayIncludeRepairedDigest();
 
     public abstract boolean isDigestResponse();
+
+    /**
+     * Indicates whether this response type supports response size tracking for metrics.
+     * Some response types (like MultiRangeReadResponse) may not support payload size calculation
+     * and will throw UnsupportedOperationException when attempting to serialize for size calculation.
+     * 
+     * @return true if this response supports size tracking, false otherwise
+     */
+    public boolean supportsResponseSizeTracking()
+    {
+        return true;
+    }
 
     /**
      * Creates a string of the requested partition in this read response suitable for debugging.
@@ -373,10 +385,14 @@ public abstract class ReadResponse
                 // Note that the command parameter shadows the 'command' field and this is intended because
                 // the later can be null (for RemoteDataResponse as those are created in the serializers and
                 // those don't have easy access to the command). This is also why we need the command as parameter here.
+                // A remote replica serialized the data with the column filter it was sent.
+                ColumnFilter columnFilter = flag == DeserializationHelper.Flag.FROM_REMOTE
+                                            ? command.columnFilter(dataSerializationVersion)
+                                            : command.columnFilter();
                 return UnfilteredPartitionIterators.serializerForIntraNode().deserialize(in,
                                                                                          dataSerializationVersion,
                                                                                          command.metadata(),
-                                                                                         command.columnFilter(),
+                                                                                         columnFilter,
                                                                                          flag);
             }
             catch (IOException e)

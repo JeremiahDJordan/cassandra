@@ -26,6 +26,7 @@ import com.google.common.collect.Iterables;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.Digest;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.schema.TableMetadata;
@@ -105,7 +106,7 @@ public abstract class AbstractRow implements Row
 
     public String toString()
     {
-        return columnData().toString();
+        return Iterables.toString(this);
     }
 
     public String toString(TableMetadata metadata)
@@ -130,10 +131,10 @@ public abstract class AbstractRow implements Row
             sb.append(" ]");
         }
         sb.append(": ");
-        if(includeClusterKeys)
+        if (includeClusterKeys)
             sb.append(clustering().toString(metadata));
         else
-            sb.append(clustering().toCQLString(metadata));
+            sb.append(clustering().toCQLString(metadata, Redaction.NONE));
         sb.append(" | ");
         boolean isFirst = true;
         for (ColumnData cd : this)

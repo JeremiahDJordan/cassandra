@@ -54,7 +54,6 @@ import org.apache.cassandra.repair.asymmetric.HostDifferences;
 import org.apache.cassandra.repair.asymmetric.PreferedNodeFilter;
 import org.apache.cassandra.repair.asymmetric.ReduceHelper;
 import org.apache.cassandra.repair.state.JobState;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.repair.AccordRepair;
@@ -88,6 +87,7 @@ import static org.apache.cassandra.service.paxos.Paxos.useV2;
 public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 {
     private static final Logger logger = LoggerFactory.getLogger(RepairJob.class);
+    private static final String LOG_FMT_VALIDATION = "{} parentSession={} {}{}";
 
     protected final Keyspace ks;
     protected final ColumnFamilyStore cfs;
@@ -103,6 +103,15 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 
     @VisibleForTesting
     final List<SyncTask> syncTasks = new CopyOnWriteArrayList<>();
+
+    /**
+     * Returns " [entityId: &lt;id&gt;, repairType: &lt;type&gt;]" (with a leading space for inline log message formatting)
+     * when entityId is set on the session, or an empty string otherwise.
+     */
+    private String entityTag()
+    {
+        return session.entityId != null ? " [entityId: " + session.entityId + ", repairType: " + session.repairType + ']' : "";
+    }
 
     /**
      * Create repair job to run on specific columnfamily
@@ -173,12 +182,16 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 
         if (doPaxosRepair)
         {
-            logger.info("{} {}.{} starting paxos repair", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily);
+            logger.info("{} parentSession={} {}.{} starting paxos repair{}",
+                        session.previewKind.logPrefix(session.getId()), desc.parentSessionId,
+                        desc.keyspace, desc.columnFamily, entityTag());
             paxosRepair = PaxosCleanup.cleanup(ctx, allEndpoints, metadata, desc.ranges, session.state.commonRange.hasSkippedReplicas, taskExecutor);
         }
         else
         {
-            logger.info("{} {}.{} not running paxos repair", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily);
+            logger.info("{} parentSession={} {}.{} not running paxos repair{}",
+                        session.previewKind.logPrefix(session.getId()), desc.parentSessionId,
+                        desc.keyspace, desc.columnFamily, entityTag());
             paxosRepair = ImmediateFuture.success(null);
         }
 
@@ -277,8 +290,10 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 state.phase.success();
                 if (!session.previewKind.isPreview() && session.repairData)
                 {
-                    logger.info("{} {}.{} is fully synced", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily);
-                    SystemDistributedKeyspace.successfulRepairJob(session.getId(), desc.keyspace, desc.columnFamily);
+                    logger.info("{} parentSession={} {}.{} is fully synced with endpoints {} {}",
+                                session.previewKind.logPrefix(session.getId()), desc.parentSessionId,
+                                desc.keyspace, desc.columnFamily, session.state.commonRange.endpoints, entityTag());
+                    RepairProgressReporter.instance.onRepairSucceeded(session.getId(), desc.keyspace, desc.columnFamily);
                 }
                 cfs.metric.repairsCompleted.inc();
                 logger.info("Completing repair with excludedDeadNodes {}", session.excludedDeadNodes);
@@ -298,8 +313,10 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 
                 if (!session.previewKind.isPreview() && session.repairData)
                 {
-                    logger.warn("{} {}.{} sync failed", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily);
-                    SystemDistributedKeyspace.failedRepairJob(session.getId(), desc.keyspace, desc.columnFamily, t);
+                    logger.warn("{} parentSession={} {}.{} sync failed with endpoints {} {}: {}",
+                                session.previewKind.logPrefix(session.getId()), desc.parentSessionId,
+                                desc.keyspace, desc.columnFamily, session.state.commonRange.endpoints, entityTag(), t.getMessage());
+                    RepairProgressReporter.instance.onRepairFailed(session.getId(), desc.keyspace, desc.columnFamily, t);
                 }
                 cfs.metric.repairsCompleted.inc();
                 tryFailure(t instanceof NoSuchRepairSessionExceptionWrapper
@@ -366,6 +383,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                                        ctx.broadcastAddressAndPort(),
                                        this::isTransient,
                                        session.isIncremental,
+                                       session.pushRepair,
                                        session.pullRepair,
                                        session.previewKind);
     }
@@ -377,6 +395,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                                                   InetAddressAndPort local,
                                                   Predicate<InetAddressAndPort> isTransient,
                                                   boolean isIncremental,
+                                                  boolean pushRepair,
                                                   boolean pullRepair,
                                                   PreviewKind previewKind)
     {
@@ -400,14 +419,14 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 if (differences.isEmpty())
                     continue;
 
-                SyncTask task;
+                SyncTask task = null;
                 if (r1.endpoint.equals(local) || r2.endpoint.equals(local))
                 {
                     TreeResponse self = r1.endpoint.equals(local) ? r1 : r2;
                     TreeResponse remote = r2.endpoint.equals(local) ? r1 : r2;
 
-                    // pull only if local is full
-                    boolean requestRanges = !isTransient.test(self.endpoint);
+                    // pull only if local is full; additionally check for push repair
+                    boolean requestRanges = !isTransient.test(self.endpoint) && !pushRepair;
                     // push only if remote is full; additionally check for pull repair
                     boolean transferRanges = !isTransient.test(remote.endpoint) && !pullRepair;
 
@@ -420,16 +439,19 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 }
                 else if (isTransient.test(r1.endpoint) || isTransient.test(r2.endpoint))
                 {
+                    Preconditions.checkArgument(!pushRepair, "Push Repair doesn't support transient replica");
+
                     // Stream only from transient replica
                     TreeResponse streamFrom = isTransient.test(r1.endpoint) ? r1 : r2;
                     TreeResponse streamTo = isTransient.test(r1.endpoint) ? r2 : r1;
                     task = new AsymmetricRemoteSyncTask(ctx, desc, streamTo.endpoint, streamFrom.endpoint, differences, previewKind);
                 }
-                else
+                else if (!pushRepair)
                 {
                     task = new SymmetricRemoteSyncTask(ctx, desc, r1.endpoint, r2.endpoint, differences, previewKind);
                 }
-                syncTasks.add(task);
+                if (task != null)
+                    syncTasks.add(task);
             }
             trees.get(i).trees.release();
         }
@@ -482,6 +504,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 
     private List<SyncTask> createOptimisedSyncingSyncTasks(List<TreeResponse> trees)
     {
+        Preconditions.checkArgument(!session.pushRepair, "Push Repair doesn't support optimized sync");
         return createOptimisedSyncingSyncTasks(ctx,
                                                desc,
                                                trees,
@@ -574,7 +597,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
     {
         state.phase.validationSubmitted();
         String message = String.format("Requesting merkle trees for %s (to %s)", desc.columnFamily, endpoints);
-        logger.info("{} {}", session.previewKind.logPrefix(desc.sessionId), message);
+        logger.info(LOG_FMT_VALIDATION, session.previewKind.logPrefix(desc.sessionId), desc.parentSessionId, message, entityTag());
         Tracing.traceRepair(message);
         long nowInSec = getNowInSeconds();
         List<ValidationTask> tasks = new ArrayList<>(endpoints.size());
@@ -595,7 +618,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
     {
         state.phase.validationSubmitted();
         String message = String.format("Requesting merkle trees for %s (to %s)", desc.columnFamily, endpoints);
-        logger.info("{} {}", session.previewKind.logPrefix(desc.sessionId), message);
+        logger.info(LOG_FMT_VALIDATION, session.previewKind.logPrefix(desc.sessionId), desc.parentSessionId, message, entityTag());
         Tracing.traceRepair(message);
         long nowInSec = getNowInSeconds();
         List<Future<TreeResponse>> tasks = new ArrayList<>(endpoints.size());
@@ -638,7 +661,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
     {
         state.phase.validationSubmitted();
         String message = String.format("Requesting merkle trees for %s (to %s)", desc.columnFamily, endpoints);
-        logger.info("{} {}", session.previewKind.logPrefix(desc.sessionId), message);
+        logger.info(LOG_FMT_VALIDATION, session.previewKind.logPrefix(desc.sessionId), desc.parentSessionId, message, entityTag());
         Tracing.traceRepair(message);
         long nowInSec = getNowInSeconds();
         List<Future<TreeResponse>> tasks = new ArrayList<>(endpoints.size());

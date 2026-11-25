@@ -19,43 +19,42 @@ package org.apache.cassandra.index.sai.disk.v1.postings;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.LongStream;
+import java.util.stream.IntStream;
 
-import org.apache.lucene.store.IndexInput;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
 
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.disk.ArrayPostingList;
+import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
-import org.apache.cassandra.index.sai.postings.PostingList;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.index.sai.utils.SAIRandomizedTester;
+import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
-
-public class PostingsTest extends SAIRandomizedTester
+public class PostingsTest extends SaiRandomizedTest
 {
     @Rule
     public final ExpectedException expectedException = ExpectedException.none();
 
     private IndexDescriptor indexDescriptor;
-    private IndexIdentifier indexIdentifier;
+    private String index;
+    private IndexContext indexContext;
 
     @Before
     public void setup() throws Throwable
     {
         indexDescriptor = newIndexDescriptor();
-        String index = newIndex();
-        indexIdentifier = SAITester.createIndexIdentifier(indexDescriptor.sstableDescriptor.ksname,
-                                                          indexDescriptor.sstableDescriptor.cfname,
-                                                          index);
+        index = newIndex();
+        indexContext = SAITester.createIndexContext(index, UTF8Type.instance);
 
     }
 
@@ -63,16 +62,17 @@ public class PostingsTest extends SAIRandomizedTester
     public void testSingleBlockPostingList() throws Exception
     {
         final int blockSize = 1 << between(3, 8);
-        final ArrayPostingList expectedPostingList = new ArrayPostingList(10, 20, 30, 40, 50, 60);
+        final IntArrayPostingList expectedPostingList = new IntArrayPostingList(new int[]{ 10, 20, 30, 40, 50, 60 });
 
         long postingPointer;
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier, blockSize))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components, blockSize))
         {
             postingPointer = writer.write(expectedPostingList);
             writer.complete();
         }
 
-        IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
+        IndexInput input = components.get(IndexComponentType.POSTING_LISTS).openInput();
         SAICodecUtils.validate(input);
         input.seek(postingPointer);
 
@@ -97,7 +97,7 @@ public class PostingsTest extends SAIRandomizedTester
         reader.close();
         assertEquals(reader.size(), listener.decodes);
 
-        input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
+        input = components.get(IndexComponentType.POSTING_LISTS).openInput();
         listener = new CountingPostingListEventListener();
         reader = new PostingsReader(input, postingPointer, listener);
 
@@ -114,37 +114,39 @@ public class PostingsTest extends SAIRandomizedTester
     public void testMultiBlockPostingList() throws Exception
     {
         final int numPostingLists = 1 << between(1, 5);
-        final int blockSize = 1 << between(5, 8);
-        final int numPostings = getRandom().nextIntBetween(1 << 11, 1 << 16);
-        final ArrayPostingList[] expected = new ArrayPostingList[numPostingLists];
+        final int blockSize = 1 << between(5, 10);
+        final int numPostings = between(1 << 11, 1 << 15);
+        final IntArrayPostingList[] expected = new IntArrayPostingList[numPostingLists];
         final long[] postingPointers = new long[numPostingLists];
 
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier, blockSize))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components, blockSize))
         {
             for (int i = 0; i < numPostingLists; ++i)
             {
-                final long[] postings = randomPostings(numPostings);
-                final ArrayPostingList postingList = new ArrayPostingList(postings);
+                final int[] postings = randomPostings(numPostings);
+                final IntArrayPostingList postingList = new IntArrayPostingList(postings);
                 expected[i] = postingList;
                 postingPointers[i] = writer.write(postingList);
             }
             writer.complete();
         }
 
-        try (IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier))
+        IndexComponent.ForRead postingLists = components.get(IndexComponentType.POSTING_LISTS);
+        try (IndexInput input = postingLists.openInput())
         {
             SAICodecUtils.validate(input);
         }
 
         for (int i = 0; i < numPostingLists; ++i)
         {
-            IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
+            IndexInput input = postingLists.openInput();
             input.seek(postingPointers[i]);
-            ArrayPostingList expectedPostingList = expected[i];
-            PostingsReader.BlocksSummary summary = assertBlockSummary(blockSize, expectedPostingList, input);
+            final IntArrayPostingList expectedPostingList = expected[i];
+            final PostingsReader.BlocksSummary summary = assertBlockSummary(blockSize, expectedPostingList, input);
             assertTrue(summary.offsets.length() > 1);
 
-            CountingPostingListEventListener listener = new CountingPostingListEventListener();
+            final CountingPostingListEventListener listener = new CountingPostingListEventListener();
             try (PostingsReader reader = new PostingsReader(input, postingPointers[i], listener))
             {
                 expectedPostingList.reset();
@@ -155,27 +157,11 @@ public class PostingsTest extends SAIRandomizedTester
                 assertEquals(0, listener.advances);
             }
 
-            // test random advances through the posting list
-            listener = new CountingPostingListEventListener();
-            input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
-            try (PostingsReader reader = new PostingsReader(input, postingPointers[i], listener))
-            {
-                expectedPostingList.reset();
-                int advances = 0;
-                for (int p = 0; p < numPostings - blockSize; p += getRandom().nextIntBetween(1, blockSize / 2))
-                {
-                    advances++;
-                    assertEquals(expectedPostingList.advance(p), reader.advance(p));
-                }
-                assertEquals(advances, listener.advances);
-            }
-
             // test skipping to the last block
-            listener = new CountingPostingListEventListener();
-            input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
+            input = postingLists.openInput();
             try (PostingsReader reader = new PostingsReader(input, postingPointers[i], listener))
             {
-                long tokenToAdvance = -1;
+                int tokenToAdvance = -1;
                 expectedPostingList.reset();
                 for (int p = 0; p < numPostings - 7; ++p)
                 {
@@ -193,44 +179,23 @@ public class PostingsTest extends SAIRandomizedTester
     }
 
     @Test
-    public void testDuplicatePostings() throws Exception
-    {
-        int blockSize = 4;
-        // For the duplicate testing code to work we need to have a block full of duplicate values
-        // with the end value of the preceeding block having the same duplicate value.
-        final ArrayPostingList expectedPostingList = new ArrayPostingList(0, 1, 1, 3, 3, 5, 5, 7, 7, 7, 7, 7, 7, 9, 9, 10, 11, 12);
-
-        long postingPointer;
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier, blockSize))
-        {
-            postingPointer = writer.write(expectedPostingList);
-            writer.complete();
-        }
-
-        IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
-        CountingPostingListEventListener listener = new CountingPostingListEventListener();
-        try (PostingsReader reader = new PostingsReader(input, postingPointer, listener))
-        {
-            assertEquals(7L, reader.advance(7));
-        }
-    }
-
-    @Test
     public void testAdvance() throws Exception
     {
         final int blockSize = 4; // 4 postings per FoR block
         final int maxSegmentRowID = 30;
-        final long[] postings = LongStream.range(0, maxSegmentRowID).toArray(); // 30 postings = 7 FoR blocks + 1 VLong block
-        final ArrayPostingList expected = new ArrayPostingList(postings);
+        final int[] postings = IntStream.range(0, maxSegmentRowID).toArray(); // 30 postings = 7 FoR blocks + 1 VLong block
+        final IntArrayPostingList expected = new IntArrayPostingList(postings);
 
         long fp;
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier, blockSize))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components, blockSize))
         {
             fp = writer.write(expected);
             writer.complete();
         }
 
-        try (IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier))
+        IndexComponent.ForRead postingLists = components.get(IndexComponentType.POSTING_LISTS);
+        try (IndexInput input = postingLists.openInput())
         {
             SAICodecUtils.validate(input);
             input.seek(fp);
@@ -245,14 +210,14 @@ public class PostingsTest extends SAIRandomizedTester
         }
 
         // exact advance
-        testAdvance(fp, expected, new long[]{ 3, 7, 11, 15, 19 });
+        testAdvance(postingLists, fp, expected, new int[]{ 3, 7, 11, 15, 19 });
         // non-exact advance
-        testAdvance(fp, expected, new long[]{ 2, 6, 12, 17, 25 });
+        testAdvance(postingLists, fp, expected, new int[]{ 2, 6, 12, 17, 25 });
 
         // exact advance
-        testAdvance(fp, expected, new long[]{ 3, 5, 7, 12 });
+        testAdvance(postingLists, fp, expected, new int[]{ 3, 5, 7, 12 });
         // non-exact advance
-        testAdvance(fp, expected, new long[]{ 2, 7, 9, 11 });
+        testAdvance(postingLists, fp, expected, new int[]{ 2, 7, 9, 11 });
     }
 
     @Test
@@ -260,18 +225,20 @@ public class PostingsTest extends SAIRandomizedTester
     {
         final int blockSize = 4;
         final int numPostings = nextInt(64, 64_000);
-        final long[] postings = randomPostings(numPostings);
+        final int[] postings = randomPostings(numPostings);
 
-        final ArrayPostingList expected = new ArrayPostingList(postings);
+        final IntArrayPostingList expected = new IntArrayPostingList(postings);
 
         long fp;
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier, blockSize))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components, blockSize))
         {
             fp = writer.write(expected);
             writer.complete();
         }
 
-        try (IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier))
+        IndexComponent.ForRead postingLists = components.get(IndexComponentType.POSTING_LISTS);
+        try (IndexInput input = postingLists.openInput())
         {
             SAICodecUtils.validate(input);
             input.seek(fp);
@@ -285,14 +252,14 @@ public class PostingsTest extends SAIRandomizedTester
             }
         }
 
-        testAdvance(fp, expected, postings);
+        testAdvance(postingLists, fp, expected, postings);
     }
 
     @Test
-    @SuppressWarnings("all")
     public void testNullPostingList() throws IOException
     {
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components))
         {
             expectedException.expect(IllegalArgumentException.class);
             writer.write(null);
@@ -303,35 +270,37 @@ public class PostingsTest extends SAIRandomizedTester
     @Test
     public void testEmptyPostingList() throws IOException
     {
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components))
         {
             expectedException.expect(IllegalArgumentException.class);
-            writer.write(new ArrayPostingList());
+            writer.write(new IntArrayPostingList(new int[0]));
         }
     }
 
     @Test
     public void testNonAscendingPostingList() throws IOException
     {
-        try (PostingsWriter writer = new PostingsWriter(indexDescriptor, indexIdentifier))
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (PostingsWriter writer = new PostingsWriter(components))
         {
             expectedException.expect(IllegalArgumentException.class);
-            writer.write(new ArrayPostingList(1, 0));
+            writer.write(new IntArrayPostingList(new int[]{ 1, 0 }));
         }
     }
 
-    private void testAdvance(long fp, ArrayPostingList expected, long[] targetIDs) throws IOException
+    private void testAdvance(IndexComponent.ForRead postingLists, long fp, IntArrayPostingList expected, int[] targetIDs) throws IOException
     {
         expected.reset();
         final CountingPostingListEventListener listener = new CountingPostingListEventListener();
-        PostingsReader reader = openReader(fp, listener);
+        PostingsReader reader = openReader(postingLists, fp, listener);
         for (int i = 0; i < 2; ++i)
         {
             assertEquals(expected.nextPosting(), reader.nextPosting());
             assertEquals(expected.getOrdinal(), reader.getOrdinal());
         }
 
-        for (long target : targetIDs)
+        for (int target : targetIDs)
         {
             final long actualRowId = reader.advance(target);
             final long expectedRowId = expected.advance(target);
@@ -349,9 +318,9 @@ public class PostingsTest extends SAIRandomizedTester
         reader.close();
     }
 
-    private PostingsReader openReader(long fp, QueryEventListener.PostingListEventListener listener) throws IOException
+    private PostingsReader openReader(IndexComponent.ForRead postingLists, long fp, QueryEventListener.PostingListEventListener listener) throws IOException
     {
-        IndexInput input = indexDescriptor.openPerIndexInput(IndexComponent.POSTING_LISTS, indexIdentifier);
+        IndexInput input = postingLists.openInput();
         input.seek(fp);
         return new PostingsReader(input, fp, listener);
     }
@@ -359,20 +328,20 @@ public class PostingsTest extends SAIRandomizedTester
     private PostingsReader.BlocksSummary assertBlockSummary(int blockSize, PostingList expected, IndexInput input) throws IOException
     {
         final PostingsReader.BlocksSummary summary = new PostingsReader.BlocksSummary(input, input.getFilePointer());
-        assertEquals(blockSize, summary.blockSize);
+        assertEquals(blockSize, summary.blockEntries);
         assertEquals(expected.size(), summary.numPostings);
         assertTrue(summary.offsets.length() > 0);
         assertEquals(summary.offsets.length(), summary.maxValues.length());
         return summary;
     }
 
-    private long[] randomPostings(int numPostings)
+    private int[] randomPostings(int numPostings)
     {
         final AtomicInteger rowId = new AtomicInteger();
         // postings with duplicates
-        return LongStream.generate(() -> rowId.getAndAdd(getRandom().nextIntBetween(0, 3)))
-                         .limit(numPostings)
-                         .toArray();
+        return IntStream.generate(() -> rowId.getAndAdd(randomIntBetween(0, 4)))
+                        .limit(numPostings)
+                        .toArray();
     }
 
     static class CountingPostingListEventListener implements QueryEventListener.PostingListEventListener

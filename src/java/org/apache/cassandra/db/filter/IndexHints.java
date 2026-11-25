@@ -33,10 +33,14 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -56,6 +60,8 @@ import static java.lang.String.format;
  */
 public class IndexHints
 {
+    private static final Logger logger = LoggerFactory.getLogger(IndexHints.class);
+
     public static final String CONFLICTING_INDEXES_ERROR = "Indexes cannot be both included and excluded: ";
     public static final String WRONG_KEYSPACE_ERROR = "Index %s is not in the same keyspace as the queried table.";
     public static final String MISSING_INDEX_ERROR = "Table %s doesn't have an index named %s";
@@ -73,6 +79,12 @@ public class IndexHints
 
         @Override
         public boolean includes(String indexName)
+        {
+            return false;
+        }
+
+        @Override
+        public boolean includesAnyOf(Collection<Index> indexes)
         {
             return false;
         }
@@ -121,13 +133,26 @@ public class IndexHints
      */
     public final Set<IndexMetadata> excluded;
 
+    /**
+     * Whether the included indexes, as this node decoded them from a read message (also one it sent to itself), had an
+     * index that this node doesn't know or hasn't registered.
+     */
+    public final boolean includesUnknownIndex;
+
     private IndexHints(Set<IndexMetadata> included, Set<IndexMetadata> excluded)
+    {
+        this(included, excluded, false);
+    }
+
+    private IndexHints(Set<IndexMetadata> included, Set<IndexMetadata> excluded, boolean includesUnknownIndex)
     {
         this.included = included;
         this.excluded = excluded;
+        this.includesUnknownIndex = includesUnknownIndex;
     }
 
     /**
+     * @param index an index
      * @return {@code true} if the index is included, {@code false} otherwise
      */
     public boolean includes(Index index)
@@ -136,6 +161,7 @@ public class IndexHints
     }
 
     /**
+     * @param indexName the name of an index
      * @return {@code true} if the index is included, {@code false} otherwise
      */
     public boolean includes(String indexName)
@@ -149,6 +175,21 @@ public class IndexHints
     }
 
     /**
+     * @param indexes a collection of indexes
+     * @return {@code true} if any of the indexes is included, {@code false} otherwise
+     */
+    public boolean includesAnyOf(Collection<Index> indexes)
+    {
+        for (Index index : indexes)
+        {
+            if (includes(index))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @param index an index
      * @return {@code true} if the index is excluded, {@code false} otherwise
      */
     public boolean excludes(Index index)
@@ -157,6 +198,7 @@ public class IndexHints
     }
 
     /**
+     * @param indexName the name of an index
      * @return {@code true} if the index is excluded, {@code false} otherwise
      */
     public boolean excludes(String indexName)
@@ -192,23 +234,30 @@ public class IndexHints
      * The order of preference to determine whether an index is better than another is:
      * <ol>
      *     <li>An index included by these hints is better than an index not included by these hints.</li>
+     *     <li>If it's a contains restriction, then a non-analyzed index is better. See CNDB-13925 for details.</li>
      *     <li>An index more selective according to {@link Index#getEstimatedResultRows()} is better. This is done
-     *     according to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
-     *     implementations may return fixed values to prioritize themselves.</li>
+     *     accordingly to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
+     *     implementations (SAI) will always return -1 for that method to prioritize themselves. Third party
+     *     implementations can also return similar fixed values. See CNDB-14764 for details.</li>
      * </ol>
      *
      * @param indexes a collection of indexes
      * @param filter a filter to apply to the indexes
-     *
+     * @param isContains whether the operator of the calling expression is {@code [NOT] CONTAINS [KEY]}, in which case
+     * we prefer not-analyzed indexes (see CNDB-13925).
      * @return the best of the specified indexes that satisfies these index hints and the specified filter
      */
-    public <T extends Index> Optional<T> getBestIndexFor(Collection<T> indexes, Predicate<T> filter)
+    public <T extends Index> Optional<T> getBestIndexFor(Collection<T> indexes, Predicate<T> filter, boolean isContains)
     {
         // filter excluded and filtered indexes
         Collection<T> candidates = filter(indexes, index -> !excludes(index) && filter.test(index));
 
         // prefer included indexes
         candidates = prefer(candidates, this::includes);
+
+        // if we are using a contains operator, we prefer indexes without an analyzer (see CNDB-13925)
+        if (isContains)
+            candidates = prefer(candidates, index -> !index.isAnalyzed());
 
         // return the candidate with the best selectivity
         return bestSelectivityIndex(candidates);
@@ -255,7 +304,7 @@ public class IndexHints
     /**
      * Returns the index with the best selectivity from the specified collection of indexes.
      * </p>
-     * The selectivity is determined by the {@link Index#getEstimatedResultRows()} method. Please note that SAI and SASI
+     * The selectivity is determined by the {@link Index#getEstimatedResultRows()} method. Please note that SAI indexes
      * will always return -1 for that method, to force their selection. They will later use their own internal planning
      * when queried. The index selectivity will still be used for legacy indexes, and potentially for 3rd party
      * implementations.
@@ -414,11 +463,11 @@ public class IndexHints
         }
 
         // Ensure that all nodes in the cluster are in a version that supports index hints, including this one
-        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(MessagingService.VERSION_60);
-        if (MessagingService.current_version < MessagingService.VERSION_60)
+        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(table.keyspace, MessagingService.VERSION_DS_12);
+        if (MessagingService.current_version < MessagingService.VERSION_DS_12)
             badNodes.add(FBUtilities.getBroadcastAddressAndPort());
         if (!badNodes.isEmpty())
-            throw new InvalidRequestException("Index hints are not supported in clusters below 14.");
+            throw new InvalidRequestException("Index hints are not supported in clusters below DS 12.");
 
         return hints;
     }
@@ -432,6 +481,18 @@ public class IndexHints
         return guardrail > 0 ? guardrail : 128;
     }
 
+    /**
+     * Resolves the specified set of CQL index names into their {@link IndexMetadata}.
+     *
+     * @param indexNames the CQL names to resolve, possibly containing the {@code *} wildcard
+     * @param table the queried table
+     * @param indexRegistry the index registry of the queried table
+     * @param allowWildcard whether the {@code *} wildcard is allowed in {@code indexNames}. If it's present and
+     * allowed, it's expanded to all the indexes currently registered for the table.
+     * @return the resolved indexes
+     * @throws InvalidRequestException if the wildcard is present but not allowed, or if any of the named indexes
+     * do not exist in the specified index registry
+     */
     private static Set<IndexMetadata> fetchIndexes(Set<QualifiedName> indexNames,
                                                    TableMetadata table,
                                                    IndexRegistry indexRegistry,
@@ -536,8 +597,8 @@ public class IndexHints
 
         public void serialize(IndexHints hints, DataOutputPlus out, int version) throws IOException
         {
-            // index hints are only supported in 14 and above, so don't serialize anything if the messaging version is lower
-            if (version < MessagingService.VERSION_60)
+            // index hints are only supported in DS 12 and above, so don't serialize anything if the messaging version is lower
+            if (version < MessagingService.VERSION_DS_12)
             {
                 if (hints != NONE)
                     throw new IllegalStateException("Unable to serialize index hints with messaging version: " + version);
@@ -553,8 +614,8 @@ public class IndexHints
 
         public IndexHints deserialize(DataInputPlus in, int version, TableMetadata table) throws IOException
         {
-            // index hints are only supported in 14 and above, so don't read anything if the messaging version is lower
-            if (version < MessagingService.VERSION_60)
+            // index hints are only supported in DS 12 and above, so don't read anything if the messaging version is lower
+            if (version < MessagingService.VERSION_DS_12)
                 return IndexHints.NONE;
 
             // read the flags first to determine which types of hints are present
@@ -566,16 +627,29 @@ public class IndexHints
                                       "new types of hint that are not supported by this node.");
 
             // read included and excluded indexes
-            Set<IndexMetadata> included = hasIncluded(flags) ? indexSetSerializer.deserialize(in, version, table) : Collections.emptySet();
-            Set<IndexMetadata> excluded = hasExcluded(flags) ? indexSetSerializer.deserialize(in, version, table) : Collections.emptySet();
+            Set<IndexMetadata> included = new HashSet<>();
+            Set<IndexMetadata> excluded = new HashSet<>();
+            boolean knowsIncluded = !hasIncluded(flags) || indexSetSerializer.deserialize(in, version, table, included);
+            if (!included.isEmpty())
+            {
+                // an index of the schema that isn't registered yet can't serve the read either
+                IndexRegistry registry = IndexRegistry.obtain(table);
+                for (IndexMetadata index : included)
+                {
+                    if (registry.getIndex(index) == null)
+                        knowsIncluded = false;
+                }
+            }
+            if (hasExcluded(flags))
+                indexSetSerializer.deserialize(in, version, table, excluded);
 
-            return IndexHints.create(included, excluded);
+            return knowsIncluded ? IndexHints.create(included, excluded) : new IndexHints(included, excluded, true);
         }
 
         public long serializedSize(IndexHints hints, int version)
         {
-            // index hints are only supported in 14 and above, so no size if the messaging version is lower
-            if (version < MessagingService.VERSION_60)
+            // index hints are only supported in DS 12 and above, so no size if the messaging version is lower
+            if (version < MessagingService.VERSION_DS_12)
                 return 0;
 
             // size of flags
@@ -590,10 +664,11 @@ public class IndexHints
 
         private static byte flags(IndexHints hints)
         {
-            if (hints == NONE)
-                return 0;
-
             byte flags = 0;
+
+            if (hints == NONE)
+                return flags;
+
             if (!hints.included.isEmpty())
                 flags |= INCLUDED_MASK;
 
@@ -634,16 +709,33 @@ public class IndexHints
                 IndexMetadata.serializer.serialize(index, out, version);
         }
 
-        private Set<IndexMetadata> deserialize(DataInputPlus in, int version, TableMetadata table) throws IOException
+        /**
+         * Adds the deserialized indexes that this node knows to the given set.
+         *
+         * @return {@code true} if this node knows all the deserialized indexes, {@code false} otherwise
+         */
+        private boolean deserialize(DataInputPlus in, int version, TableMetadata table, Set<IndexMetadata> indexes) throws IOException
         {
-            int n = in.readVInt32();
-            Set<IndexMetadata> indexes = new HashSet<>(n);
+            boolean knowsAll = true;
+            int n = (int) in.readVInt();
             for (short i = 0; i < n; i++)
             {
-                IndexMetadata metadata = IndexMetadata.serializer.deserialize(in, version, table);
-                indexes.add(metadata);
+                try
+                {
+                    indexes.add(IndexMetadata.serializer.deserialize(in, version, table));
+                }
+                catch (UnknownIndexException e)
+                {
+                    knowsAll = false;
+                    logger.info("Couldn't find a defined index on {}.{} with the id {}. " +
+                                "If an index was just created, this is likely due to the schema not " +
+                                "being fully propagated. A read that includes this index will fail as index " +
+                                "not available, and a read that excludes it will ignore that hint. " +
+                                "Please wait for schema agreement after index creation.",
+                                table.keyspace, table.name, e.indexId);
+                }
             }
-            return indexes;
+            return knowsAll;
         }
 
         private long serializedSize(Set<IndexMetadata> indexes, int version)

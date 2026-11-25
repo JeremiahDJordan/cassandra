@@ -1,13 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
+ * Copyright DataStax, Inc.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -24,10 +22,15 @@ import java.util.Set;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.ShardManager;
+import org.apache.cassandra.db.compaction.SharedCompactionObserver;
+import org.apache.cassandra.db.compaction.SharedCompactionProgress;
+import org.apache.cassandra.db.compaction.SharedTableOperation;
+import org.apache.cassandra.db.compaction.TableOperationObserver;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
@@ -35,42 +38,65 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 
-/**
- * The sole purpose of this class is to currently create a {@link ShardedCompactionWriter}.
- */
 public class UnifiedCompactionTask extends CompactionTask
 {
     private final ShardManager shardManager;
-    private final Controller controller;
     private final Range<Token> operationRange;
     private final Set<SSTableReader> actuallyCompact;
+    private final SharedCompactionProgress sharedProgress;
+    private final SharedTableOperation sharedOperation;
+    private final UnifiedCompactionStrategy.ShardingStats shardingStats;
 
-    public UnifiedCompactionTask(ColumnFamilyStore cfs,
-                                 UnifiedCompactionStrategy strategy,
-                                 ILifecycleTransaction txn,
-                                 long gcBefore,
-                                 ShardManager shardManager)
-    {
-        this(cfs, strategy, txn, gcBefore, shardManager, null, null);
-    }
-
-    public UnifiedCompactionTask(ColumnFamilyStore cfs,
+    public UnifiedCompactionTask(CompactionRealm cfs,
                                  UnifiedCompactionStrategy strategy,
                                  ILifecycleTransaction txn,
                                  long gcBefore,
                                  ShardManager shardManager,
-                                 Range<Token> operationRange,
-                                 Collection<SSTableReader> actuallyCompact)
+                                 UnifiedCompactionStrategy.ShardingStats shardingStats)
     {
-        super(cfs, txn, gcBefore);
-        this.controller = strategy.getController();
+        this(cfs, strategy, txn, gcBefore, false, shardManager, shardingStats, null, null, null, null, null);
+    }
+
+
+    public UnifiedCompactionTask(CompactionRealm cfs,
+                                 UnifiedCompactionStrategy strategy,
+                                 ILifecycleTransaction txn,
+                                 long gcBefore,
+                                 boolean keepOriginals,
+                                 ShardManager shardManager,
+                                 UnifiedCompactionStrategy.ShardingStats shardingStats,
+                                 Range<Token> operationRange,
+                                 Collection<SSTableReader> actuallyCompact,
+                                 SharedCompactionProgress sharedProgress,
+                                 SharedCompactionObserver sharedObserver,
+                                 SharedTableOperation sharedOperation)
+    {
+        super(cfs,
+              txn,
+              // Set the total operation sizes early to use in shared progress tracking. This assumes that:
+              // - there are no expired sstables in the compaction (UCS processes them separately)
+              // - sstable exclusion for lack of space does not apply (shared progress is only use when an operation
+              //   range applies, which disables this)
+              sharedProgress != null ? getOperationTotals(actuallyCompact, operationRange) : null,
+              gcBefore,
+              keepOriginals,
+              strategy,
+              sharedObserver != null ? sharedObserver : strategy);
         this.shardManager = shardManager;
+        this.shardingStats = shardingStats;
 
         if (operationRange != null)
-        {
             assert actuallyCompact != null : "Ranged tasks should use a set of sstables to compact";
-        }
+
         this.operationRange = operationRange;
+        this.sharedProgress = sharedProgress;
+        this.sharedOperation = sharedOperation;
+        if (sharedProgress != null)
+            sharedProgress.registerExpectedSubtask(totals.inputUncompressedSize, totals.inputDiskSize, totals.inputUncompressedSize);
+        if (sharedObserver != null)
+            sharedObserver.registerExpectedSubtask();
+        if (sharedOperation != null)
+            sharedOperation.registerExpectedSubtask();
         // To make sure actuallyCompact tracks any removals from txn.originals(), we intersect the given set with it.
         // This should not be entirely necessary (as shouldReduceScopeForSpace() is false for ranged tasks), but it
         // is cleaner to enforce inputSSTables()'s requirements.
@@ -80,28 +106,32 @@ public class UnifiedCompactionTask extends CompactionTask
     }
 
     @Override
-    public CompactionAwareWriter getCompactionAwareWriter(ColumnFamilyStore cfs,
+    public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm,
                                                           Directories directories,
-                                                          ILifecycleTransaction txn,
                                                           Set<SSTableReader> nonExpiredSSTables)
     {
-        double density = shardManager.calculateCombinedDensity(nonExpiredSSTables);
-        int numShards = controller.getNumShards(density * shardManager.shardSetCoverage());
         // In multi-task operations we need to expire many ranges in a source sstable for early open. Not doable yet.
-        boolean earlyOpenAllowed = tokenRange() == null;
-        return new ShardedCompactionWriter(cfs,
+        final boolean earlyOpenAllowed = operationRange == null;
+        return new ShardedCompactionWriter(realm,
                                            directories,
-                                           txn,
+                                           transaction,
                                            nonExpiredSSTables,
+                                           shardingStats.uniqueKeyRatio,
                                            keepOriginals,
                                            earlyOpenAllowed,
-                                           shardManager.boundaries(numShards));
+                                           shardManager.boundaries(shardingStats.shardCountForDensity));
     }
 
     @Override
     protected Range<Token> tokenRange()
     {
         return operationRange;
+    }
+
+    @Override
+    protected SharedCompactionProgress sharedProgress()
+    {
+        return sharedProgress;
     }
 
     @Override
@@ -114,8 +144,31 @@ public class UnifiedCompactionTask extends CompactionTask
     }
 
     @Override
-    protected Set<SSTableReader> inputSSTables()
+    public Set<SSTableReader> inputSSTables()
     {
         return actuallyCompact;
+    }
+
+    @Override
+    public AbstractCompactionTask setOpObserver(TableOperationObserver opObserver)
+    {
+        if (sharedOperation != null)
+            opObserver = sharedOperation.wrapObserver(opObserver);
+        return super.setOpObserver(opObserver);
+    }
+
+    @Override
+    public long getSpaceOverhead()
+    {
+        if (operationRange != null)
+        {
+            // totals must be precalculated for ranged tasks
+            return (long) (totals.inputDiskSize * shardingStats.overheadToDataRatio);
+        }
+        else
+        {
+            // if we don't have a range, the sharding stats have precise total disk space
+            return (long) (shardingStats.totalOnDiskSize * shardingStats.overheadToDataRatio);
+        }
     }
 }

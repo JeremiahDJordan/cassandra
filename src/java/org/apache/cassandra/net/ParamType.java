@@ -25,6 +25,7 @@ import org.apache.cassandra.service.writes.thresholds.WriteThresholdMapSerialize
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Int32Serializer;
 import org.apache.cassandra.utils.Int64Serializer;
+import org.apache.cassandra.utils.StringSerializer;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static java.lang.Math.max;
@@ -60,6 +61,14 @@ public enum ParamType
     WRITE_SIZE_WARN                  (18, WriteThresholdMapSerializer.serializer),
     WRITE_TOMBSTONE_WARN             (19, WriteThresholdMapSerializer.serializer),
     ACCORD_TRACING                   (20, AccordRemoteTracing.tracingSerializer),
+    /**
+     * Messages with tracing sessions are decorated with the traced keyspace.
+     */
+    TRACE_KEYSPACE                   (18, StringSerializer.serializer),
+    /**
+     * Failure response messages contain verb name of the incoming message.
+     */
+    REQUEST_VERB_NAME                (19, StringSerializer.serializer),
     ;
 
     final int id;

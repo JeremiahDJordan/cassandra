@@ -48,6 +48,7 @@ public class PartialMaskingFunctionTest extends MaskingFunctionTester
 
     protected void testMaskingOnColumn(PartialMaskingFunction.Kind masker, String name, CQL3Type type, Object value) throws Throwable
     {
+        String functionSignature = toLowerCaseLocalized(PartialMaskingFunction.factory(masker).toString());
         String functionName = SchemaConstants.SYSTEM_KEYSPACE_NAME + ".mask_" + toLowerCaseLocalized(masker.name());
 
         if (type.getType() instanceof StringType)
@@ -93,9 +94,9 @@ public class PartialMaskingFunctionTest extends MaskingFunctionTester
         }
         else
         {
-            assertInvalidThrowMessage(format("Function %s requires an argument of type [text|varchar|ascii], " +
+            assertInvalidThrowMessage(format("Function %s requires an argument of type string, " +
                                              "but found argument %s of type %s",
-                                             functionName, name, type),
+                                             functionSignature, name, type),
                                       InvalidRequestException.class,
                                       format("SELECT %s(%s, 1, 2) FROM %%s", functionName, name));
         }

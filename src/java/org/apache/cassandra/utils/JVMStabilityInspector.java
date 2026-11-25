@@ -25,7 +25,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
@@ -58,13 +60,24 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.PRINT_HEAP
 public final class JVMStabilityInspector
 {
     private static final Logger logger = LoggerFactory.getLogger(JVMStabilityInspector.class);
-    private static Killer killer = new Killer();
+    private static JVMKiller killer = new Killer();
 
     private static Object lock = new Object();
     private static boolean printingHeapHistogram;
+    private static volatile BiConsumer<Throwable,Boolean> globalHandler;
+    private static volatile Consumer<Throwable> diskHandler;
+    private static volatile Function<String, Consumer<Throwable>> commitLogHandler;
+    private static final List<Pair<Thread, Runnable>> shutdownHooks = new ArrayList<>(1);
 
     // It is used for unit test
     public static OnKillHook killerHook;
+
+    static
+    {
+        setGlobalErrorHandler(JVMStabilityInspector::defaultGlobalErrorHandler);
+        setDiskErrorHandler(t -> DiskErrorsHandlerService.get().inspectDiskError(t));
+        setCommitLogErrorHandler(JVMStabilityInspector::createDefaultCommitLogErrorHandler);
+    }
 
     private JVMStabilityInspector() {}
 
@@ -85,6 +98,32 @@ public final class JVMStabilityInspector
         inspectThrowable(t, DiskErrorsHandlerService.get()::inspectDiskError, true);
     }
 
+    public static void setGlobalErrorHandler(BiConsumer<Throwable,Boolean> errorHandler)
+    {
+        globalHandler = errorHandler;
+    }
+
+    @VisibleForTesting
+    public static BiConsumer<Throwable,Boolean> getGlobalErrorHandler()
+    {
+        return globalHandler;
+    }
+
+    public static void setDiskErrorHandler(Consumer<Throwable> errorHandler)
+    {
+        diskHandler = errorHandler;
+    }
+
+    public static void setCommitLogErrorHandler(Function<String, Consumer<Throwable>> errorHandler)
+    {
+        commitLogHandler = errorHandler;
+    }
+
+    public static Consumer<Throwable> getDiskErrorHandler()
+    {
+        return diskHandler;
+    }
+
     /**
      * Certain Throwables and Exceptions represent "Die" conditions for the server.
      * This recursively checks the input Throwable's cause hierarchy until null.
@@ -93,12 +132,12 @@ public final class JVMStabilityInspector
      */
     public static void inspectThrowable(Throwable t) throws OutOfMemoryError
     {
-        inspectThrowable(t, DiskErrorsHandlerService.get()::inspectDiskError, false);
+        inspectThrowable(t, diskHandler, false);
     }
 
-    public static void inspectCommitLogThrowable(Throwable t)
+    public static void inspectCommitLogThrowable(String message, Throwable t)
     {
-        inspectThrowable(t, ex -> DiskErrorsHandlerService.get().inspectCommitLogError(ex), false);
+        inspectThrowable(t, commitLogHandler.apply(message), false);
     }
 
     public static void inspectJournalThrowable(Throwable t, String journalName, FailurePolicy failurePolicy)
@@ -107,6 +146,21 @@ public final class JVMStabilityInspector
     }
 
     public static void inspectThrowable(Throwable t, Consumer<Throwable> fn, boolean isUncaughtException) throws OutOfMemoryError
+    {
+        if (t == null)
+            return;
+        globalHandler.accept(t, isUncaughtException);
+        fn.accept(t);
+
+        if (t.getSuppressed() != null)
+            for (Throwable suppressed : t.getSuppressed())
+                inspectThrowable(suppressed, fn, isUncaughtException);
+
+        if (t.getCause() != null)
+            inspectThrowable(t.getCause(), fn, isUncaughtException);
+    }
+
+    private static void defaultGlobalErrorHandler(Throwable t, boolean isUncaughtException)
     {
         boolean isUnstable = false;
         if (t instanceof OutOfMemoryError)
@@ -126,7 +180,7 @@ public final class JVMStabilityInspector
 
             logger.error("OutOfMemory error letting the JVM handle the error:", t);
 
-            StorageService.instance.removeShutdownHook();
+            removeShutdownHooks();
 
             forceHeapSpaceOomMaybe((OutOfMemoryError) t);
 
@@ -172,20 +226,8 @@ public final class JVMStabilityInspector
         {
             if (!StorageService.instance.isDaemonSetupCompleted())
                 DiskErrorsHandlerService.get().handleStartupFSError(t);
-            killer.killCurrentJVM(t);
+            killer.killJVM(t);
         }
-
-        try
-        {
-            fn.accept(t);
-        }
-        catch (Exception | Error e)
-        {
-            logger.warn("Unexpected error while handling unexpected error", e);
-        }
-
-        if (t.getCause() != null)
-            inspectThrowable(t.getCause(), fn, isUncaughtException);
     }
 
     private static final Set<String> FORCE_HEAP_OOM_IGNORE_SET = ImmutableSet.of("Java heap space", "GC Overhead limit exceeded");
@@ -212,27 +254,32 @@ public final class JVMStabilityInspector
         }
     }
 
+    private static Consumer<Throwable> createDefaultCommitLogErrorHandler(String message)
+    {
+        return t -> DiskErrorsHandlerService.get().inspectCommitLogError(t);
+    }
+
     private static void inspectJournalError(Throwable t, String journalName, FailurePolicy failurePolicy)
     {
         if (!StorageService.instance.isDaemonSetupCompleted() && failurePolicy != FailurePolicy.ALLOW_UNSAFE_STARTUP)
         {
             logger.error("Exiting due to error while processing journal {} during initialization.", journalName, t);
-            killer.killCurrentJVM(t, true);
+            killer.killJVM(t, true);
         }
         else if (failurePolicy == FailurePolicy.DIE)
         {
-            killer.killCurrentJVM(t);
+            killer.killJVM(t);
         }
     }
 
     public static void killCurrentJVM(Throwable t, boolean quiet)
     {
-        killer.killCurrentJVM(t, quiet);
+        killer.killJVM(t, quiet);
     }
 
     public static void killCurrentJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
     {
-        killer.killCurrentJVM(t, quiet, callShutDownOnLogger);
+        killer.killJVM(t, quiet, callShutDownOnLogger);
     }
 
     public static void userFunctionTimeout(Throwable t)
@@ -241,10 +288,10 @@ public final class JVMStabilityInspector
         {
             case die:
                 // policy to give 250ms grace time to
-                ScheduledExecutors.nonPeriodicTasks.schedule(() -> killer.killCurrentJVM(t, false, true), 250, TimeUnit.MILLISECONDS);
+                ScheduledExecutors.nonPeriodicTasks.schedule(() -> killer.killJVM(t, false, true), 250, TimeUnit.MILLISECONDS);
                 break;
             case die_immediate:
-                killer.killCurrentJVM(t, false, true);
+                killer.killJVM(t, false, true);
                 break;
             case ignore:
                 logger.error(t.getMessage());
@@ -252,36 +299,54 @@ public final class JVMStabilityInspector
         }
     }
 
-    @VisibleForTesting
-    public static Killer replaceKiller(Killer newKiller)
+    public static void registerShutdownHook(Thread hook, Runnable runOnHookRemoved)
     {
-        Killer oldKiller = JVMStabilityInspector.killer;
+        Runtime.getRuntime().addShutdownHook(hook);
+        shutdownHooks.add(Pair.create(hook, runOnHookRemoved));
+    }
+
+    public static void removeShutdownHooks()
+    {
+        Throwable err = null;
+        for (Pair<Thread, Runnable> hook : shutdownHooks)
+        {
+            err = Throwables.perform(err,
+                                     () -> Runtime.getRuntime().removeShutdownHook(hook.left),
+                                     hook.right::run);
+        }
+
+        if (err != null)
+            logger.error("Got error(s) when removing shutdown hook(s): {}", err.getMessage(), err);
+
+        shutdownHooks.clear();
+    }
+
+    @VisibleForTesting
+    public static JVMKiller replaceKiller(JVMKiller newKiller)
+    {
+        JVMKiller oldKiller = JVMStabilityInspector.killer;
         JVMStabilityInspector.killer = newKiller;
         return oldKiller;
     }
 
+    public static JVMKiller killer()
+    {
+        return killer;
+    }
+
     @VisibleForTesting
-    public static class Killer
+    public static class Killer implements JVMKiller
     {
         private final AtomicBoolean killing = new AtomicBoolean();
 
-        /**
-        * Certain situations represent "Die" conditions for the server, and if so, the reason is logged and the current JVM is killed.
-        *
-        * @param t
-        *      The Throwable to log before killing the current JVM
-        */
-        public void killCurrentJVM(Throwable t)
+        @Override
+        public void killJVM(Throwable t, boolean quiet)
         {
-            killCurrentJVM(t, false);
+            killJVM(t, quiet, false);
         }
 
-        public void killCurrentJVM(Throwable t, boolean quiet)
-        {
-            killCurrentJVM(t, quiet, false);
-        }
-
-        public void killCurrentJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
+        @Override
+        public void killJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
         {
             if (!quiet)
             {
@@ -295,7 +360,7 @@ public final class JVMStabilityInspector
             {
                 if (callShutDownOnLogger)
                     LoggingSupportFactory.getLoggingSupport().onShutdown();
-                StorageService.instance.removeShutdownHook();
+                removeShutdownHooks();
                 System.exit(100);
             }
         }

@@ -23,6 +23,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -30,6 +31,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
@@ -38,16 +42,16 @@ import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -69,16 +73,23 @@ public final class IndexMetadata
     public static final Serializer serializer = new Serializer();
     public static final MetadataSerializer metadataSerializer = new MetadataSerializer();
 
+    static final String INDEX_POSTFIX = "_idx";
     /**
      * A mapping of user-friendly index names to their fully qualified index class names.
      */
     private static final Map<String, String> indexNameAliases = new ConcurrentHashMap<>();
 
+    /**
+     * The fully qualified class names of the custom index implementations listed in the
+     * {@link CassandraRelevantProperties#TRUSTED_INDEX_IMPLEMENTATIONS} system property.
+     */
+    private static final Set<String> trustedIndexImplementations = ConcurrentHashMap.newKeySet();
+
     static
     {
         indexNameAliases.put(StorageAttachedIndex.NAME, StorageAttachedIndex.class.getCanonicalName());
         indexNameAliases.put(toLowerCaseLocalized(StorageAttachedIndex.class.getSimpleName()), StorageAttachedIndex.class.getCanonicalName());
-        indexNameAliases.put(SASIIndex.class.getSimpleName(), SASIIndex.class.getCanonicalName());
+        loadTrustedIndexImplementations(CassandraRelevantProperties.TRUSTED_INDEX_IMPLEMENTATIONS.getString());
     }
 
     public enum Kind
@@ -120,21 +131,57 @@ public final class IndexMetadata
         return new IndexMetadata(name, newOptions, kind);
     }
 
-    public static String generateDefaultIndexName(String table, ColumnIdentifier column)
+    /**
+     * Generates a default index name from the table and column names.
+     * Characters other than alphanumeric and underscore are removed.
+     * Long index names are truncated to fit the length allowing constructing filenames.
+     *
+     * @param table  the table name
+     * @param column the column identifier. Can be null if the index is not column specific.
+     * @return the generated index name
+     */
+    public static String generateDefaultIndexName(String table, @Nullable ColumnIdentifier column)
     {
-        return PATTERN_NON_WORD_CHAR.matcher(table + '_' + column.toString() + "_idx").replaceAll("");
+        String indexNameUncleaned = table;
+        if (column != null)
+            indexNameUncleaned += '_' + column.toString();
+        String indexNameUntrimmed = PATTERN_NON_WORD_CHAR.matcher(indexNameUncleaned).replaceAll("");
+        String indexNameTrimmed = indexNameUntrimmed
+                                  .substring(0,
+                                             Math.min(calculateGeneratedIndexNameMaxLength(),
+                                                      indexNameUntrimmed.length()));
+        return indexNameTrimmed + INDEX_POSTFIX;
     }
 
     public static String generateDefaultIndexName(String table)
     {
-        return PATTERN_NON_WORD_CHAR.matcher(table + "_idx").replaceAll("");
+        return generateDefaultIndexName(table, null);
+    }
+
+    /**
+     * Calculates the maximum length of the generated index name to fit file names.
+     * It includes the generated suffixes in account.
+     * The calculation depends on how an index implements file names construciton from index names.
+     * This needs to be addressed, see CNDB-13240.
+     *
+     * @return the allowed length of the generated index name
+     */
+    private static int calculateGeneratedIndexNameMaxLength()
+    {
+        // Speculative assumption that uniqueness breaker will fit into 999.
+        // The value is used for trimming the index name if needed.
+        // Introducing validation of index name length is TODO for CNDB-13198.
+        int uniquenessSuffixLength = 4;
+        int indexNameAddition = uniquenessSuffixLength + INDEX_POSTFIX.length();
+
+        return SchemaConstants.INDEX_NAME_LENGTH - indexNameAddition;
     }
 
     public void validate(TableMetadata table)
     {
-        // TODO: address validating the length by CASSANDRA-20445
         if (!isValidCharsName(name))
-            throw new ConfigurationException("Illegal index name " + name);
+            throw new ConfigurationException(String.format("Index name must not be empty, or contain non-alphanumeric-underscore characters (got \"%s\")",
+                                                           name));
 
         if (kind == null)
             throw new ConfigurationException("Index kind is null for index " + name);
@@ -144,9 +191,8 @@ public final class IndexMetadata
             if (options == null || !options.containsKey(IndexTarget.CUSTOM_INDEX_OPTION_NAME))
                 throw new ConfigurationException(String.format("Required option missing for index %s : %s",
                                                                name, IndexTarget.CUSTOM_INDEX_OPTION_NAME));
-
-            // Get the fully qualified class name:
-            String className = getIndexClassName();
+            // Find any aliases to the fully qualified index class name:
+            String className = expandAliases(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
 
             Class<? extends Index> indexerClass = FBUtilities.classForNameWithoutInitialization(className, "custom indexer", Index.class);
             validateCustomIndexOptions(table, indexerClass, options);
@@ -156,11 +202,64 @@ public final class IndexMetadata
     public String getIndexClassName()
     {
         if (isCustom())
-        {
-            String className = options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
-            return indexNameAliases.getOrDefault(toLowerCaseLocalized(className), className);
-        }
+            return expandAliases(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
         return CassandraIndex.class.getName();
+    }
+
+    public static String expandAliases(String className)
+    {
+        return indexNameAliases.getOrDefault(className.toLowerCase(Locale.US), className);
+    }
+
+    /**
+     * (Re)loads the trusted custom index implementations from the given comma-separated list of fully qualified
+     * class names, registering for each of them an alias by its simple class name so that users can reference it
+     * in {@code CREATE CUSTOM INDEX ... USING} without the package name.
+     */
+    @VisibleForTesting
+    public static void loadTrustedIndexImplementations(String classNames)
+    {
+        for (String className : trustedIndexImplementations)
+            indexNameAliases.remove(simpleClassName(className).toLowerCase(Locale.US), className);
+        trustedIndexImplementations.clear();
+
+        if (classNames == null)
+            return;
+
+        for (String className : classNames.split(","))
+        {
+            className = className.trim();
+            if (className.isEmpty())
+                continue;
+
+            String simpleName = simpleClassName(className);
+            if (simpleName.equals(className))
+            {
+                logger.warn("Ignoring trusted index implementation '{}' declared in the {} system property: " +
+                            "a fully qualified class name is required",
+                            className, CassandraRelevantProperties.TRUSTED_INDEX_IMPLEMENTATIONS.getKey());
+                continue;
+            }
+
+            trustedIndexImplementations.add(className);
+            indexNameAliases.put(simpleName.toLowerCase(Locale.US), className);
+            logger.info("Registered a trusted secondary implementation {}", className);
+        }
+    }
+
+    /**
+     * Tells whether the given index class name, either fully qualified or an alias, is one of the custom index
+     * implementations trusted through the {@link CassandraRelevantProperties#TRUSTED_INDEX_IMPLEMENTATIONS} system
+     * property. Trusted implementations are limited by the {@code trusted_indexes_per_table} guardrail.
+     */
+    public static boolean isTrustedIndexImplementation(String className)
+    {
+        return className != null && trustedIndexImplementations.contains(expandAliases(className));
+    }
+
+    private static String simpleClassName(String className)
+    {
+        return className.substring(className.lastIndexOf('.') + 1);
     }
 
     private void validateCustomIndexOptions(TableMetadata table, Class<? extends Index> indexerClass, Map<String, String> options)
@@ -192,11 +291,11 @@ public final class IndexMetadata
         }
         catch (InvocationTargetException e)
         {
-            if (e.getTargetException() instanceof InvalidRequestException)
-                throw (InvalidRequestException) e.getTargetException();
+            if (e.getTargetException() instanceof RequestValidationException)
+                throw (RequestValidationException) e.getTargetException();
             if (e.getTargetException() instanceof ConfigurationException)
                 throw (ConfigurationException) e.getTargetException();
-            throw new ConfigurationException("Failed to validate custom indexer options: " + options);
+            throw new ConfigurationException("Failed to validate custom indexer options: " + options, e);
         }
         catch (ConfigurationException e)
         {

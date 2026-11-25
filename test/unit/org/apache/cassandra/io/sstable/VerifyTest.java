@@ -21,16 +21,20 @@ package org.apache.cassandra.io.sstable;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 
 import com.google.common.base.Charsets;
+import com.google.common.collect.Iterables;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Assume;
@@ -50,9 +54,12 @@ import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
@@ -75,6 +82,7 @@ import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.reads.range.TokenUpdater;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.OutputHandler;
 
 import static org.apache.cassandra.SchemaLoader.counterCFMD;
@@ -84,6 +92,7 @@ import static org.apache.cassandra.SchemaLoader.standardCFMD;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -111,11 +120,15 @@ public class VerifyTest
     public static final String CORRUPT_CF = "Corrupt1";
     public static final String CORRUPT_CF2 = "Corrupt2";
     public static final String CORRUPT_CF3 = "Corrupt3";
+    public static final String CORRUPT_COMPRESSED_CF = "CorruptCompressed";
+    public static final int CORRUPT_COMPRESSED_CF_CHUNK_LENGTH = 4096;
     public static final String CORRUPTCOUNTER_CF = "CounterCorrupt1";
     public static final String CORRUPTCOUNTER_CF2 = "CounterCorrupt2";
 
     public static final String CF_UUID = "UUIDKeys";
     public static final String BF_ALWAYS_PRESENT = "BfAlwaysPresent";
+
+    private String savedProp;
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -134,6 +147,7 @@ public class VerifyTest
                        standardCFMD(KEYSPACE, CORRUPT_CF),
                        standardCFMD(KEYSPACE, CORRUPT_CF2),
                        standardCFMD(KEYSPACE, CORRUPT_CF3),
+                       standardCFMD(KEYSPACE, CORRUPT_COMPRESSED_CF).compression(CompressionParams.lz4(CORRUPT_COMPRESSED_CF_CHUNK_LENGTH)),
                        counterCFMD(KEYSPACE, COUNTER_CF).compression(compressionParameters),
                        counterCFMD(KEYSPACE, COUNTER_CF2).compression(compressionParameters),
                        counterCFMD(KEYSPACE, COUNTER_CF3),
@@ -357,6 +371,60 @@ public class VerifyTest
         }
     }
 
+    private void testVerifyDigest(ChecksumType checksumType, Component digestComponent) throws Exception
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        cfs.truncateBlocking();
+
+        fillCF(cfs, 2);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+
+        // Delete default digest file
+        sstable.descriptor.fileFor(Components.DIGEST).delete();
+
+        File digestFile = sstable.descriptor.fileFor(digestComponent);
+        File dataFile = sstable.descriptor.fileFor(Components.DATA);
+
+        byte[] bytes = Files.readAllBytes(dataFile.toPath());
+        long correctChecksum = checksumType.of(bytes, 0, bytes.length);
+        writeChecksum(correctChecksum, digestFile);
+
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+        }
+        catch (CorruptSSTableException err)
+        {
+            fail("Unexpected CorruptSSTableException");
+        }
+
+        writeChecksum(++correctChecksum, digestFile);
+
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+            fail("Expected a CorruptSSTableException to be thrown");
+        }
+        catch (CorruptSSTableException expected)
+        {
+        }
+
+    }
+
+    @Test
+    public void testVerifyDigestCRC32C() throws Exception
+    {
+        testVerifyDigest(ChecksumType.CRC32C, Components.DIGEST_CRC32C);
+    }
+
+    @Test
+    public void testVerifyDigestCRC64NVME() throws Exception
+    {
+        testVerifyDigest(ChecksumType.CRC64NVME, Components.DIGEST_CRC64NVME);
+    }
 
     @Test
     public void testVerifyCorruptRowCorrectDigest() throws IOException, WriteTimeoutException
@@ -382,7 +450,7 @@ public class VerifyTest
             file.write(ByteBufferUtil.bytes(StringUtils.repeat('z', 2)));
         }
         if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFile(sstable.getFilename());
+            ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
 
         // Update the Digest to have the right Checksum
         writeChecksum(simpleFullChecksum(sstable.getFilename()), sstable.descriptor.fileFor(Components.DIGEST));
@@ -406,6 +474,79 @@ public class VerifyTest
             try
             {
                 verifier.verify();
+            }
+            catch (CorruptSSTableException err)
+            {
+                return;
+            }
+            fail("Expected a CorruptSSTableException to be thrown");
+        }
+    }
+
+    @Test
+    public void testVerifyCorruptCellInTheMiddleOfPartitionCorrectDigest() throws IOException, WriteTimeoutException
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CORRUPT_COMPRESSED_CF);
+
+        // insert wide partition data
+        int partitions = 1;
+        int rowsPerPartition = 5000;
+        fillCF(cfs, partitions, rowsPerPartition);
+
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        long partitionStart = sstable.getPosition(PartitionPosition.ForKey.get(ByteBufferUtil.bytes("0"), cfs.getPartitioner()), SSTableReader.Operator.EQ);
+        try (FileChannel channel = FileChannel.open(sstable.getDataFile().toPath(), StandardOpenOption.WRITE))
+        {
+            // Corrupt data after first chunk of the partition. Verifier will have to iterate rows inside partition to detect it
+            long middle = partitionStart + CORRUPT_COMPRESSED_CF_CHUNK_LENGTH + 20;
+            channel.position(middle);
+
+            byte[] buffer = new byte[50];
+            ThreadLocalRandom.current().nextBytes(buffer);
+            channel.write(ByteBuffer.wrap(buffer));
+        }
+
+        // Update the Digest to have the updated file Checksum
+        writeChecksum(simpleFullChecksum(sstable.getFilename()), sstable.descriptor.fileFor(Components.DIGEST));
+        ChunkCache.instance.clear();
+
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            // First a simple verify checking digest, which should succeed
+            try
+            {
+                verifier.verify();
+            }
+            catch (CorruptSSTableException err)
+            {
+                fail("Simple verify should have succeeded as digest matched");
+            }
+        }
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true)
+                                                                           .extendedVerification(true).build()))
+        {
+            // Extended verify withotu validating all rows won't detect corruption inside partition
+            try
+            {
+                verifier.verify();
+            }
+            catch (CorruptSSTableException err)
+            {
+                fail("Simple verify should have succeeded as corruption is in the middle of partition");
+            }
+        }
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true)
+                                                                           .extendedVerification(true)
+                                                                           .validateAllRows(true)
+                                                                           .build()))
+        {
+            // Now try extended verify with validating all rows
+            try
+            {
+                verifier.verify();
+
             }
             catch (CorruptSSTableException err)
             {
@@ -563,6 +704,13 @@ public class VerifyTest
             testBrokenComponentHelper(BtiFormat.Components.PARTITION_INDEX);
         else
             throw Util.testMustBeImplementedForSSTableFormat();
+    }
+
+    @Test
+    public void testVerifyRowIndex() throws IOException
+    {
+        Assume.assumeTrue(BtiFormat.isSelected());
+        testBrokenComponentHelper(BtiFormat.Components.ROW_INDEX);
     }
 
     @Test
@@ -791,6 +939,47 @@ public class VerifyTest
         }
     }
 
+    @Test
+    public void testVerifyWithoutRealm()
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+
+        fillCF(cfs, 2);
+
+        Descriptor descriptor = cfs.getLiveSSTables().iterator().next().getDescriptor();
+        SSTableReader sstable = SSTableReader.openNoValidation(null, descriptor, cfs.metadata);
+        IVerifier.Options options = IVerifier.options().invokeDiskFailurePolicy(true).build();
+
+        try (IVerifier verifier = sstable.getVerifier(null, new OutputHandler.LogOutput(logger), true, options))
+        {
+            verifier.verify();
+        }
+        catch (CorruptSSTableException err)
+        {
+            fail("Unexpected CorruptSSTableException");
+        }
+    }
+
+    @Test
+    public void testVerifierIllegalArgument()
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+
+        fillCF(cfs, 2);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+
+        // Check that is not possible to create a Verifier without passing a ColumnFamilyStore
+        // if mutateRepairStatus is true.
+        IVerifier.Options options = IVerifier.options().mutateRepairStatus(true).build();
+        assertThrows(IllegalArgumentException.class,
+                     () -> sstable.getVerifier(null, new OutputHandler.LogOutput(logger), false, options));
+    }
+
     private DecoratedKey dk(long l)
     {
         return new BufferDecoratedKey(t(l), ByteBufferUtil.EMPTY_BYTE_BUFFER);
@@ -815,6 +1004,23 @@ public class VerifyTest
                          .newRow("c1").add("val", "1")
                          .newRow("c2").add("val", "2")
                          .apply();
+        }
+
+        Util.flush(cfs);
+    }
+
+    protected static void fillCF(ColumnFamilyStore cfs, int partitionsPerSSTable, int rowsPerPartition)
+    {
+        for (int i = 0; i < partitionsPerSSTable; i++)
+        {
+            for (int r = 0; r < rowsPerPartition; r++)
+            {
+                PartitionUpdate update = UpdateBuilder.create(cfs.metadata(), String.valueOf(i))
+                                                      .newRow(String.valueOf(r)).add("val", "1")
+                                                      .build();
+
+                new Mutation(update).applyUnsafe();
+            }
         }
 
         Util.flush(cfs);

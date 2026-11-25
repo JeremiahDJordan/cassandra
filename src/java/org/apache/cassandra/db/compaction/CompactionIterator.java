@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -45,7 +46,6 @@ import accord.utils.UnhandledEnum;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.AbstractCompactionController;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -79,6 +79,7 @@ import org.apache.cassandra.index.transactions.CompactionTransaction;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.metrics.TopPartitionTracker;
@@ -89,28 +90,29 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.service.accord.AccordKeyspace.CommandsForKeyAccessor;
+import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.service.accord.AccordService;
-import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.IAccordService.AccordCompactionInfo;
 import org.apache.cassandra.service.accord.IAccordService.AccordCompactionInfos;
+import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.JournalKey;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.service.accord.journal.CommandChangeWriter;
 import org.apache.cassandra.service.accord.journal.CommandChanges;
 import org.apache.cassandra.service.accord.journal.MergeSerializer;
-import org.apache.cassandra.service.accord.journal.MergeSerializers;
 import org.apache.cassandra.service.accord.journal.MergeSerializers.CommandChangeSerializer;
+import org.apache.cassandra.service.accord.journal.MergeSerializers;
 import org.apache.cassandra.service.accord.journal.Merger;
-import org.apache.cassandra.service.accord.journal.TopologyRecord;
 import org.apache.cassandra.service.accord.journal.TopologyRecord.TopologyImage;
+import org.apache.cassandra.service.accord.journal.TopologyRecord;
 import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosRows;
 import org.apache.cassandra.utils.BulkIterator;
-import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.NoSpamLogger.NoSpamLogStatement;
+import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.btree.UpdateFunction;
@@ -145,7 +147,7 @@ import static org.apache.cassandra.service.accord.journal.TopologyRecord.Kind.Re
  *   <li>keep tracks of the compaction progress.</li>
  * </ul>
  */
-public class CompactionIterator extends CompactionInfo.Holder implements UnfilteredPartitionIterator
+public class CompactionIterator implements UnfilteredPartitionIterator
 {
     private static final Logger logger = LoggerFactory.getLogger(CompactionIterator.class);
     private static final NoSpamLogStatement unknownTable = NoSpamLogger.getStatement(logger, "Unknown (probably dropped) TableId {} reading {}; skipping record", 1L, MINUTES);
@@ -159,25 +161,26 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
     private final TimeUUID compactionId;
     private final long totalBytes;
     private final long totalCompressedBytes;
-    private long bytesRead;
-    private long totalSourceCQLRows;
+    private volatile long[] bytesReadByLevel;
 
     // Keep targetDirectory for compactions, needed for `nodetool compactionstats`
     private volatile String targetDirectory;
 
-    /*
-     * counters for merged rows.
-     * array index represents (number of merged rows - 1), so index 0 is counter for no merge (1 row),
-     * index 1 is counter for 2 rows merged, and so on.
+    /**
+     * Merged frequency counters for partitions and rows (AKA histograms).
+     * The array index represents the number of sstables containing the row or partition minus one. So index 0 contains
+     * the number of rows or partitions coming from a single sstable (therefore copied rather than merged), index 1 contains
+     * the number of rows or partitions coming from two sstables and so forth.
      */
-    private final long[] mergeCounters;
+    private final long[] mergedPartitionsHistogram;
+    private final long[] mergedRowsHistogram;
 
     private final UnfilteredPartitionIterator compacted;
-    private final ActiveCompactionsTracker activeCompactions;
+    private final TableOperation op;
 
     public CompactionIterator(OperationType type, List<ISSTableScanner> scanners, AbstractCompactionController controller, long nowInSec, TimeUUID compactionId)
     {
-        this(type, scanners, controller, nowInSec, compactionId, ActiveCompactionsTracker.NOOP, null);
+        this(type, scanners, controller, nowInSec, compactionId, null, null);
     }
 
     public CompactionIterator(OperationType type,
@@ -185,17 +188,17 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
                               AbstractCompactionController controller,
                               long nowInSec,
                               TimeUUID compactionId,
-                              ActiveCompactionsTracker activeCompactions,
-                              TopPartitionTracker.Collector topPartitionCollector)
+                              TopPartitionTracker.Collector topPartitionCollector,
+                              CompactionProgress progress)
     {
-        this(type, scanners, controller, nowInSec, compactionId, activeCompactions, topPartitionCollector,
+        this(type, scanners, controller, nowInSec, compactionId, topPartitionCollector, progress,
              accord(controller));
     }
 
     private static IAccordService accord(AbstractCompactionController controller)
     {
         IAccordService accord = AccordService.tryGetUnsafe();
-        Invariants.require(accord != null || !isAccordSystemTable(controller.cfs.metadata()));
+        Invariants.require(accord != null || !isAccordSystemTable(controller.realm.metadata()));
         return accord;
     }
 
@@ -204,23 +207,24 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
                               AbstractCompactionController controller,
                               long nowInSec,
                               TimeUUID compactionId,
-                              ActiveCompactionsTracker activeCompactions,
                               TopPartitionTracker.Collector topPartitionCollector,
+                              CompactionProgress progress,
                               IAccordService accord)
     {
-        this(type, scanners, controller, nowInSec, compactionId, activeCompactions, topPartitionCollector,
+        this(type, scanners, controller, nowInSec, compactionId, topPartitionCollector, progress,
              () -> Invariants.nonNull(accord).getCompactionInfo(),
              () -> Version.fromVersion(accord.journalConfiguration().userVersion()));
     }
 
     @VisibleForTesting
+    @SuppressWarnings("resource") // We make sure to close mergedIterator in close() and CompactionIterator is itself an AutoCloseable
     public CompactionIterator(OperationType type,
                               List<ISSTableScanner> scanners,
                               AbstractCompactionController controller,
                               long nowInSec,
                               TimeUUID compactionId,
-                              ActiveCompactionsTracker activeCompactions,
                               TopPartitionTracker.Collector topPartitionCollector,
+                              CompactionProgress progress,
                               Supplier<AccordCompactionInfos> compactionInfos,
                               Supplier<Version> accordVersion)
     {
@@ -229,7 +233,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         this.scanners = scanners;
         this.nowInSec = nowInSec;
         this.compactionId = compactionId;
-        this.bytesRead = 0;
+        this.bytesReadByLevel = new long[LeveledGenerations.MAX_LEVEL_COUNT];
 
         long bytes = 0;
         long compressedBytes = 0;
@@ -240,28 +244,59 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         }
         this.totalBytes = bytes;
         this.totalCompressedBytes = compressedBytes;
-        this.mergeCounters = new long[scanners.size()];
+        this.mergedPartitionsHistogram = new long[scanners.size()];
+        this.mergedRowsHistogram = new long[scanners.size()];
         // note that we leak `this` from the constructor when calling beginCompaction below, this means we have to get the sstables before
         // calling that to avoid a NPE.
         sstables = scanners.stream().map(ISSTableScanner::getBackingSSTables).flatMap(Collection::stream).collect(ImmutableSet.toImmutableSet());
-        this.activeCompactions = activeCompactions == null ? ActiveCompactionsTracker.NOOP : activeCompactions;
-        this.activeCompactions.beginCompaction(this); // note that CompactionTask also calls this, but CT only creates CompactionIterator with a NOOP ActiveCompactions
+        op = createOperation(progress);
 
         UnfilteredPartitionIterator merged = scanners.isEmpty()
-                                           ? EmptyIterators.unfilteredPartition(controller.cfs.metadata())
+                                           ? EmptyIterators.unfilteredPartition(controller.realm.metadata())
                                            : UnfilteredPartitionIterators.merge(scanners, listener());
         if (topPartitionCollector != null) // need to count tombstones before they are purged
             merged = Transformation.apply(merged, new TopPartitionTracker.TombstoneCounter(topPartitionCollector, nowInSec));
         merged = Transformation.apply(merged, new GarbageSkipper(controller));
-        Transformation<UnfilteredRowIterator> purger = purger(controller.cfs, compactionInfos, accordVersion);
+        Transformation<UnfilteredRowIterator> purger = purger(controller.realm, compactionInfos, accordVersion);
         merged = Transformation.apply(merged, purger);
         merged = DuplicateRowChecker.duringCompaction(merged, type);
-        compacted = Transformation.apply(merged, new AbortableUnfilteredPartitionTransformation(this));
+        compacted = Transformation.apply(merged, new AbortableUnfilteredPartitionTransformation(op));
     }
 
-    private Transformation<UnfilteredRowIterator> purger(ColumnFamilyStore cfs, Supplier<AccordCompactionInfos> compactionInfos, Supplier<Version> version)
+    protected TableOperation createOperation(CompactionProgress progress)
     {
-        TableMetadata metadata = cfs.metadata.get();
+        return new AbstractTableOperation() {
+
+            @Override
+            public Progress getProgress()
+            {
+                return progress != null
+                       ? progress
+                       : new AbstractTableOperation.OperationProgress(controller.realm.metadata(), type, bytesRead(), totalBytes, compactionId, sstables).withTotalCompressed(totalCompressedBytes);
+            }
+
+            @Override
+            public boolean isGlobal()
+            {
+                return false;
+            }
+        };
+    }
+
+    /**
+     * @return A {@link TableOperation} backed by this iterator. This operation can be observed for progress
+     * and for interrupting provided that it is registered with a {@link TableOperationObserver}, normally the
+     * metrics in the compaction manager. The caller is responsible for registering the operation and checking
+     * {@link TableOperation#isStopRequested()}.
+     */
+    public TableOperation getOperation()
+    {
+        return op;
+    }
+
+    private Transformation<UnfilteredRowIterator> purger(CompactionRealm realm, Supplier<AccordCompactionInfos> compactionInfos, Supplier<Version> version)
+    {
+        TableMetadata metadata = realm.metadata();
 
         if (isPaxos(metadata) && paxosStatePurging() != legacy)
             return new PaxosPurger();
@@ -270,7 +305,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         if (isAccordSystemTable(metadata))
         {
             if (isAccordJournal(metadata))
-                return new AccordJournalPurger(compactionInfos.get(), version.get(), cfs);
+                return new AccordJournalPurger(compactionInfos.get(), version.get(), realm);
             if (isAccordCommandsForKey(metadata))
                 return new AccordCommandsForKeyPurger(AccordKeyspace.CFKAccessor, compactionInfos);
 
@@ -287,19 +322,72 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
 
     public TableMetadata metadata()
     {
-        return controller.cfs.metadata();
+        return controller.realm.metadata();
     }
 
-    public CompactionInfo getCompactionInfo()
+    public long bytesRead()
     {
-        return new CompactionInfo(controller.cfs.metadata(),
-                                  type,
-                                  bytesRead,
-                                  totalBytes,
-                                  totalCompressedBytes,
-                                  compactionId,
-                                  sstables,
-                                  targetDirectory);
+        long bytesScanned = 0L;
+        for (ISSTableScanner scanner : scanners)
+            bytesScanned += scanner.getBytesScanned();
+
+        return bytesScanned;
+    }
+
+    long bytesRead(int level)
+    {
+        return level >= 0 && level < bytesReadByLevel.length ? bytesReadByLevel[level] : 0;
+    }
+
+    long totalBytes()
+    {
+        return totalBytes;
+    }
+
+    long totalSourcePartitions()
+    {
+        return Arrays.stream(mergedPartitionsHistogram).reduce(0L, Long::sum);
+    }
+
+    long totalSourceRows()
+    {
+        return Arrays.stream(mergedRowsHistogram).reduce(0L, Long::sum);
+    }
+
+    public long getTotalCompressedSize()
+    {
+        long compressedSize = 0;
+        for (ISSTableScanner scanner : scanners)
+            compressedSize += scanner.getCompressedLengthInBytes();
+
+        return compressedSize;
+    }
+
+    public double getCompressionRatio()
+    {
+        double compressed = 0.0;
+        double uncompressed = 0.0;
+
+        for (ISSTableScanner scanner : scanners)
+        {
+            compressed += scanner.getCompressedLengthInBytes();
+            uncompressed += scanner.getLengthInBytes();
+        }
+
+        if (compressed == uncompressed || uncompressed == 0)
+            return MetadataCollector.NO_COMPRESSION_RATIO;
+
+        return compressed / uncompressed;
+    }
+
+    long[] mergedPartitionsHistogram()
+    {
+        return mergedPartitionsHistogram;
+    }
+
+    long[] mergedRowsHistogram()
+    {
+        return mergedRowsHistogram;
     }
 
     public boolean isGlobal()
@@ -312,22 +400,6 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         this.targetDirectory = targetDirectory;
     }
 
-    private void updateCounterFor(int rows)
-    {
-        assert rows > 0 && rows - 1 < mergeCounters.length;
-        mergeCounters[rows - 1] += 1;
-    }
-
-    public long[] getMergedRowCounts()
-    {
-        return mergeCounters;
-    }
-
-    public long getTotalSourceCQLRows()
-    {
-        return totalSourceCQLRows;
-    }
-
     private UnfilteredPartitionIterators.MergeListener listener()
     {
         return new UnfilteredPartitionIterators.MergeListener()
@@ -335,7 +407,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
             private boolean rowProcessingNeeded()
             {
                 return (type == OperationType.COMPACTION || type == OperationType.MAJOR_COMPACTION)
-                       && controller.cfs.indexManager.handles(IndexTransaction.Type.COMPACTION);
+                       && controller.realm.getIndexManager().handles(IndexTransaction.Type.COMPACTION);
             }
 
             @Override
@@ -346,49 +418,18 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
 
             public UnfilteredRowIterators.MergeListener getRowMergeListener(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
             {
-                int merged = 0;
+                int numVersions = 0;
                 for (int i=0, isize=versions.size(); i<isize; i++)
                 {
                     UnfilteredRowIterator iter = versions.get(i);
                     if (iter != null)
-                        merged++;
+                        numVersions++;
                 }
 
-                assert merged > 0;
+                mergedPartitionsHistogram[numVersions - 1] += 1;
 
-                CompactionIterator.this.updateCounterFor(merged);
-
-                if (!rowProcessingNeeded())
-                    return null;
-                
-                Columns statics = Columns.NONE;
-                Columns regulars = Columns.NONE;
-                for (int i=0, isize=versions.size(); i<isize; i++)
-                {
-                    UnfilteredRowIterator iter = versions.get(i);
-                    if (iter != null)
-                    {
-                        statics = statics.mergeTo(iter.columns().statics);
-                        regulars = regulars.mergeTo(iter.columns().regulars);
-                    }
-                }
-                final RegularAndStaticColumns regularAndStaticColumns = new RegularAndStaticColumns(statics, regulars);
-
-                // If we have a 2ndary index, we must update it with deleted/shadowed cells.
-                // we can reuse a single CleanupTransaction for the duration of a partition.
-                // Currently, it doesn't do any batching of row updates, so every merge event
-                // for a single partition results in a fresh cycle of:
-                // * Get new Indexer instances
-                // * Indexer::start
-                // * Indexer::onRowMerge (for every row being merged by the compaction)
-                // * Indexer::commit
-                // A new OpOrder.Group is opened in an ARM block wrapping the commits
-                // TODO: this should probably be done asynchronously and batched.
-                final CompactionTransaction indexTransaction =
-                    controller.cfs.indexManager.newCompactionTransaction(partitionKey,
-                                                                         regularAndStaticColumns,
-                                                                         versions.size(),
-                                                                         nowInSec);
+                final CompactionTransaction indexTransaction = rowProcessingNeeded() ? getIndexTransaction(partitionKey,versions)
+                                                                                     : null;
 
                 return new UnfilteredRowIterators.MergeListener()
                 {
@@ -398,9 +439,23 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
                     @Override
                     public void onMergedRows(Row merged, Row[] versions)
                     {
-                        indexTransaction.start();
-                        indexTransaction.onRowMerge(merged, versions);
-                        indexTransaction.commit();
+                        int numVersions = 0;
+                        for (Row v : versions)
+                        {
+                            if (v != null)
+                                numVersions++;
+                        }
+
+                        assert numVersions > 0 && numVersions - 1 < mergedRowsHistogram.length;
+                        mergedRowsHistogram[numVersions - 1] += 1;
+
+                        if (indexTransaction != null)
+                        {
+                            indexTransaction.start();
+                            indexTransaction.onRowMerge(merged, versions);
+                            indexTransaction.commit();
+                        }
+
                     }
 
                     @Override
@@ -413,17 +468,46 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         };
     }
 
-    private void updateBytesRead()
+    private CompactionTransaction getIndexTransaction(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
     {
-        long n = 0;
-        for (ISSTableScanner scanner : scanners)
-            n += scanner.getBytesScanned();
-        bytesRead = n;
+        Columns statics = Columns.NONE;
+        Columns regulars = Columns.NONE;
+        for (int i=0, isize=versions.size(); i<isize; i++)
+        {
+            @SuppressWarnings("resource")
+            UnfilteredRowIterator iter = versions.get(i);
+            if (iter != null)
+            {
+                statics = statics.mergeTo(iter.columns().statics);
+                regulars = regulars.mergeTo(iter.columns().regulars);
+            }
+        }
+        final RegularAndStaticColumns regularAndStaticColumns = new RegularAndStaticColumns(statics, regulars);
+        // If we have a 2ndary index, we must update it with deleted/shadowed cells.
+        // we can reuse a single CleanupTransaction for the duration of a partition.
+        // Currently, it doesn't do any batching of row updates, so every merge event
+        // for a single partition results in a fresh cycle of:
+        // * Get new Indexer instances
+        // * Indexer::start
+        // * Indexer::onRowMerge (for every row being merged by the compaction)
+        // * Indexer::commit
+        // A new OpOrder.Group is opened in an ARM block wrapping the commits
+        // TODO: this should probably be done asynchronously and batched.
+        return controller.realm.getIndexManager().newCompactionTransaction(partitionKey, regularAndStaticColumns, versions.size(), nowInSec);
     }
 
-    public long getBytesRead()
+    private void updateBytesRead()
     {
-        return bytesRead;
+        long[] bytesReadByLevel = new long[this.bytesReadByLevel.length];
+        for (ISSTableScanner scanner : scanners)
+        {
+            int level = scanner.level();
+            long n = scanner.getBytesScanned();
+
+            if (level >= 0 && level < bytesReadByLevel.length)
+                bytesReadByLevel[level] += n;
+        }
+        this.bytesReadByLevel = bytesReadByLevel;
     }
 
     public boolean hasNext()
@@ -443,22 +527,17 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
 
     public void close()
     {
-        try
-        {
-            compacted.close();
-        }
-        finally
-        {
-            activeCompactions.finishCompaction(this);
-        }
+        updateBytesRead();
+
+        Throwables.maybeFail(Throwables.close(null, compacted));
     }
 
     public String toString()
     {
-        return this.getCompactionInfo().toString();
+        return String.format("%s: %s, (%d/%d)", type, metadata(), bytesRead(), totalBytes());
     }
 
-    private class Purger extends PurgeFunction
+    class Purger extends PurgeFunction
     {
         private final AbstractCompactionController controller;
 
@@ -470,8 +549,8 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         private Purger(AbstractCompactionController controller, long nowInSec)
         {
             super(nowInSec, controller.gcBefore, controller.compactingRepaired() ? Long.MAX_VALUE : Integer.MIN_VALUE,
-                  controller.cfs.getCompactionStrategyManager().onlyPurgeRepairedTombstones(),
-                  controller.cfs.metadata.get().enforceStrictLiveness());
+                  controller.realm.onlyPurgeRepairedTombstones(),
+                  controller.realm.metadata().enforceStrictLiveness());
             this.controller = controller;
         }
 
@@ -479,7 +558,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         protected void onEmptyPartitionPostPurge(DecoratedKey key)
         {
             if (type == OperationType.COMPACTION)
-                controller.cfs.invalidateCachedPartition(key);
+                controller.realm.invalidateCachedPartition(key);
         }
 
         @Override
@@ -492,7 +571,6 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         @Override
         protected void updateProgress()
         {
-            totalSourceCQLRows++;
             if ((++compactedUnfiltered) % UNFILTERED_TO_UPDATE_PROGRESS == 0)
                 updateBytesRead();
         }
@@ -506,7 +584,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         @Override
         protected boolean shouldIgnoreGcGrace()
         {
-            return controller.cfs.shouldIgnoreGcGraceForKey(currentKey);
+            return controller.realm.shouldIgnoreGcGraceForKey(currentKey);
         }
 
         /*
@@ -768,7 +846,7 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         protected void onEmptyPartitionPostPurge(DecoratedKey key)
         {
             if (type == OperationType.COMPACTION)
-                controller.cfs.invalidateCachedPartition(key);
+                controller.realm.invalidateCachedPartition(key);
         }
 
         protected void updateProgress()
@@ -898,12 +976,12 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
         AccordRowCompactor<?, ?> compactor;
         final Version userVersion;
 
-        public AccordJournalPurger(AccordCompactionInfos compactionInfos, Version version, ColumnFamilyStore cfs)
+        public AccordJournalPurger(AccordCompactionInfos compactionInfos, Version version, CompactionRealm realm)
         {
             this.userVersion = version;
             this.infos = compactionInfos;
-            this.recordColumn = cfs.metadata().getColumn(ColumnIdentifier.getInterned("record", false));
-            this.versionColumn = cfs.metadata().getColumn(ColumnIdentifier.getInterned("user_version", false));
+            this.recordColumn = realm.metadata().getColumn(ColumnIdentifier.getInterned("record", false));
+            this.versionColumn = realm.metadata().getColumn(ColumnIdentifier.getInterned("user_version", false));
         }
 
         @SuppressWarnings("unchecked")
@@ -1233,34 +1311,34 @@ public class CompactionIterator extends CompactionInfo.Holder implements Unfilte
     private static class AbortableUnfilteredPartitionTransformation extends Transformation<UnfilteredRowIterator>
     {
         private final AbortableUnfilteredRowTransformation abortableIter;
+        private final TableOperation op;
 
-        private AbortableUnfilteredPartitionTransformation(CompactionIterator iter)
+        private AbortableUnfilteredPartitionTransformation(TableOperation op)
         {
-            this.abortableIter = new AbortableUnfilteredRowTransformation(iter);
+            this.op = op;
+            this.abortableIter = new AbortableUnfilteredRowTransformation(op);
         }
 
         @Override
         protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
         {
-            if (abortableIter.iter.isStopRequested())
-                throw new CompactionInterruptedException(abortableIter.iter.getCompactionInfo());
+            op.throwIfStopRequested();
             return Transformation.apply(partition, abortableIter);
         }
     }
 
     private static class AbortableUnfilteredRowTransformation extends Transformation<UnfilteredRowIterator>
     {
-        private final CompactionIterator iter;
+        private final TableOperation op;
 
-        private AbortableUnfilteredRowTransformation(CompactionIterator iter)
+        private AbortableUnfilteredRowTransformation(TableOperation op)
         {
-            this.iter = iter;
+            this.op = op;
         }
 
         public Row applyToRow(Row row)
         {
-            if (iter.isStopRequested())
-                throw new CompactionInterruptedException(iter.getCompactionInfo());
+            op.throwIfStopRequested();
             return row;
         }
     }

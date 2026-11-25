@@ -215,6 +215,7 @@ JUNK ::= /([ \t\r\f\v]+|(--|[/][/])[^\n\r]*([\n\r]|$)|[/][*].*?[*][/])/ ;
          | <boolean>
          | <blobLiteral>
          | <collectionLiteral>
+         | <vectorLiteral>
          | <functionLiteral> <functionArguments>
          | "NULL"
          ;
@@ -245,6 +246,9 @@ JUNK ::= /([ \t\r\f\v]+|(--|[/][/])[^\n\r]*([\n\r]|$)|[/][*].*?[*][/])/ ;
                ;
 <mapLiteral> ::= "{" <term> ":" <term> ( "," <term> ":" <term> )* "}"
                ;
+
+<vectorLiteral> ::= "[" ( <float> ( "," <float> )* )? "]"
+                ;
 
 <anyFunctionName> ::= ( ksname=<cfOrKsName> dot="." )? udfname=<cfOrKsName> ;
 
@@ -771,7 +775,7 @@ syntax_rules += r'''
                           ( "GROUP" "BY" <groupByClause> ( "," <groupByClause> )* )?
                           ( "ORDER" "BY" <orderByClause> ( "," <orderByClause> )* )?
                           ( "PER" "PARTITION" "LIMIT" perPartitionLimit=<wholenumber> )?
-                          ( "LIMIT" limit=<wholenumber> )?
+                          ( "LIMIT" limit=<wholenumber> ( "OFFSET" offset=<wholenumber> )? )?
                           ( "ALLOW" "FILTERING" )?
                           ( "WITH" <options> )?
                     ;
@@ -808,7 +812,7 @@ syntax_rules += r'''
 
 <selectionFunctionArguments> ::= "(" ( <selector> ( "," <selector> )* )? ")"
                           ;
-<orderByClause> ::= [ordercol]=<cident> ( "ASC" | "DESC" )?
+<orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> )? ( "ASC" | "DESC" )?
                   ;
 <groupByClause> ::= [groupcol]=<cident>
                   | <functionName><groupByFunctionArguments>
@@ -825,7 +829,8 @@ syntax_rules += r'''
                   ;
 <options> ::= <option> ( "AND" <option> )*
                   ;
-<option> ::= "included_indexes" "=" <identifiers>
+<option> ::= "ann_options" "=" <mapLiteral>
+           | "included_indexes" "=" <identifiers>
            | "excluded_indexes" "=" <identifiersOrStars>
            ;
 
@@ -1470,6 +1475,8 @@ syntax_rules += r'''
                             ")" )?
                             ("RETURNS" "NULL" | "CALLED") "ON" "NULL" "INPUT"
                             "RETURNS" <storageType>
+                            ( "DETERMINISTIC" )?
+                            ( "MONOTONIC" ( "ON" <cident> )? )?
                             "LANGUAGE" <cident> "AS" <stringLiteral>
                          ;
 
@@ -1483,6 +1490,7 @@ syntax_rules += r'''
                             "STYPE" <storageType>
                             ( "FINALFUNC" <refUserFunctionName> )?
                             ( "INITCOND" <term> )?
+                            ( "DETERMINISTIC" )?
                          ;
 
 '''

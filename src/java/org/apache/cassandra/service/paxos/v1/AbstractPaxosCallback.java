@@ -22,6 +22,12 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
@@ -34,20 +40,43 @@ public abstract class AbstractPaxosCallback<T> implements RequestCallback<T>
 {
     protected final CountDownLatch latch;
     protected final int targets;
+    private final TableMetadata metadata;
     private final ConsistencyLevel consistency;
     private final Dispatcher.RequestTime requestTime;
+    protected final RequestSensors requestSensors;
+    protected final ExecutionTimeSensorAccumulator execTimeAccumulator;
 
-    public AbstractPaxosCallback(int targets, ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    public AbstractPaxosCallback(TableMetadata metadata, int targets, ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
+        this.metadata = metadata;
         this.targets = targets;
         this.consistency = consistency;
         latch = newCountDownLatch(targets);
         this.requestTime = requestTime;
+        this.requestSensors = RequestTracker.instance.get();
+        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(targets);
+    }
+
+    @Override
+    public RequestSensors getRequestSensors()
+    {
+        return requestSensors;
+    }
+
+    @Override
+    public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+        execTimeAccumulator.accumulate(context, type, value);
     }
 
     public int getResponseCount()
     {
         return targets - latch.count();
+    }
+
+    public TableMetadata getMetadata()
+    {
+        return metadata;
     }
 
     public void await() throws WriteTimeoutException

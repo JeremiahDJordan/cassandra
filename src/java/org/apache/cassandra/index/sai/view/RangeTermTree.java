@@ -18,85 +18,151 @@
 
 package org.apache.cassandra.index.sai.view;
 
+import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-
-import com.google.common.base.MoreObjects;
+import java.util.Set;
+import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.index.sai.disk.SSTableIndex;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.disk.apache.ApacheOnDiskFormat;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.Expression;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.index.sai.utils.AutomatonQueries;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Interval;
 import org.apache.cassandra.utils.IntervalTree;
 
-public class RangeTermTree
+public class RangeTermTree implements TermTree
 {
-    private static final Logger logger = LoggerFactory.getLogger(RangeTermTree.class);
+    private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
-    protected final ByteBuffer min, max;
-    protected final IndexTermType indexTermType;
-    
-    private final IntervalTree<Term, SSTableIndex, Interval<Term, SSTableIndex>> rangeTree;
+    protected final AbstractType<?> comparator;
+    // Because each version can have different encodings, we group indexes by version.
+    private final Map<Version, IntervalTree<Term, SSTableIndex, Interval<Term, SSTableIndex>>> rangeTrees;
+    // Indexes whose term range can't be compared with our bounds, and that are therefore always searched.
+    private final List<SSTableIndex> unprunable;
 
-    private RangeTermTree(ByteBuffer min, ByteBuffer max, IntervalTree<Term, SSTableIndex, Interval<Term, SSTableIndex>> rangeTree, IndexTermType indexTermType)
+    private RangeTermTree(Map<Version, IntervalTree<Term, SSTableIndex, Interval<Term, SSTableIndex>>> rangeTrees,
+                          List<SSTableIndex> unprunable,
+                          AbstractType<?> comparator)
     {
-        this.min = min;
-        this.max = max;
-        this.rangeTree = rangeTree;
-        this.indexTermType = indexTermType;
+        this.rangeTrees = rangeTrees;
+        this.unprunable = unprunable;
+        this.comparator = comparator;
     }
 
-    public List<SSTableIndex> search(Expression e)
+    public Set<SSTableIndex> search(Expression e)
     {
-        ByteBuffer minTerm = e.lower() == null ? min : e.lower().value.encoded;
-        ByteBuffer maxTerm = e.upper() == null ? max : e.upper().value.encoded;
+        if (e.getOp() == Expression.Op.PREFIX)
+            return searchPrefix(ByteBufferUtil.getArray(e.lower.value.encoded));
+        if (e.getOp() == Expression.Op.AUTOMATON)
+            return searchPrefix(e.getAutomatonCommonPrefix());
 
-        return rangeTree.search(Interval.create(new Term(minTerm, indexTermType),
-                                                new Term(maxTerm, indexTermType),
-                                                null));
+        // Get the bounds given the version. Notice that we use the partially-encoded representation for bounds
+        // because that is how we store them in the range tree. The comparator is used to compare the bounds to
+        // each tree's min/max to see if the sstable index is in the query range.
+        return searchRange(version -> e.lower == null ? null : new Term(e.getPartiallyEncodedLowerBound(version), comparator, version),
+                           version -> e.upper == null ? null : new Term(e.getPartiallyEncodedUpperBound(version), comparator, version));
     }
 
-    static class Builder
+    /**
+     * Searches the indexes that may hold terms starting with the given raw term bytes, i.e. in the range
+     * {@code [prefix, nextOf(prefix))} (every index for an empty prefix). The bounds of a pattern expression are the
+     * pattern, not a term range, so they can't be used as such. Only valid for non-composite literal types, whose
+     * terms are their raw bytes.
+     */
+    private Set<SSTableIndex> searchPrefix(byte[] prefix)
     {
-        private final IndexTermType indexTermType;
-        private ByteBuffer min, max;
+        byte[] upperBytes = AutomatonQueries.prefixUpperBound(prefix);
+        // an empty prefix, or one made of 0xFF bytes only (not valid UTF-8): no pruning
+        if (upperBytes == null)
+            return searchRange(version -> null, version -> null);
 
-        final List<Interval<Term, SSTableIndex>> intervals = new ArrayList<>();
+        Function<Version, Term> lower = version -> new Term(ByteBuffer.wrap(prefix), comparator, version);
+        Function<Version, Term> upper = version -> new Term(ByteBuffer.wrap(upperBytes), comparator, version);
+        // the comparator of a reversed (DESC clustering) column orders the terms in reverse; the interval is
+        // inclusive, so it also admits the indexes whose only term in range would be nextOf(prefix) itself
+        return comparator.isReversed() ? searchRange(upper, lower) : searchRange(lower, upper);
+    }
 
-        protected Builder(IndexTermType indexTermType)
+    /**
+     * Searches the indexes whose term range intersects the given bounds, built for the version of each range tree.
+     * A {@code null} bound is unbounded.
+     */
+    private Set<SSTableIndex> searchRange(Function<Version, Term> lower, Function<Version, Term> upper)
+    {
+        Set<SSTableIndex> result = new HashSet<>(unprunable);
+        rangeTrees.forEach((version, rangeTree) -> {
+            Term minTerm = lower.apply(version);
+            Term maxTerm = upper.apply(version);
+            result.addAll(rangeTree.search(Interval.create(minTerm == null ? rangeTree.min() : minTerm,
+                                                           maxTerm == null ? rangeTree.max() : maxTerm,
+                                                           null)));
+        });
+        return result;
+    }
+
+    static class Builder extends TermTree.Builder
+    {
+        // Because different indexes can have different encodings, we must track the versions of the indexes
+        final Map<Version, List<Interval<Term, SSTableIndex>>> intervalsByVersion = new HashMap<>();
+        final List<SSTableIndex> unprunable = new ArrayList<>();
+
+        protected Builder(AbstractType<?> comparator)
         {
-            this.indexTermType = indexTermType;
+            super(comparator);
         }
 
-        public final void add(SSTableIndex index)
+        public void addIndex(SSTableIndex index)
         {
-            assert !indexTermType.isVector();
+            if (index.getVersion().isApache() && !ApacheOnDiskFormat.canPruneByTermRange(comparator))
+            {
+                // see ApacheOnDiskFormat#canPruneByTermRange
+                unprunable.add(index);
+                return;
+            }
 
             Interval<Term, SSTableIndex> interval =
-                    Interval.create(new Term(index.minTerm(), indexTermType), new Term(index.maxTerm(), indexTermType), index);
+                    Interval.create(new Term(index.minTerm(), comparator, index.getVersion()),
+                                    new Term(index.maxTerm(), comparator, index.getVersion()),
+                                    index);
 
             if (logger.isTraceEnabled())
             {
-                logger.trace(index.getIndexIdentifier().logMessage("Adding index for SSTable {} with minTerm={} and maxTerm={}..."),
-                                                                   index.getSSTable().descriptor,
-                                                                   index.minTerm() != null ? indexTermType.indexType().compose(index.minTerm()) : null,
-                                                                   index.maxTerm() != null ? indexTermType.indexType().compose(index.maxTerm()) : null);
+                IndexContext context = index.getIndexContext();
+                logger.trace(context.logMessage("Adding index for SSTable {} with minTerm={} and maxTerm={} and version={}..."),
+                                                index.getSSTable().descriptor, 
+                                                index.minTerm() != null ? comparator.compose(index.minTerm()) : null,
+                                                index.maxTerm() != null ? comparator.compose(index.maxTerm()) : null,
+                                                index.getVersion());
             }
 
-            intervals.add(interval);
-
-            min = min == null || index.getIndexTermType().compare(min, index.minTerm()) > 0 ? index.minTerm() : min;
-            max = max == null || index.getIndexTermType().compare(max, index.maxTerm()) < 0 ? index.maxTerm() : max;
+            intervalsByVersion.compute(index.getVersion(), (__, list) ->
+            {
+                if (list == null)
+                    list = new ArrayList<>();
+                list.add(interval);
+                return list;
+            });
         }
 
-        public RangeTermTree build()
+        public TermTree build()
         {
-            return new RangeTermTree(min, max, IntervalTree.build(intervals), indexTermType);
+            Map<Version, IntervalTree<Term, SSTableIndex, Interval<Term, SSTableIndex>>> trees = new HashMap<>();
+            intervalsByVersion.forEach((version, intervals) -> trees.put(version, IntervalTree.build(intervals)));
+            return new RangeTermTree(trees, unprunable, comparator);
         }
     }
 
@@ -107,38 +173,49 @@ public class RangeTermTree
     protected static class Term implements Comparable<Term>
     {
         private final ByteBuffer term;
-        private final IndexTermType indexTermType;
+        private final AbstractType<?> comparator;
+        private final Version version;
 
-        Term(ByteBuffer term, IndexTermType indexTermType)
+        Term(ByteBuffer term, AbstractType<?> comparator, Version version)
         {
             this.term = term;
-            this.indexTermType = indexTermType;
+            this.comparator = comparator;
+            this.version = version;
         }
 
-        @Override
         public int compareTo(Term o)
         {
-            return indexTermType.compare(term, o.term);
+            assert version == o.version : "Cannot compare terms from different versions, but found " + version + " and " + o.version;
+            if (term == null && o.term == null)
+                return 0;
+            if (term == null)
+                return -1;
+            if (o.term == null)
+                return 1;
+            return TypeUtil.compare(term, o.term, comparator, version);
         }
 
-        @Override
-        public String toString()
-        {
-            return MoreObjects.toStringHelper(this).add("term", indexTermType.asString(term)).toString();
-        }
-
+        // IntervalTree checks, with its expensive checks enabled (cassandra.test.interval_tree_expensive_checks), that
+        // the center of a node equals the endpoint at the same position in the sorted endpoints, which can be an equal
+        // endpoint of another interval (CASSANDRA-20866).
         @Override
         public boolean equals(Object other)
         {
-            if (other == null || getClass() != other.getClass()) return false;
+            if (this == other)
+                return true;
+            if (other == null || getClass() != other.getClass())
+                return false;
             Term otherTerm = (Term) other;
-            return Objects.equals(term, otherTerm.term) && Objects.equals(indexTermType, otherTerm.indexTermType);
+            // as compareTo, which takes some terms with different bytes as equal (e.g. 1.0 and 1.00 in a map entry)
+            return Objects.equals(comparator, otherTerm.comparator)
+                   && Objects.equals(version, otherTerm.version)
+                   && compareTo(otherTerm) == 0;
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(term, indexTermType);
+            return Objects.hash(comparator, version);
         }
     }
 }

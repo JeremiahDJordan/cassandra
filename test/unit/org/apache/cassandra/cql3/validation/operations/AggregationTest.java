@@ -28,19 +28,29 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.joran.ReconfigureOnChangeTask;
 import org.apache.commons.lang3.time.DateUtils;
 import org.junit.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.UntypedResultSet.Row;
+import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.TypeParser;
 import org.apache.cassandra.exceptions.FunctionExecutionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
@@ -1882,48 +1892,65 @@ public class AggregationTest extends CQLTester
     public void testLogbackReload() throws Throwable
     {
         // see https://issues.apache.org/jira/browse/CASSANDRA-11033
+        Logger l = LoggerFactory.getLogger(AggregationTest.class);
+        ch.qos.logback.classic.Logger logbackLogger = (ch.qos.logback.classic.Logger) l;
+        LoggerContext ctx = logbackLogger.getLoggerContext();
 
-        createTable("CREATE TABLE %s (" +
-                    "   year int PRIMARY KEY," +
-                    "   country text," +
-                    "   title text)");
+        ReconfigureOnChangeTask rocTask = new ReconfigureOnChangeTask();
+        rocTask.setContext(ctx);
 
-        String[] countries = Locale.getISOCountries();
-        ThreadLocalRandom rand = ThreadLocalRandom.current();
-        for (int i = 0; i < 10000; i++)
+        ScheduledExecutorService scheduledExecutorService = ctx.getScheduledExecutorService();
+        ScheduledFuture<?> scheduledFuture = scheduledExecutorService.scheduleAtFixedRate(rocTask, 1, 1,
+                                                                                          TimeUnit.MILLISECONDS);
+        try
         {
-            execute("INSERT INTO %s (year, country, title) VALUES (1980,?,?)",
-                    countries[rand.nextInt(countries.length)],
-                    "title-" + i);
+
+            createTable("CREATE TABLE %s (" +
+                        "   year int PRIMARY KEY," +
+                        "   country text," +
+                        "   title text)");
+
+            String[] countries = Locale.getISOCountries();
+            ThreadLocalRandom rand = ThreadLocalRandom.current();
+            for (int i = 0; i < 10000; i++)
+            {
+                execute("INSERT INTO %s (year, country, title) VALUES (1980,?,?)",
+                        countries[rand.nextInt(countries.length)],
+                        "title-" + i);
+            }
+
+            String albumCountByCountry = createFunction(KEYSPACE,
+                                                        "map<text,bigint>,text,text",
+                                                        "CREATE FUNCTION IF NOT EXISTS %s(state map<text,bigint>,country text, album_title text)\n" +
+                                                        " RETURNS NULL ON NULL INPUT\n" +
+                                                        " RETURNS map<text,bigint>\n" +
+                                                        " LANGUAGE java\n" +
+                                                        " AS $$\n" +
+                                                        "   if(state.containsKey(country)) {\n" +
+                                                        "       Long newCount = (Long)state.get(country) + 1;\n" +
+                                                        "       state.put(country, newCount);\n" +
+                                                        "   } else {\n" +
+                                                        "       state.put(country, 1L);\n" +
+                                                        "   }\n" +
+                                                        "   return state;\n" +
+                                                        " $$;");
+
+            String releasesByCountry = createAggregate(KEYSPACE,
+                                                       "text, text",
+                                                       " CREATE AGGREGATE IF NOT EXISTS %s(text, text)\n" +
+                                                       " SFUNC " + shortFunctionName(albumCountByCountry) + '\n' +
+                                                       " STYPE map<text,bigint>\n" +
+                                                       " INITCOND { };");
+
+            long tEnd = System.currentTimeMillis() + 150;
+            while (System.currentTimeMillis() < tEnd)
+            {
+                execute("SELECT " + releasesByCountry + "(country,title) FROM %s WHERE year=1980");
+            }
         }
-
-        String albumCountByCountry = createFunction(KEYSPACE,
-                                                    "map<text,bigint>,text,text",
-                                                    "CREATE FUNCTION IF NOT EXISTS %s(state map<text,bigint>,country text, album_title text)\n" +
-                                                    " RETURNS NULL ON NULL INPUT\n" +
-                                                    " RETURNS map<text,bigint>\n" +
-                                                    " LANGUAGE java\n" +
-                                                    " AS $$\n" +
-                                                    "   if(state.containsKey(country)) {\n" +
-                                                    "       Long newCount = (Long)state.get(country) + 1;\n" +
-                                                    "       state.put(country, newCount);\n" +
-                                                    "   } else {\n" +
-                                                    "       state.put(country, 1L);\n" +
-                                                    "   }\n" +
-                                                    "   return state;\n" +
-                                                    " $$;");
-
-        String releasesByCountry = createAggregate(KEYSPACE,
-                                                   "text, text",
-                                                   " CREATE AGGREGATE IF NOT EXISTS %s(text, text)\n" +
-                                                   " SFUNC " + shortFunctionName(albumCountByCountry) + '\n' +
-                                                   " STYPE map<text,bigint>\n" +
-                                                   " INITCOND { };");
-
-        long tEnd = System.currentTimeMillis() + 150;
-        while (System.currentTimeMillis() < tEnd)
+        finally
         {
-            execute("SELECT " + releasesByCountry + "(country,title) FROM %s WHERE year=1980");
+            scheduledFuture.cancel(true);
         }
     }
 
@@ -2197,8 +2224,38 @@ public class AggregationTest extends CQLTester
                                         " SFUNC func\n" +
                                         " STYPE map<text,bigint>\n" +
                                         " INITCOND { };");
-            }).hasRootCauseInstanceOf(InvalidRequestException.class)
-              .hasRootCauseMessage("Aggregate name '%s' is invalid", funcName);
+            }).isInstanceOf(InvalidRequestException.class)
+              .hasMessageContaining("Aggregate name '%s' is invalid", funcName);
         }
+    }
+
+    @Test
+    public void testParseDeterministic() throws Throwable
+    {
+        testParseDeterministic(false);
+        testParseDeterministic(true);
+    }
+
+    private void testParseDeterministic(boolean deterministic) throws Throwable
+    {
+        createTable("CREATE TABLE %s (key int PRIMARY KEY, d double)");
+
+        String sfunc = shortFunctionName(createFunction(KEYSPACE,
+                                                        "int, int",
+                                                        "CREATE FUNCTION %s(a int, b int) " +
+                                                        "CALLED ON NULL INPUT " +
+                                                        "RETURNS int " +
+                                                        "LANGUAGE java " +
+                                                        "AS 'return a + b;'"));
+
+        String query = "CREATE AGGREGATE %s(int) SFUNC " + sfunc + " STYPE int";
+        if (deterministic)
+            query += " DETERMINISTIC";
+        String name = createAggregate(KEYSPACE, "int", query);
+
+        KeyspaceMetadata ksm = Schema.instance.getKeyspaceMetadata(keyspace());
+        assertNotNull(ksm);
+        UDAggregate f = (UDAggregate) ksm.userFunctions.get(parseFunctionName(name)).iterator().next();
+        assertEquals(deterministic, f.isDeterministic());
     }
 }

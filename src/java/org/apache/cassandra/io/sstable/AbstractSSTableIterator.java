@@ -44,12 +44,14 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.io.sstable.CorruptSSTableException.maybeWrapInCorruptSSTableException;
 import static org.apache.cassandra.utils.vint.VIntCoding.VIntOutOfRangeException;
 
 
@@ -73,6 +75,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
 
     protected final Slices slices;
 
+    // On failure, the constructor closes the reader it created, or else the file if it opened it.
     protected AbstractSSTableIterator(SSTableReader sstable,
                                       FileDataInput file,
                                       DecoratedKey key,
@@ -99,7 +102,11 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
         this.key = key;
         this.columns = columnFilter;
         this.slices = slices;
-        this.helper = new DeserializationHelper(metadata, sstable.descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL, columnFilter);
+        this.helper = new DeserializationHelper(metadata,
+                                                sstable.descriptor.version.correspondingMessagingVersion(),
+                                                DeserializationHelper.Flag.LOCAL,
+                                                columnFilter,
+                                                sstable.header.hasDroppedColumnNotFetched(metadata, sstable.getMaxTimestamp(), columnFilter));
 
         if (indexEntry == null)
         {
@@ -142,9 +149,6 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
                     this.staticRow = Rows.EMPTY_STATIC_ROW;
                     reader = createReader(indexEntry, file, shouldCloseFile);
                 }
-
-                this.reader = reader;
-
                 if (!partitionLevelDeletion.validate())
                     UnfilteredValidation.handleInvalid(metadata(), key, sstable, "partitionLevelDeletion="+partitionLevelDeletion.toString());
 
@@ -153,42 +157,46 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
 
                 if (reader == null && file != null && shouldCloseFile)
                     file.close();
+                this.reader = reader;
             }
-            catch (CorruptSSTableException | IOException e)
+            catch (IOException | CorruptSSTableException e)
             {
+                // CorruptSSTableException: e.g. a chunk of an encrypted row index failing its checksum or decryption
                 sstable.markSuspect();
-
-                if (reader != null)
-                {
-                    try
-                    {
-                        reader.close();
-                        // reader will close the file internally, so there's no
-                        // need to close it in the next block
-                        shouldCloseFile = false;
-                    }
-                    catch (IOException suppressed)
-                    {
-                        e.addSuppressed(suppressed);
-                    }
-                }
-
-                String filePath = file.getPath();
-                if (shouldCloseFile)
-                {
-                    try
-                    {
-                        file.close();
-                    }
-                    catch (IOException suppressed)
-                    {
-                        e.addSuppressed(suppressed);
-                    }
-                }
-                if (e instanceof CorruptSSTableException)
-                    throw (CorruptSSTableException)e;
-                throw new CorruptSSTableException(e, filePath);
+                // when file == null the failure may come from a file the reader opened itself (Data.db or index)
+                File filePath = file != null ? file.getFile() : sstable.getDataFile();
+                closeOnConstructionFailure(reader, file, shouldCloseFile, e);
+                throw maybeWrapInCorruptSSTableException(e, filePath);
             }
+            catch (Throwable t)
+            {
+                // Anything else, e.g. an unchecked exception from a row index walker reading garbage from a corrupted
+                // index that is not checksummed: the caller never gets this iterator to close, so release what we
+                // hold. The sstable is not marked suspect: unlike the typed failures above, such an exception does not
+                // say that the sstable is corrupted (it can as well be a bug, or the read being aborted).
+                closeOnConstructionFailure(reader, file, shouldCloseFile, t);
+                throw t;
+            }
+        }
+    }
+
+    /**
+     * Releases the resources acquired by a constructor that failed: the reader if it was created (which closes its
+     * index reader and any file it owns, including one it may have opened itself), otherwise the file if we opened it.
+     */
+    private static void closeOnConstructionFailure(Reader reader, FileDataInput file, boolean shouldCloseFile, Throwable failure)
+    {
+        try
+        {
+            if (reader != null)
+                reader.close();
+            else if (shouldCloseFile && file != null)
+                file.close();
+        }
+        catch (Throwable suppressed)
+        {
+            // do not let a failure to close hide the original failure
+            failure.addSuppressed(suppressed);
         }
     }
 
@@ -209,10 +217,10 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
      */
     protected abstract boolean hasMoreSlices();
 
-    private static Row readStaticRow(SSTableReader sstable,
-                                     FileDataInput file,
-                                     DeserializationHelper helper,
-                                     Columns statics) throws IOException
+    public static Row readStaticRow(SSTableReader sstable,
+                                    FileDataInput file,
+                                    DeserializationHelper helper,
+                                    Columns statics) throws IOException
     {
         if (!sstable.header.hasStatic())
             return Rows.EMPTY_STATIC_ROW;
@@ -296,8 +304,9 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
             if (reader != null)
                 reader.setForSlice(slice);
         }
-        catch (IOException e)
+        catch (IOException | CorruptSSTableException e)
         {
+            sstable.markSuspect();
             try
             {
                 closeInternal();
@@ -306,8 +315,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
             {
                 e.addSuppressed(suppressed);
             }
-            sstable.markSuspect();
-            throw new CorruptSSTableException(e, reader.toString());
+            throw maybeWrapInCorruptSSTableException(e, reader.toString());
         }
     }
 
@@ -351,13 +359,13 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
 
     public abstract class AbstractReader implements Reader
     {
-        private final boolean shouldCloseFile;
         public FileDataInput file;
 
         public UnfilteredDeserializer deserializer;
 
         // Records the currently open range tombstone (if any)
         public DeletionTime openMarker;
+        protected final boolean shouldCloseFile;
 
         protected AbstractReader(FileDataInput file, boolean shouldCloseFile)
         {
@@ -410,8 +418,9 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
             {
                 return hasNextInternal();
             }
-            catch (IOException | IndexOutOfBoundsException | VIntOutOfRangeException e)
+            catch (IOException | IndexOutOfBoundsException | VIntOutOfRangeException | CorruptSSTableException e)
             {
+                sstable.markSuspect();
                 try
                 {
                     closeInternal();
@@ -420,8 +429,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
                 {
                     e.addSuppressed(suppressed);
                 }
-                sstable.markSuspect();
-                throw new CorruptSSTableException(e, toString());
+                throw maybeWrapInCorruptSSTableException(e, toString());
             }
         }
 
@@ -431,8 +439,9 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
             {
                 return nextInternal();
             }
-            catch (IOException e)
+            catch (IOException | CorruptSSTableException e)
             {
+                sstable.markSuspect();
                 try
                 {
                     closeInternal();
@@ -441,8 +450,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
                 {
                     e.addSuppressed(suppressed);
                 }
-                sstable.markSuspect();
-                throw new CorruptSSTableException(e, toString());
+                throw maybeWrapInCorruptSSTableException(e, toString());
             }
         }
 
@@ -450,6 +458,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
         public abstract void setForSlice(Slice slice) throws IOException;
 
         protected abstract boolean hasNextInternal() throws IOException;
+
         protected abstract Unfiltered nextInternal() throws IOException;
 
         @Override

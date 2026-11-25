@@ -17,8 +17,10 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -57,11 +59,12 @@ import static org.apache.cassandra.io.compress.IDictionaryCompressor.DEFAULT_TRA
 import static org.apache.cassandra.io.compress.IDictionaryCompressor.TRAINING_MIN_FREQUENCY_PARAMETER_NAME;
 import static org.apache.cassandra.schema.KeyspaceMetadata.validateKeyspaceName;
 
-abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspaceCqlStatement, SchemaTransformation
+public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspaceCqlStatement, SchemaTransformation
 {
     private static final Logger logger = LoggerFactory.getLogger(AlterSchemaStatement.class);
 
-    protected final String keyspaceName; // name of the keyspace affected by the statement
+    private final String rawCQLStatement;
+    protected String keyspaceName; // name of the keyspace affected by the statement
     protected ClientState state;
     // TODO: not sure if this is going to stay the same, or will be replaced by more efficient serialization/sanitation means
     // or just `toString` for every statement
@@ -69,9 +72,16 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     public static final long NO_EXECUTION_TIMESTAMP = -1;
     private long executionTimestamp = NO_EXECUTION_TIMESTAMP;
 
-    protected AlterSchemaStatement(String keyspaceName)
+    protected AlterSchemaStatement(String queryString, String keyspaceName)
     {
+        this.rawCQLStatement = queryString;
         this.keyspaceName = keyspaceName;
+    }
+
+    @Override
+    public String getRawCQLStatement()
+    {
+        return rawCQLStatement;
     }
 
     public void setCql(String cql)
@@ -134,6 +144,11 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     public Optional<Long> fixedTimestampMicros()
     {
         return executionTimestamp == NO_EXECUTION_TIMESTAMP ? Optional.empty() : Optional.of(executionTimestamp);
+    }
+
+    public void overrideKeyspace(Function<String, String> overrideKeyspace)
+    {
+        this.keyspaceName = overrideKeyspace.apply(keyspaceName);
     }
 
     public ResultMessage executeLocally(QueryState state, QueryOptions options)
@@ -303,5 +318,14 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
                ", cql='" + cql() + '\'' +
                ", executionTimestamp="+executionTimestamp +
                '}';
+    }
+
+    public static interface WithKeyspaceAttributes
+    {
+        Object getAttribute(String key);
+
+        void overrideAttribute(String oldKey, String newKey, String newValue);
+
+        void overrideAttribute(String oldKey, String newKey, Map<String, String> newValue);
     }
 }

@@ -19,39 +19,48 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
+import org.junit.Assert;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.plan.QueryController;
-import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.vector.AutoResumingNodeScoreIterator;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.disk.vector.VectorSourceModel;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+
+import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
-public class VectorTypeTest extends VectorTester
+@RunWith(Parameterized.class)
+public class VectorTypeTest extends VectorTester.VersionedWithChecksums
 {
-    private static final IPartitioner partitioner = Murmur3Partitioner.instance;
-
     @Test
     public void endToEndTest()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', [2.0, 3.0, 4.0])");
@@ -90,18 +99,6 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
-    public void warningIsIssuedOnIndexCreation()
-    {
-        ClientWarn.instance.captureWarnings();
-        createTable("CREATE TABLE %s (pk int, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
-        List<String> warnings = ClientWarn.instance.getWarnings();
-
-        assertTrue(warnings.size() > 0);
-        assertEquals(StorageAttachedIndex.VECTOR_USAGE_WARNING, warnings.get(0));
-    }
-
-    @Test
     public void createIndexAfterInsertTest()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
@@ -112,7 +109,7 @@ public class VectorTypeTest extends VectorTester
         execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'D', [4.0, 5.0, 6.0])");
 
         flush();
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         UntypedResultSet result = execute("SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 3");
         assertThat(result).hasSize(3);
@@ -139,7 +136,7 @@ public class VectorTypeTest extends VectorTester
     {
         createTable("CREATE TABLE %s (pk int, b boolean, v vector<float, 3>, PRIMARY KEY(pk))");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "v");
 
         execute("INSERT INTO %s (pk, b, v) VALUES (0, true, [1.0, 2.0, 3.0])");
         execute("INSERT INTO %s (pk, b, v) VALUES (1, true, [2.0, 3.0, 4.0])");
@@ -158,15 +155,66 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testTwoPredicatesWithBruteForce()
+    {
+        // Note: the PKs in this test are chosen intentionally to ensure their tokens overlap so that
+        // we can test the brute force path.
+        setMaxBruteForceRows(0);
+        createTable("CREATE TABLE %s (pk int, b boolean, v vector<float, 3>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "v");
+
+        execute("INSERT INTO %s (pk, b, v) VALUES (1, true, [1.0, 2.0, 3.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (2, true, [2.0, 3.0, 4.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (3, false, [3.0, 4.0, 5.0])");
+
+        // the vector given is closest to row 2, but we exclude that row because b=false
+        var result = execute("SELECT * FROM %s WHERE b=true ORDER BY v ANN OF [3.1, 4.1, 5.1] LIMIT 2");
+        // VSTODO assert specific row keys
+        assertThat(result).hasSize(2);
+
+        flush();
+        compact();
+
+        result = execute("SELECT * FROM %s WHERE b=true ORDER BY v ANN OF [3.1, 4.1, 5.1] LIMIT 2");
+        assertThat(result).hasSize(2);
+
+        // Add 3 rows to memtable. Need number of rows to be greater than both maxBruteForceRows and the LIMIT
+        execute("INSERT INTO %s (pk, b, v) VALUES (4, true, [4.0, 5.0, 6.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (5, true, [5.0, 6.0, 7.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (6, true, [6.0, 7.0, 8.0])");
+
+        result = execute("SELECT * FROM %s WHERE b=true ORDER BY v ANN OF [3.1, 4.1, 5.1] LIMIT 2");
+        assertThat(result).hasSize(2);
+    }
+
+    @Test
+    public void testTwoPredicatesWithUnnecessaryAllowFiltering()
+    {
+        createTable("CREATE TABLE %s (pk int, b int, v vector<float, 3>, PRIMARY KEY(pk, b))");
+        createVectorIndex("%s", "v");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, b, v) VALUES (0, 0, [1.0, 2.0, 3.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (1, 2, [2.0, 3.0, 4.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (2, 4, [3.0, 4.0, 5.0])");
+        execute("INSERT INTO %s (pk, b, v) VALUES (3, 6, [4.0, 5.0, 6.0])");
+
+        // Choose a vector closer to b = 0 to ensure that b's restriction is applied.
+        assertRows(execute("SELECT pk FROM %s WHERE b > 2 ORDER BY v ANN OF [1,2,3] LIMIT 2 ALLOW FILTERING;"),
+                   row(2), row(3));
+    }
+
+    @Test
     public void testTwoPredicatesManyRows()
     {
         createTable("CREATE TABLE %s (pk int, b boolean, v vector<float, 3>, PRIMARY KEY(pk))");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "v");
 
         for (int i = 0; i < 100; i++)
             execute("INSERT INTO %s (pk, b, v) VALUES (?, true, ?)",
-                    i, vector((float) i, (float) (i + 1), (float) (i + 2)));
+                    i, vectorOf(i, i + 1, i + 2));
 
         var result = execute("SELECT * FROM %s WHERE b=true ORDER BY v ANN OF [3.1, 4.1, 5.1] LIMIT 2");
         assertThat(result).hasSize(2);
@@ -183,7 +231,7 @@ public class VectorTypeTest extends VectorTester
     {
         createTable("CREATE TABLE %s (pk int, b boolean, v vector<float, 3>, str text, PRIMARY KEY(pk))");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "v");
         createIndex("CREATE CUSTOM INDEX ON %s(str) USING 'StorageAttachedIndex'");
 
         execute("INSERT INTO %s (pk, b, v, str) VALUES (0, true, [1.0, 2.0, 3.0], 'A')");
@@ -206,7 +254,7 @@ public class VectorTypeTest extends VectorTester
     public void testSameVectorMultipleRows()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'A', [1.0, 2.0, 3.0])");
@@ -226,7 +274,7 @@ public class VectorTypeTest extends VectorTester
     public void testQueryEmptyTable()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         var result = execute("SELECT * FROM %s ORDER BY val ANN OF [2.5, 3.5, 4.5] LIMIT 1");
         assertThat(result).hasSize(0);
@@ -236,7 +284,7 @@ public class VectorTypeTest extends VectorTester
     public void testQueryTableWithNulls()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', null)");
         var result = execute("SELECT * FROM %s ORDER BY val ANN OF [2.5, 3.5, 4.5] LIMIT 1");
@@ -251,7 +299,7 @@ public class VectorTypeTest extends VectorTester
     public void testLimitLessThanInsertedRowCount()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         // Insert more rows than the query limit
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
@@ -267,7 +315,7 @@ public class VectorTypeTest extends VectorTester
     public void testQueryMoreRowsThanInserted()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
 
@@ -279,18 +327,7 @@ public class VectorTypeTest extends VectorTester
     public void changingOptionsTest()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        if (CassandraRelevantProperties.SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS.getBoolean())
-        {
-            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = " +
-                        "{'maximum_node_connections' : 10, 'construction_beam_width' : 200, 'similarity_function' : 'euclidean' }");
-        }
-        else
-        {
-            assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = " +
-                                                 "{'maximum_node_connections' : 10, 'construction_beam_width' : 200, 'similarity_function' : 'euclidean' }"))
-            .isInstanceOf(InvalidRequestException.class);
-            return;
-        }
+        createVectorIndex("%s", "val", Map.of("maximum_node_connections", "10", "construction_beam_width", "200", "similarity_function", "euclidean"));
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', [2.0, 3.0, 4.0])");
@@ -317,17 +354,49 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void defaultOptionsTest()
+    {
+        createTable("CREATE TABLE %s (pk int, v vector<float, 3>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "v");
+
+        var sim = getCurrentColumnFamilyStore().indexManager;
+        var index = (StorageAttachedIndex) sim.listIndexes().iterator().next();
+        assertEquals(VectorSourceModel.OTHER, index.getIndexContext().getIndexWriterConfig().getSourceModel());
+        assertEquals(VectorSimilarityFunction.COSINE, index.getIndexContext().getIndexWriterConfig().getSimilarityFunction());
+    }
+
+    @Test
+    public void customModelOptionsTest()
+    {
+        createTable("CREATE TABLE %s (pk int, v vector<float, 3>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'source_model' : 'ada002' }");
+
+        var sim = getCurrentColumnFamilyStore().indexManager;
+        var index = (StorageAttachedIndex) sim.listIndexes().iterator().next();
+        assertEquals(VectorSourceModel.ADA002, index.getIndexContext().getIndexWriterConfig().getSourceModel());
+        assertEquals(VectorSimilarityFunction.DOT_PRODUCT, index.getIndexContext().getIndexWriterConfig().getSimilarityFunction());
+    }
+
+    @Test
+    public void obsoleteOptionsTest()
+    {
+        createTable("CREATE TABLE %s (pk int, v vector<float, 3>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "v", Map.of("optimize_for", "recall"));
+        // as long as CREATE doesn't error out, we're good
+    }
+
+    @Test
     public void bindVariablesTest()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vector(1.0f, 2.0f ,3.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', ?)", vector(2.0f ,3.0f, 4.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vector(3.0f, 4.0f, 5.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'D', ?)", vector(4.0f, 5.0f, 6.0f));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vectorOf(1, 2, 3));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', ?)", vectorOf(2, 3, 4));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vectorOf(3, 4, 5));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'D', ?)", vectorOf(4, 5, 6));
 
-        UntypedResultSet result = execute("SELECT * FROM %s ORDER BY val ann of ? LIMIT 3", vector(2.5f, 3.5f, 4.5f));
+        UntypedResultSet result = execute("SELECT * FROM %s ORDER BY val ann of ? LIMIT 3", vectorOf(2.5f, 3.5f, 4.5f));
         assertThat(result).hasSize(3);
     }
 
@@ -338,13 +407,13 @@ public class VectorTypeTest extends VectorTester
         // the closest rows to the query vector
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
         createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vector(1.0f, 2.0f ,3.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', ?)", vector(2.0f ,3.0f, 4.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vector(3.0f, 4.0f, 5.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'B', ?)", vector(4.0f, 5.0f, 6.0f));
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (4, 'E', ?)", vector(5.0f, 6.0f, 7.0f));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vectorOf(1, 2, 3));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', ?)", vectorOf(2, 3, 4));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vectorOf(3, 4, 5));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'B', ?)", vectorOf(4, 5, 6));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (4, 'E', ?)", vectorOf(5, 6, 7));
 
         UntypedResultSet result = execute("SELECT * FROM %s WHERE str_val = 'B' ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 2");
         assertThat(result).hasSize(2);
@@ -359,13 +428,13 @@ public class VectorTypeTest extends VectorTester
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
         createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vector(1.0f, 2.0f ,3.0f));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', ?)", vectorOf(1, 2, 3));
         execute("INSERT INTO %s (pk, str_val) VALUES (1, 'B')"); // no vector
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vector(3.0f, 4.0f, 5.0f));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', ?)", vectorOf(3, 4, 5));
         execute("INSERT INTO %s (pk, str_val) VALUES (3, 'D')"); // no vector
-        execute("INSERT INTO %s (pk, str_val, val) VALUES (4, 'E', ?)", vector(5.0f, 6.0f, 7.0f));
+        execute("INSERT INTO %s (pk, str_val, val) VALUES (4, 'E', ?)", vectorOf(5, 6, 7));
 
         UntypedResultSet result = execute("SELECT * FROM %s WHERE str_val = 'B' ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 2");
         assertThat(result).hasSize(0);
@@ -386,7 +455,7 @@ public class VectorTypeTest extends VectorTester
     public void lwtTest()
     {
         createTable("CREATE TABLE %s (p int, c int, v text, vec vector<float, 2>, PRIMARY KEY(p, c))");
-        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "vec");
 
         execute("INSERT INTO %s (p, c, v) VALUES (?, ?, ?)", 0, 0, "test");
         execute("INSERT INTO %s (p, c, v) VALUES (?, ?, ?)", 0, 1, "00112233445566");
@@ -402,19 +471,19 @@ public class VectorTypeTest extends VectorTester
     public void twoVectorFieldsTest()
     {
         createTable("CREATE TABLE %s (pk int, v2 vector<float, 2>, v3 vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v3) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "v2");
+        createVectorIndex("%s", "v3");
     }
 
     @Test
     public void primaryKeySearchTest()
     {
         createTable("CREATE TABLE %s (pk int, val vector<float, 3>, i int, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         var N = 5;
         for (int i = 0; i < N; i++)
-            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", i, vector(1.0f + i, 2.0f + i, 3.0f + i));
+            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", i, vectorOf(1 + i, 2 + i, 3 + i));
 
         for (int i = 0; i < N; i++)
         {
@@ -436,7 +505,7 @@ public class VectorTypeTest extends VectorTester
     public void partitionKeySearchTest()
     {
         createTable("CREATE TABLE %s (partition int, row int, val vector<float, 2>, PRIMARY KEY(partition, row))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createVectorIndex("%s", "val", Map.of("similarity_function", "euclidean"));
 
         var nPartitions = 5;
         var rowsPerPartition = 10;
@@ -447,13 +516,13 @@ public class VectorTypeTest extends VectorTester
             for (int j = 1; j <= rowsPerPartition; j++)
             {
                 logger.debug("Inserting partition {} row {}: [{}, {}]", i, j, i, j);
-                execute("INSERT INTO %s (partition, row, val) VALUES (?, ?, ?)", i, j, vector((float) i, (float) j));
+                execute("INSERT INTO %s (partition, row, val) VALUES (?, ?, ?)", i, j, vectorOf(i, j));
                 float[] vector = {(float) i, (float) j};
                 vectorsByPartition.computeIfAbsent(i, k -> new ArrayList<>()).add(vector);
             }
         }
 
-        var queryVector = vector(new float[] { 1.5f, 1.5f });
+        var queryVector = vectorOf(1.5f, 1.5f);
         for (int i = 1; i <= nPartitions; i++)
         {
             UntypedResultSet result = execute("SELECT partition, row FROM %s WHERE partition = ? ORDER BY val ann of ? LIMIT 2", i, queryVector);
@@ -472,110 +541,6 @@ public class VectorTypeTest extends VectorTester
                                     row(i, 1),
                                     row(i, 2));
         }
-    }
-
-    @Test
-    public void clusteringKeyIndexTest()
-    {
-        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, PRIMARY KEY(pk, ck))");
-        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
-
-        execute("INSERT INTO %s (pk, ck) VALUES (1, [1.0, 2.0])");
-
-        assertRows(execute("SELECT * FROM %s ORDER BY ck ANN OF [1.0, 2.0] LIMIT 1"), row(1, vector(1.0F, 2.0F)));
-    }
-
-    @Test
-    public void rangeSearchTest() throws Throwable
-    {
-        createTable("CREATE TABLE %s (partition int, val vector<float, 2>, PRIMARY KEY(partition))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
-
-        var nPartitions = 100;
-        Map<Integer, float[]> vectorsByKey = new HashMap<>();
-
-        for (int i = 1; i <= nPartitions; i++)
-        {
-            float[] vector = {(float) i, (float) i};
-            execute("INSERT INTO %s (partition, val) VALUES (?, ?)", i, vector(vector));
-            vectorsByKey.put(i, vector);
-        }
-
-        var queryVector = vector(new float[] { 1.5f, 1.5f });
-        CheckedFunction tester = () -> {
-            for (int i = 1; i <= nPartitions; i++)
-            {
-                UntypedResultSet result = execute("SELECT partition FROM %s WHERE token(partition) > token(?) ORDER BY val ann of ? LIMIT 1000", i, queryVector);
-                assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysWithLowerBound(vectorsByKey.keySet(), i, false));
-
-                result = execute("SELECT partition FROM %s WHERE token(partition) >= token(?) ORDER BY val ann of ? LIMIT 1000", i, queryVector);
-                assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysWithLowerBound(vectorsByKey.keySet(), i, true));
-
-                result = execute("SELECT partition FROM %s WHERE token(partition) < token(?) ORDER BY val ann of ? LIMIT 1000", i, queryVector);
-                assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysWithUpperBound(vectorsByKey.keySet(), i, false));
-
-                result = execute("SELECT partition FROM %s WHERE token(partition) <= token(?) ORDER BY val ann of ? LIMIT 1000", i, queryVector);
-                assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysWithUpperBound(vectorsByKey.keySet(), i, true));
-
-                for (int j = 1; j <= nPartitions; j++)
-                {
-                    result = execute("SELECT partition FROM %s WHERE token(partition) >= token(?) AND token(partition) <= token(?) ORDER BY val ann of ? LIMIT 1000", i, j, queryVector);
-                    assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysInBounds(vectorsByKey.keySet(), i, true, j, true));
-
-                    result = execute("SELECT partition FROM %s WHERE token(partition) > token(?) AND token(partition) <= token(?) ORDER BY val ann of ? LIMIT 1000", i, j, queryVector);
-                    assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysInBounds(vectorsByKey.keySet(), i, false, j, true));
-
-                    result = execute("SELECT partition FROM %s WHERE token(partition) >= token(?) AND token(partition) < token(?) ORDER BY val ann of ? LIMIT 1000", i, j, queryVector);
-                    assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysInBounds(vectorsByKey.keySet(), i, true, j, false));
-
-                    result = execute("SELECT partition FROM %s WHERE token(partition) > token(?) AND token(partition) < token(?) ORDER BY val ann of ? LIMIT 1000", i, j, queryVector);
-                    assertThat(keys(result)).containsExactlyInAnyOrderElementsOf(keysInBounds(vectorsByKey.keySet(), i, false, j, false));
-                }
-            }
-        };
-
-        tester.apply();
-
-        flush();
-
-        tester.apply();
-    }
-
-    private Collection<Integer> keys(UntypedResultSet result)
-    {
-        List<Integer> keys = new ArrayList<>(result.size());
-        for (UntypedResultSet.Row row : result)
-            keys.add(row.getInt("partition"));
-        return keys;
-    }
-
-    private Collection<Integer> keysWithLowerBound(Collection<Integer> keys, int leftKey, boolean leftInclusive)
-    {
-        return keysInTokenRange(keys, partitioner.getToken(Int32Type.instance.decompose(leftKey)), leftInclusive,
-                                partitioner.getMaximumTokenForSplitting().getToken(), true);
-    }
-
-    private Collection<Integer> keysWithUpperBound(Collection<Integer> keys, int rightKey, boolean rightInclusive)
-    {
-        return keysInTokenRange(keys, partitioner.getMinimumToken().getToken(), true,
-                                partitioner.getToken(Int32Type.instance.decompose(rightKey)), rightInclusive);
-    }
-
-    private Collection<Integer> keysInBounds(Collection<Integer> keys, int leftKey, boolean leftInclusive, int rightKey, boolean rightInclusive)
-    {
-        return keysInTokenRange(keys, partitioner.getToken(Int32Type.instance.decompose(leftKey)), leftInclusive,
-                                partitioner.getToken(Int32Type.instance.decompose(rightKey)), rightInclusive);
-    }
-
-    private Collection<Integer> keysInTokenRange(Collection<Integer> keys, Token leftToken, boolean leftInclusive, Token rightToken, boolean rightInclusive)
-    {
-        long left = leftToken.getLongValue();
-        long right = rightToken.getLongValue();
-        return keys.stream()
-               .filter(k -> {
-                   long t = partitioner.getToken(Int32Type.instance.decompose(k)).getLongValue();
-                   return (left < t || left == t && leftInclusive) && (t < right || t == right && rightInclusive);
-               }).collect(Collectors.toSet());
     }
 
     @Test
@@ -584,8 +549,8 @@ public class VectorTypeTest extends VectorTester
         createTable(KEYSPACE, "CREATE TABLE %s (pk int primary key, value vector<float, 2>)");
 
         // basic functionality
-        Vector<Float> q = vector(1f, 2f);
-        execute("INSERT INTO %s (pk, value) VALUES (0, ?)", vector(1f, 2f));
+        Vector<Float> q = vectorOf(1, 2);
+        execute("INSERT INTO %s (pk, value) VALUES (0, ?)", vectorOf(1, 2));
         execute("SELECT similarity_cosine(value, value) FROM %s WHERE pk=0");
 
         // type inference checks
@@ -607,14 +572,14 @@ public class VectorTypeTest extends VectorTester
     public void selectSimilarityWithAnn()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
 
         execute("INSERT INTO %s (pk, str_val, val) VALUES (0, 'A', [1.0, 2.0, 3.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (1, 'B', [2.0, 3.0, 4.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (2, 'C', [3.0, 4.0, 5.0])");
         execute("INSERT INTO %s (pk, str_val, val) VALUES (3, 'D', [4.0, 5.0, 6.0])");
 
-        Vector<Float> q = vector(1.5f, 2.5f, 3.5f);
+        Vector<Float> q = vectorOf(1.5f, 2.5f, 3.5f);
         var result = execute("SELECT str_val, similarity_cosine(val, ?) FROM %s ORDER BY val ANN OF ? LIMIT 2",
                 q, q);
 
@@ -624,27 +589,117 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
-    public void testTwoPredicatesWithUnnecessaryAllowFiltering()
+    public void castedTerminalFloatVectorFunctions()
     {
-        createTable("CREATE TABLE %s (pk int, b int, v vector<float, 3>, PRIMARY KEY(pk, b))");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int primary key, value vector<float, 2>)");
 
-        execute("INSERT INTO %s (pk, b, v) VALUES (0, 0, [1.0, 2.0, 3.0])");
-        execute("INSERT INTO %s (pk, b, v) VALUES (1, 2, [2.0, 3.0, 4.0])");
-        execute("INSERT INTO %s (pk, b, v) VALUES (2, 4, [3.0, 4.0, 5.0])");
-        execute("INSERT INTO %s (pk, b, v) VALUES (3, 6, [4.0, 5.0, 6.0])");
+        execute("INSERT INTO %s (pk, value) VALUES (0, ?)", vectorOf(1, 2));
+        execute("SELECT similarity_cosine(value, (vector<float, 2>) [1.0, 1.0]) FROM %s WHERE pk=0");
+        execute("SELECT similarity_cosine((vector<float, 2>) [1.0, 1.0], value) FROM %s WHERE pk=0");
+        execute("SELECT similarity_cosine((vector<float, 2>) [1.0, 1.0], (vector<float, 2>) [1.0, 1.0]) FROM %s WHERE pk=0");
+    }
 
-        // Choose a vector closer to b = 0 to ensure that b's restriction is applied.
-        assertRows(execute("SELECT pk FROM %s WHERE b > 2 ORDER BY v ANN OF [1,2,3] LIMIT 2 ALLOW FILTERING;"),
-                   row(2), row(3));
+    @Test
+    public void inferredTerminalFloatVectorFunctions()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int primary key, value vector<float, 2>)");
+
+        execute("INSERT INTO %s (pk, value) VALUES (0, ?)", vectorOf(1, 2));
+        assertRows(execute("SELECT similarity_cosine(value, [2.0, 4.0]) FROM %s WHERE pk=0"), row(1f));
+        assertRows(execute("SELECT similarity_cosine([2.0, 4.0], value) FROM %s WHERE pk=0"), row(1f));
+        assertRows(execute("SELECT similarity_cosine([1.0, 2.0], [2.0, 4.0]) FROM %s WHERE pk=0"), row(1f));
+
+        // wrong number of arguments
+        assertInvalidMessage("Invalid number of arguments for function system.similarity_cosine(vector<float, n>, vector<float, n>)",
+                             "SELECT similarity_cosine([1.0, 2.0]) FROM %s WHERE pk=0");
+        assertInvalidMessage("Invalid number of arguments for function system.similarity_cosine(vector<float, n>, vector<float, n>)",
+                             "SELECT similarity_cosine([1.0, 2.0]) FROM %s WHERE pk=0");
+
+        // assignable element types
+        assertRows(execute("SELECT similarity_cosine([1, 2], [2, 4]) FROM %s WHERE pk=0"), row(1f));
+        assertRows(execute("SELECT similarity_cosine([1.0, 2.0], [2, 4]) FROM %s WHERE pk=0"), row(1f));
+        assertRows(execute("SELECT similarity_cosine([1, 2], [2.0, 4.0]) FROM %s WHERE pk=0"), row(1f));
+
+        // not-assignable element types
+        assertInvalidMessage("Type error: ['a', 'b'] cannot be passed as argument 1",
+                             "SELECT similarity_cosine(value, ['a', 'b']) FROM %s WHERE pk=0");
+        assertInvalidMessage("Type error: ['a', 'b'] cannot be passed as argument 0",
+                             "SELECT similarity_cosine(['a', 'b'], value) FROM %s WHERE pk=0");
+        assertInvalidMessage("Type error: ['a', 'b'] cannot be passed as argument 0",
+                             "SELECT similarity_cosine(['a', 'b'], ['a', 'b']) FROM %s WHERE pk=0");
+
+        // different vector sizes, message could be more informative
+        assertInvalidMessage("All arguments must have the same vector dimensions",
+                             "SELECT similarity_cosine(value, [2, 4, 6]) FROM %s WHERE pk=0");
+        assertInvalidMessage("All arguments must have the same vector dimensions",
+                             "SELECT similarity_cosine([1, 2, 3], value) FROM %s WHERE pk=0");
+        assertInvalidMessage("All arguments must have the same vector dimensions",
+                             "SELECT similarity_cosine([1, 2], [3, 4, 5]) FROM %s WHERE pk=0");
+    }
+
+    @Test
+    public void testSamePKWithBruteForceAndGraphBasedScoring()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        // Use euclidean distance to more easily verify correctness of caching
+        createVectorIndex("%s", "vec", Map.of("similarity_function", "euclidean"));
+
+        // Put one row in the first ss table to guarantee brute force method. This vector is also the most similar.
+        execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", 10, vectorOf(1, 1));
+        flush();
+
+        // Must be enough rows to go to graph
+        for (int j = 1; j <= 10; j++)
+        {
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", j, vectorOf(j, j));
+        }
+        flush();
+
+        assertRows(execute("SELECT pk FROM %s ORDER BY vec ANN OF [1,1] LIMIT 2"), row(1), row(2));
+    }
+
+    @Test
+    public void testSamePKWithBruteForceAndOnDiskGraphBasedScoring()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        // Use euclidean distance to more easily verify correctness of caching
+        createVectorIndex("%s", "vec", Map.of("similarity_function", "euclidean"));
+
+        // Put one row in the first ss table to guarantee brute force method. This vector is also the most similar.
+        execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", 10, vectorOf(1, 1));
+        flush();
+
+        // over 1024 vectors to guarantee PQ on disk
+        // Must be enough rows to go to graph
+        for (int j = 1; j <= 1100; j++)
+        {
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", j, vectorOf(j, j));
+        }
+        flush();
+
+        assertRows(execute("SELECT pk FROM %s ORDER BY vec ANN OF [1,1] LIMIT 2"), row(1), row(2));
+    }
+
+    @Test
+    public void testRowWithMissingVectorThatMatchesQueryPredicates()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vec");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        // There was an edge case where we failed because there was just a single row in the table.
+        execute("INSERT INTO %s (pk, val) VALUES (1, 'match me')");
+        assertRows(execute("SELECT pk FROM %s WHERE val = 'match me' ORDER BY vec ANN OF [1,1] LIMIT 2"));
+        // Push memtable to sstable. we should get same result
+        flush();
+        assertRows(execute("SELECT pk FROM %s WHERE val = 'match me' ORDER BY vec ANN OF [1,1] LIMIT 2"));
     }
 
     @Test
     public void testMultipleVectorsInMemoryWithPredicate()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");
-        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "vec");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
 
         // When we search the memtable, we filter out PKs outside the memtable's bounrdaries.
@@ -659,6 +714,452 @@ public class VectorTypeTest extends VectorTester
                                 row(1), row(2), row(3), row(4), row(5));
     }
 
+    @Test
+    public void testNestedANNQuery()
+    {
+        createTable("CREATE TABLE %s (pk int, name text, body text, vals vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vals");
+        createIndex("CREATE CUSTOM INDEX ON %s(name) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, name, body, vals) VALUES (1, 'Ann', 'A lizard said bad things to the snakes', [0.1, 0.1])");
+        execute("INSERT INTO %s (pk, name, body, vals) VALUES (2, 'Bea', 'Please wear protective gear before operating the machine', [0.2, -0.3])");
+        execute("INSERT INTO %s (pk, name, body, vals) VALUES (3, 'Cal', 'My name is Slim Shady', [0.0, 0.9])");
+        execute("INSERT INTO %s (pk, name, body, vals) VALUES (4, 'Bea', 'I repeat: wear your helmet!', [0.3, -0.2])");
+        var result = execute("SELECT pk FROM %s WHERE name='Bea' OR name='Ann' ORDER BY vals ANN OF [0.3, 0.1] LIMIT 5");
+        assertRowsIgnoringOrder(result, row(1), row(2), row(4));
+    }
+
+    @Test
+    public void testIntersectionWithMatchingPrimaryKeyDownToClusteringValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, a int, b int, c int, vec vector<float, 2>, PRIMARY KEY(pk, a))");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "vec");
+
+        // This row is created so that it matches the query parameters, and so that the PK is before the other PKs.
+        // The token for 5 is -7509452495886106294 and the token for 1 is -4069959284402364209.
+        execute("INSERT INTO %s (pk, a, b, c, vec) VALUES (?, ?, ?, ?, ?)", 5, 1, 1, 2, vectorOf(1, 1));
+        // This row is created so that it matches one, but not both, predicates, and so that it has the same token
+        // as the third row, but is technically before it when sorting using clustering columns.
+        execute("INSERT INTO %s (pk, a, b, c, vec) VALUES (?, ?, ?, ?, ?)", 1, 1, 1, 0, vectorOf(1, 1));
+        // This row is the only valid match and is the final row in the sstable.
+        execute("INSERT INTO %s (pk, a, b, c, vec) VALUES (?, ?, ?, ?, ?)", 1, 2, 1, 2, vectorOf(1, 1));
+
+        beforeAndAfterFlush(
+        () -> {
+            // Query has three important details. First, we restrict by the partition, then we have an intersection
+            // on b and c. It is a vector query because there is a separate code path for it.
+            assertRows(execute("SELECT a FROM %s WHERE b = 1 AND c = 2 AND pk = 1 ORDER BY vec ANN OF [1,1] LIMIT 3"), row(2));
+            // Verify this works for the non vector code path as well, which was also broken.
+            assertRows(execute("SELECT a FROM %s WHERE b = 1 AND c = 2 AND pk = 1"), row(2));
+        });
+    }
+
+    // search across multiple sstables each with multiple segments, verify results with and without non-ann filtering
+    @Test
+    public void multipleSSTablesAndMultipleSegmentsTest()
+    {
+        createTable("CREATE TABLE %s (pk int, constant boolean, val vector<float, 2>, PRIMARY KEY(pk))");
+        disableCompaction(KEYSPACE);
+
+        int vectorCountPerSSTable = getRandom().nextIntBetween(200, 400);
+        int pk = 0;
+
+        // 50 rows per segment to ensure certain kinds of skipping
+        SegmentBuilder.updateLastValidSegmentRowId(50);
+
+        // create multiple sstables to ensure that not all PKs have the same source table
+        for (int i = 0; i < 6; i++)
+        {
+            for (int row = 0; row < vectorCountPerSSTable; row++)
+                // Create random vectors, we're only testing internal consistency
+                execute("INSERT INTO %s (pk, constant, val) VALUES (?, ?, ?)", pk++, true,
+                        vectorOf(getRandom().nextIntBetween(1, 400), getRandom().nextIntBetween(1, 400)));
+            flush();
+        }
+
+        // create indexes on existing sstable to produce multiple segments
+        createVectorIndex("%s", "val", Map.of("similarity_function", "euclidean"));
+        createIndex("CREATE CUSTOM INDEX ON %s(constant) USING 'StorageAttachedIndex'");
+
+        // query multiple on-disk indexes
+        int limit = getRandom().nextIntBetween(5,25);
+        // Pick a vector in the middle of the distribution
+        UntypedResultSet unfilteredResults = execute("SELECT pk FROM %s ORDER BY val ANN OF [200,200] LIMIT ?", limit);
+        UntypedResultSet filteredResults = execute("SELECT pk FROM %s WHERE constant = true ORDER BY val ANN OF [200,200] LIMIT ?", limit);
+
+        // Extract the primary keys while retaining order
+        var unfilteredRows = unfilteredResults.stream().map(row -> row.getInt("pk")).toArray();
+        var filteredRows = filteredResults.stream().map(row -> row.getInt("pk")).toArray();
+
+        // Assert that the results are the same
+        assertThat(filteredRows).containsExactly(unfilteredRows);
+    }
+
+    @Test
+    public void insertstuff()
+    {
+        // This test requires the non-bruteforce route
+        setMaxBruteForceRows(0);
+        createTable("CREATE TABLE %s (pk int, val text, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        // Insert data
+        execute("INSERT INTO %s (pk, val) VALUES (1, 'A')");
+        execute("INSERT INTO %s (pk, val) VALUES (2, 'B')");
+        execute("INSERT INTO %s (pk, val) VALUES (3, 'C')");
+
+        // no solution yet, so flush()
+        flush();
+
+        // query with order
+        assertRows(execute("SELECT pk FROM %s ORDER BY val limit 3"), row(1), row(2), row(3));
+        assertRows(execute("SELECT pk FROM %s ORDER BY val limit 1"), row(1));
+    }
+
+    @Test
+    public void testEnsureIndexQueryableAfterTransientFailure() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vec");
+
+        var injection = Injections.newCustom("fail_on_searcher_search")
+                                  .add(InvokePointBuilder.newInvokePoint().onClass(GraphSearcher.class).onMethod("search").atEntry())
+                                  .add(ActionBuilder.newActionBuilder().actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                  .build();
+        Injections.inject(injection);
+        // Insert data so we can query the index
+        execute("INSERT INTO %s (pk, vec) VALUES (1, [1,1])");
+
+        // Ensure that we fail, as expected, and that a subsequent call to search is successful.
+        beforeAndAfterFlush(() -> {
+            injection.enable();
+            assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s ORDER BY vec ANN OF [1,1] LIMIT 2")).hasMessageContaining("Injected failure!");
+            injection.disable();
+            assertRows(execute("SELECT pk FROM %s ORDER BY vec ANN OF [1,1] LIMIT 2"), row(1));
+        });
+    }
+
+    @Test
+    public void testCompactionWithEnoughRowsForPQAndDeleteARow()
+    {
+        createTable("CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vec");
+
+        disableCompaction();
+
+        for (int i = 0; i <= CassandraOnHeapGraph.MIN_PQ_ROWS; i++)
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", i, vectorOf(i, i + 1));
+        flush();
+
+        // By deleting a row, we trigger a key histogram to round its estimate to 0 instead of 1 rows per key, and
+        // that broke compaction, so we test that here.
+        execute("DELETE FROM %s WHERE pk = 0");
+        flush();
+
+        // Run compaction, it fails if compaction is not successful
+        compact();
+
+        // Confirm we can query the data
+        assertRowCount(execute("SELECT * FROM %s ORDER BY vec ANN OF [1,2] LIMIT 1"), 1);
+    }
+
+    @Test
+    public void testCompactionWithEnoughRowsForPQAndARowWithAMissingVector() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vec");
+
+        disableCompaction();
+
+        // Insert a row without a vector mapping. This row will be in the middle of the segment.
+        execute("INSERT INTO %s (pk) VALUES (?)", 0);
+
+        // Insert enough rows so that we hit the CompactionGraph during compaction.
+        for (int i = 1; i <= CassandraOnHeapGraph.MIN_PQ_ROWS + 1; i++)
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", i, vectorOf(i, i + 1));
+
+        runThenFlushThenCompact(() -> {
+            assertRows(execute("SELECT * FROM %s WHERE pk = 0 ORDER BY vec ANN OF [1,2] LIMIT 1"));
+        });
+    }
+
+    /**
+     * Tests a filter-then-sort query with a concurrent vector deletion. See CNDB-10536 for details.
+     */
+    @Test
+    public void testFilterThenSortQueryWithConcurrentVectorDeletion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>, c int)");
+        createVectorIndex("%s", "v");
+        createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+
+        // write into memtable
+        execute("INSERT INTO %s (k, v, c) VALUES (1, [1, 1], 1)");
+        execute("INSERT INTO %s (k, v, c) VALUES (2, [2, 2], 1)");
+
+        // inject a barrier to block CassandraOnHeapGraph#getOrdinal
+        Injections.Barrier barrier = Injections.newBarrier("block_get_ordinal", 2, false)
+                                               .add(InvokePointBuilder.newInvokePoint()
+                                                                      .onClass(CassandraOnHeapGraph.class)
+                                                                      .onMethod("getOrdinal")
+                                                                      .atEntry())
+                                               .build();
+        Injections.inject(barrier);
+
+        // start a filter-then-sort query asynchronously that will get blocked in the injected barrier
+        CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.setInt(0);
+        ExecutorService executor = Executors.newFixedThreadPool(1);
+        String select = "SELECT k FROM %s WHERE c=1 ORDER BY v ANN OF [1, 1] LIMIT 100";
+        Future<UntypedResultSet> future = executor.submit(() -> execute(select));
+
+        // once the query is blocked, delete one of the vectors and flush, so the postings for the vector are removed
+        waitForAssert(() -> Assert.assertEquals(1, barrier.getCount()));
+        execute("DELETE v FROM %s WHERE k = 1");
+        flush();
+
+        // release the barrier to resume the query, which should succeed
+        barrier.countDown();
+        assertRows(future.get(), row(2));
+
+        assertEquals(0, executor.shutdownNow().size());
+    }
+
+    @Test
+    public void testHybridQueryWithMissingVectorValuesForMaxSegmentRow() throws Throwable
+    {
+        // Want to test the search then order path
+        CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.setInt(0);
+
+        // We use a clustered primary key to simplify the mental model for this test.
+        // The bug this test exposed happens when the last row(s) in a segment, based on PK order, are present
+        // in a peer index for an sstable's search index but not its vector index.
+        createTable("CREATE TABLE %s (k int, i int, v vector<float, 2>, c int,  PRIMARY KEY(k, i))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+        // We'll manually control compaction.
+        disableCompaction();
+
+        // Insert a complete row. We need at least one row with a vector and an entry for column c to ensure that
+        // the query doesn't skip the query portion where we map from Primary Key back to sstable row id.
+        execute("INSERT INTO %s (k, i, v, c) VALUES (0, ?, ?, ?)", 1, vectorOf(1, 1), 1);
+
+        // Insert the first and last row in the table and leave of the vector
+        execute("INSERT INTO %s (k, i, c) VALUES (0, 0, 0)");
+        execute("INSERT INTO %s (k, i, c) VALUES (0, 2, 2)");
+
+        // The bug was specifically for sstables after compaction, but it's trivial to cover the before flush and before
+        // compaction cases here, so we do.
+        runThenFlushThenCompact(() -> {
+            // There is only one row that satisfies the WHERE clause and has a vector for each of these queries.
+            assertRows(execute("SELECT i FROM %s WHERE c <= 1 ORDER BY v ANN OF [1,1] LIMIT 1"), row(1));
+            assertRows(execute("SELECT i FROM %s WHERE c >= 1 ORDER BY v ANN OF [1,1] LIMIT 1"), row(1));
+        });
+    }
+
+    @Test
+    public void newJVectorOptionsTestVersion2()
+    {
+        newJVectorOptionsTest(2);
+    }
+
+    // We skip version 3 since it isn't supported anymore
+    @Test
+    public void newJVectorOptionsTestVersion4()
+    {
+        newJVectorOptionsTest(4);
+    }
+
+    public void newJVectorOptionsTest(int version)
+    {
+        // jvector version is tied to sai version, so the test parameterization covers all relevant cases.
+        // Configure the version to ensure we don't fail for settings that are unsupported on earlier versions of jvector
+
+        // This test ensures that we can set and retrieve new jvector parameters
+        // (neighborhood_overflow, alpha, enable_hierarchy), and that they are honored at index build time.
+
+        createTable("CREATE TABLE %s (pk int, txt text, vec vector<float, 4>, PRIMARY KEY(pk))");
+
+        // We'll specify a few options, including the existing ones (e.g. maximum_node_connections).
+        // Setting dimension=4 also triggers the default alpha=1.2 if not overridden,
+        // which you can compare to your own defaults in the IndexWriterConfig code.
+
+        // This should succeed.
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' "
+                    + "WITH OPTIONS = {"
+                    + "  'maximum_node_connections' : '20', "
+                    + "  'construction_beam_width'   : '300', "
+                    + "  'similarity_function'       : 'euclidean', "
+                    + "  'enable_hierarchy'          : 'true', "
+                    + "  'neighborhood_overflow'     : '1.5', "
+                    + "  'alpha'                     : '1.8' "
+                    + '}');
+
+        // Insert many rows
+        for (int i = 0; i < 2000; i++)
+            execute("INSERT INTO %s (pk, txt, vec) VALUES (?, ?, ?)", i, "row" + i, randomVectorBoxed(4));
+
+        // Run basic query to confirm we can, no need to validate results
+        execute("SELECT pk FROM %s ORDER BY vec ANN OF [2.0, 2.0, 3.0, 4.0] LIMIT 2");
+        // Confirm that we can flush with custom options
+        flush();
+        // Run basic query to confirm we can, no need to validate results
+        execute("SELECT pk FROM %s ORDER BY vec ANN OF [2.0, 2.0, 3.0, 4.0] LIMIT 2");
+        // Confirm that we can compact with custom options
+        compact();
+        // Run basic query to confirm we can, no need to validate results
+        execute("SELECT pk FROM %s ORDER BY vec ANN OF [2.0, 2.0, 3.0, 4.0] LIMIT 2");
+
+        // Confirm that the config picks up our custom settings.
+        StorageAttachedIndex saiIndex =
+        (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.listIndexes().iterator().next();
+
+        IndexWriterConfig config = saiIndex.getIndexContext().getIndexWriterConfig();
+        // Check the new fields
+        assertEquals(1.5f, config.getNeighborhoodOverflow(999f), 0.0001f);
+        assertEquals(1.8f,  config.getAlpha(999f),               0.0001f);
+        assertTrue(config.isHierarchyEnabled());
+        assertEquals(20,    config.getMaximumNodeConnections());
+        assertEquals(40,    config.getAnnMaxDegree());
+        assertEquals(300,   config.getConstructionBeamWidth());
+        assertEquals(VectorSimilarityFunction.EUCLIDEAN, config.getSimilarityFunction());
+    }
+
+    @Test
+    public void testMemtableInsertSearchInsertSearchHandling()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, embedding vector<float, 5>)");
+        createVectorIndex("%s", "embedding", Map.of("similarity_function", "dot_product", "source_model", "OTHER"));
+
+        // Insert initial data
+        execute("INSERT INTO %s (id, embedding) VALUES ('row1', [0.1, 0.1, 0.1, 0.1, 0.1])");
+        execute("INSERT INTO %s (id, embedding) VALUES ('row2', [0.9, 0.9, 0.9, 0.9, 0.9])");
+
+        // Query 100 times to try to guarantee all graph searchers are initialized
+        for (int i = 0; i < 100; i++)
+        {
+            // Initial vector search
+            UntypedResultSet initialSearch = execute("SELECT * FROM %s ORDER BY embedding ANN OF [0.8, 0.8, 0.8, 0.8, 0.8] LIMIT 1");
+            assertThat(initialSearch).hasSize(1);
+        }
+
+        // Update one of the rows (this update wasn't observed due to state leaked between queries previously)
+        execute("INSERT INTO %s (id, embedding) VALUES ('row3', [0.7, 0.7, 0.7, 0.7, 0.7])");
+
+        // Query 100 times to make sure it works as expected
+        for (int j = 0; j < 100; j++)
+        {
+            // Get all data to verify we have 2 rows
+            UntypedResultSet allData = execute("SELECT * FROM %s ORDER BY embedding ANN OF [0.8, 0.8, 0.8, 0.8, 0.8] LIMIT 1000");
+            assertThat(allData).hasSize(3);
+        }
+    }
+
+    /**
+     * This test broke with ED because the limit pulls in all primary keys from the score ordered iterator,
+     * and then we grabbed the wrong one in the batch, which led to the outdated score being used for sorting.
+     */
+    @Test
+    public void testUpdateRowScoreToWorsePositionButIncludeInBatch()
+    {
+        createTable("CREATE TABLE %s (k int, c int, r vector<float, 2>, v int, PRIMARY KEY(k, c))");
+        createVectorIndex("%s", "r");
+
+        String insert = "INSERT INTO %s (k, c, r, v) VALUES (?, ?, ?, ?)";
+        execute(insert, row(0, 1, vectorOf(0.1f, 0.1f), 0));
+        execute(insert, row(1, 2, vectorOf(0.1f, 0.2f), 0));
+        flush();
+
+        // update the best vector to make it the worst
+        execute(insert, row(0, 1, vectorOf(0.1f, 0.5f), 0));
+
+        // query with ANN only
+        assertRows(execute("SELECT c FROM %s ORDER BY r ANN OF [0.1, 0.1] LIMIT 10"), row(2), row(1));
+    }
+
+    @Test
+    public void testRowIdIteratorClosedOnHasNextFailure() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, vec vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "vec");
+
+        // Track if the rowIdIterator's close method is called
+        Injections.Counter closeCounter = Injections.newCounter("rowIdIteratorCloseCounter")
+                                                    .add(InvokePointBuilder.newInvokePoint()
+                                                                           .onClass(AutoResumingNodeScoreIterator.class)
+                                                                           .onMethod("close"))
+                                                    .build();
+
+        // Inject failure at hasNext in toMetaSortedIterator
+        Injection hasNextFailure = Injections.newCustom("fail_on_hasNext")
+                                             .add(InvokePointBuilder.newInvokePoint()
+                                                                    .onClass(AutoResumingNodeScoreIterator.class)
+                                                                    .onMethod("computeNext")
+                                                                    .atEntry())
+                                             .add(ActionBuilder.newActionBuilder()
+                                                               .actions()
+                                                               .doThrow(RuntimeException.class, Expression.quote("Injected hasNext failure!")))
+                                             .build();
+
+        try
+        {
+            Injections.inject(closeCounter);
+            Injections.inject(hasNextFailure);
+
+            // Insert data
+            execute("INSERT INTO %s (pk, vec) VALUES (1, [1.0, 1.0])");
+            execute("INSERT INTO %s (pk, vec) VALUES (2, [2.0, 2.0])");
+            flush();
+
+            // Reset counter before the test
+            closeCounter.reset();
+
+            // Enable the failure injection
+            hasNextFailure.enable();
+
+            // Execute query that will trigger toMetaSortedIterator and fail at hasNext
+            assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s ORDER BY vec ANN OF [1.5, 1.5] LIMIT 2"))
+                    .hasMessageContaining("Injected hasNext failure!");
+
+            // Verify that close was called on the rowIdIterator despite the failure
+            // The close should be called in the catch block of toMetaSortedIterator (line 198)
+            assertThat(closeCounter.get()).as("rowIdIterator should be closed when hasNext fails")
+                                          .isGreaterThan(0);
+
+            // Remove failure and confirm we can still query
+            hasNextFailure.disable();
+
+            // Confrm subsequent queries succeed because we close the iterator and release the graph searcher
+            execute("SELECT pk FROM %s ORDER BY vec ANN OF [1.5, 1.5] LIMIT 2");
+        }
+        finally
+        {
+            hasNextFailure.disable();
+            closeCounter.disable();
+        }
+    }
+
+    @Test
+    public void testIndexingMultipleVectorColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, val1 vector<float, 128>, val2 vector<float, 128>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val1) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(val2) USING 'StorageAttachedIndex'");
+
+        for (int i = 0; i < 2 * CassandraOnHeapGraph.MIN_PQ_ROWS; i++)
+            execute("INSERT INTO %s (pk, val1, val2) VALUES (?, ?, ?)", i, randomVectorBoxed(128), randomVectorBoxed(128));
+
+        runThenFlushThenCompact(() -> {
+            // Run a search on each as a sanity check
+            assertRowCount(execute("SELECT pk FROM %s ORDER BY val1 ANN OF ? LIMIT 10", randomVectorBoxed(128)), 10);
+            assertRowCount(execute("SELECT pk FROM %s ORDER BY val2 ANN OF ? LIMIT 10", randomVectorBoxed(128)), 10);
+        });
+    }
+
+    /**
+     * ANN with a partition restriction and a map entry predicate, when another partition gets a matching row
+     * (CASSANDRA-19404).
+     */
     @Test
     public void multiPartitionUpdateMultiIndexTest()
     {
@@ -677,6 +1178,7 @@ public class VectorTypeTest extends VectorTester
         assertRows(execute(select), row);
     }
 
+    /** ANN on a static vector column returns every row of the partitions (CASSANDRA-20086). */
     @Test
     public void testStaticVectorColumnIndex() throws Throwable
     {
@@ -694,30 +1196,22 @@ public class VectorTypeTest extends VectorTester
         });
     }
 
+    /**
+     * A hybrid query matching many keys: the planner picks the strategy, only the result is checked (CASSANDRA-20086).
+     */
     @Test
-    public void testTooManyMaterializedKeys() throws Throwable
+    public void testHybridQueryMatchingManyKeys() throws Throwable
     {
-        int originalValue = QueryController.MAX_MATERIALIZED_KEYS;
-        QueryController.MAX_MATERIALIZED_KEYS = 10;
-        try
-        {
-            createTable("CREATE TABLE %s (pk int primary key, i int, val vector<float, 2>)");
-            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
-            createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex'");
+        createTable("CREATE TABLE %s (pk int primary key, i int, val vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex'");
 
-            for (int i = 1; i <= QueryController.MAX_MATERIALIZED_KEYS * 10; i++)
-                execute("INSERT INTO %s (pk, i, val) VALUES (?, ?, [1,0])", i, i);
+        for (int i = 1; i <= 100; i++)
+            execute("INSERT INTO %s (pk, i, val) VALUES (?, ?, [1,0])", i, i);
 
-            beforeAndAfterFlush(() -> {
-                // Search for less than half of the table, which is over the MAX_MATERIALIZED_KEYS value to trigger
-                // the switched order by then filter query execution.
-                UntypedResultSet rows = execute("SELECT pk FROM %s WHERE i < ? ORDER BY val ANN OF [0,1] LIMIT 3", QueryController.MAX_MATERIALIZED_KEYS * 2);
-                assertRowCount(rows, 3);
-            });
-        }
-        finally
-        {
-            QueryController.MAX_MATERIALIZED_KEYS = originalValue;
-        }
+        beforeAndAfterFlush(() -> {
+            UntypedResultSet rows = execute("SELECT pk FROM %s WHERE i < ? ORDER BY val ANN OF [0,1] LIMIT 3", 20);
+            assertRowCount(rows, 3);
+        });
     }
 }

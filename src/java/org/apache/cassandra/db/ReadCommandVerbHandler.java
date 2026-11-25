@@ -17,12 +17,17 @@
  */
 package org.apache.cassandra.db;
 
+import java.util.Map;
+import java.util.Set;
+
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
@@ -37,11 +42,19 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -75,23 +88,71 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             metadata = checkTokenOwnership(metadata, message);
         }
 
+        TableMetadata table = message.payload.metadata();
+        if (table.isVirtual())
+        {
+            if (StorageService.instance.isBootstrapMode())
+            {
+                throw new RuntimeException("Cannot service reads while bootstrapping!");
+            }
+        }
+        else
+        {
+            ColumnFamilyStore cfs = Keyspace.openAndGetStore(table);
+            if (!cfs.isReadyToServeData())
+            {
+                throw new RuntimeException("Cannot service reads while bootstrapping!");
+            }
+        }
+
         MessageParams.reset();
 
-        long timeout = message.expiresAtNanos() - message.createdAtNanos();
         ReadCommand command = message.payload;
+
+        // Initialize the sensor and set ExecutorLocals
+        RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
+        Context context = Context.from(command);
+        requestSensors.registerSensor(context, Type.READ_BYTES);
+        RequestTracker.instance.set(requestSensors);
+
+        // Initialize internode bytes with the inbound message size:
+        requestSensors.registerSensor(context, Type.INTERNODE_BYTES);
+        requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
+
+        long timeout = message.expiresAtNanos() - message.createdAtNanos();
         command.setMonitoringTime(message.createdAtNanos(), message.isCrossNode(), timeout, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
 
         if (message.trackWarnings())
             command.trackWarnings();
 
+        // Replicas can relax the filtering of reads that need reconciliation (see RowFilter#isStrict), but only if the
+        // coordinator asks for it, as it then filters the reconciled rows.
+        if (!command.rowFilter().isStrict())
+        {
+            if (coordinatorAsksForNonStrictFiltering(message))
+            {
+                command.allowNonStrictFiltering();
+            }
+            else
+            {
+                command.requireStrictFiltering();
+                Tracing.trace("Filtering strictly, because coordinator {} doesn't ask for non-strict filtering",
+                              message.from());
+            }
+        }
+
         ReadResponse response;
+        long readStartNanos = Clock.Global.nanoTime();
         try
         {
             response = doRead(command, message.trackRepairedData());
         }
         catch (RejectException e)
         {
-            if (!command.isTrackingWarnings())
+            // TombstoneOverwhelmingException should always be propagated as a failure,
+            // even when tracking warnings, as it indicates a guardrail violation that
+            // must be reported to the client
+            if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
                 throw e;
 
             // make sure to log as the exception is swallowed
@@ -113,7 +174,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         }
         catch (AssertionError t)
         {
-            throw new AssertionError(String.format("Caught an error while trying to process the command: %s", command.toCQLString()), t);
+            throw new AssertionError(String.format("Caught an error while trying to process the command: %s", command.toRedactedCQLString()), t);
         }
         catch (QueryCancelledException e)
         {
@@ -124,8 +185,18 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
 
         if (command.complete())
         {
+            long readElapsedNanos = Clock.Global.nanoTime() - readStartNanos;
+            requestSensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+            requestSensors.incrementSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
+
+            Message.Builder<ReadResponse> replyBuilder = message.responseWithBuilder(response);
+            int size = replyBuilder.currentPayloadSize(MessagingService.current_version);
+            requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
+            requestSensors.syncAllSensors();
+            SensorsCustomParams.addSensorsToInternodeResponse(requestSensors, replyBuilder);
+
             Tracing.trace("Enqueuing response to {}", message.from());
-            Message<ReadResponse> reply = message.responseWith(response);
+            Message<ReadResponse> reply = replyBuilder.build();
             reply = MessageParams.addToMessage(reply);
             MessagingService.instance().send(reply, message.from());
         }
@@ -134,6 +205,18 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             Tracing.trace("Discarding partial response to {} (timed out)", message.from());
             MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
         }
+    }
+
+    /**
+     * Whether the coordinator of a read whose row filter isn't strict asks the replicas to relax it with
+     * {@link ReadCommand#NON_STRICT_FILTERING_PARAM}, because it filters the reconciled rows (CASSANDRA-19018). Other
+     * coordinators, including Apache Cassandra's, don't send the parameter and get strict filtering.
+     */
+    @VisibleForTesting
+    static boolean coordinatorAsksForNonStrictFiltering(Message<ReadCommand> message)
+    {
+        Map<String, byte[]> customParams = message.header.customParams();
+        return customParams != null && customParams.containsKey(ReadCommand.NON_STRICT_FILTERING_PARAM);
     }
 
     private ClusterMetadata checkSchemaVersion(ClusterMetadata metadata, Message<ReadCommand> message)

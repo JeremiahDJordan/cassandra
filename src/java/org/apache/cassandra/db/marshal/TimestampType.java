@@ -151,9 +151,9 @@ public class TimestampType extends TemporalType<Date>
     }
 
     @Override
-    public boolean isValueCompatibleWithInternal(AbstractType<?> otherType)
+    protected boolean isValueCompatibleWithInternal(AbstractType<?> previous)
     {
-        return this == otherType || otherType == DateType.instance || otherType == LongType.instance;
+        return this == previous || previous == DateType.instance || previous == LongType.instance;
     }
 
     public CQL3Type asCQL3Type()

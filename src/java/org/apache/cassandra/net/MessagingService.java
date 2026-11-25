@@ -23,10 +23,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntPredicate;
+import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
@@ -36,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -44,6 +48,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -56,7 +61,7 @@ import io.netty.util.concurrent.Future; // checkstyle: permit this import
 import static java.util.Collections.synchronizedList;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.concurrent.Stage.MUTATION;
-import static org.apache.cassandra.config.CassandraRelevantProperties.NON_GRACEFUL_SHUTDOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.*;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 
@@ -217,23 +222,33 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     {
         /** @deprecated See CASSANDRA-18314 */
         @Deprecated(since = "5.0")
-        VERSION_30(10),
+        VERSION_30(MessagingService.VERSION_30, false),
         /** @deprecated See CASSANDRA-18314 */
         @Deprecated(since = "5.0")
-        VERSION_3014(11),
-        VERSION_40(12),
+        VERSION_3014(MessagingService.VERSION_3014, false),
+        VERSION_40(MessagingService.VERSION_40, false),
         // c14227 TTL overflow, 'uint' timestamps
-        VERSION_50(13),
+        VERSION_50(MessagingService.VERSION_50, true),
         // TCM, index hints
-        VERSION_60(14);
+        VERSION_60(MessagingService.VERSION_60, true),
+        VERSION_DS_10(MessagingService.VERSION_DS_10, false), // DS Converged Cassandra 4.0
+        VERSION_DS_11(MessagingService.VERSION_DS_11, false),
+        VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
+        VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
+        VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds LIKE semantics and blob indexes
+        VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
+        ;
 
         public static final Version MIN_ACCORD_VERSION = Version.VERSION_60;
+        public static final Version CURRENT = VERSION_DS_21; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
+        public final boolean supportsExtendedDeletionTime;
 
-        Version(int value)
+        Version(int value, boolean extendedDeletionTime)
         {
             this.value = value;
+            this.supportsExtendedDeletionTime = extendedDeletionTime;
         }
 
         public static Version current()
@@ -243,16 +258,21 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return current;
         }
 
+        @VisibleForTesting
         public static List<Version> supportedVersions()
         {
             List<Version> versions = Lists.newArrayList();
             for (Version version : values())
-                if (minimum_version <= version.value)
+                if (minimum_version <= version.value && version.value <= current_version)
                     versions.add(version);
 
             return Collections.unmodifiableList(versions);
         }
 
+        public static boolean supportsExtendedDeletionTime(int value)
+        {
+            return  Version.values()[versionOrdinalMap.get(value)].supportsExtendedDeletionTime;
+        }
     }
     // Maintance Note:
     // Try to keep Version enum in-sync for testing.  By having the versions in the enum tests can get access without forcing this class
@@ -266,13 +286,22 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_40 = 12;
     public static final int VERSION_50 = 13; // c14227 TTL overflow, 'uint' timestamps
     public static final int VERSION_60 = 14; // TCM, index hints
+    public static final int VERSION_DS_10 = 100; // DS Converged Cassandra 4.0
+    // Current DataStax version while we have serialization differences.
+    // If differences get merged upstream then we can revert to OS versioning.
+    public static final int VERSION_DS_11 = 101; // adds ann_options (CNDB-12456)
+    public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
+    public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
+    public static final int VERSION_DS_21 = 111; // adds LIKE semantics and blob indexes
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_60;
+    public static final int maximum_version = VERSION_DS_21;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
     public static final Version current = currentVersion();
     public static final int current_version = current.value;
+    // DSE 6.8 version for backward compatibility
+    public static final int VERSION_DSE_68 = 168;
     static AcceptVersions accept_messaging;
     static AcceptVersions accept_streaming;
     static
@@ -280,16 +309,97 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         if (DatabaseDescriptor.isClientInitialized())
         {
             accept_messaging = new AcceptVersions(minimum_version, maximum_version);
-            accept_streaming = new AcceptVersions(minimum_version, maximum_version);
+            accept_streaming = new AcceptVersions(Math.min(VERSION_40, maximum_version), maximum_version);
         }
         else
         {
             accept_messaging = new AcceptVersions(minimum_version, current_version);
-            accept_streaming = new AcceptVersions(current_version, current_version);
+            // Streaming negotiates any common version in [VERSION_40, current_version]; this is only safe because every
+            // streaming serializer (stream headers, control/file messages, compressed payloads) is wire-compatible across
+            // that range.
+            accept_streaming = new AcceptVersions(Math.min(VERSION_40, current_version), current_version);
         }
     }
     static final int minVersion = Version.values()[0].value;
     static final int maxOrdinalVersion = Version.values().length - 1;
+    static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
+
+    private static int currentDataStaxVersion()
+    {
+        int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
+        for (Version v : Version.values())
+        {
+            if (v.value == version)
+                return version;
+        }
+        throw new IllegalArgumentException("Unsupported current messaging version: " + version);
+    }
+
+    /**
+     * Whether the given messaging version belongs to the 5.0 family, i.e. it carries the serialization changes
+     * introduced by {@link #VERSION_50}.
+     * <p>
+     * The DataStax versions are numbered above the Apache ones, so a plain {@code version >= VERSION_50} check is wrong:
+     * {@link #VERSION_DS_10}, {@link #VERSION_DS_11} and {@link #VERSION_DS_12} are spoken by DS Converged Cassandra 4.0
+     * (HCD 1.x) nodes and {@link #VERSION_DSE_68} by DSE 6.8 nodes, none of which know about the 5.0 changes.
+     *
+     * @param version the serialization version
+     * @return {@code true} if {@code version} is {@link #VERSION_50}, {@link #VERSION_DS_20} or a later 5.0-based version
+     */
+    public static boolean isVersion50OrLater(int version)
+    {
+        if (version < VERSION_50)
+            return false;
+        if (version >= VERSION_DS_10 && version < VERSION_DS_20)
+            return false;
+        return version != VERSION_DSE_68;
+    }
+
+    /**
+     * Whether the given messaging version is spoken by DataStax 5.0-based nodes, i.e. it's {@link #VERSION_DS_20} or a
+     * later DataStax version. Apache Cassandra nodes ({@link #VERSION_50} and below), DS Converged Cassandra 4.0 nodes
+     * ({@link #VERSION_DS_10} to {@link #VERSION_DS_12}) and DSE 6.8 nodes ({@link #VERSION_DSE_68}) don't speak it.
+     * <p>
+     * See {@link org.apache.cassandra.gms.DataStaxFeatureSupport}, which uses it to accept a request that only
+     * DataStax nodes process correctly (a query or a schema change Apache Cassandra 5.0 would reject or mis-evaluate)
+     * only once no other node is involved.
+     *
+     * @param version the messaging version
+     * @return {@code true} if {@code version} is {@link #VERSION_DS_20} or a later DataStax version
+     */
+    public static boolean isDataStax50OrLater(int version)
+    {
+        return version >= VERSION_DS_20 && version != VERSION_DSE_68;
+    }
+
+    /**
+     * Whether the given messaging version is {@link #VERSION_DS_21} (the messaging version of 5.0.10) or a later
+     * DataStax version, whose nodes support the features that need every node of a request on DataStax 5.0.10 or later
+     * (see {@link org.apache.cassandra.gms.DataStaxFeatureSupport}).
+     */
+    public static boolean isDataStax21OrLater(int version)
+    {
+        return version >= VERSION_DS_21 && isDataStax50OrLater(version);
+    }
+
+    /**
+     * The messaging version whose serialization the given one uses: {@link #VERSION_DS_21} only tells what a node
+     * supports, and serializes everything as {@link #VERSION_DS_20}. So data that is written for storage, and the
+     * checks that need the same serialization on both sides, use this version.
+     */
+    public static int serializationVersion(int version)
+    {
+        return version == VERSION_DS_21 ? VERSION_DS_20 : version;
+    }
+
+    /**
+     * Whether the given messaging version serializes as {@link #current_version} does (see
+     * {@link #serializationVersion}).
+     */
+    public static boolean isCurrentSerializationVersion(int version)
+    {
+        return serializationVersion(version) == serializationVersion(current_version);
+    }
 
     /**
      * This is an optimisation to speed up the translation of the serialization
@@ -311,6 +421,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     {
         return DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? Version.VERSION_40 : Version.VERSION_60;
     }
+
+    public final static boolean GRACEFUL_CLOSE = !NON_GRACEFUL_CLOSE.getBoolean();
+    public final static boolean UNUSED_CONNECTION_MONITORING = !DISABLE_UNUSED_CONNECTION_MONITORING.getBoolean();
 
     private static class MSHandle
     {
@@ -349,14 +462,18 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     @VisibleForTesting
     MessagingService(boolean testOnly)
     {
-        this(testOnly, new EndpointMessagingVersions(), new MessagingMetrics());
+        this(testOnly, new EndpointMessagingVersions(),
+             CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.isPresent() ?
+                FBUtilities.construct(CUSTOM_MESSAGING_METRICS_PROVIDER_PROPERTY.getString(), "Messaging Metrics Provider") :
+                new MessagingMetrics());
     }
 
     @VisibleForTesting
     MessagingService(boolean testOnly, EndpointMessagingVersions versions, MessagingMetrics metrics)
     {
         super(testOnly, versions, metrics);
-        OutboundConnections.scheduleUnusedConnectionMonitoring(this, ScheduledExecutors.scheduledTasks, 1L, TimeUnit.HOURS);
+        if (UNUSED_CONNECTION_MONITORING)
+            OutboundConnections.scheduleUnusedConnectionMonitoring(this, ScheduledExecutors.scheduledTasks, 1L, TimeUnit.HOURS);
     }
 
     @Override
@@ -580,9 +697,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     void closeOutboundNow(OutboundConnections connections)
     {
-        connections.close(true).addListener(
+        connections.close(GRACEFUL_CLOSE).addListener(
             future -> channelManagers.remove(connections.template().to, connections)
         );
+    }
+
+    // Used by CNDB
+    public void closeOutboundNow(InetAddressAndPort to)
+    {
+        OutboundConnections pool = channelManagers.get(to);
+        if (pool != null)
+            closeOutboundNow(pool);
     }
 
     /**
@@ -654,14 +779,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         isShuttingDown = true;
         logger.info("Waiting for messaging service to quiesce");
         // We may need to schedule hints on the mutation stage, so it's erroneous to shut down the mutation stage first
-        assert !MUTATION.executor().isShutdown();
+        assert !MUTATION.isShutdown();
 
         if (shutdownGracefully)
         {
             callbacks.shutdownGracefully();
             List<Future<Void>> closing = new ArrayList<>();
             for (OutboundConnections pool : channelManagers.values())
-                closing.add(pool.close(true));
+                closing.add(pool.close(GRACEFUL_CLOSE));
 
             long deadline = nanoTime() + units.toNanos(timeout);
             maybeFail(() -> FutureCombiner.nettySuccessListener(closing).get(timeout, units),
@@ -688,15 +813,25 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
                 closing.add(pool.close(false));
 
             long deadline = nanoTime() + units.toNanos(timeout);
-            maybeFail(() -> FutureCombiner.nettySuccessListener(closing).get(timeout, units),
-                      () -> {
-                          if (shutdownExecutors)
-                              shutdownExecutors(deadline);
-                      },
-                      () -> ExecutorUtils.awaitTermination(timeout, units, inboundExecutors),
-                      () -> callbacks.awaitTerminationUntil(deadline),
-                      inboundSink::clear,
-                      outboundSink::clear);
+            try
+            {
+                maybeFail(() -> FutureCombiner.nettySuccessListener(closing).get(timeout, units),
+                          () -> {
+                              if (shutdownExecutors)
+                                  shutdownExecutors(deadline);
+                          },
+                          () -> ExecutorUtils.awaitTermination(timeout, units, inboundExecutors),
+                          () -> callbacks.awaitTerminationUntil(deadline),
+                          inboundSink::clear,
+                          outboundSink::clear);
+            }
+            catch (Throwable t)
+            {
+                if (NON_GRACEFUL_SHUTDOWN.getBoolean())
+                    logger.info("Timeout when waiting for messaging service shutdown", t);
+                else
+                    throw t;
+            }
         }
     }
 
@@ -712,7 +847,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         isShuttingDown = true;
         logger.info("Waiting for messaging service to quiesce");
         // We may need to schedule hints on the mutation stage, so it's erroneous to shut down the mutation stage first
-        assert !MUTATION.executor().isShutdown();
+        assert !MUTATION.isShutdown();
 
         callbacks.shutdownNow(false);
         inboundSockets.close();
@@ -803,7 +938,56 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return nodes;
     }
 
-    private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)
+    /**
+     * Returns the endpoints for the given keyspace that are known to be alive and are using a messaging version older
+     * than the given version.
+     *
+     * @param keyspace a keyspace
+     * @param version a messaging version
+     * @return a set of alive endpoints in the given keyspace with messaging version below the given version
+     */
+    public Set<InetAddressAndPort> endpointsWithVersionBelow(String keyspace, int version)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        for (InetAddressAndPort node : StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints())
+        {
+            if (versions.knows(node) && versions.getRaw(node) < version)
+                nodes.add(node);
+        }
+        return nodes;
+    }
+
+    /**
+     * Returns the endpoints for the given keyspace that are known to be alive and have a connection whose
+     * messaging version is older than the given version (see {@link #hasConnectionWithVersionNotMatching}). To be used
+     * for example when we want to be sure a message can be serialized to all endpoints.
+     *
+     * @param keyspace a keyspace
+     * @param version a messaging version
+     * @return a set of alive endpoints in the given keyspace with messaging version below the given version
+     */
+    public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionBelow(String keyspace, int version)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        for (InetAddressAndPort node : StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints())
+        {
+            if (hasConnectionWithVersionBelow(node, version))
+                nodes.add(node);
+        }
+        return nodes;
+    }
+
+    /**
+     * Whether any of our messaging connections to the given node uses a version the given predicate doesn't accept.
+     * A connection that isn't connected counts with the version we know the node announced, if we know it, capped to
+     * ours: it negotiates its version again when it connects, and until then keeps the one of its last connection, or
+     * the one known when it was created.
+     *
+     * @param node a node
+     * @param accepted the accepted messaging versions
+     * @return {@code true} if a connection to {@code node} uses a version that isn't accepted
+     */
+    public boolean hasConnectionWithVersionNotMatching(InetAddressAndPort node, IntPredicate accepted)
     {
         OutboundConnections connections = getOutbound(node, false);
 
@@ -813,10 +997,22 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
-            if (connection != null && connection.messagingVersion() < version)
-                return true;
+            if (connection != null)
+            {
+                Integer announced = versions.getRawIfKnown(node);
+                int version = connection.isConnected() || announced == null
+                              ? connection.messagingVersion()
+                              : Math.min(announced, current_version);
+                if (!accepted.test(version))
+                    return true;
+            }
         }
 
         return false;
+    }
+
+    private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)
+    {
+        return hasConnectionWithVersionNotMatching(node, v -> v >= version);
     }
 }

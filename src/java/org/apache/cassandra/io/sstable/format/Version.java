@@ -20,6 +20,8 @@ package org.apache.cassandra.io.sstable.format;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+
 
 /**
  * A set of feature flags associated with a SSTable format
@@ -59,7 +61,7 @@ public abstract class Version
     public abstract boolean hasIsTransient();
 
     public abstract boolean hasMetadataChecksum();
-    
+
     /**
      * This format raises the legacy int year 2038 limit to 2106 by using an uint instead
      */
@@ -101,7 +103,23 @@ public abstract class Version
      */
     public abstract boolean hasPartitionLevelDeletionsPresenceMarker();
 
+    /**
+     * Records in th stats if the sstable has any partition deletions. Note that this is DSE specific as we had this
+     * field in some BTI versions in a different place than in the OSS.
+     */
+    public abstract boolean hasMisplacedPartitionLevelDeletionsPresenceMarker();
+
     public abstract boolean hasKeyRange();
+
+    /**
+     * @return True if the indices (row and partition) can be encrypted.
+     */
+    public abstract boolean indicesAreEncrypted();
+
+    /**
+     * @return True if the metadata (statistics) can be encrypted.
+     */
+    public abstract boolean metadataIsEncrypted();
 
     /**
      * @param ver SSTable version
@@ -114,6 +132,23 @@ public abstract class Version
     }
 
     abstract public boolean isCompatible();
+
+    /**
+     * @return true if the code reads this version, but the storage compatibility mode doesn't
+     */
+    public boolean isRefusedByStorageCompatibilityMode()
+    {
+        return false;
+    }
+
+    /**
+     * @return true if the code reads this version in storage compatibility mode HCD_1, but the releases of that mode
+     * don't, so that a downgrade to them isn't possible while it exists
+     */
+    public boolean isNewerThanStorageCompatibilityMode()
+    {
+        return false;
+    }
 
     abstract public boolean isCompatibleForStreaming();
 
@@ -143,4 +178,24 @@ public abstract class Version
     {
         return Objects.hash(version, format.name());
     }
+
+    // the fields below are present only in DSE but we do not use them here; though in order to be able to read
+    // DSE sstables we need to at least skip that data
+    public abstract boolean hasZeroCopyMetadata();
+
+    public abstract boolean hasIncrementalNodeSyncMetadata();
+
+    // TODO TBD
+    public abstract boolean hasMaxColumnValueLengths();
+
+    public abstract ByteComparable.Version getByteComparableVersion();
+
+    /**
+     * Whether we expect that sstable has explicitly frozen tuples in its {@link org.apache.cassandra.db.SerializationHeader}.
+     * If {@code false}, we don't try to fix non-frozen tuples that are not types of dropped columns and fail loading
+     * the sstable. If {@code true}, we try to fix non-frozen tuples and load the sstable.
+     *
+     * See <a href="https://github.com/riptano/cndb/issues/8696">this</a> for reference.
+     */
+    public abstract boolean hasImplicitlyFrozenTuples();
 }

@@ -18,6 +18,10 @@
 
 package org.apache.cassandra.tools;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,9 +32,12 @@ import org.hamcrest.CoreMatchers;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThat;
 
 public class BulkLoaderTest extends OfflineToolUtils
@@ -213,5 +220,27 @@ public class BulkLoaderTest extends OfflineToolUtils
         var result = new ArrayList<>(Arrays.asList(ALLOWED_BULK_LOADER_THREADS));
         Collections.addAll(result, optionalThreads);
         return result.toArray(String[]::new);
+    }
+
+    @Test(expected = NoHostAvailableException.class)
+    public void testBulkLoader_StreamEntireSSTables() throws Throwable
+    {
+        File config = new File(Paths.get(".", "test", "conf", "cassandra.yaml").normalize());
+        Path noEntireSSTables = Files.createTempFile("cassandra", ".yaml");
+        noEntireSSTables.toFile().deleteOnExit();
+        Files.write(noEntireSSTables, (new String(Files.readAllBytes(config.toPath()), StandardCharsets.UTF_8) + "\nstream_entire_sstables: false\n")
+                                      .replace("stream_entire_sstables: true\n", "")
+                                      .getBytes(StandardCharsets.UTF_8));
+        ToolResult tool = ToolRunner.invokeClass(BulkLoader.class,
+                                                 "-d",
+                                                 "127.9.9.1:9041",
+                                                 "-f",
+                                                 noEntireSSTables.toString(),
+                                                 OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
+        assertEquals(-1, tool.getExitCode());
+        assertFalse(DatabaseDescriptor.streamEntireSSTables());
+        // the configuration sets no storage_compatibility_mode
+        assertEquals(StorageCompatibilityMode.HCD_1, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        throw tool.getException().getCause().getCause().getCause();
     }
 }

@@ -19,18 +19,30 @@ package org.apache.cassandra.index.sai.metrics;
 
 import java.util.concurrent.TimeUnit;
 
+import io.github.jbellis.jvector.graph.SearchResult;
+
 /**
  * Listener that gets notified during storage-attached index query execution.
  */
 public interface QueryEventListener
 {
     /**
-     * Collector for balanced tree file related metrics.
+     * Returns listener for bkd index events.
      */
-    interface BalancedTreeEventListener
+    BKDIndexEventListener bkdIndexEventListener();
+
+    /**
+     * Returns listener for trie index events.
+     */
+    TrieIndexEventListener trieIndexEventListener();
+
+    /**
+     * Collector for kd-tree index file related metrics.
+     */
+    interface BKDIndexEventListener
     {
         /**
-         * Per-segment balanced tree index intersection time in given units. Recorded when intersection completes.
+         * Per-segment kd-tree index intersection time in given units. Recorded when intersection completes.
          */
         void onIntersectionComplete(long intersectionTotalTime, TimeUnit unit);
 
@@ -40,17 +52,17 @@ public interface QueryEventListener
         void onIntersectionEarlyExit();
 
         /**
-         * How many balanced tree posting list were matched during the intersection.
+         * How many bkd posting list were matched during the intersection.
          */
         void postingListsHit(int count);
 
         /**
-         * When query potentially matches value range within a segment, and we need to do a traversal.
+         * When query potentially matches value range within a segment and we need to do a traversal.
          */
         void onSegmentHit();
 
         /**
-         * Returns events listener for balanced tree postings.
+         * Returns events listener for bkd postings.
          */
         PostingListEventListener postingListEventListener();
     }
@@ -58,7 +70,7 @@ public interface QueryEventListener
     interface TrieIndexEventListener
     {
         /**
-         * When query potentially matches value range within a segment, and we need to do a traversal.
+         * When query potentially matches value range within a segment and we need to do a traversal.
          */
         void onSegmentHit();
 
@@ -93,12 +105,27 @@ public interface QueryEventListener
             @Override
             public void onAdvance()
             {
+
             }
 
             @Override
             public void postingDecoded(long postingsDecoded)
             {
+
             }
         };
+    }
+
+    interface VectorIndexEventListener
+    {
+        void onGraphLoaded(long quantizationBytes, long ordinalsMapCachedBytes, long vectorsLoaded);
+
+        void onGraphClosed(long pqBytes, long ordinalsMapCachedBytes, long vectorsLoaded);
+
+        void onSearchResult(SearchResult result, long latencyNs, boolean isResume);
+
+        void onBruteForceNodesVisited(int visited);
+
+        void onBruteForceNodesReranked(int visited);
     }
 }

@@ -37,6 +37,7 @@ import org.apache.cassandra.cql3.Operation;
 import org.apache.cassandra.cql3.Operations;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.RowUpdateBuilder;
 import org.apache.cassandra.cql3.StatementSource;
@@ -58,8 +59,16 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.txn.TxnReferenceOperation;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 
@@ -77,7 +86,8 @@ public class UpdateStatement extends ModificationStatement
 
     private static final Constants.Value EMPTY = new Constants.Value(ByteBufferUtil.EMPTY_BYTE_BUFFER);
 
-    private UpdateStatement(StatementType type,
+    private UpdateStatement(String queryString,
+                            StatementType type,
                             VariableSpecifications bindVariables,
                             TableMetadata metadata,
                             Operations operations,
@@ -86,13 +96,13 @@ public class UpdateStatement extends ModificationStatement
                             Attributes attrs,
                             StatementSource source)
     {
-        super(type, bindVariables, metadata, operations, restrictions, conditions, attrs, source);
+        super(queryString, type, bindVariables, metadata, operations, restrictions, conditions, attrs, source);
     }
 
     @Override
     protected ModificationStatement withOperations(Operations operations)
     {
-        return new UpdateStatement(type, bindVariables, metadata, operations, restrictions, conditions, attrs, source);
+        return new UpdateStatement(getRawCQLStatement(), type, bindVariables, metadata, operations, restrictions, conditions, attrs, source);
     }
 
     @Override
@@ -145,6 +155,35 @@ public class UpdateStatement extends ModificationStatement
     public void addUpdateForKey(PartitionUpdate.Builder update, Slice slice, RowUpdateBuilder builder)
     {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        ResultMessage result = super.execute(state, options, requestTime);
+
+        if (result == null)
+            result = new ResultMessage.Void();
+
+        RequestSensors sensors = RequestTracker.instance.get();
+        Context context = Context.from(this.metadata());
+        if (sensors != null)
+        {
+            sensors.syncAllSensors();
+
+            Context requestContext = Context.from(sensors);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, context, Type.INDEX_WRITE_BYTES);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
+            // CAS updates incorporate read sensors (Paxos read phase bytes + precondition read execution time)
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
+        }
+
+        return result;
     }
 
     public static class ParsedInsert extends ModificationStatement.Parsed
@@ -239,7 +278,8 @@ public class UpdateStatement extends ModificationStatement
                                                                            false,
                                                                            false);
 
-            return new UpdateStatement(type,
+            return new UpdateStatement(rawCQLStatement,
+                                       type,
                                        bindVariables,
                                        metadata,
                                        operations,
@@ -315,7 +355,8 @@ public class UpdateStatement extends ModificationStatement
                                                                            false,
                                                                            false);
 
-            return new UpdateStatement(type,
+            return new UpdateStatement(rawCQLStatement,
+                                       type,
                                        bindVariables,
                                        metadata,
                                        operations,
@@ -440,7 +481,8 @@ public class UpdateStatement extends ModificationStatement
                                                                  conditions,
                                                                  attrs);
 
-            return new UpdateStatement(type,
+            return new UpdateStatement(rawCQLStatement,
+                                       type,
                                        bindVariables,
                                        metadata,
                                        operations,

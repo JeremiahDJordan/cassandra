@@ -34,6 +34,7 @@ import org.apache.cassandra.db.partitions.PartitionStatisticsCollector;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.Reducer;
 
 /**
  * Static utilities to work on Row objects.
@@ -104,9 +105,8 @@ public abstract class Rows
      *
      * @param row the row for which to collect stats.
      * @param collector the stats collector.
-     * @return the total number of cells in {@code row}.
      */
-    public static int collectStats(Row row, PartitionStatisticsCollector collector)
+    public static void collectStats(Row row, PartitionStatisticsCollector collector)
     {
         assert !row.isEmpty();
 
@@ -116,7 +116,26 @@ public abstract class Rows
         long result = row.accumulate(StatsAccumulation::accumulateOnColumnData, collector, 0);
 
         collector.updateColumnSetPerRow(StatsAccumulation.unpackColumnCount(result));
-        return StatsAccumulation.unpackCellCount(result);
+    }
+
+    public static long collectMaxTimestamp(Row row)
+    {
+        long maxTimestamp = row.primaryKeyLivenessInfo().timestamp();
+        for (ColumnData cd : row)
+        {
+            if (cd.column().isSimple())
+            {
+                maxTimestamp = Math.max(maxTimestamp, ((Cell<?>)cd).timestamp());
+            }
+            else
+            {
+                ComplexColumnData complexData = (ComplexColumnData)cd;
+                maxTimestamp = Math.max(maxTimestamp, complexData.complexDeletion().markedForDeleteAt());
+                for (Cell<?> cell : complexData)
+                    maxTimestamp = Math.max(maxTimestamp, cell.timestamp());
+            }
+        }
+        return maxTimestamp;
     }
 
     /**
@@ -152,7 +171,7 @@ public abstract class Rows
         for (Row row : inputs)
             inputIterators.add(row == null ? Collections.emptyIterator() : row.iterator());
 
-        Iterator<?> iter = MergeIterator.get(inputIterators, ColumnData.comparator, new MergeIterator.Reducer<ColumnData, Object>()
+        Iterator<?> iter = MergeIterator.get(inputIterators, ColumnData.comparator, new Reducer<ColumnData, Object>()
         {
             ColumnData mergedData;
             ColumnData[] inputDatas = new ColumnData[inputs.length];
@@ -164,7 +183,7 @@ public abstract class Rows
                     inputDatas[idx - 1] = current;
             }
 
-            protected Object getReduced()
+            public Object getReduced()
             {
                 for (int i = 0 ; i != inputDatas.length ; i++)
                 {
@@ -226,7 +245,7 @@ public abstract class Rows
                 return null;
             }
 
-            protected void onKeyChange()
+            public void onKeyChange()
             {
                 mergedData = null;
                 Arrays.fill(inputDatas, null);
@@ -237,14 +256,9 @@ public abstract class Rows
             iter.next();
     }
 
-    public static Row merge(Row existing, Row update)
-    {
-        return merge(existing, update, ColumnData.noOp);
-    }
-
     /**
-     * Merges two rows. In addition to reconciling the cells in each row, the liveness info, and deletion times for
-     * the row and complex columns are also merged.
+     * Merges two rows into a new one. In addition to reconciling the cells in each row, the liveness info, and deletion
+     * times for the row and complex columns are also merged.
      * <p>
      * Note that this method assumes that the provided rows can meaningfully be reconciled together. That is,
      * that the rows share the same clustering value, and belong to the same partition.
@@ -254,11 +268,75 @@ public abstract class Rows
      *
      * @return the row resulting from the merge.
      */
-    public static Row merge(Row existing, Row update, ColumnData.PostReconciliationFunction onReconcile)
+    public static Row merge(Row existing, Row update)
     {
-        assert existing instanceof BTreeRow;
-        assert update instanceof BTreeRow;
-        return BTreeRow.merge((BTreeRow) existing, (BTreeRow) update, onReconcile);
+        if (existing.getClass() == update.getClass())
+            return existing.mergeWith(update);
+        else
+            return mergeRowsGeneric(existing, update);
+    }
+
+    private static Row mergeRowsGeneric(Row existing, Row update)
+    {
+        Row.Builder builder = BTreeRow.sortedBuilder();
+        Clustering<?> clustering = existing.clustering();
+        builder.newRow(clustering);
+
+        LivenessInfo existingInfo = existing.primaryKeyLivenessInfo();
+        LivenessInfo updateInfo = update.primaryKeyLivenessInfo();
+        LivenessInfo mergedInfo = existingInfo.supersedes(updateInfo) ? existingInfo : updateInfo;
+
+        Row.Deletion rowDeletion = existing.deletion().supersedes(update.deletion()) ? existing.deletion() : update.deletion();
+
+        if (rowDeletion.deletes(mergedInfo))
+            mergedInfo = LivenessInfo.EMPTY;
+        else if (rowDeletion.isShadowedBy(mergedInfo))
+            rowDeletion = Row.Deletion.LIVE;
+
+        builder.addPrimaryKeyLivenessInfo(mergedInfo);
+        builder.addRowDeletion(rowDeletion);
+
+        DeletionTime deletion = rowDeletion.time();
+
+        Iterator<ColumnData> a = existing.iterator();
+        Iterator<ColumnData> b = update.iterator();
+        ColumnData nexta = a.hasNext() ? a.next() : null, nextb = b.hasNext() ? b.next() : null;
+        while (nexta != null || nextb != null)
+        {
+            int comparison = nexta == null ? 1 : nextb == null ? -1 : nexta.column.compareTo(nextb.column);
+            ColumnData cura = comparison <= 0 ? nexta : null;
+            ColumnData curb = comparison >= 0 ? nextb : null;
+            ColumnMetadata column = getColumnMetadata(cura, curb);
+            if (column.isSimple())
+            {
+                Cell<?> merged = Cells.reconcile((Cell<?>) cura, (Cell<?>) curb);
+                if (!deletion.deletes(merged))
+                    builder.addCell(merged);
+            }
+            else
+            {
+                ComplexColumnData existingData = (ComplexColumnData) cura;
+                ComplexColumnData updateData = (ComplexColumnData) curb;
+
+                DeletionTime existingDt = existingData == null ? DeletionTime.LIVE : existingData.complexDeletion();
+                DeletionTime updateDt = updateData == null ? DeletionTime.LIVE : updateData.complexDeletion();
+                DeletionTime maxDt = existingDt.supersedes(updateDt) ? existingDt : updateDt;
+                if (maxDt.supersedes(deletion))
+                    builder.addComplexDeletion(column, maxDt);
+                else
+                    maxDt = deletion;
+
+                Iterator<Cell<?>> existingCells = existingData == null ? null : existingData.iterator();
+                Iterator<Cell<?>> updateCells = updateData == null ? null : updateData.iterator();
+                Cells.reconcileComplex(column, existingCells, updateCells, maxDt, builder);
+            }
+
+            if (cura != null)
+                nexta = a.hasNext() ? a.next() : null;
+            if (curb != null)
+                nextb = b.hasNext() ? b.next() : null;
+        }
+        return builder.build();
     }
 
     /**
@@ -332,5 +410,23 @@ public abstract class Rows
         }
         Row row = builder.build();
         return row != null && !row.isEmpty() ? row : null;
+    }
+
+    /**
+     * Returns the {@code ColumnMetadata} to use for merging the columns.
+     * If the 2 column metadata are different the latest one will be returned.
+     */
+    private static ColumnMetadata getColumnMetadata(ColumnData cura, ColumnData curb)
+    {
+        if (cura == null)
+            return curb.column;
+
+        if (curb == null)
+            return cura.column;
+
+        if (ColumnMetadataVersionComparator.INSTANCE.compare(cura.column, curb.column) >= 0)
+            return cura.column;
+
+        return curb.column;
     }
 }

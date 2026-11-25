@@ -112,6 +112,8 @@ import org.apache.cassandra.net.SimulatedMessageDelivery.SimulatedMessageReceive
 import org.apache.cassandra.repair.RepairGenerators.PreviewType;
 import org.apache.cassandra.repair.RepairGenerators.RepairType;
 import org.apache.cassandra.repair.messages.RepairMessage;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.Completable;
@@ -165,6 +167,7 @@ import picocli.CommandLine;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ACCORD_REPAIR_RANGE_STEP_UPDATE_INTERVAL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLOCK_GLOBAL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION;
+import static org.apache.cassandra.net.Verb.*;
 
 public abstract class FuzzTestBase extends CQLTester.InMemory
 {
@@ -236,9 +239,9 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
             }
 
             @Override
-            public ScheduledExecutorPlus scheduled(boolean executeOnShutdown, String name, int priority, SimulatorSemantics simulatorSemantics)
+            public ScheduledExecutorPlus scheduled(boolean executeOnShutdown, String name, int priority, SimulatorSemantics simulatorSemantics, int threads)
             {
-                return delegate.scheduled(executeOnShutdown, name, priority, simulatorSemantics);
+                return delegate.scheduled(executeOnShutdown, name, priority, simulatorSemantics, threads);
             }
 
             private boolean shouldMock()
@@ -293,6 +296,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
         // set the repair rcp timeout high so we don't hit it... this class is mostly testing repair reaching success
         // so don't want to deal with unlucky histories...
         DatabaseDescriptor.setRepairRpcTimeout(TimeUnit.DAYS.toMillis(1));
+        DatabaseDescriptor.setRepairPrepareMessageTimeout(TimeUnit.DAYS.toMillis(1));
 
         // make sure accord is enabled as accord has custom repair steps
         DatabaseDescriptor.setAccordTransactionsEnabled(true);
@@ -364,27 +368,26 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
                     allowDrop.add(message.id());
                     return Faults.DROPPED;
                 }
-                switch (message.verb())
-                {
-                    // these messages are not resilent to ephemeral issues
-                    case STATUS_REQ:
-                    case STATUS_RSP:
+                Verb verb = message.verb();
+                // these messages are not resilent to ephemeral issues
+                if (verb.equals(STATUS_REQ)
+                    || verb.equals(STATUS_RSP)
                     // paxos repair does not support faults and will cause a TIMEOUT error, failing the repair
-                    case PAXOS2_CLEANUP_COMPLETE_REQ:
-                    case PAXOS2_CLEANUP_REQ:
-                    case PAXOS2_CLEANUP_RSP2:
-                    case PAXOS2_CLEANUP_START_PREPARE_REQ:
-                    case PAXOS2_CLEANUP_FINISH_PREPARE_REQ:
-                        noFaults.add(message.id());
-                        return Faults.NONE;
-                    default:
-                        if (noFaults.contains(message.id())) return Faults.NONE;
-                        if (allowDrop.contains(message.id())) return Faults.DROPPED;
-                        // was a new message added and the test not updated?
-                        IllegalStateException e = new IllegalStateException("Verb: " + message.verb());
-                        cluster.failures.add(e);
-                        throw e;
+                    || verb.equals(PAXOS2_CLEANUP_COMPLETE_REQ)
+                    || verb.equals(PAXOS2_CLEANUP_REQ)
+                    || verb.equals(PAXOS2_CLEANUP_RSP2)
+                    || verb.equals(PAXOS2_CLEANUP_START_PREPARE_REQ)
+                    || verb.equals(PAXOS2_CLEANUP_FINISH_PREPARE_REQ))
+                {
+                    noFaults.add(message.id());
+                    return Faults.NONE;
                 }
+                if (noFaults.contains(message.id())) return Faults.NONE;
+                if (allowDrop.contains(message.id())) return Faults.DROPPED;
+                // was a new message added and the test not updated?
+                IllegalStateException e = new IllegalStateException("Verb: " + message.verb());
+                cluster.failures.add(e);
+                throw e;
             }
         });
     }
@@ -668,12 +671,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
             Stage.MISC.unsafeSetExecutor(orderedExecutor);
             Stage.INTERNAL_RESPONSE.unsafeSetExecutor(unorderedScheduled);
             Mockito.when(failureDetector.isAlive(Mockito.any())).thenReturn(true);
-            Thread expectedThread = Thread.currentThread();
-            NoSpamLogger.unsafeSetClock(() -> {
-                if (Thread.currentThread() != expectedThread)
-                    throw new AssertionError("NoSpamLogger.Clock accessed outside of fuzzing...");
-                return globalExecutor.nanoTime();
-            });
+            NoSpamLogger.unsafeSetClock(globalExecutor::nanoTime);
 
             int numNodes = rs.nextInt(3, 10);
             List<String> dcs = Gens.lists(IDENTIFIER_GEN).unique().ofSizeBetween(1, Math.min(10, numNodes)).next(rs);
@@ -710,7 +708,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
                 state.addApplicationState(ApplicationState.RACK, valueFactory.rack(rack));
                 state.addApplicationState(ApplicationState.RELEASE_VERSION, valueFactory.releaseVersion());
 
-                gossiper.endpoints.put(addressAndPort, state);
+                gossiper.addEndpointState(addressAndPort, state);
 
                 Node node = new Node(hostId, addressAndPort, Collections.singletonList(token), new Messaging(addressAndPort));
                 nodes.put(addressAndPort, node);
@@ -814,6 +812,12 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
         private class Gossip implements IGossiper
         {
             private final Map<InetAddressAndPort, EndpointState> endpoints = new HashMap<>();
+            private void addEndpointState(InetAddressAndPort endpoint, EndpointState state)
+            {
+                state.maybeSetUpdater(update -> Nodes.updateLocalOrPeer(endpoint, update, false, true));
+                state.maybeUpdate();
+                endpoints.put(endpoint, state);
+            }
 
             @Override
             public void register(IEndpointStateChangeSubscriber subscriber)
@@ -902,25 +906,30 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
                     @Override
                     public void doVerb(Message message) throws IOException
                     {
-                        switch (message.verb())
+                        Verb verb = message.verb();
+                        if (verb.equals(PAXOS2_CLEANUP_START_PREPARE_REQ))
                         {
-                            case PAXOS2_CLEANUP_START_PREPARE_REQ:
-                                paxosStartPrepareCleanup.doVerb(message);
-                                break;
-                            case PAXOS2_CLEANUP_REQ:
-                                paxosCleanupRequestIVerbHandler.doVerb(message);
-                                break;
-                            case PAXOS2_CLEANUP_FINISH_PREPARE_REQ:
-                                paxosFinishPrepareCleanup.doVerb(message);
-                                break;
-                            case PAXOS2_CLEANUP_RSP2:
-                                paxosCleanupResponse.doVerb(message);
-                                break;
-                            case PAXOS2_CLEANUP_COMPLETE_REQ:
-                                paxosCleanupComplete.doVerb(message);
-                                break;
-                            default:
-                                repairVerbHandler.doVerb(message);
+                            paxosStartPrepareCleanup.doVerb(message);
+                        }
+                        else if (verb.equals(PAXOS2_CLEANUP_REQ))
+                        {
+                            paxosCleanupRequestIVerbHandler.doVerb(message);
+                        }
+                        else if (verb.equals(PAXOS2_CLEANUP_FINISH_PREPARE_REQ))
+                        {
+                            paxosFinishPrepareCleanup.doVerb(message);
+                        }
+                        else if (verb.equals(PAXOS2_CLEANUP_RSP2))
+                        {
+                            paxosCleanupResponse.doVerb(message);
+                        }
+                        else if (verb.equals(PAXOS2_CLEANUP_COMPLETE_REQ))
+                        {
+                            paxosCleanupComplete.doVerb(message);
+                        }
+                        else
+                        {
+                            repairVerbHandler.doVerb(message);
                         }
                     }
                 });

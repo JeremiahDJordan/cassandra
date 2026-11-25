@@ -25,7 +25,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
+import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -38,6 +40,7 @@ import org.apache.cassandra.db.KeyspaceNotDefinedException;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.locator.LocalStrategy;
@@ -92,6 +95,14 @@ public interface SchemaProvider
         return distributedKeyspaces().filter(keyspace -> keyspace.params.replication.klass != LocalStrategy.class);
     }
 
+    /**
+     * Returns keyspaces that partition data across the ring.
+     */
+    default Keyspaces getPartitionedKeyspaces()
+    {
+        return distributedKeyspaces().filter(keyspace -> keyspace.replicationStrategy.isPartitioned());
+    }
+
     default TableMetadata validateTable(String keyspaceName, String tableName)
     {
         if (tableName.isEmpty())
@@ -133,6 +144,12 @@ public interface SchemaProvider
 
     @Nullable
     Keyspace getKeyspaceInstance(String keyspaceName);
+
+    default Keyspace maybeAddKeyspaceInstance(String keyspaceName, Supplier<Keyspace> loadFunction) throws UnknownKeyspaceException
+    {
+        Keyspace keyspace = getKeyspaceInstance(keyspaceName);
+        return keyspace != null ? keyspace : loadFunction.get();
+    }
 
     @Nullable
     KeyspaceMetadata getKeyspaceMetadata(String keyspaceName);
@@ -182,6 +199,7 @@ public interface SchemaProvider
         return metadata.getColumn(name);
     }
 
+    @Nonnull
     default TableMetadata getExistingTableMetadata(TableId id) throws UnknownTableException
     {
         TableMetadata metadata = getTableMetadata(id);

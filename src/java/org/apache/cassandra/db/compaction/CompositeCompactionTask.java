@@ -21,9 +21,11 @@ package org.apache.cassandra.db.compaction;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Predicate;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.Throwables;
 
 /// A composition of several compaction tasks into one. This object executes the given tasks sequentially and
@@ -36,7 +38,7 @@ public class CompositeCompactionTask extends AbstractCompactionTask
 
     public CompositeCompactionTask(AbstractCompactionTask first)
     {
-        super(first.cfs, first.cfs.getTracker().tryModify(Collections.emptyList(), OperationType.COMPACTION));
+        super(first.realm, first.realm.tryModify(Collections.emptyList(), OperationType.COMPACTION));
         tasks = new ArrayList<>();
         addTask(first);
     }
@@ -49,21 +51,38 @@ public class CompositeCompactionTask extends AbstractCompactionTask
     }
 
     @Override
-    protected void executeInternal(ActiveCompactionsTracker tracker)
+    protected void runMayThrow() throws Exception
     {
         // Run all tasks in sequence, regardless if any of them fail.
-        Throwables.perform(tasks.stream().map(x -> () -> x.execute(tracker)));
+        Throwable accumulate = null;
+        for (AbstractCompactionTask task : tasks)
+        {
+            accumulate = Throwables.perform(accumulate, () -> task.execute(opObserver));
+            // The previous operation may have completed due to a requested stop. We do not stop other tasks in our
+            // list if that is the case, because if the tasks are related, the [SharedTableOperation] will have already
+            // requested a stop from the other components as well. If we stopped the other tasks here, we may
+            // overrespond to a user's request to stop an individual operation.
+            // On the other hand, [CompactionManager] sometimes requests a stop of all ongoing operations e.g. to
+            // initiate a table drop. Such requests, however, do not affect tasks in the executor queue; as this class
+            // is acting similarly to an executor queue, we do not apply such stop requests to the remaining tasks
+            // either.
+        }
+        Throwables.maybeFail(accumulate);
     }
 
     @Override
-    protected void runMayThrow() throws Exception {
-        throw new IllegalStateException("CompositeCompactionTask should be run through execute");
-    }
-
-    @Override
-    public void rejected()
+    public Throwable rejected(Throwable t)
     {
-        Throwables.perform(tasks.stream().map(t -> t::rejected), () -> super.rejected());
+        for (AbstractCompactionTask task : tasks)
+            t = task.rejected(t);
+        return super.rejected(t);
+    }
+
+    @Override
+    public boolean cancelIfAffects(CompactionRealm realm, Predicate<SSTableReader> sstablePredicate, TableOperation.StopTrigger trigger)
+    {
+        // Leave cancellation to the individual tasks.
+        return false;
     }
 
     @Override
@@ -83,9 +102,23 @@ public class CompositeCompactionTask extends AbstractCompactionTask
     }
 
     @Override
+    public void addObserver(CompactionObserver compObserver)
+    {
+        for (AbstractCompactionTask task : tasks)
+            task.addObserver(compObserver);
+        super.addObserver(compObserver);
+    }
+
+    @Override
     public String toString()
     {
         return "Composite " + tasks;
+    }
+
+    @Override
+    public long getSpaceOverhead()
+    {
+        throw new UnsupportedOperationException("Cannot calculate space overhead for composite tasks");
     }
 
     /// Limit the parallelism of a list of compaction tasks by combining them into a smaller number of composite tasks.
@@ -98,10 +131,12 @@ public class CompositeCompactionTask extends AbstractCompactionTask
 
         List<AbstractCompactionTask> result = new ArrayList<>(parallelismLimit);
         int taskIndex = 0;
-        for (AbstractCompactionTask task : tasks) {
+        for (AbstractCompactionTask task : tasks)
+        {
             if (result.size() < parallelismLimit)
                 result.add(task);
-            else {
+            else
+            {
                 result.set(taskIndex, combineTasks(result.get(taskIndex), task));
                 if (++taskIndex == parallelismLimit)
                     taskIndex = 0;
@@ -121,4 +156,5 @@ public class CompositeCompactionTask extends AbstractCompactionTask
             composite = new CompositeCompactionTask(task1);
         return composite.addTask(task2);
     }
+
 }

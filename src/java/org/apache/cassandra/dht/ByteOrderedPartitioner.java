@@ -208,6 +208,13 @@ public class ByteOrderedPartitioner implements IPartitioner
             Arrays.fill(newToken, i + 1, newToken.length, (byte)-1);
             return new BytesToken(newToken);
         }
+
+        @Override
+        public Token prevValidToken()
+        {
+            throw new UnsupportedOperationException(String.format("Token type %s does not support token allocation.",
+                                                                  getClass().getSimpleName()));
+        }
     }
 
     private ByteOrderedPartitioner() {}

@@ -118,6 +118,54 @@ public interface GuardrailsMBean
     void setSecondaryIndexesEnabled(boolean enabled);
 
     /**
+     * @return The threshold to warn when creating more storage attached indexes per table than threshold. -1 means disabled.
+     */
+    int getStorageAttachedIndexesPerTableWarnThreshold();
+
+    /**
+     * @return The threshold to prevent creating more storage attached indexes per table than threshold. -1 means disabled.
+     */
+    int getStorageAttachedIndexesPerTableFailThreshold();
+
+    /**
+     * @param warn The threshold to warn when creating more storage attached indexes per table than threshold. -1 means disabled.
+     * @param fail The threshold to prevent creating more storage attached indexes per table than threshold. -1 means disabled.
+     */
+    void setStorageAttachedIndexesPerTableThreshold(int warn, int fail);
+
+    /**
+     * @return The threshold to warn when creating more storage attached indexes total than threshold. -1 means disabled.
+     */
+    int getStorageAttachedIndexesTotalWarnThreshold();
+
+    /**
+     * @return The threshold to prevent creating more storage attached indexes total than threshold. -1 means disabled.
+     */
+    int getStorageAttachedIndexesTotalFailThreshold();
+
+    /**
+     * @param warn The threshold to warn when creating more storage attached indexes total than threshold. -1 means disabled.
+     * @param fail The threshold to prevent creating more storage attahced indexes total than threshold. -1 means disabled.
+     */
+    void setStorageAttachedIndexesTotalThreshold(int warn, int fail);
+
+    /**
+     * @return The threshold to warn when creating more trusted custom indexes per table than threshold. -1 means disabled.
+     */
+    int getTrustedIndexesPerTableWarnThreshold();
+
+    /**
+     * @return The threshold to prevent creating more trusted custom indexes per table than threshold. -1 means disabled.
+     */
+    int getTrustedIndexesPerTableFailThreshold();
+
+    /**
+     * @param warn The threshold to warn when creating more trusted custom indexes per table than threshold. -1 means disabled.
+     * @param fail The threshold to prevent creating more trusted custom indexes per table than threshold. -1 means disabled.
+     */
+    void setTrustedIndexesPerTableThreshold(int warn, int fail);
+
+    /**
      * @return The threshold to warn when creating more materialized views per table than threshold.
      * -1 means disabled.
      */
@@ -354,6 +402,18 @@ public interface GuardrailsMBean
     void setGroupByEnabled(boolean enabled);
 
     /**
+     * Returns whether logged batches are allowed.
+     *
+     * @return {@code true} if allowed, {@code false} otherwise.
+     */
+    boolean getLoggedBatchEnabled();
+
+    /**
+     * Sets whether logged batches are allowed.
+     */
+    void setLoggedBatchEnabled(boolean enabled);
+
+    /**
      * Returns whether users can TRUNCATE or DROP TABLE
      *
      * @return {@code true} if allowed, {@code false} otherwise.
@@ -424,6 +484,31 @@ public interface GuardrailsMBean
      * @param failSize The requested byte page size above which to fail, such as {@code 2MiB}. {@code null} disables it.
      */
     void setPageSizeInBytesThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when requesting page with more data (bytes) than threshold, as a string formatted as in,
+     * for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getPageWeightWarnThreshold();
+
+    /**
+     * @return The threshold to fail when requesting page with more data (bytes) than threshold, as a string formatted as in,
+     * for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getPageWeightFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering page weights larger than threshold, as a string formatted
+     *                 as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to fail when encountering page weights larger than threshold, as a string formatted
+     *                 as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled. Triggering a failure emits a log message and a diagnostic
+     *                 event, but it desn't throw an exception interrupting the offending sstable write.
+     */
+    void setPageWeightThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
      * Returns whether list operations that require read before write are allowed.
@@ -855,6 +940,22 @@ public interface GuardrailsMBean
     void setVectorDimensionsThreshold(int warn, int fail);
 
     /**
+     * @return The threshold to warn for the rerank_k parameter, an ANN query option.
+     */
+    int getSaiAnnRerankKWarnThreshold();
+
+    /**
+     * @return The threshold to fail for the rerank_k parameter, an ANN query option.
+     */
+    int getSaiAnnRerankKFailThreshold();
+
+    /**
+     * @param warn The threshold to warn for the rerank_k parameter, an ANN query option.
+     * @param fail The threshold to prevent setting the rerank_k parameter, an ANN query option.
+     */
+    void setSaiAnnRerankKThreshold(int warn, int fail);
+
+    /**
      * @param enabled {@code true} if vector type usage is enabled.
      */
     void setVectorTypeEnabled(boolean enabled);
@@ -1175,7 +1276,7 @@ public interface GuardrailsMBean
     void setNonPartitionRestrictedQueryEnabled(boolean enabled);
 
     /**
-     * @return true if a client warning is emitted for a filtering query with an intersection on mutable columns at a 
+     * @return true if a client warning is emitted for a filtering query with an intersection on mutable columns at a
      *         consistency level requiring coordinator reconciliation
      */
     boolean getIntersectFilteringQueryWarned();
@@ -1283,4 +1384,40 @@ public interface GuardrailsMBean
      * @param fail The threshold to prevent creating a table with a Zstd compression level above it. -1 means disabled.
      */
     void setZstdCompressionLevelThreshold(int warn, int fail);
+
+    /**
+     * @return the warning threshold for the offset rows used in SELECT queries
+     * -1 means disabled.
+     */
+    int getOffsetRowsWarnThreshold();
+
+    /**
+     * @return the failure threshold for the offset rows used in SELECT queries
+     * -1 means disabled.
+     */
+    int getOffsetRowsFailThreshold();
+
+    /**
+     * @param warn the warning threshold for the offset rows used in SELECT queries. -1 means disabled.
+     * @param fail the failure threshold for the offset rows used in SELECT queries. -1 means disabled.
+     */
+    void setOffsetRowsThreshold(int warn, int fail);
+
+    /**
+     * @return the warning threshold for the offset rows used in SELECT queries
+     * -1 means disabled.
+     */
+    int getQueryFiltersWarnThreshold();
+
+    /**
+     * @return the failure threshold for the offset rows used in SELECT queries
+     * -1 means disabled.
+     */
+    int getQueryFiltersFailThreshold();
+
+    /**
+     * @param warn the warning threshold for the offset rows used in SELECT queries. -1 means disabled.
+     * @param fail the failure threshold for the offset rows used in SELECT queries. -1 means disabled.
+     */
+    void setQueryFiltersThreshold(int warn, int fail);
 }

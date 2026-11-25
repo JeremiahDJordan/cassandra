@@ -112,7 +112,7 @@ public class NativeCell extends AbstractCell<NativeData> implements NativeData
                       ByteBuffer value,
                       CellPath path)
     {
-        this(allocator, writeOp, column, timestamp, ttl, deletionTimeLongToUnsignedInteger(localDeletionTime), value, value.remaining(), path);
+        this(allocator, writeOp, column, timestamp, ttl, CellData.deletionTimeLongToUnsignedInteger(localDeletionTime), value, value.remaining(), path);
     }
 
     public NativeCell(AddressBasedAllocator allocator,
@@ -128,7 +128,8 @@ public class NativeCell extends AbstractCell<NativeData> implements NativeData
         super(column);
         long size = offHeapSizeWithoutPath(valueLength);
 
-        assert column.isComplex() == (path != null);
+        // Trie-backed rows store path-less cells.
+        // assert column.isComplex() == (path != null);
         if (path != null)
         {
             assert path.size() == 1 : String.format("Expected path size to be 1 but was not; %s", path);
@@ -258,6 +259,12 @@ public class NativeCell extends AbstractCell<NativeData> implements NativeData
     }
 
     @Override
+    public Cell<?> withPath(CellPath path)
+    {
+        return new BufferCell(column, timestamp(), ttl(), localDeletionTime(), byteBufferValue(), path);
+    }
+
+    @Override
     public long unsharedHeapSizeExcludingData()
     {
         return EMPTY_SIZE;
@@ -277,7 +284,7 @@ public class NativeCell extends AbstractCell<NativeData> implements NativeData
     }
 
     @Override
-    protected int localDeletionTimeAsUnsignedInt()
+    public int localDeletionTimeAsUnsignedInt()
     {
         return NativeEndianMemoryUtil.getInt(peer + DELETION);
     }

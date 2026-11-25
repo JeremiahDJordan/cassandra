@@ -19,7 +19,9 @@
 package org.apache.cassandra.service.paxos;
 
 import java.io.IOException;
+import java.util.Set;
 
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -29,6 +31,13 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.ReplicaWarnings;
 import org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.KeyMigrationState;
 import org.apache.cassandra.service.paxos.Commit.Agreed;
 import org.apache.cassandra.service.paxos.PaxosPrepare.Rejected;
@@ -60,7 +69,7 @@ public class PaxosCommitAndPrepare
         return prepare;
     }
 
-    private static class Request extends PaxosPrepare.AbstractRequest<Request>
+    static class Request extends PaxosPrepare.AbstractRequest<Request>
     {
         final Agreed commit;
 
@@ -70,7 +79,7 @@ public class PaxosCommitAndPrepare
             this.commit = commit;
         }
 
-        private Request(Agreed commit, Ballot ballot, Paxos.Electorate electorate, DecoratedKey partitionKey, TableMetadata table, boolean isWrite, boolean isForRecovery)
+        Request(Agreed commit, Ballot ballot, Paxos.Electorate electorate, DecoratedKey partitionKey, TableMetadata table, boolean isWrite, boolean isForRecovery)
         {
             super(ballot, electorate, partitionKey, table, isWrite, isForRecovery);
             this.commit = commit;
@@ -128,11 +137,40 @@ public class PaxosCommitAndPrepare
         {
             ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
 
+            // Initialize the sensor and set ExecutorLocals.
+            // This handler performs a commit (user-table write) followed by a prepare (system.paxos write
+            // with optional user-table precondition read), so it combines the sensor sets of both
+            // PaxosCommit.RequestHandler and PaxosPrepare.RequestHandler:
+            // - INDEX_WRITE_BYTES: user-table index writes triggered by the commit phase
+            // - READ_BYTES / READ_EXECUTION_TIME: system.paxos read (loadPaxosState) and optional precondition read
+            // - WRITE_BYTES / WRITE_EXECUTION_TIME: system.paxos and user-table writes
+            RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(message.payload.table.keyspace));
+            Context context = Context.from(message.payload.table);
+            sensors.registerSensor(context, Type.READ_BYTES);
+            sensors.registerSensor(context, Type.WRITE_BYTES);
+            sensors.registerSensor(context, Type.INDEX_WRITE_BYTES);
+            sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.INTERNODE_BYTES);
+            sensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
+            RequestTracker.instance.set(sensors);
+
             PaxosPrepare.Response response = execute(message.payload, message.from());
-            if (response == null)
-                MessagingService.instance().respondWithFailure(UNKNOWN, message);
+
+            // calculate outbound internode bytes before adding the sensor to the response
+            if (response != null)
+            {
+                Message.Builder<PaxosPrepare.Response> reply = message.responseWithBuilder(response);
+                int size = reply.currentPayloadSize(MessagingService.current_version);
+                sensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
+                sensors.syncAllSensors();
+                SensorsCustomParams.addSensorsToInternodeResponse(sensors, reply);
+                MessagingService.instance().send(reply.build(), message.from());
+            }
             else
-                MessagingService.instance().respond(response, message);
+            {
+                MessagingService.instance().respondWithFailure(UNKNOWN, message);
+            }
         }
 
         private static PaxosPrepare.Response execute(Request request, InetAddressAndPort from)
@@ -152,7 +190,17 @@ public class PaxosCommitAndPrepare
 
             try (PaxosState state = PaxosState.get(commit))
             {
-                state.commit(commit);
+                // The next round's coordinator is where this apply came from -- possibly another datacenter.
+                // the commit is another proposer's, whose client isn't this request's
+                Object previousWarnings = ReplicaWarnings.capture();
+                try
+                {
+                    state.commit(commit, WriteOrigin.fromPeer(from));
+                }
+                finally
+                {
+                    ReplicaWarnings.restore(previousWarnings);
+                }
                 return PaxosPrepare.RequestHandler.execute(request, state, cm);
             }
         }

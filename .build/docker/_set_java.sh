@@ -56,8 +56,14 @@ fi
 ################################
 
 if grep "^ID=" /etc/os-release | grep -q 'debian\|ubuntu' ; then
-    sudo update-alternatives --set java /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/java
-    sudo update-alternatives --set javac /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/javac
+    if [ -d "/usr/lib/jvm/temurin-${java_version}" ] ; then
+        # JDKs installed from tarballs are registered with update-alternatives only
+        sudo update-alternatives --set java /usr/lib/jvm/temurin-${java_version}/bin/java
+        sudo update-alternatives --set javac /usr/lib/jvm/temurin-${java_version}/bin/javac
+    else
+        sudo update-alternatives --set java /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/java
+        sudo update-alternatives --set javac /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/javac
+    fi
 else
     sudo alternatives --set java $(alternatives --display java | grep "family java-${java_version}-openjdk" | cut -d' ' -f1)
     sudo alternatives --set javac $(alternatives --display javac | grep "family java-${java_version}-openjdk" | cut -d' ' -f1)

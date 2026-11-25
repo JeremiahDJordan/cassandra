@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -65,10 +66,15 @@ public class ToolRunner
 {
     protected static final Logger logger = LoggerFactory.getLogger(ToolRunner.class);
 
+    // SnakeYAML logs every duplicate config key it accepts to stderr through java.util.logging, and test configs such as
+    // test-latest's are built by concatenating yaml files that override earlier keys.
     public static final ImmutableList<String> DEFAULT_CLEANERS = ImmutableList.of("(?im)^picked up.*\\R",
                                                                                   "(?im)^.*package jdk.internal.util.jar not in java.base*\\R",
                                                                                   "(?im)^.*Not generating a deterministic id for table.*\\R",
-                                                                                  "(?im)^.*`USE <keyspace>` with prepared statements is.*\\R");
+                                                                                  "(?im)^.*`USE <keyspace>` with prepared statements is.*\\R",
+                                                                                  "(?m)^.* org\\.yaml\\.snakeyaml\\.internal\\.Logger warn\\R",
+                                                                                  "(?m)^WARNING: duplicate keys found : .*\\R");
+    private static final ImmutableList<String> STDOUT_CLEANERS = ImmutableList.of("^DEBUG .*\\R");
 
     public static int runClassAsTool(String clazz, String... args)
     {
@@ -266,6 +272,9 @@ public class ToolRunner
         ProcessBuilder pb = new ProcessBuilder(args);
         if (env != null && !env.isEmpty())
             pb.environment().putAll(env);
+        String jvmOpts = pb.environment().getOrDefault("JVM_OPTS", "") + " -Dcassandra.disable_tcactive_openssl=true";
+        pb.environment().put("JVM_OPTS", jvmOpts);
+
         try
         {
             return new ForkedObservableTool(pb.start(), stdin, args);
@@ -607,10 +616,14 @@ public class ToolRunner
          */
         public String getCleanedStderr(List<String> regExpCleaners)
         {
-            String sanitizedStderr = getStderr();
+            return applyCleaners(getStderr(), regExpCleaners);
+        }
+
+        private static String applyCleaners(String input, List<String> regExpCleaners)
+        {
             for (String regExp : regExpCleaners)
-                sanitizedStderr = sanitizedStderr.replaceAll(regExp, "");
-            return sanitizedStderr;
+                input = input.replaceAll(regExp, "");
+            return input;
         }
 
         /**
@@ -623,6 +636,11 @@ public class ToolRunner
             return getCleanedStderr(DEFAULT_CLEANERS);
         }
 
+        public String getCleanedStdout()
+        {
+            return applyCleaners(getStdout(), STDOUT_CLEANERS);
+        }
+        
         public void assertOnCleanExit()
         {
             assertOnCleanExit(DEFAULT_CLEANERS);
@@ -844,7 +862,23 @@ public class ToolRunner
         {
             if (!process.isAlive())
                 return;
-            process.destroyForcibly();
+            // tool scripts run java as a child of the shell; kill it first so the shell reaps it
+            List<ProcessHandle> descendants = process.descendants().collect(Collectors.toList());
+            descendants.forEach(ProcessHandle::destroyForcibly);
+            try
+            {
+                if (descendants.isEmpty() || !process.waitFor(10, TimeUnit.SECONDS))
+                {
+                    if (!process.destroyForcibly().waitFor(10, TimeUnit.SECONDS))
+                        logger.warn("Process {} did not exit after being destroyed", process.pid());
+                }
+            }
+            catch (InterruptedException e)
+            {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
         }
     }
 

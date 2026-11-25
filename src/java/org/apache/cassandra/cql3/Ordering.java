@@ -18,10 +18,13 @@
 
 package org.apache.cassandra.cql3;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.cql3.terms.Terms;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -68,6 +71,11 @@ public class Ordering
         {
             return columnMetadata;
         }
+
+        public boolean isScored()
+        {
+            return false;
+        }
     }
 
     /**
@@ -75,9 +83,24 @@ public class Ordering
      */
     public static class SingleColumn extends Expression
     {
-        public SingleColumn(ColumnMetadata columnMetadata, TableMetadata tableMetadata)
+        private final Direction direction;
+
+        public SingleColumn(ColumnMetadata columnMetadata, TableMetadata tableMetadata, Direction direction)
         {
             super(columnMetadata, tableMetadata);
+            this.direction = direction;
+        }
+
+        @Override
+        public boolean hasNonClusteredOrdering()
+        {
+            return !columnMetadata.isClusteringColumn();
+        }
+
+        @Override
+        public SingleRestriction toRestriction()
+        {
+            return new SingleColumnRestriction.OrderRestriction(columnMetadata, direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
         }
     }
 
@@ -87,11 +110,25 @@ public class Ordering
     public static class Ann extends Expression
     {
         final Term vectorValue;
+        final Direction direction;
+        // TODO: remove this when we no longer need to downgrade to replicas on version lower than ED SAI that don't
+        //  know about synthetic columns, and the related code in
+        //  - StatementRestrictions.addOrderingRestrictions
+        //  - StorageAttachedIndexSearcher.PrimaryKeyIterator constructor
+        final boolean useSyntheticScore;
 
-        public Ann(ColumnMetadata columnMetadata, TableMetadata tableMetadata, Term vectorValue)
+        public Ann(ColumnMetadata columnMetadata, TableMetadata tableMetadata, Term vectorValue, Direction direction)
         {
             super(columnMetadata, tableMetadata);
             this.vectorValue = vectorValue;
+            this.direction = direction;
+            useSyntheticScore = useSyntheticScore(Version.current(columnMetadata.ksName));
+        }
+
+        public static boolean useSyntheticScore(Version version)
+        {
+            boolean defaultValue = version.onOrAfter(Version.ED);
+            return CassandraRelevantProperties.SAI_ANN_USE_SYNTHETIC_SCORE.getBoolean(defaultValue);
         }
 
         @Override
@@ -107,6 +144,46 @@ public class Ordering
                                          Operator.ANN,
                                          Terms.of(vectorValue), 
                                          false);
+        }
+
+        @Override
+        public boolean isScored()
+        {
+            return useSyntheticScore;
+        }
+    }
+
+    /**
+     * An expression used in BM25 ordering. <code>ORDER BY column BM25 OF value</code>
+     */
+    public static class Bm25 extends Expression
+    {
+        final Term queryValue;
+        final Direction direction;
+
+        public Bm25(ColumnMetadata columnMetadata, TableMetadata tableMetadata, Term queryValue, Direction direction)
+        {
+            super(columnMetadata, tableMetadata);
+            this.queryValue = queryValue;
+            this.direction = direction;
+        }
+
+        @Override
+        public boolean hasNonClusteredOrdering()
+        {
+            return true;
+        }
+
+        @Override
+        public SingleRestriction toRestriction()
+        {
+            return new SingleColumnRestriction.Bm25Restriction(columnMetadata, queryValue);
+        }
+
+        @Override
+        public boolean isScored()
+        {
+            return true;
         }
     }
 
@@ -136,12 +213,12 @@ public class Ordering
          */
         public Ordering bind(TableMetadata table, VariableSpecifications boundNames, Object owner)
         {
-            return new Ordering(expression.bind(table, boundNames, owner), direction);
+            return new Ordering(expression.bind(table, boundNames, owner, direction), direction);
         }
 
         public interface Expression
         {
-            Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner);
+            Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner, Direction direction);
         }
 
         public static class SingleColumn implements Expression
@@ -154,9 +231,9 @@ public class Ordering
             }
 
             @Override
-            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner)
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner, Direction direction)
             {
-                return new Ordering.SingleColumn(table.getExistingColumn(column), table);
+                return new Ordering.SingleColumn(table.getExistingColumn(column), table, direction);
             }
         }
 
@@ -172,16 +249,34 @@ public class Ordering
             }
 
             @Override
-            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner)
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
                 Term value = vectorValue.prepare(table.keyspace, column);
                 value.collectMarkerSpecification(boundNames, owner);
-                return new Ordering.Ann(column, table, value);
+                return new Ordering.Ann(column, table, value, direction);
+            }
+        }
+
+        public static class Bm25 implements Expression
+        {
+            final ColumnIdentifier columnId;
+            final Term.Raw queryValue;
+
+            Bm25(ColumnIdentifier column, Term.Raw queryValue)
+            {
+                this.columnId = column;
+                this.queryValue = queryValue;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Object owner, Direction direction)
+            {
+                ColumnMetadata column = table.getExistingColumn(columnId);
+                Term value = queryValue.prepare(table.keyspace, column);
+                value.collectMarkerSpecification(boundNames, owner);
+                return new Ordering.Bm25(column, table, value, direction);
             }
         }
     }
 }
-
-
-

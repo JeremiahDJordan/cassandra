@@ -24,7 +24,6 @@ import java.nio.ByteBuffer;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -33,6 +32,7 @@ import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat.Components;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -52,7 +52,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
     {
         super(cfs, transaction, outputHandler, options);
 
-        boolean hasIndexFile = sstable.getComponents().contains(Components.PARTITION_INDEX);
+        boolean hasIndexFile = sstable.components().contains(Components.PARTITION_INDEX);
         this.isIndex = cfs.isIndex();
         this.partitionKeyType = cfs.metadata.get().partitionKeyType;
         if (!hasIndexFile)
@@ -87,19 +87,18 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
     }
 
     @Override
-    protected UnfilteredRowIterator withValidation(UnfilteredRowIterator iter, String filename)
+    protected UnfilteredRowIterator withValidation(UnfilteredRowIterator iter, File file)
     {
-        return options.checkData && !isIndex ? UnfilteredRowIterators.withValidation(iter, filename) : iter;
+        return options.checkData && !isIndex ? UnfilteredRowIterators.withValidation(iter, file) : iter;
     }
 
     @Override
     public void scrubInternal(SSTableRewriter writer)
     {
-        if (indexAvailable() && indexIterator.dataPosition() != 0)
+        if (indexAvailable() && indexIterator.dataPosition() != sstable.getDataFileSliceDescriptor().dataStart)
         {
-            outputHandler.warn("First position reported by index should be 0, was " +
-                               indexIterator.dataPosition() +
-                               ", continuing without index.");
+            outputHandler.warn("First position reported by index should be {}, was {}, continuing without index.",
+                               sstable.getDataFileSliceDescriptor().dataStart, indexIterator.dataPosition());
             indexIterator.close();
             indexIterator = null;
         }
@@ -108,8 +107,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
 
         while (!dataFile.isEOF())
         {
-            if (scrubInfo.isStopRequested())
-                throw new CompactionInterruptedException(scrubInfo.getCompactionInfo());
+            scrubInfo.throwIfStopRequested();
 
             // position in a data file where the partition starts
             long dataStart = dataFile.getFilePointer();

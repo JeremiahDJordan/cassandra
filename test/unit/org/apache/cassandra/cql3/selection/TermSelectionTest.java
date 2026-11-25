@@ -19,8 +19,21 @@
 package org.apache.cassandra.cql3.selection;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+
+import com.datastax.driver.core.PreparedStatement;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
+import com.datastax.driver.core.TupleValue;
+import com.datastax.driver.core.UDTValue;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.junit.Test;
 
@@ -33,9 +46,15 @@ import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.TypeParser;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.serializers.CollectionSerializer;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 public class TermSelectionTest extends CQLTester
 {
@@ -142,6 +161,10 @@ public class TermSelectionTest extends CQLTester
                    row(list(set(1), set(3))),
                    row(list(set(1), set(2))),
                    row(list(set(1), set(1))));
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT [{pk, t}, {ck}] FROM %s WHERE pk = 1");
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT [{pk}, {t}] FROM %s WHERE pk = 1");
 
         // Test Maps nested within Lists
         assertRows(execute("SELECT [{}, (map<text, int>){'min' : min(ck), 'max' : max(ck)}] FROM %s"),
@@ -162,10 +185,50 @@ public class TermSelectionTest extends CQLTester
                    row(list(tuple(1, 3, timestampInMicros))));
         assertRows(execute("SELECT [(min(ck), max(ck))] FROM %s"),
                    row(list(tuple(1, 3))));
-        assertRows(execute("SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (t, WRITETIME(t))] FROM %s"),
-                   row(list(tuple(1L, 1L), tuple("one", timestampInMicros))),
-                   row(list(tuple(1L, 2L), tuple("two", timestampInMicros))),
-                   row(list(tuple(1L, 3L), tuple("three", timestampInMicros))));
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (t, writetime(t))] FROM %s");
+
+        assertRows(execute("SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT), t), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))] FROM %s"),
+                   row(list(tuple(1L, 1L, "one"), tuple(1L, 1L))),
+                   row(list(tuple(1L, 2L, "two"), tuple(1L, 2L))),
+                   row(list(tuple(1L, 3L, "three"), tuple(1L, 3L))));
+
+        assertRows(execute("SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (CAST(pk AS BIGINT), CAST(ck AS BIGINT), t)] FROM %s"),
+                   row(list(tuple(1L, 1L), tuple(1L, 1L, "one"))),
+                   row(list(tuple(1L, 2L), tuple(1L, 2L, "two"))),
+                   row(list(tuple(1L, 3L), tuple(1L, 3L, "three"))));
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT [(CAST(pk AS BIGINT), t, CAST(ck AS BIGINT)), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))] FROM %s");
+
+        // list of tuples of tuples
+        assertRows(execute("SELECT [((t,t, t), (t,t,CAST(ck AS BIGINT))), ((t,t), (t,t,CAST(ck AS BIGINT)))] FROM %s"),
+                   row(list(tuple(tuple("one", "one", "one"), tuple("one", "one", 1L)),
+                            tuple(tuple("one", "one"), tuple("one", "one", 1L)))),
+                   row(list(tuple(tuple("two", "two", "two"), tuple("two", "two", 2L)),
+                            tuple(tuple("two", "two"), tuple("two", "two", 2L)))),
+                   row(list(tuple(tuple("three", "three", "three"), tuple("three", "three", 3L)),
+                            tuple(tuple("three", "three"), tuple("three", "three", 3L)))));
+
+        assertRows(execute("SELECT [((t,t), (t,t,CAST(ck AS BIGINT))), ((t,t), (t,t,CAST(ck AS BIGINT),t))] FROM %s"),
+                   row(list(tuple(tuple("one", "one"), tuple("one", "one", 1L)),
+                            tuple(tuple("one", "one"), tuple("one", "one", 1L, "one")))),
+                   row(list(tuple(tuple("two", "two"), tuple("two", "two", 2L)),
+                            tuple(tuple("two", "two"), tuple("two", "two", 2L, "two")))),
+                   row(list(tuple(tuple("three", "three"), tuple("three", "three", 3L)),
+                            tuple(tuple("three", "three"), tuple("three", "three", 3L, "three")))));
+
+        // single element tuple: tuple(t) incompatible with tuple(long, long)
+        assertInvalidMessage("(t) is not of the expected type: tuple<bigint, bigint>",
+                             "SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (t)] FROM %s");
+
+        assertInvalidMessage("(cast(ck as bigint)) is not of the expected type: tuple<text, text>",
+                             "SELECT [(t, t), (CAST(ck AS BIGINT))] FROM %s");
+
+        // single element tuple: tuple(long) compatible with tuple(long, long)
+        assertRows(execute("SELECT [(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (CAST(ck AS BIGINT))] FROM %s"),
+                   row(list(tuple(1L, 1L), tuple(1L))),
+                   row(list(tuple(1L, 2L), tuple(2L))),
+                   row(list(tuple(1L, 3L), tuple(3L))));
 
         // Test UDTs nested within Lists
         String type = createType("CREATE TYPE %s(a int, b int, c bigint)");
@@ -197,6 +260,10 @@ public class TermSelectionTest extends CQLTester
                    row(set(list(1), list(3))));
         assertRows(execute("SELECT {([min(ck)]), [max(ck)]} FROM %s"),
                    row(set(list(1), list(3))));
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT {[min(ck), writetime(t)], [max(ck)]} FROM %s");
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT {[writetime(t)], [max(ck)]} FROM %s");
 
         // Test Sets nested within Sets
         assertRows(execute("SELECT {{}, {min(ck), max(ck)}} FROM %s"),
@@ -231,6 +298,45 @@ public class TermSelectionTest extends CQLTester
                    row(set(tuple(1, 3, timestampInMicros))));
         assertRows(execute("SELECT {(min(ck), max(ck))} FROM %s"),
                    row(set(tuple(1, 3))));
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT {(min(ck), max(ck)), (t, writetime(t))} FROM %s");
+
+        assertRows(execute("SELECT {(CAST(pk AS BIGINT), CAST(ck AS BIGINT), t), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))} FROM %s"),
+                   row(set(tuple(1L, 1L, "one"), tuple(1L, 1L))),
+                   row(set(tuple(1L, 2L, "two"), tuple(1L, 2L))),
+                   row(set(tuple(1L, 3L, "three"), tuple(1L, 3L))));
+
+        assertRows(execute("SELECT {(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (CAST(pk AS BIGINT), CAST(ck AS BIGINT), t)} FROM %s"),
+                   row(set(tuple(1L, 1L), tuple(1L, 1L, "one"))),
+                   row(set(tuple(1L, 2L), tuple(1L, 2L, "two"))),
+                   row(set(tuple(1L, 3L), tuple(1L, 3L, "three"))));
+
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT {(CAST(pk AS BIGINT), t, CAST(ck AS BIGINT)), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))} FROM %s");
+
+        assertInvalidMessage("Invalid collection literal: all selectors must have the same CQL type inside collection literals",
+                             "SELECT {(CAST(pk AS BIGINT), t, CAST(ck AS BIGINT)), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))} FROM %s");
+
+        // set of tuples of tuples
+        assertRows(execute("SELECT {((t,t, t), (t,t,CAST(ck AS BIGINT))), ((t,t), (t,t,CAST(ck AS BIGINT)))} FROM %s"),
+                   row(set(tuple(tuple("one", "one", "one"), tuple("one", "one", 1L)),
+                           tuple(tuple("one", "one"), tuple("one", "one", 1L)))),
+                   row(set(tuple(tuple("two", "two", "two"), tuple("two", "two", 2L)),
+                           tuple(tuple("two", "two"), tuple("two", "two", 2L)))),
+                   row(set(tuple(tuple("three", "three", "three"), tuple("three", "three", 3L)),
+                           tuple(tuple("three", "three"), tuple("three", "three", 3L)))));
+
+        assertRows(execute("SELECT {((t,t), (t,t,CAST(ck AS BIGINT))), ((t,t), (t,t,CAST(ck AS BIGINT),t))} FROM %s"),
+                   row(set(tuple(tuple("one", "one"), tuple("one", "one", 1L)),
+                           tuple(tuple("one", "one"), tuple("one", "one", 1L, "one")))),
+                   row(set(tuple(tuple("two", "two"), tuple("two", "two", 2L)),
+                           tuple(tuple("two", "two"), tuple("two", "two", 2L, "two")))),
+                   row(set(tuple(tuple("three", "three"), tuple("three", "three", 3L)),
+                           tuple(tuple("three", "three"), tuple("three", "three", 3L, "three")))));
+
+        // getExactType for (t) is null
+        assertInvalidMessage("(t) is not of the expected type: tuple<bigint, bigint>",
+                             "SELECT {(CAST(pk AS BIGINT), CAST(ck AS BIGINT)), (t), (CAST(pk AS BIGINT), CAST(ck AS BIGINT))} FROM %s");
 
         // Test UDTs nested within Sets
         assertRows(execute("SELECT {(" + type + "){a : min(ck), b: max(ck)}} FROM %s"),
@@ -386,7 +492,7 @@ public class TermSelectionTest extends CQLTester
 
 
         // Test Litteral Set with Duration elements
-        assertInvalidMessage("Durations are not allowed inside sets: set<duration>",
+        assertInvalidMessage("Durations are not allowed inside sets: frozen<set<duration>>",
                              "SELECT pk, ck, (set<duration>){2d, 1mo} FROM %s");
 
         assertInvalidMessage("Invalid field selection: system.min(ck) of type int is not a user type",
@@ -415,7 +521,7 @@ public class TermSelectionTest extends CQLTester
                    row(map(2, Duration.from("10h"))),
                    row(map(3, Duration.from("11h"))));
 
-        assertInvalidMessage("Durations are not allowed as map keys: map<duration, int>",
+        assertInvalidMessage("Durations are not allowed as map keys: frozen<map<duration, int>>",
                              "SELECT (map<duration, int>){d1 : ck, d2 :ck} FROM %s");
     }
 
@@ -423,7 +529,7 @@ public class TermSelectionTest extends CQLTester
     public void testSelectUDTLiteral() throws Throwable
     {
         String type = createType("CREATE TYPE %s(a int, b text)");
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v " + type + ")");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v " + type + ')');
 
         execute("INSERT INTO %s(k, v) VALUES (?, ?)", 0, userType("a", 3, "b", "foo"));
 
@@ -465,6 +571,331 @@ public class TermSelectionTest extends CQLTester
     }
 
     @Test
+    public void testSetAndMapLiteralsWithNullElements() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int, t text, t2 text, u frozen<" + type + ">, u2 frozen<" + type + ">)");
+        execute("INSERT INTO %s (k, i, t, u) VALUES (0, 7, 'x', {a: 1, b: 2})");
+
+        // a null element is kept, as in a list literal, and sorted first
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT {i, i2} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT {i, i2, i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT (set<int>){i, i2} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 1),
+                     selectedValue("SELECT (map<int, int>){i2: i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), null), 1),
+                     selectedValue("SELECT (map<int, int>){i: i2} FROM %s"));
+
+        // a key given twice is kept once, with the last value
+        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)), 1),
+                     selectedValue("SELECT (map<int, int>){i: k, i: i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(0)), 1),
+                     selectedValue("SELECT (map<int, int>){i2: i, i2: k} FROM %s"));
+
+        assertEquals(new HashSet<>(Arrays.asList(null, "x")), executeNet("SELECT {t, t2} FROM %s").one().getSet(0, String.class));
+        assertEquals(2, executeNet("SELECT {u, u2} FROM %s").one().getSet(0, UDTValue.class).size());
+        assertEquals(Collections.singletonMap(null, 7), executeNet("SELECT (map<text, int>){t2: i} FROM %s").one().getMap(0, String.class, Integer.class));
+    }
+
+    @Test
+    public void testSetAndMapLiteralsWithNullElementsAsFunctionArguments() throws Throwable
+    {
+        String fSet = createFunction(KEYSPACE,
+                                     "set<int>",
+                                     "CREATE FUNCTION %s (s set<int>) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS int " +
+                                     "LANGUAGE java\n" +
+                                     "AS 'return s.size();';");
+        String fMap = createFunction(KEYSPACE,
+                                     "map<int, int>",
+                                     "CREATE FUNCTION %s (m map<int, int>) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS int " +
+                                     "LANGUAGE java\n" +
+                                     "AS 'return m.size();';");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int)");
+        execute("INSERT INTO %s (k, i) VALUES (0, 7)");
+
+        assertEquals(2, executeNet("SELECT " + fSet + "({i, i2}) FROM %s").one().getInt(0));
+        assertEquals(1, executeNet("SELECT " + fMap + "({i2: i}) FROM %s").one().getInt(0));
+        assertEquals(2, executeNet("SELECT collection_count({i, i2}) FROM %s").one().getInt(0));
+        assertEquals(2, executeNet("SELECT collection_count((set<int>){i, i2}) FROM %s").one().getInt(0));
+        assertEquals(1, executeNet("SELECT collection_count((map<int, int>){i2: i}) FROM %s").one().getInt(0));
+    }
+
+    @Test
+    public void testCollectionLiteralsOfValueCompatibleElementTypes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, vi varint, vi2 varint, bi bigint, ts timestamp, tm time, t text)");
+        execute("INSERT INTO %s (k, i, vi, vi2, bi, ts, tm, t) VALUES (0, 7, 10, 7, 9, 1000, '00:00:01', 'x')");
+        BigInteger seven = BigInteger.valueOf(7);
+        BigInteger ten = BigInteger.valueOf(10);
+
+        // the type of the first element is kept if it can read the values of the others, like a varint for an int
+        assertRows(execute("SELECT [vi, i], [[vi], [i]], [bi, ts] FROM %s"),
+                   row(list(ten, seven), list(list(ten), list(seven)), list(9L, 1000L)));
+        assertEquals(Arrays.asList(ten, seven), executeNet("SELECT [vi, i] FROM %s").one().getList(0, BigInteger.class));
+        assertEquals(Arrays.asList(9L, 1000L), executeNet("SELECT [bi, ts] FROM %s").one().getList(0, Long.class));
+        List<TupleValue> tuples = executeNet("SELECT [(vi, t), (i, t)] FROM %s").one().getList(0, TupleValue.class);
+        assertEquals(ten, tuples.get(0).getVarint(0));
+        assertEquals(seven, tuples.get(1).getVarint(0));
+        assertEquals("x", tuples.get(1).getString(1));
+
+        // the elements of a set are sorted and deduplicated as varints
+        assertRows(execute("SELECT {vi, i}, {vi2, i} FROM %s"), row(set(seven, ten), set(seven)));
+        assertEquals(new HashSet<>(Arrays.asList(seven, ten)), executeNet("SELECT {vi, i} FROM %s").one().getSet(0, BigInteger.class));
+        assertEquals(1, executeNet("SELECT {vi2, i} FROM %s").one().getSet(0, BigInteger.class).size());
+
+        String incompatible = "Invalid collection literal: all selectors must have the same CQL type inside collection literals";
+        // a later element's type is only used if it reads and orders the values of the previous elements in the same
+        // way; a varint doesn't order the values of an int as an int does, and a time can read a bigint but not a
+        // timestamp
+        assertInvalidMessage(incompatible, "SELECT [i, vi] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT {i, vi} FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [[i], [vi]] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [(i, t), (vi, t)] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [bi, tm] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [bi, ts, tm] FROM %s");
+        // elements whose types can't read each other's values are still rejected
+        assertInvalidMessage(incompatible, "SELECT [bi, i] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, bi] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, t] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT {vi, t} FROM %s");
+        // a frozen set of varints doesn't sort its elements as a frozen set of ints does
+        assertInvalidMessage(incompatible, "SELECT [{vi}, {i}] FROM %s");
+    }
+
+    @Test
+    public void testCollectionLiteralElementTypes() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int, bi bigint, vi varint, t text, " +
+                    "v " + type + ", fv frozen<" + type + ">, l list<int>, fl frozen<list<int>>, tp tuple<int, int>)");
+        execute("INSERT INTO %s (k, i, j, bi, vi, t, v, fv, l, fl, tp) " +
+                "VALUES (0, 7, 8, 9, 10, 'x', {a: 1, b: 2}, {a: 3, b: 4}, [1], [2], (5, 6))");
+
+        // elements that are not of the element type of the collection, between parentheses or not
+        String incompatible = "Invalid collection literal: all selectors must have the same CQL type inside collection literals";
+        assertInvalidMessage("(i) is not of the expected type: " + type, "SELECT [v, (i)] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [v, i] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, t] FROM %s");
+        assertInvalidMessage("(t) is not of the expected type: int", "SELECT [i, (t)] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, bi] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, writetime(i)] FROM %s");
+        assertInvalidMessage("(v) is not of the expected type: list<int>", "SELECT [l, (v)] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [[i], [t]] FROM %s");
+        assertInvalidMessage("(t) is not of the expected type: int", "SELECT {i, (t)} FROM %s");
+        assertInvalidMessage("(i) is not of the expected type: " + type, "SELECT {v, (i)} FROM %s");
+        assertInvalidMessage("{i: t} is not of the expected type: frozen<map<int, int>>",
+                             "SELECT [(map<int, int>){i: j}, {i: t}] FROM %s");
+        assertInvalidMessage("{t: j} is not of the expected type: frozen<map<int, int>>",
+                             "SELECT [(map<int, int>){i: j}, {t: j}] FROM %s");
+        assertInvalidMessage("{a: t} is not of the expected type: " + type, "SELECT [v, {a: t}] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [tp, (i, t)] FROM %s");
+        assertInvalidMessage("(1, t) is not of the expected type: tuple<int, int>", "SELECT [tp, (1, t)] FROM %s");
+
+        // elements of the element type of the collection, or whose values are values of it
+        Object v = userType("a", 1, "b", 2);
+        Object fv = userType("a", 3, "b", 4);
+        assertRows(execute("SELECT [fv, (fv)] FROM %s"), row(list(fv, fv)));
+        assertRows(execute("SELECT [(int) 1, i] FROM %s"), row(list(1, 7)));
+        assertRows(execute("SELECT [i, (j)] FROM %s"), row(list(7, 8)));
+        assertRows(execute("SELECT [i, 1, null] FROM %s"), row(list(7, 1, null)));
+        assertRows(execute("SELECT [vi, i] FROM %s"), row(list(BigInteger.valueOf(10), BigInteger.valueOf(7))));
+        assertRows(execute("SELECT {i, (j)} FROM %s"), row(set(7, 8)));
+        assertRows(execute("SELECT [l, fl] FROM %s"), row(list(list(1), list(2))));
+        assertRows(execute("SELECT [fl, l] FROM %s"), row(list(list(2), list(1))));
+        assertRows(execute("SELECT [[i], [(j)]] FROM %s"), row(list(list(7), list(8))));
+        assertRows(execute("SELECT [(map<int, int>){i: j}, {j: (i)}] FROM %s"), row(list(map(7, 8), map(8, 7))));
+        assertRows(execute("SELECT [tp, (i, j)] FROM %s"), row(list(tuple(5, 6), tuple(7, 8))));
+        assertRows(execute("SELECT [fv, {a: i, b: 1}] FROM %s"), row(list(fv, userType("a", 7, "b", 1))));
+        assertRows(execute("SELECT [v, fv] FROM %s"), row(list(v, fv)));
+        assertRows(execute("SELECT [fv, v] FROM %s"), row(list(fv, v)));
+        assertRows(execute("SELECT [v, (v)] FROM %s"), row(list(v, v)));
+        assertRows(execute("SELECT [fv, (v)] FROM %s"), row(list(fv, v)));
+        assertRows(execute("SELECT [v, tp] FROM %s"), row(list(v, userType("a", 5, "b", 6))));
+        assertRows(execute("SELECT [[v], [fv]] FROM %s"), row(list(list(v), list(fv))));
+        assertRows(execute("SELECT [[fv], [v]] FROM %s"), row(list(list(fv), list(v))));
+        assertRows(execute("SELECT to_json([v, (fv)]) FROM %s"), row("[{\"a\": 1, \"b\": 2}, {\"a\": 3, \"b\": 4}]"));
+
+        // the client decodes the values
+        for (String literal : new String[]{ "[fv, (fv)]", "[(int) 1, i]", "[i, (j)]", "[i, 1, null]", "[vi, i]", "{i, (j)}",
+                                            "[l, fl]", "[fl, l]", "[[i], [(j)]]", "[(map<int, int>){i: j}, {j: (i)}]",
+                                            "[tp, (i, j)]", "[fv, {a: i, b: 1}]", "[v, fv]", "[fv, v]", "[v, (v)]",
+                                            "[fv, (v)]", "[v, tp]", "[[v], [fv]]", "[[fv], [v]]" })
+            assertNotNull(literal, executeNet("SELECT " + literal + " FROM %s").one().getObject(0));
+    }
+
+    @Test
+    public void testSetLiteralWithCastOrFunctionParameterType() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int)");
+        execute("INSERT INTO %s (k, i) VALUES (0, 30)");
+        String varintSet = createFunction(KEYSPACE, "set<varint>",
+                                          "CREATE FUNCTION %s (x set<varint>) CALLED ON NULL INPUT " +
+                                          "RETURNS text LANGUAGE java AS 'return String.valueOf(x);'");
+
+        // the set keeps the int type of its elements, so it is sorted and deduplicated as ints and read as varints
+        assertRowsNet(executeNet("SELECT collection_count((set<varint>){i, 30}) FROM %s"), row(1));
+        assertRowsNet(executeNet("SELECT to_json((set<varint>){i, 1}) FROM %s"), row("[1, 30]"));
+        assertRowsNet(executeNet("SELECT " + varintSet + "({i, 1}) FROM %s"), row("[1, 30]"));
+    }
+
+    @Test
+    public void testBindMarkersInCollectionLiteralWithCastOrFunctionParameterType() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int)");
+        execute("INSERT INTO %s (k, i) VALUES (0, 30)");
+        String varintSet = createFunction(KEYSPACE, "set<varint>",
+                                          "CREATE FUNCTION %s (x set<varint>) CALLED ON NULL INPUT " +
+                                          "RETURNS text LANGUAGE java AS 'return String.valueOf(x);'");
+        String varintLists = createFunction(KEYSPACE, "list<frozen<list<varint>>>",
+                                            "CREATE FUNCTION %s (x list<frozen<list<varint>>>) CALLED ON NULL INPUT " +
+                                            "RETURNS text LANGUAGE java AS 'return String.valueOf(x);'");
+
+        // bind markers keep the element type of the literal if all its elements are of it, as without a cast or function
+        for (String selector : new String[]{ "(list<varint>)[i, ?]", varintSet + "({i, ?})", varintLists + "([[i], [?]])" })
+        {
+            PreparedStatement prepared = sessionNet().prepare(formatQuery("SELECT " + selector + " FROM %s"));
+            assertEquals(selector, "int", prepared.getVariables().getType(0).toString());
+            assertRowCountNet(sessionNet().execute(prepared.bind(5)), 1);
+        }
+    }
+
+    @Test
+    public void testTupleLiteralWithTooManyComponents() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, v " + type + ", " +
+                    "tp frozen<tuple<int, int>>, tp3 frozen<tuple<int, int, int>>)");
+        execute("INSERT INTO %s (k, i, v, tp, tp3) VALUES (0, 7, {a: 1, b: 2}, (5, 6), (1, 2, 3))");
+
+        String message = "(1, 2, 3) is not of the expected type: tuple<int, int>";
+        assertInvalidMessage(message, "SELECT [tp, (1, 2, 3)] FROM %s");
+        assertInvalidMessage(message, "SELECT {tp, (1, 2, 3)} FROM %s");
+        assertInvalidMessage(message, "SELECT [[tp], [(1, 2, 3)]] FROM %s");
+        assertInvalidMessage("(tp, (1, 2, 3)) is not of the expected type: tuple<tuple<int, int>, tuple<int, int>>",
+                             "SELECT [(tp, tp), (tp, (1, 2, 3))] FROM %s");
+        assertInvalidMessage("{1: (1, 2, 3)} is not of the expected type: frozen<map<int, tuple<int, int>>>",
+                             "SELECT [(map<int, frozen<tuple<int, int>>>){1: tp}, {1: (1, 2, 3)}] FROM %s");
+        assertInvalidMessage("(1, 2, 3, 4) is not of the expected type: tuple<int, int, int>",
+                             "SELECT [tp, tp3, (1, 2, 3, 4)] FROM %s");
+        assertInvalidMessage("(1, 2, 3) is not of the expected type: " + type, "SELECT [v, (1, 2, 3)] FROM %s");
+
+        // a tuple literal may have fewer components than its type
+        assertRows(execute("SELECT [tp3, (1, 2)] FROM %s"), row(list(tuple(1, 2, 3), tuple(1, 2))));
+        assertRows(execute("SELECT [tp3, (i, i)] FROM %s"), row(list(tuple(1, 2, 3), tuple(7, 7))));
+    }
+
+    @Test
+    public void testCollectionLiteralTypeOfWiderElement() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        String type3 = createType("CREATE TYPE %s (a int, b int, c int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v " + type + ", fv3 frozen<" + type3 + ">, " +
+                    "tp frozen<tuple<int, int>>, tp3 frozen<tuple<int, int, int>>, tt frozen<tuple<text, int>>, " +
+                    "l list<frozen<tuple<int, int>>>, l3 list<frozen<tuple<int, int, int>>>)");
+        execute("INSERT INTO %s (k, v, fv3, tp, tp3, tt, l, l3) VALUES " +
+                "(0, {a: 4, b: 5}, {a: 6, b: 7, c: 8}, (9, 10), (11, 12, 13), ('x', 14), [(15, 16)], [(17, 18, 19)])");
+
+        // a tuple or user type with more components is the type of the literal, whatever the order of the elements
+        String tupleList = "(list<frozen<tuple<int, int, int>>>)";
+        assertSameResultNet("SELECT [tp, tp3] FROM %s", "SELECT " + tupleList + "[tp, tp3] FROM %s");
+        assertSameResultNet("SELECT [tp3, tp] FROM %s", "SELECT " + tupleList + "[tp3, tp] FROM %s");
+        assertSameResultNet("SELECT [tp, null, tp3] FROM %s", "SELECT " + tupleList + "[tp, null, tp3] FROM %s");
+        assertSameResultNet("SELECT [v, tp3] FROM %s", "SELECT " + tupleList + "[v, tp3] FROM %s");
+        assertSameResultNet("SELECT [tp, v, tp3] FROM %s", "SELECT " + tupleList + "[tp, v, tp3] FROM %s");
+        assertSameResultNet("SELECT {tp, tp3} FROM %s", "SELECT (set<frozen<tuple<int, int, int>>>){tp, tp3} FROM %s");
+        assertEquals(executeNet("SELECT [l3, l3] FROM %s").getColumnDefinitions().getType(0),
+                     executeNet("SELECT [l, l3] FROM %s").getColumnDefinitions().getType(0));
+        assertSameResultNet("SELECT [[tp], [tp3]] FROM %s",
+                            "SELECT (list<frozen<list<frozen<tuple<int, int, int>>>>>)[[tp], [tp3]] FROM %s");
+
+        List<TupleValue> tuples = executeNet("SELECT [tp, tp3] FROM %s").one().getList(0, TupleValue.class);
+        assertEquals(10, tuples.get(0).getInt(1));
+        assertTrue(tuples.get(0).isNull(2));
+        assertEquals(13, tuples.get(1).getInt(2));
+
+        ResultSet result = executeNet("SELECT [v, fv3] FROM %s");
+        assertEquals(executeNet("SELECT [fv3, fv3] FROM %s").getColumnDefinitions().getType(0),
+                     result.getColumnDefinitions().getType(0));
+        List<UDTValue> values = result.one().getList(0, UDTValue.class);
+        assertEquals(5, values.get(0).getInt("b"));
+        assertTrue(values.get(0).isNull("c"));
+        assertEquals(8, values.get(1).getInt("c"));
+
+        assertRowsNet(executeNet("SELECT collection_count([[tp], [tp3]]) FROM %s"), row(2));
+        String tupleLists = createFunction(KEYSPACE, "list<frozen<list<frozen<tuple<int, int, int>>>>>",
+                                           "CREATE FUNCTION %s (x list<frozen<list<frozen<tuple<int, int, int>>>>>) " +
+                                           "CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return String.valueOf(x);'");
+        assertRowsNet(executeNet("SELECT " + tupleLists + "([[tp], [tp3]]) FROM %s"), row("[[(9,10,NULL)], [(11,12,13)]]"));
+
+        // the first element type is kept when all the elements are of it
+        assertEquals(executeNet("SELECT [tp, tp] FROM %s").getColumnDefinitions().getType(0),
+                     executeNet("SELECT [tp, v] FROM %s").getColumnDefinitions().getType(0));
+        assertEquals(executeNet("SELECT [v, v] FROM %s").getColumnDefinitions().getType(0),
+                     executeNet("SELECT [v, tp] FROM %s").getColumnDefinitions().getType(0));
+
+        // no element type of which all the elements are
+        String incompatible = "Invalid collection literal: all selectors must have the same CQL type inside collection literals";
+        assertInvalidMessage(incompatible, "SELECT [tp, tt, tp3] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [tp3, tt] FROM %s");
+    }
+
+    @Test
+    public void testCollectionLiteralTypeOfWiderNativeElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, b bigint, vi varint, at ascii, txt text, bl blob, " +
+                    "d date, tm time, ts timestamp, u uuid, tu timeuuid)");
+        execute("INSERT INTO %s (k, i, b, vi, at, txt, bl, d, tm, ts, u, tu) VALUES (0, 1, 2, 3, 'a', 'b', 0xcafe, " +
+                "'2020-01-01', '01:00:00', '2020-01-01 00:00:00+0000', 3e5e9a3a-3f6e-4d0a-9a39-7c2b5e3f4a10, " +
+                "6d3d1c40-c25b-11ee-8000-000000000000)");
+
+        // a text reads and orders the values of an ascii as an ascii does, and a blob those of a text
+        assertSameResultNet("SELECT [at, txt] FROM %s", "SELECT (list<text>)[at, txt] FROM %s");
+        assertSameResultNet("SELECT {at, txt} FROM %s", "SELECT (set<text>){at, txt} FROM %s");
+        assertSameResultNet("SELECT [at, txt, bl] FROM %s", "SELECT (list<blob>)[at, txt, bl] FROM %s");
+
+        // a first element type that reads the values of the others is kept
+        assertSameResultNet("SELECT [bl, i] FROM %s", "SELECT (list<blob>)[bl, i] FROM %s");
+        assertSameResultNet("SELECT [vi, b] FROM %s", "SELECT (list<varint>)[vi, b] FROM %s");
+        assertSameResultNet("SELECT [u, tu] FROM %s", "SELECT (list<uuid>)[u, tu] FROM %s");
+
+        // a later type that reads the values of the earlier ones but doesn't order them in the same way isn't used, and
+        // neither is one whose values are those of another type but mean other values
+        String incompatible = "Invalid collection literal: all selectors must have the same CQL type inside collection literals";
+        assertInvalidMessage(incompatible, "SELECT [i, bl] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [b, vi] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [tu, u] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [i, d] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [b, tm] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [ts, vi] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [[i], [d]] FROM %s");
+        assertInvalidMessage(incompatible, "SELECT [(i, i), (d, i)] FROM %s");
+    }
+
+    private void assertSameResultNet(String query, String expectedQuery)
+    {
+        ResultSet result = executeNet(query);
+        ResultSet expected = executeNet(expectedQuery);
+        assertEquals(expected.getColumnDefinitions().getType(0), result.getColumnDefinitions().getType(0));
+        Row row = result.one();
+        Row expectedRow = expected.one();
+        assertEquals(expectedRow.getBytesUnsafe(0), row.getBytesUnsafe(0));
+        assertEquals(expectedRow.getObject(0), row.getObject(0));
+    }
+
+    private ByteBuffer selectedValue(String query) throws Throwable
+    {
+        UntypedResultSet result = execute(query);
+        return result.one().getBytes(result.metadata().get(0).name.toString());
+    }
+
+    @Test
     public void testInvalidSelect() throws Throwable
     {
         // Creates a table just so we can reference it in the (invalid) SELECT below
@@ -474,6 +905,35 @@ public class TermSelectionTest extends CQLTester
         assertInvalidMessage("Cannot infer type for term", "SELECT k, ? FROM %s");
 
         assertInvalidMessage("Cannot infer type for term", "SELECT k, null FROM %s");
+    }
+
+    @Test
+    public void testCollectionLiteralArgumentOfAnotherType() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int)");
+        execute("INSERT INTO %s (k, i, j) VALUES (0, 1, 2)");
+
+        // The client gets an InvalidQueryException, not a server error.
+        assertInvalidNet("Type error: [i, j] cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count([i, j]) FROM %s");
+        assertInvalidNet("Type error: [1, 2] cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count([1, 2]) FROM %s");
+        assertInvalidNet("Type error: {i: j} cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count({i: j}) FROM %s");
+        assertInvalidNet("Type error: {i, j} cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count({i, j}) FROM %s");
+        assertInvalidNet("Type error: (i, j) cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count((i, j)) FROM %s");
+        assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE k = blob_as_int({1: 2})");
+        assertInvalidNet("Type error: [i, []] cannot be passed as argument 0 of function system.max of type frozen<list<int>>",
+                         "SELECT max([i, []]) FROM %s");
+
+        assertRowsNet(executeNet("SELECT max([i, j]), max((map<int, int>){i: j}) FROM %s"), row(list(1, 2), map(1, 2)));
+    }
+
+    private void assertInvalidNet(String errorMessage, String query) throws Throwable
+    {
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), errorMessage, InvalidQueryException.class, query);
     }
 
     private void assertColumnSpec(ColumnSpecification spec, String expectedName, AbstractType<?> expectedType)
@@ -500,7 +960,7 @@ public class TermSelectionTest extends CQLTester
         assertColumnSpec(boundNames.get(0), "[selection]", Int32Type.instance);
         assertColumnSpec(boundNames.get(1), "adecimal", DecimalType.instance);
         assertColumnSpec(boundNames.get(2), "[selection]", UTF8Type.instance);
-        assertColumnSpec(boundNames.get(3), "atuple", TypeParser.parse("TupleType(Int32Type,UTF8Type)"));
+        assertColumnSpec(boundNames.get(3), "atuple", TypeParser.parse("TupleType(Int32Type,UTF8Type)").freeze());
         assertColumnSpec(boundNames.get(4), "pk", Int32Type.instance);
 
 
@@ -511,7 +971,7 @@ public class TermSelectionTest extends CQLTester
         assertColumnSpec(resultNames.get(0), "(int)?", Int32Type.instance);
         assertColumnSpec(resultNames.get(1), "(decimal)?", DecimalType.instance);
         assertColumnSpec(resultNames.get(2), "(text)?", UTF8Type.instance);
-        assertColumnSpec(resultNames.get(3), "(tuple<int, text>)?", TypeParser.parse("TupleType(Int32Type,UTF8Type)"));
+        assertColumnSpec(resultNames.get(3), "(tuple<int, text>)?", TypeParser.parse("TupleType(Int32Type,UTF8Type)").freeze());
         assertColumnSpec(resultNames.get(4), "pk", Int32Type.instance);
         assertColumnSpec(resultNames.get(5), "ck", Int32Type.instance);
         assertColumnSpec(resultNames.get(6), "t", UTF8Type.instance);

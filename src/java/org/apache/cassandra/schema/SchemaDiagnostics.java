@@ -20,12 +20,16 @@ package org.apache.cassandra.schema;
 
 import com.google.common.collect.MapDifference;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.diag.DiagnosticEventService;
 import org.apache.cassandra.schema.SchemaEvent.SchemaEventType;
 
 // TODO: re-wire schema diagnostics events
 public final class SchemaDiagnostics
 {
+    private static final Logger logger = LoggerFactory.getLogger(SchemaDiagnostics.class);
     private static final DiagnosticEventService service = DiagnosticEventService.instance();
 
     private SchemaDiagnostics()
@@ -75,6 +79,8 @@ public final class SchemaDiagnostics
 
     static void keyspaceAltering(SchemaProvider schema, KeyspaceMetadata.KeyspaceDiff delta)
     {
+        if (logger.isTraceEnabled())
+            logger.trace("Altering keyspace {}", delta.before.name);
         if (isEnabled(SchemaEventType.KS_ALTERING))
             service.publish(new SchemaEvent(SchemaEventType.KS_ALTERING, schema, delta.after,
                                             delta.before, delta, null, null, null, null));
@@ -82,6 +88,8 @@ public final class SchemaDiagnostics
 
     static void keyspaceAltered(SchemaProvider schema, KeyspaceMetadata.KeyspaceDiff delta)
     {
+        if (logger.isTraceEnabled())
+            logger.trace("Keyspace {} altered", delta.before.name);
         if (isEnabled(SchemaEventType.KS_ALTERED))
             service.publish(new SchemaEvent(SchemaEventType.KS_ALTERED, schema, delta.after,
                                             delta.before, delta, null, null, null, null));
@@ -96,6 +104,8 @@ public final class SchemaDiagnostics
 
     static void keyspaceDropped(SchemaProvider schema, KeyspaceMetadata keyspace)
     {
+        if (logger.isTraceEnabled())
+            logger.trace("Keyspace {} dropped", keyspace.name);
         if (isEnabled(SchemaEventType.KS_DROPPED))
             service.publish(new SchemaEvent(SchemaEventType.KS_DROPPED, schema, keyspace,
                                             null, null, null, null, null, null));
@@ -160,6 +170,8 @@ public final class SchemaDiagnostics
 
     static void tableDropping(SchemaProvider schema, TableMetadata table)
     {
+        if (logger.isTraceEnabled())
+            logger.trace("Dropping table {}", table);
         if (isEnabled(SchemaEventType.TABLE_DROPPING))
             service.publish(new SchemaEvent(SchemaEventType.TABLE_DROPPING, schema, null,
                                             null, null, table, null, null, null));

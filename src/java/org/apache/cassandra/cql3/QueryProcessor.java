@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -79,7 +80,8 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CQLMetrics;
 import org.apache.cassandra.metrics.ClientRequestMetrics;
-import org.apache.cassandra.metrics.ClientRequestsMetricsHolder;
+import org.apache.cassandra.metrics.ClientRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -138,6 +140,8 @@ public class QueryProcessor implements QueryHandler
 
     private static final AtomicInteger lastMinuteEvictionsCount = new AtomicInteger(0);
 
+    private final List<QueryInterceptor> interceptors = new ArrayList<>();
+
     static
     {
         preparedStatements = Caffeine.newBuilder()
@@ -155,7 +159,7 @@ public class QueryProcessor implements QueryHandler
                             DatabaseDescriptor.getPreparedStatementsCacheSizeMiB());
         }, 1, 1, TimeUnit.MINUTES);
 
-        logger.info("Initialized prepared statement caches with {} MiB",
+        logger.debug("Initialized prepared statement caches with {} MiB",
                     DatabaseDescriptor.getPreparedStatementsCacheSizeMiB());
     }
 
@@ -302,37 +306,72 @@ public class QueryProcessor implements QueryHandler
     public ResultMessage processStatement(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     throws RequestExecutionException, RequestValidationException
     {
+        return processStatement(statement, queryState, options, Collections.emptyMap(), requestTime);
+    }
+
+    public ResultMessage processStatement(CQLStatement statement, QueryState queryState, QueryOptions options, Map<String, ByteBuffer> customPayload, Dispatcher.RequestTime requestTime)
+    throws RequestExecutionException, RequestValidationException
+    {
         logger.trace("Process {} @CL.{}", statement, options.getConsistency());
         ClientState clientState = queryState.getClientState();
+
+        Tracing.trace("Authorizing against client state");
         statement.authorize(clientState);
         statement.validate(clientState);
 
+        Tracing.setupTracedKeyspace(statement);
+
+        for (QueryInterceptor interceptor: interceptors)
+        {
+            ResultMessage result = interceptor.interceptStatement(statement, queryState, options, customPayload, requestTime);
+
+            if (result != null)
+                return result;
+        }
+
+        Tracing.trace("Executing prepared statement");
         ResultMessage result = options.getConsistency() == ConsistencyLevel.NODE_LOCAL
-                             ? processNodeLocalStatement(statement, queryState, options)
-                             : statement.execute(queryState, options, requestTime);
+                               ? processNodeLocalStatement(statement, queryState, options, requestTime)
+                               : statement.execute(queryState, options, requestTime);
 
         return result == null ? new ResultMessage.Void() : result;
     }
 
-    private ResultMessage processNodeLocalStatement(CQLStatement statement, QueryState queryState, QueryOptions options)
+    /**
+     * Register a new {@link QueryInterceptor}
+     * @param interceptor the {@link QueryInterceptor} to register
+     */
+    public void registerInterceptor(QueryInterceptor interceptor)
+    {
+        interceptors.add(Objects.requireNonNull(interceptor));
+    }
+
+    @VisibleForTesting
+    public void clearInterceptors()
+    {
+        interceptors.clear();
+    }
+
+    private ResultMessage processNodeLocalStatement(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
         if (!ENABLE_NODELOCAL_QUERIES.getBoolean())
             throw new InvalidRequestException("NODE_LOCAL consistency level is highly dangerous and should be used only for debugging purposes");
 
         if (statement instanceof BatchStatement || statement instanceof ModificationStatement)
-            return processNodeLocalWrite(statement, queryState, options);
+            return processNodeLocalWrite(statement, queryState, options, requestTime);
         else if (statement instanceof SelectStatement)
-            return processNodeLocalSelect((SelectStatement) statement, queryState, options);
+            return processNodeLocalSelect((SelectStatement) statement, queryState, options, requestTime);
         else if (statement instanceof TransactionStatement)
             return statement.executeLocally(queryState, options);
         else
             throw new InvalidRequestException("NODE_LOCAL consistency level can only be used with BATCH, UPDATE, INSERT, DELETE, and SELECT statements");
     }
 
-    private ResultMessage processNodeLocalWrite(CQLStatement statement, QueryState queryState, QueryOptions options)
+    private ResultMessage processNodeLocalWrite(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        ClientRequestMetrics levelMetrics = ClientRequestsMetricsHolder.writeMetricsForLevel(ConsistencyLevel.NODE_LOCAL);
-        ClientRequestMetrics globalMetrics = ClientRequestsMetricsHolder.writeMetrics;
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics((statement instanceof QualifiedStatement) ? ((QualifiedStatement) statement).keyspace() : null);
+        ClientRequestMetrics  levelMetrics = metrics.writeMetricsForLevel(ConsistencyLevel.NODE_LOCAL);
+        ClientRequestMetrics globalMetrics = metrics.writeMetrics;
 
         long startTime = nanoTime();
         try
@@ -341,16 +380,21 @@ public class QueryProcessor implements QueryHandler
         }
         finally
         {
-            long latency = nanoTime() - startTime;
-             levelMetrics.addNano(latency);
-            globalMetrics.addNano(latency);
+            long endTime = nanoTime();
+            long latency = endTime - startTime;
+            long serviceLatency = endTime - requestTime.startedAtNanos();
+            levelMetrics.executionTimeMetrics.addNano(latency);
+            levelMetrics.serviceTimeMetrics.addNano(serviceLatency);
+            globalMetrics.executionTimeMetrics.addNano(latency);
+            globalMetrics.serviceTimeMetrics.addNano(serviceLatency);
         }
     }
 
-    private ResultMessage processNodeLocalSelect(SelectStatement statement, QueryState queryState, QueryOptions options)
+    private ResultMessage processNodeLocalSelect(SelectStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        ClientRequestMetrics  levelMetrics = ClientRequestsMetricsHolder.readMetricsForLevel(ConsistencyLevel.NODE_LOCAL);
-        ClientRequestMetrics globalMetrics = ClientRequestsMetricsHolder.readMetrics;
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(statement.keyspace());
+        ClientRequestMetrics levelMetrics = metrics.readMetricsForLevel(ConsistencyLevel.NODE_LOCAL);
+        ClientRequestMetrics globalMetrics = metrics.readMetrics;
 
         if (StorageService.instance.isBootstrapMode() && !SchemaConstants.isLocalSystemKeyspace(statement.keyspace()))
         {
@@ -366,9 +410,13 @@ public class QueryProcessor implements QueryHandler
         }
         finally
         {
-            long latency = nanoTime() - startTime;
-             levelMetrics.addNano(latency);
-            globalMetrics.addNano(latency);
+            long endTime = nanoTime();
+            long latency = endTime - startTime;
+            long serviceLatency = endTime - requestTime.startedAtNanos();
+            levelMetrics.executionTimeMetrics.addNano(latency);
+            levelMetrics.serviceTimeMetrics.addNano(serviceLatency);
+            globalMetrics.executionTimeMetrics.addNano(latency);
+            globalMetrics.serviceTimeMetrics.addNano(serviceLatency);
         }
     }
 
@@ -385,17 +433,11 @@ public class QueryProcessor implements QueryHandler
         return getStatement(queryString, queryState.getClientState().cloneWithKeyspaceIfSet(options.getKeyspace()));
     }
 
-    public ResultMessage process(CQLStatement statement,
-                                 QueryState state,
+    public ResultMessage process(CQLStatement prepared,
+                                 QueryState queryState,
                                  QueryOptions options,
                                  Map<String, ByteBuffer> customPayload,
                                  Dispatcher.RequestTime requestTime) throws RequestExecutionException, RequestValidationException
-    {
-        return process(statement, state, options, requestTime);
-    }
-
-    public ResultMessage process(CQLStatement prepared, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
-    throws RequestExecutionException, RequestValidationException
     {
         options.prepare(prepared.getBindVariables());
         if (prepared.getBindVariables().size() != options.getValues().size())
@@ -404,7 +446,13 @@ public class QueryProcessor implements QueryHandler
         if (!queryState.getClientState().isInternal)
             metrics.regularStatementsExecuted.inc();
 
-        return processStatement(prepared, queryState, options, requestTime);
+        return processStatement(prepared, queryState, options, customPayload, requestTime);
+    }
+
+    public ResultMessage process(CQLStatement prepared, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    throws RequestExecutionException, RequestValidationException
+    {
+        return process(prepared, queryState, options, Collections.emptyMap(), requestTime);
     }
 
     public static CQLStatement parseStatement(String queryStr, ClientState clientState) throws RequestValidationException
@@ -500,11 +548,7 @@ public class QueryProcessor implements QueryHandler
         if (statement instanceof AlterSchemaStatement)
             ((AlterSchemaStatement)statement).setCql(query);
 
-        Prepared res;
-        if (isInternal)
-            res = new Prepared(statement, "", fullyQualified, keyspace);
-        else
-            res = new Prepared(statement, query, fullyQualified, keyspace);
+        Prepared res = new Prepared(statement, fullyQualified, keyspace);
 
         // Some prepared statements will not be cached and therefore do not require a pre-computed size.
         if (measure)
@@ -598,7 +642,7 @@ public class QueryProcessor implements QueryHandler
     throws RequestExecutionException
     {
         Prepared prepared = prepareInternal(query);
-        ResultMessage result = prepared.statement.execute(state, makeInternalOptionsWithNowInSec(prepared.statement, state.getNowInSeconds(), values, cl), Dispatcher.RequestTime.forImmediateExecution());
+        ResultMessage<?> result = prepared.statement.execute(state, makeInternalOptionsWithNowInSec(prepared.statement, state.getNowInSeconds(), values, cl), Dispatcher.RequestTime.forImmediateExecution());
         if (result instanceof ResultMessage.Rows)
             return UntypedResultSet.create(((ResultMessage.Rows)result).result);
         else
@@ -615,7 +659,7 @@ public class QueryProcessor implements QueryHandler
         QueryState queryState = internalQueryState();
         CQLStatement statement = parseStatement(query, queryState.getClientState());
         statement.validate(queryState.getClientState());
-        ResultMessage result = statement.execute(queryState, makeInternalOptionsWithNowInSec(statement, queryState.getNowInSeconds(), values, cl), Dispatcher.RequestTime.forImmediateExecution());
+        ResultMessage<?> result = statement.execute(queryState, makeInternalOptionsWithNowInSec(statement, queryState.getNowInSeconds(), values, cl), Dispatcher.RequestTime.forImmediateExecution());
         if (result instanceof ResultMessage.Rows)
             return UntypedResultSet.create(((ResultMessage.Rows)result).result);
         else
@@ -854,9 +898,8 @@ public class QueryProcessor implements QueryHandler
         if (existing == null)
             return null;
 
-        checkTrue(queryString.equals(existing.rawCQLStatement),
-                  "MD5 hash collision: query with the same MD5 hash was already prepared. \n Existing: '%s'",
-                  existing.rawCQLStatement);
+        checkTrue(queryString.equals(existing.statement.getRawCQLStatement()),
+                String.format("MD5 hash collision: query with the same MD5 hash was already prepared. \n Existing: '%s'", existing.statement.getRawCQLStatement()));
 
         return createResultMessage(statementId, existing);
     }
@@ -901,12 +944,6 @@ public class QueryProcessor implements QueryHandler
                                          Dispatcher.RequestTime requestTime)
                                                  throws RequestExecutionException, RequestValidationException
     {
-        return processPrepared(statement, state, options, requestTime);
-    }
-
-    public ResultMessage processPrepared(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
-    throws RequestExecutionException, RequestValidationException
-    {
         int variablesSize = options.getValuesSize();
         // Check to see if there are any bound variables to verify
         if (!(variablesSize == 0 && statement.getBindVariables().isEmpty()))
@@ -923,27 +960,45 @@ public class QueryProcessor implements QueryHandler
         }
 
         metrics.preparedStatementsExecuted.inc();
-        return processStatement(statement, queryState, options, requestTime);
+        return processStatement(statement, state, options, customPayload, requestTime);
     }
 
-    public ResultMessage processBatch(BatchStatement statement,
-                                      QueryState state,
+    public ResultMessage processPrepared(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    throws RequestExecutionException, RequestValidationException
+    {
+        return processPrepared(statement, queryState, options, Collections.emptyMap(), requestTime);
+    }
+
+    public ResultMessage processBatch(BatchStatement batch,
+                                      QueryState queryState,
                                       BatchQueryOptions options,
                                       Map<String, ByteBuffer> customPayload,
                                       Dispatcher.RequestTime requestTime)
                                               throws RequestExecutionException, RequestValidationException
     {
-        return processBatch(statement, state, options, requestTime);
+        ClientState clientState = queryState.getClientState().cloneWithKeyspaceIfSet(options.getKeyspace());
+        Tracing.setupTracedKeyspace(batch);
+
+        for (QueryInterceptor interceptor: interceptors)
+        {
+            ResultMessage result = interceptor.interceptBatchStatement(batch, queryState, options, customPayload, requestTime);
+
+            if (result != null)
+                return result;
+        }
+
+        Tracing.trace("Authorizing batch");
+        batch.authorize(clientState);
+        batch.validate();
+        batch.validate(clientState);
+        Tracing.trace("Executing batch");
+        return batch.execute(queryState, options, requestTime);
     }
 
     public ResultMessage processBatch(BatchStatement batch, QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
     throws RequestExecutionException, RequestValidationException
     {
-        ClientState clientState = queryState.getClientState().cloneWithKeyspaceIfSet(options.getKeyspace());
-        batch.authorize(clientState);
-        batch.validate();
-        batch.validate(clientState);
-        return batch.execute(queryState, options, requestTime);
+        return processBatch(batch, queryState, options, Collections.emptyMap(), requestTime);
     }
 
     public static CQLStatement getStatement(String queryStr, ClientState clientState)
@@ -951,10 +1006,6 @@ public class QueryProcessor implements QueryHandler
     {
         Tracing.trace("Parsing {}", queryStr);
         CQLStatement.Raw statement = parseStatement(queryStr);
-
-        // Set keyspace for statement that require login
-        if (statement instanceof QualifiedStatement)
-            ((QualifiedStatement) statement).setKeyspace(clientState);
 
         Tracing.trace("Preparing statement");
         CQLStatement prepared = statement.prepare(clientState);
@@ -986,7 +1037,9 @@ public class QueryProcessor implements QueryHandler
     {
         try
         {
-            return CQLFragmentParser.parseAnyUnhandled(CqlParser::query, queryStr);
+            CQLStatement.Raw stmt = CQLFragmentParser.parseAnyUnhandled(CqlParser::query, queryStr);
+            stmt.setRawCQLStatement(queryStr);
+            return stmt;
         }
         catch (CassandraException ce)
         {

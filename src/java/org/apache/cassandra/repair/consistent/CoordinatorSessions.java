@@ -47,7 +47,7 @@ public class CoordinatorSessions
 {
     private static final Logger logger = LoggerFactory.getLogger(CoordinatorSessions.class);
     private final SharedContext ctx;
-    
+
     private final Map<TimeUUID, CoordinatorSession> sessions = new HashMap<>();
 
     public CoordinatorSessions(SharedContext ctx)
@@ -82,6 +82,8 @@ public class CoordinatorSessions
         builder.withContext(ctx);
         CoordinatorSession session = buildSession(builder);
         sessions.put(session.sessionID, session);
+        logger.info("Registered coordinator session {} with {} participant(s): {} for tables {}",
+                    sessionId, participants.size(), participants, prs.getTableIds());
         return session;
     }
 

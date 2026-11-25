@@ -18,38 +18,28 @@
 package org.apache.cassandra.index.sai.disk.io;
 
 import java.io.IOException;
-
-import javax.annotation.concurrent.NotThreadSafe;
+import java.lang.invoke.MethodHandles;
+import java.nio.ByteOrder;
 
 import com.google.common.base.MoreObjects;
 
-import org.apache.lucene.store.IndexOutput;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriter;
 
-/**
- * This is a wrapper over a Cassandra {@link SequentialWriter} that provides a Lucene {@link IndexOutput}
- * interface for the Lucene index writers.
- */
-@NotThreadSafe
 public class IndexOutputWriter extends IndexOutput
 {
-    private static final Logger logger = LoggerFactory.getLogger(IndexOutputWriter.class);
+    private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
-    /**
-     * the byte order of `out`'s native writeX operations doesn't matter,
-     * because we only use `write(byte[])` and `writeByte` methods. IndexOutput calls these
-     * (via DataOutput) with methods that enforce LittleEndian-ness.
-    */
     private final SequentialWriter out;
     private boolean closed;
 
-    public IndexOutputWriter(SequentialWriter out)
+    public IndexOutputWriter(SequentialWriter out, ByteOrder order, Version version)
     {
-        super(out.getPath(), out.getPath());
+        super(out.getFile().toString(), out.getFile().name(), order, version);
         this.out = out;
     }
 
@@ -60,13 +50,13 @@ public class IndexOutputWriter extends IndexOutput
 
     public File getFile()
     {
-        return new File(out.getPath());
+        return out.getFile();
     }
 
     @Override
-    public long getChecksum() throws IOException
+    public long getChecksum()
     {
-        return ((IndexFileUtils.ChecksummingWriter)out).getChecksum();
+        return ((IndexFileUtils.ChecksumWriter)out).getChecksum();
     }
 
     @Override
@@ -82,13 +72,63 @@ public class IndexOutputWriter extends IndexOutput
     }
 
     @Override
+    public void writeInt(int v) throws IOException
+    {
+        if (order == ByteOrder.BIG_ENDIAN)
+        {
+            writeByte((byte) (v >>> 24));
+            writeByte((byte) (v >>> 16));
+            writeByte((byte) (v >>> 8));
+            writeByte((byte) v);
+        }
+        else
+        {
+            super.writeInt(v);
+        }
+    }
+
+    @Override
+    public void writeShort(short v) throws IOException
+    {
+        if (order == ByteOrder.BIG_ENDIAN)
+        {
+            writeByte((byte)(v >>> 8));
+            writeByte((byte) v);
+        }
+        else
+        {
+            super.writeShort(v);
+        }
+    }
+
+    @Override
+    public void writeLong(long v) throws IOException
+    {
+        if (order == ByteOrder.BIG_ENDIAN)
+        {
+            writeByte((byte)(v >>> 56));
+            writeByte((byte)(v >>> 48));
+            writeByte((byte)(v >>> 40));
+            writeByte((byte)(v >>> 32));
+            writeByte((byte)(v >>> 24));
+            writeByte((byte)(v >>> 16));
+            writeByte((byte)(v >>>  8));
+            writeByte((byte) v);
+        }
+        else
+        {
+            super.writeLong(v);
+        }
+    }
+
+    @Override
     public void writeByte(byte b) throws IOException
     {
         out.writeByte(b);
     }
 
     @Override
-    public void close()
+    public void close() throws IOException
     {
         // IndexOutput#close contract allows any output to be closed multiple times,
         // and Lucene does it in few places. SequentialWriter can be closed once.
@@ -108,21 +148,15 @@ public class IndexOutputWriter extends IndexOutput
     @Override
     public String toString()
     {
-        String checksum;
-        try {
-            checksum = String.valueOf(getChecksum());
-        } catch (IOException e) {
-            checksum = "unknown due to I/O error: " + e;
-        }
         return MoreObjects.toStringHelper(this)
-                          .add("path", out.getPath())
+                          .add("path", out.getFile())
                           .add("bytesWritten", getFilePointer())
-                          .add("crc", checksum)
+                          .add("crc", getChecksum())
                           .toString();
     }
 
     /**
-     * Returns {@link SequentialWriter} associated with this writer. Convenient when interacting with Cassandra codebase to
+     * Returns {@link SequentialWriter} associated with this writer. Convenient when interacting with DSE-DB codebase to
      * write files to disk. Note that all bytes written to the returned writer will still contribute to the checksum.
      *
      * @return {@link SequentialWriter} associated with this writer

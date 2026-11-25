@@ -49,6 +49,7 @@ import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.AutoRepairService;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.schema.SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -80,7 +81,10 @@ public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
         cluster = Cluster.build(1)
                          .withTokenCount(numTokens)
                          .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(1, numTokens))
+                         // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_1, the
+                         // test default, and the test disables auto-repair through the auto_repair table params
                          .withConfig(config -> config
+                                               .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.toString())
                                                .set("num_tokens", numTokens)
                                                .set("auto_repair",
                                                     ImmutableMap.of(

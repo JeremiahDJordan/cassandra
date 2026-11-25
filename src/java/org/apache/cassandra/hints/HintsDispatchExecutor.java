@@ -18,7 +18,9 @@
 package org.apache.cassandra.hints;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -35,16 +37,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.Promise;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_REWRITING_HINTS_ON_HOST_LEFT;
 import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 
 /**
@@ -59,10 +64,18 @@ final class HintsDispatchExecutor
     private final File hintsDirectory;
     private final ExecutorPlus executor;
     private final AtomicBoolean isPaused;
-    private final Predicate<InetAddressAndPort> isAlive;
+    private final Predicate<UUID> isAlive;
     private final Map<UUID, Future> scheduledDispatches;
 
-    HintsDispatchExecutor(File hintsDirectory, int maxThreads, AtomicBoolean isPaused, Predicate<InetAddressAndPort> isAlive)
+    /*
+     * The running transfer, if any: a transfer handles every store itself, so no dispatch is scheduled while it
+     * runs, and a transfer starts only once the dispatches already scheduled have completed. The lock orders
+     * the scheduling of a dispatch against the start of a transfer.
+     */
+    private final Object transferLock = new Object();
+    private Future<Void> transfer = ImmediateFuture.success(null); // guarded by transferLock
+
+    HintsDispatchExecutor(File hintsDirectory, int maxThreads, AtomicBoolean isPaused, Predicate<UUID> isAlive)
     {
         this.hintsDirectory = hintsDirectory;
         this.isPaused = isPaused;
@@ -103,6 +116,13 @@ final class HintsDispatchExecutor
         return dispatch(store, store.hostId);
     }
 
+    /**
+     * Schedules the dispatch of the store's hints, unless one is scheduled already.
+     *
+     * @return the future of the dispatch of this store: the one scheduled now or before, or the running transfer,
+     *         which handles every store itself; nothing is scheduled while a transfer runs, since a dispatch it
+     *         did not run could put a file it failed to deliver back after the transfer had found the store empty
+     */
     Future dispatch(HintsStore store, UUID hostId)
     {
         /*
@@ -114,12 +134,100 @@ final class HintsDispatchExecutor
          *
          * It also simplifies reasoning about dispatch sessions.
          */
-        return scheduledDispatches.computeIfAbsent(hostId, uuid -> executor.submit(new DispatchHintsTask(store, hostId)));
+        synchronized (transferLock)
+        {
+            if (!transfer.isDone())
+                return transfer;
+            return scheduledDispatches.computeIfAbsent(hostId, uuid -> executor.submit(new DispatchHintsTask(store, hostId)));
+        }
     }
 
-    Future<?> transfer(HintsCatalog catalog, Supplier<UUID> hostIdSupplier)
+    /**
+     * Transfers all the hints in the catalog to the host supplied by hostIdSupplier.
+     *
+     * Waits for the transfer already running, if any (a decommission retried while the transfer of the previous
+     * attempt still runs), then for the dispatches already scheduled; no dispatch is scheduled from then on
+     * until the transfer is done, see {@link #dispatch(HintsStore, UUID)}.
+     *
+     * @param closeWriters flushes the hints written so far and closes their writers, so that they are in files
+     *                     the transfer can deliver
+     * @return a future that succeeds once every hint present when the transfer started has been delivered (see
+     *         {@link TransferHintsTask#transfer(UUID)}), at once if there is nothing to transfer, and fails if a
+     *         delivery failed on two targets in a row, or if no target could be supplied.
+     *         Cancelling it does nothing: the transfer runs until done.
+     * @throws RuntimeException if closing the writers fails, or the executor refuses the task (shut down)
+     */
+    Future transfer(HintsCatalog catalog, Supplier<UUID> hostIdSupplier, Runnable closeWriters)
     {
-        return executor.submit(new TransferHintsTask(catalog, hostIdSupplier));
+        Promise<Void> transfer = AsyncPromise.uncancellable();
+        Future previous;
+        while ((previous = register(transfer)) != null)
+        {
+            logger.info("Waiting for the hints transfer already running before starting a new one");
+            awaitQuietly(previous);
+        }
+
+        try
+        {
+            // wait for the dispatches already scheduled, then make a file of every hint written so far
+            scheduledDispatches.values().forEach(this::awaitQuietly);
+            closeWriters.run();
+            if (!catalog.hasFiles())
+            {
+                logger.info("No hints to transfer");
+                transfer.setSuccess(null);
+                return transfer;
+            }
+            executor.submit(new TransferHintsTask(catalog, hostIdSupplier, transfer));
+        }
+        catch (Throwable t)
+        {
+            transfer.tryFailure(t);
+            throw t;
+        }
+        return transfer;
+    }
+
+    /**
+     * @return null if the transfer is now the running one, else the transfer still running, to wait for first
+     */
+    private Future register(Promise<Void> transfer)
+    {
+        synchronized (transferLock)
+        {
+            if (!this.transfer.isDone())
+                return this.transfer;
+            this.transfer = transfer;
+            return null;
+        }
+    }
+
+    boolean isTransferring()
+    {
+        synchronized (transferLock)
+        {
+            return !transfer.isDone();
+        }
+    }
+
+    /**
+     * Waits for the future, whatever its outcome: a failed dispatch has logged its failure already, and must
+     * not fail the transfer waiting for it to finish.
+     */
+    private void awaitQuietly(Future future)
+    {
+        try
+        {
+            future.get();
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+        catch (ExecutionException | CancellationException e)
+        {
+            logger.debug("A hints dispatch the transfer waited for did not complete: {}", e.toString());
+        }
     }
 
     void completeDispatchBlockingly(HintsStore store)
@@ -151,6 +259,7 @@ final class HintsDispatchExecutor
     private final class TransferHintsTask implements Runnable
     {
         private final HintsCatalog catalog;
+        private final Promise<Void> result;
 
         /*
          * Supplies target hosts to stream to. Generally returns the one the DynamicSnitch thinks is closest.
@@ -158,20 +267,37 @@ final class HintsDispatchExecutor
          */
         private final Supplier<UUID> hostIdSupplier;
 
-        private TransferHintsTask(HintsCatalog catalog, Supplier<UUID> hostIdSupplier)
+        private TransferHintsTask(HintsCatalog catalog, Supplier<UUID> hostIdSupplier, Promise<Void> result)
         {
             this.catalog = catalog;
             this.hostIdSupplier = hostIdSupplier;
+            this.result = result;
         }
 
         @Override
         public void run()
         {
+            try
+            {
+                transfer();
+                result.setSuccess(null);
+            }
+            catch (Throwable t)
+            {
+                result.setFailure(t);
+            }
+        }
+
+        private void transfer()
+        {
             UUID hostId = hostIdSupplier.get();
-            InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
+            InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
             logger.info("Transferring all hints to {}: {}", address, hostId);
             if (transfer(hostId))
+            {
+                logger.info("Finished transferring hints to {}: {}", address, hostId);
                 return;
+            }
 
             logger.warn("Failed to transfer all hints to {}: {}; will retry in {} seconds", address, hostId, 10);
 
@@ -185,21 +311,33 @@ final class HintsDispatchExecutor
             }
 
             hostId = hostIdSupplier.get();
+            address = HintsEndpointProvider.instance.endpointForHost(hostId);
             logger.info("Transferring all hints to {}: {}", address, hostId);
             if (!transfer(hostId))
             {
                 logger.error("Failed to transfer all hints to {}: {}", address, hostId);
-                throw new RuntimeException("Failed to transfer all hints to " + hostId);
+                throw new RuntimeException("Failed to transfer all hints to " + address + ": " + hostId);
             }
+            logger.info("Finished transferring hints to {}: {}", address, hostId);
         }
 
+        /*
+         * A single pass over the stores. This node keeps coordinating writes, and so writing hints, while the
+         * transfer runs: into the buffer pool and the open writers, which the pass never sees, and into files of
+         * stores it has gone past already. Those are not chased here, and leaving them behind is still a success:
+         * every hint present when the transfer started was delivered, and only a failed delivery fails the
+         * transfer. Decommission runs one more transfer for them once its client servers are shut down and
+         * nothing coordinates writes any more.
+         */
         private boolean transfer(UUID hostId)
         {
-            catalog.stores()
-                   .map(store -> new DispatchHintsTask(store, hostId, true))
-                   .forEach(Runnable::run);
-
-            return !catalog.hasFiles();
+            // dispatchAllForTransfer(), not run(): these tasks are not scheduled, and run() would remove the
+            // scheduled dispatch of the transfer target's own hints, were there one. allMatch stops at the
+            // first store that could not be delivered, as intended: the retry, with another target, starts
+            // over from every store.
+            return catalog.stores()
+                          .map(store -> new DispatchHintsTask(store, hostId, true))
+                          .allMatch(DispatchHintsTask::dispatchAllForTransfer);
         }
     }
 
@@ -208,21 +346,14 @@ final class HintsDispatchExecutor
         private final HintsStore store;
         private final UUID hostId;
         private final RateLimiter rateLimiter;
+        private final boolean isTransfer;
 
         DispatchHintsTask(HintsStore store, UUID hostId, boolean isTransfer)
         {
             this.store = store;
             this.hostId = hostId;
-
-            // Rate limit is in bytes per second. Uses Double.MAX_VALUE if disabled (set to 0 in cassandra.yaml).
-            // Max rate is scaled by the number of nodes in the cluster (CASSANDRA-5272), unless we are transferring
-            // hints during decommission rather than dispatching them to their final destination.
-            // The goal is to bound maximum hints traffic going towards a particular node from the rest of the cluster,
-            // not total outgoing hints traffic from this node. This is why the rate limiter is not shared between
-            // all the dispatch tasks (as there will be at most one dispatch task for a particular host id at a time).
-            int nodesCount = isTransfer ? 1 : Math.max(1, ClusterMetadata.current().directory.allAddresses().size() - 1);
-            double throttleInBytes = DatabaseDescriptor.getHintedHandoffThrottleInKiB() * 1024.0 / nodesCount;
-            this.rateLimiter = RateLimiter.create(throttleInBytes == 0 ? Double.MAX_VALUE : throttleInBytes);
+            this.rateLimiter = HintsRateLimiterFactory.instance.create(hostId, isTransfer);
+            this.isTransfer = isTransfer;
         }
 
         DispatchHintsTask(HintsStore store, UUID hostId)
@@ -234,7 +365,7 @@ final class HintsDispatchExecutor
         {
             try
             {
-                dispatch();
+                dispatchAll();
             }
             finally
             {
@@ -242,21 +373,24 @@ final class HintsDispatchExecutor
             }
         }
 
-        private void dispatch()
+        /*
+         * @return true if every file of the store was dispatched, false if dispatch was paused or failed.
+         */
+        private boolean dispatchAll()
         {
             while (true)
             {
                 if (isPaused.get())
-                    break;
+                    return false;
 
                 HintsDescriptor descriptor = store.poll();
                 if (descriptor == null)
-                    break;
+                    return true;
 
                 try
                 {
                     if (!dispatch(descriptor))
-                        break;
+                        return false;
                 }
                 catch (FSReadError e)
                 {
@@ -269,19 +403,69 @@ final class HintsDispatchExecutor
         }
 
         /*
+         * dispatchAll() for a transfer: a corrupted file has been set aside by the time its FSReadError gets
+         * here, so carry on with the next one instead of failing the transfer.
+         */
+        private boolean dispatchAllForTransfer()
+        {
+            while (true)
+            {
+                try
+                {
+                    return dispatchAll();
+                }
+                catch (FSReadError e)
+                {
+                    // logged, cleaned up and marked corrupted by dispatchAll()
+                }
+            }
+        }
+
+        /*
          * Will return true if dispatch was successful, false if we hit a failure (destination node went down, for example).
          */
         private boolean dispatch(HintsDescriptor descriptor)
         {
-            logger.trace("Dispatching hints file {}", descriptor.hintsFileName);
+            logger.debug("Dispatching hints file {}", descriptor.fileName());
 
-            InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
-            if (address != null || hostId == RETRY_ON_DIFFERENT_SYSTEM_UUID)
-                return deliver(descriptor, address);
+            InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
+            if (address == null && hostId != RETRY_ON_DIFFERENT_SYSTEM_UUID)
+            {
+                if (isTransfer)
+                {
+                    // the transfer target left the cluster: a failure, so that the transfer retries with another one
+                    logger.warn("Hints transfer target {} is no longer a member of the cluster", hostId);
+                    store.offerFirst(descriptor);
+                    return false;
+                }
 
-            // address == null means the target no longer exist; find new home for each hint entry.
-            convert(descriptor);
-            return true;
+                // the host the hints are for no longer exists; find a new home for each hint entry
+                dropOrConvert(descriptor);
+                return true;
+            }
+
+            // Hints for a host that left the cluster are not transferred: the target would keep them as orphan
+            // files, since it never dispatches to a host it cannot resolve. Give them a new home here instead,
+            // as their own dispatch would.
+            if (isTransfer && HintsEndpointProvider.instance.endpointForHost(descriptor.hostId) == null)
+            {
+                dropOrConvert(descriptor);
+                return true;
+            }
+
+            return deliver(descriptor, address);
+        }
+
+        private void dropOrConvert(HintsDescriptor descriptor)
+        {
+            if (SKIP_REWRITING_HINTS_ON_HOST_LEFT.getBoolean())
+            {
+                logger.debug("Host {} is no longer a member of cluster, dropping hints", descriptor.hostId);
+                store.cleanUp(descriptor);
+                store.delete(descriptor);
+            }
+            else
+                convert(descriptor);
         }
 
         private boolean deliver(HintsDescriptor descriptor, @Nullable InetAddressAndPort address)
@@ -289,8 +473,33 @@ final class HintsDispatchExecutor
             File file = descriptor.file(hintsDirectory);
             InputPosition offset = store.getDispatchOffset(descriptor);
 
-            BooleanSupplier shouldAbort = () -> (!hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) && (address == null || !isAlive.test(address)) || isPaused.get());
-            try (HintsDispatcher dispatcher = HintsDispatcher.create(file, rateLimiter, address, descriptor.hostId, shouldAbort))
+            // Abort when the node we deliver to goes down. On a transfer (decommission) that is the transfer
+            // target, not descriptor.hostId: the node the hints were written for is typically down, which is
+            // why the hints exist, and testing it would abort every transfer of such hints.
+            BooleanSupplier shouldAbort = () -> (!hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) && !isAlive.test(hostId)) || isPaused.get();
+
+            int dispatchVersion;
+            if (address == null)
+            {
+                dispatchVersion = MessagingService.current_version;
+            }
+            else
+            {
+                Optional<Integer> optVersion = HintsEndpointProvider.instance.versionForEndpoint(address);
+                if (optVersion.isEmpty())
+                {
+                    logger.debug("Cannot deliver handoff to endpoint {}: its version is unknown. This should be temporary.", address);
+                    store.offerFirst(descriptor);
+                    return false;
+                }
+
+                // Use the minimum of peer's messaging version and storage compatibility mode's version.
+                // This ensures hints written with the storage-compatible version can be dispatched using the
+                // encoded path without deserialization, as long as the peer supports that version.
+                dispatchVersion = Math.min(optVersion.get(), StorageCompatibilityMode.current().storageMessagingVersion());
+            }
+
+            try (HintsDispatcher dispatcher = HintsDispatcher.create(file, rateLimiter, address, descriptor.hostId, dispatchVersion, shouldAbort))
             {
                 if (offset != null)
                     dispatcher.seek(offset);
@@ -351,5 +560,32 @@ final class HintsDispatchExecutor
     public boolean hasScheduledDispatches()
     {
         return !scheduledDispatches.isEmpty();
+    }
+
+    public void updateDispatcherConcurrency(int concurrency)
+    {
+        logger.info("updating HintsDispatchExecutor with new concurrency = {} (current value = {})", concurrency, executor.getCorePoolSize());
+        if (concurrency > executor.getCorePoolSize())
+        {
+            // we are increasing the value
+            executor.setMaximumPoolSize(concurrency);
+            executor.setCorePoolSize(concurrency);
+        }
+        else if (concurrency < executor.getCorePoolSize())
+        {
+            // we are reducing the value
+            executor.setCorePoolSize(concurrency);
+            executor.setMaximumPoolSize(concurrency);
+        }
+    }
+
+    public int getDispatcherCorePoolSize()
+    {
+        return executor.getCorePoolSize();
+    }
+
+    public int getDispatcherMaxPoolSize()
+    {
+        return executor.getMaximumPoolSize();
     }
 }

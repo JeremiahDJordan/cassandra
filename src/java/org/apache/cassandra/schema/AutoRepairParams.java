@@ -24,6 +24,7 @@ import java.util.TreeMap;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Ints;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -56,9 +57,9 @@ public final class AutoRepairParams
     private final ImmutableMap<String, String> options;
 
     public static final Map<String, String> DEFAULT_OPTIONS = ImmutableMap.of(
-    LocalizeString.toLowerCaseLocalized(Option.FULL_ENABLED.name()), Boolean.toString(true),
-    LocalizeString.toLowerCaseLocalized(Option.INCREMENTAL_ENABLED.name()), Boolean.toString(true),
-    LocalizeString.toLowerCaseLocalized(Option.PREVIEW_REPAIRED_ENABLED.name()), Boolean.toString(true),
+    Option.FULL_ENABLED.toString(), Boolean.toString(true),
+    Option.INCREMENTAL_ENABLED.toString(), Boolean.toString(true),
+    Option.PREVIEW_REPAIRED_ENABLED.toString(), Boolean.toString(true),
     Option.PRIORITY.toString(), "0"
     );
 
@@ -75,13 +76,16 @@ public final class AutoRepairParams
         Map<String, String> optionsMap = new TreeMap<>(DEFAULT_OPTIONS);
         if (options != null)
         {
-            for (Map.Entry<String, String> entry : options.entrySet())
+            // a key in lower case takes precedence over the same key in another case, and otherwise the last of its
+            // spellings in sort order
+            for (Map.Entry<String, String> entry : new TreeMap<>(options).entrySet())
             {
-                if (Arrays.stream(Option.values()).noneMatch(option -> option.toString().equalsIgnoreCase(entry.getKey())))
-                {
-                    throw new ConfigurationException(format("Unknown property '%s'", entry.getKey()));
-                }
-                optionsMap.put(entry.getKey(), entry.getValue());
+                Option option = Arrays.stream(Option.values())
+                                      .filter(o -> o.toString().equalsIgnoreCase(entry.getKey()))
+                                      .findFirst()
+                                      .orElseThrow(() -> new ConfigurationException(format("Unknown property '%s'", entry.getKey())));
+                if (entry.getKey().equals(option.toString()) || !options.containsKey(option.toString()))
+                    optionsMap.put(option.toString(), entry.getValue());
             }
         }
         return new AutoRepairParams(optionsMap);
@@ -142,7 +146,7 @@ public final class AutoRepairParams
 
     public static boolean isValidInt(String value)
     {
-        return StringUtils.isNumeric(value);
+        return StringUtils.isNumeric(value) && Ints.tryParse(value) != null;
     }
 
     public Map<String, String> options()

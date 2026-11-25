@@ -29,6 +29,7 @@ import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,6 +50,8 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlan.ForWrite;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.writes.thresholds.CoordinatorWriteWarnings;
 import org.apache.cassandra.service.writes.thresholds.WriteWarningContext;
 import org.apache.cassandra.service.writes.thresholds.WriteWarningsSnapshot;
@@ -56,6 +59,11 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
+import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
+import org.apache.cassandra.sensors.Type;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static java.lang.Long.MAX_VALUE;
@@ -78,26 +86,34 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 {
     protected static final Logger logger = LoggerFactory.getLogger(AbstractWriteResponseHandler.class);
 
-    //Count down until all responses and expirations have occured before deciding whether the ideal CL was reached.
+    // Count down until all responses and expirations have occured before deciding whether the ideal CL was reached.
     private AtomicInteger responsesAndExpirations;
     private final Condition condition = newOneTimeCondition();
     protected final ReplicaPlan.ForWrite replicaPlan;
+    protected final ExecutionTimeSensorAccumulator execTimeAccumulator;
 
-    protected final Runnable callback;
+    public final Runnable callback;
     protected final WriteType writeType;
-    private static final AtomicIntegerFieldUpdater<AbstractWriteResponseHandler> failuresUpdater =
+    protected static final AtomicIntegerFieldUpdater<AbstractWriteResponseHandler> failuresUpdater =
         AtomicIntegerFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, "failures");
     private volatile int failures = 0;
     private static final AtomicIntegerFieldUpdater<AbstractWriteResponseHandler> alreadyHintedForRetryOnDifferentSystemUpdater =
         AtomicIntegerFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, "alreadyHintedForRetryOnDifferentSystem");
     // Only write a hint to be applied as a transaction once
     private volatile int alreadyHintedForRetryOnDifferentSystem = 0;
-    private volatile Map<InetAddressAndPort, RequestFailureReason> failureReasonByEndpoint;
+    // Used by CNDB
+    protected volatile Map<InetAddressAndPort, RequestFailureReason> failureReasonByEndpoint;
     private final Dispatcher.RequestTime requestTime;
     private @Nullable final Supplier<Mutation> hintOnFailure;
     private volatile WriteWarningContext warningContext;
     private static final AtomicReferenceFieldUpdater<AbstractWriteResponseHandler, WriteWarningContext> warningsUpdater =
         AtomicReferenceFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, WriteWarningContext.class, "warningContext");
+
+    protected final RequestSensors requestSensors;
+
+    private static final AtomicReferenceFieldUpdater<AbstractWriteResponseHandler, ReplicaWarnings.Received> replicaWarningsUpdater =
+        AtomicReferenceFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, ReplicaWarnings.Received.class, "replicaWarnings");
+    private volatile ReplicaWarnings.Received replicaWarnings;
 
     /**
       * Delegate to another WriteResponseHandler or possibly this one to track if the ideal consistency level was reached.
@@ -125,71 +141,81 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         this.writeType = writeType;
         this.hintOnFailure = hintOnFailure;
         this.requestTime = requestTime;
+        this.requestSensors = RequestTracker.instance.get();
+        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(replicaPlan.writeQuorum());
+    }
+
+    public int failures()
+    {
+        return failures;
+    }
+
+    public Map<InetAddressAndPort, RequestFailureReason> failureReasonByEndpoint()
+    {
+        return Collections.unmodifiableMap(getFailureReasonByEndpointMap());
     }
 
     public void get() throws WriteTimeoutException, WriteFailureException, RetryOnDifferentSystemException
     {
-        long timeoutNanos = currentTimeoutNanos();
-
-        boolean signaled;
         try
         {
-            signaled = condition.await(timeoutNanos, NANOSECONDS);
-        }
-        catch (InterruptedException e)
-        {
-            throw new UncheckedInterruptedException(e);
-        }
+            boolean signaled = await();
 
-        if (!signaled)
-            throwTimeout();
-
-        int candidateReplicaCount = candidateReplicaCount();
-        if (blockFor() + failures > candidateReplicaCount)
-        {
-            // failures keeps incrementing, and this.failureReasonByEndpoint keeps getting new entries after signaling.
-            // Simpler to reason about what happened by copying this.failureReasonByEndpoint and then inferring
-            // failures from it
-            final Map<InetAddressAndPort, RequestFailureReason> failureReasonByEndpoint = getFailureReasonByEndpointMap().keySet().stream()
-                                        .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
-                                        .collect(toImmutableMap(Function.identity(), getFailureReasonByEndpointMap()::get));
-            final int failures = failureReasonByEndpoint.size();
-            if (RequestCallback.isTimeout(failureReasonByEndpoint))
+            if (!signaled)
                 throwTimeout();
 
-            int transactionRetryErrors = 0;
-            int coordinatorBehindErrors = 0;
-            for (RequestFailureReason reason : failureReasonByEndpoint.values())
+            int candidateReplicaCount = candidateReplicaCount();
+            if (blockFor() + failures > candidateReplicaCount)
             {
-                if (reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
-                    transactionRetryErrors++;
-                if (reason == COORDINATOR_BEHIND)
-                    coordinatorBehindErrors++;
-            }
-            int totalRetriableFailures = transactionRetryErrors + coordinatorBehindErrors;
+                // failures keeps incrementing, and this.failureReasonByEndpoint keeps getting new entries after signaling.
+                // Simpler to reason about what happened by copying this.failureReasonByEndpoint and then inferring
+                // failures from it
+                final Map<InetAddressAndPort, RequestFailureReason> failureReasonByEndpoint = getFailureReasonByEndpointMap().keySet().stream()
+                                            .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
+                                            .collect(toImmutableMap(Function.identity(), getFailureReasonByEndpointMap()::get));
+                final int failures = failureReasonByEndpoint.size();
+                if (RequestCallback.isTimeout(failureReasonByEndpoint))
+                    throwTimeout();
 
-            // Retrying might fix this
-            if (candidateReplicaCount - failures + totalRetriableFailures  >= blockFor())
+                int transactionRetryErrors = 0;
+                int coordinatorBehindErrors = 0;
+                for (RequestFailureReason reason : failureReasonByEndpoint.values())
+                {
+                    if (reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
+                        transactionRetryErrors++;
+                    if (reason == COORDINATOR_BEHIND)
+                        coordinatorBehindErrors++;
+                }
+                int totalRetriableFailures = transactionRetryErrors + coordinatorBehindErrors;
+
+                // Retrying might fix this
+                if (candidateReplicaCount - failures + totalRetriableFailures  >= blockFor())
+                {
+                    // Doesn't matter which we throw really but for clarity/metrics be specific
+                    // Retrying on the correct system might make this write succeed
+                    if (transactionRetryErrors > 0)
+                        throw new RetryOnDifferentSystemException();
+                    if (coordinatorBehindErrors > 0)
+                        throw new CoordinatorBehindException("Write request failed due to coordinator behind");
+                }
+
+                throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, getFailureReasonByEndpointMap());
+            }
+
+            if (replicaPlan.stillAppliesTo(ClusterMetadata.current()))
             {
-                // Doesn't matter which we throw really but for clarity/metrics be specific
-                // Retrying on the correct system might make this write succeed
-                if (transactionRetryErrors > 0)
-                    throw new RetryOnDifferentSystemException();
-                if (coordinatorBehindErrors > 0)
-                    throw new CoordinatorBehindException("Write request failed due to coordinator behind");
+                if (warningContext != null)
+                {
+                    WriteWarningsSnapshot snapshot = warningContext.snapshot();
+                    if (!snapshot.isEmpty() && hintOnFailure != null)
+                        CoordinatorWriteWarnings.update(hintOnFailure.get(), snapshot);
+                }
             }
-
-            throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, getFailureReasonByEndpointMap());
         }
-
-        if (replicaPlan.stillAppliesTo(ClusterMetadata.current()))
+        finally
         {
-            if (warningContext != null)
-            {
-                WriteWarningsSnapshot snapshot = warningContext.snapshot();
-                if (!snapshot.isEmpty() && hintOnFailure != null)
-                    CoordinatorWriteWarnings.update(hintOnFailure.get(), snapshot);
-            }
+            // after a timeout, the replies counted until here have added their warnings
+            ReplicaWarnings.publish(ReplicaWarnings.close(replicaWarningsUpdater, this));
         }
     }
 
@@ -208,6 +234,19 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         }
     }
 
+    public boolean await() throws UncheckedInterruptedException
+    {
+        long timeoutNanos = currentTimeoutNanos();
+        try
+        {
+            return condition.await(timeoutNanos, NANOSECONDS);
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+    }
+
     private void throwTimeout()
     {
         int blockedFor = blockFor();
@@ -220,13 +259,34 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         throw new WriteTimeoutException(writeType, replicaPlan.consistencyLevel(), acks, blockedFor);
     }
 
-    public final long currentTimeoutNanos()
+    public long currentTimeoutNanos()
     {
         long now = nanoTime();
         long requestTimeout = writeType == COUNTER
                               ? getCounterWriteRpcTimeout(NANOSECONDS)
                               : getWriteRpcTimeout(NANOSECONDS);
         return requestTime.computeTimeout(now, requestTimeout);
+    }
+
+    public ReplicaPlan.ForWrite replicaPlan()
+    {
+        return replicaPlan;
+    }
+
+    public WriteType writeType()
+    {
+        return writeType;
+    }
+
+    public Dispatcher.RequestTime requestTime()
+    {
+        return requestTime;
+    }
+    
+    // Used by CNDB
+    public Supplier<Mutation> hintOnFailure()
+    {
+        return hintOnFailure;
     }
 
     /**
@@ -295,7 +355,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     /**
      * @return the minimum number of endpoints that must respond.
      */
-    protected int blockFor()
+    public int blockFor()
     {
         // During bootstrap, we have to include the pending endpoints or we may fail the consistency level
         // guarantees (see #833)
@@ -307,7 +367,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      *       this needs to be aware of which nodes are live/down
      * @return the total number of endpoints the request can send to.
      */
-    protected int candidateReplicaCount()
+    public int candidateReplicaCount()
     {
         if (replicaPlan.consistencyLevel().isDatacenterLocal())
             return countInOurDc(replicaPlan.liveAndDown()).allReplicas();
@@ -323,7 +383,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     /**
      * @return true if the message counts towards the blockFor() threshold
      */
-    protected boolean waitingFor(InetAddressAndPort from)
+    public boolean waitingFor(InetAddressAndPort from)
     {
         return true;
     }
@@ -331,7 +391,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     /**
      * @return number of responses received
      */
-    protected abstract int ackCount();
+    public abstract int ackCount();
 
     public Dispatcher.RequestTime getRequestTime()
     {
@@ -342,8 +402,26 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      * null message means "response from local write"
      */
     public abstract void onResponse(Message<T> msg);
+    
+    /**
+     * Track the size of a response message from a replica
+     * @param msg the response message
+     */
+    protected void trackReplicaResponseSize(Message<T> msg)
+    {
+        if (!ReplicaResponseSizeMetrics.isMetricsEnabled())
+            return;
+            
+        // Only track remote responses (local responses have null from field)
+        // Also check that we have a valid payload and serializer
+        if (msg != null && msg.from() != null && msg.payload != null && msg.verb().serializer() != null)
+        {
+            int responseSize = msg.payloadSize(MessagingService.current_version);
+            ReplicaResponseSizeMetrics.recordWriteResponseSize(responseSize);
+        }
+    }
 
-    protected void signal()
+    public void signal()
     {
         //The ideal CL should only count as a strike if the requested CL was achieved.
         //If the requested CL is not achieved it's fine for the ideal CL to also not be achieved.
@@ -356,9 +434,28 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
             }
         }
 
+        // the reply that completes the handler, and those counted before it, have added their warnings
+        ReplicaWarnings.seal(replicaWarningsUpdater, this);
         condition.signalAll();
         if (callback != null)
             callback.run();
+    }
+
+    /**
+     * @return true if condition is signaled either for success or failure
+     */
+    @VisibleForTesting
+    public boolean isCompleted()
+    {
+        return condition.isSignalled();
+    }
+
+    /**
+     * @return true if condition is signaled for failure
+     */
+    public boolean isCompletedExceptionally()
+    {
+        return isCompleted() && blockFor() + failures > candidateReplicaCount();
     }
 
     @Override
@@ -403,6 +500,40 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     public boolean invokeOnFailure()
     {
         return true;
+    }
+
+    @Override
+    public RequestSensors getRequestSensors()
+    {
+        return requestSensors;
+    }
+
+    @Override
+    public void addReplicaWarnings(Message<?> response)
+    {
+        byte[] encoded = ReplicaWarnings.encoded(response);
+        if (encoded != null && waitingFor(response.from()))
+            ReplicaWarnings.keep(replicaWarningsUpdater, this, encoded);
+    }
+
+    @Override
+    public void addReplicaWarnings(List<String> warnings)
+    {
+        ReplicaWarnings.keep(replicaWarningsUpdater, this, warnings);
+    }
+
+    /**
+     * Drops the replica warnings this handler received and will receive, for a write that isn't the client's.
+     */
+    public void discardReplicaWarnings()
+    {
+        ReplicaWarnings.discard(replicaWarningsUpdater, this);
+    }
+
+    @Override
+    public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+        execTimeAccumulator.accumulate(context, type, value);
     }
 
     /**

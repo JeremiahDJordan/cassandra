@@ -22,12 +22,14 @@ import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tracing.Tracing;
@@ -49,9 +51,13 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.transport.messages.StartupMessage;
 import org.apache.cassandra.transport.messages.SupportedMessage;
 import org.apache.cassandra.transport.messages.UnsupportedMessageCodec;
+import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.Closeable;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.ReflectionUtils;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -241,9 +247,22 @@ public abstract class Message
             return false;
         }
 
-        protected abstract Response execute(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest);
+        protected abstract Future<Response> maybeExecuteAsync(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest);
 
-        public final Response execute(QueryState queryState, Dispatcher.RequestTime requestTime)
+        /**
+         * Returns the time elapsed since this request was created. Note that this is the total lifetime of the request
+         * in the system, so we expect increasing returned values across multiple calls to elapsedTimeSinceCreation.
+         *
+         * @param timeUnit the time unit in which to return the elapsed time
+         * @return the time elapsed since this request was created
+         */
+        protected long elapsedTimeSinceCreation(TimeUnit timeUnit)
+        {
+            return timeUnit.convert(MonotonicClock.Global.preciseTime.now() - createdAtNanos, TimeUnit.NANOSECONDS);
+        }
+
+
+        public final Future<Response> execute(QueryState queryState, Dispatcher.RequestTime requestTime)
         {
             boolean shouldTrace = false;
             TimeUUID tracingSessionId = null;
@@ -254,33 +273,41 @@ public abstract class Message
                 {
                     shouldTrace = true;
                     tracingSessionId = nextTimeUUID();
-                    Tracing.instance.newSession(tracingSessionId, getCustomPayload());
+                    Tracing.instance.newSession(queryState.getClientState(), tracingSessionId, getCustomPayload());
                 }
                 else if (StorageService.instance.shouldTraceProbablistically())
                 {
                     shouldTrace = true;
-                    Tracing.instance.newSession(getCustomPayload());
+                    Tracing.instance.newSession(queryState.getClientState(), getCustomPayload());
                 }
             }
 
-            Response response;
-            try
-            {
-                response = execute(queryState, requestTime, shouldTrace);
-            }
-            finally
-            {
-                if (shouldTrace)
-                    Tracing.instance.stopSession();
-            }
+            Tracing.trace("Initialized tracing in execute. Already elapsed {} ns", (Clock.Global.nanoTime() - requestTime.startedAtNanos()));
+            boolean finalShouldTrace = shouldTrace;
+            TimeUUID finalTracingSessionId = tracingSessionId;
 
-            if (isTraceable() && isTracingRequested())
-                response.setTracingId(tracingSessionId);
+            // Capture ExecutorLocals containing thread-local state (TraceState, ClientWarn, RequestSensors,
+            // OperationContext) before async execution and restore in the callback, which may be on a different thread.
+            ExecutorLocals executorLocals = ExecutorLocals.current();
+            return maybeExecuteAsync(queryState, requestTime, shouldTrace)
+                   .addCallback((result, ignored) -> {
+                       try (Closeable close = executorLocals.get())
+                       {
+                           if (finalShouldTrace)
+                               Tracing.instance.stopSession();
 
-            return response;
+                           if (result != null && isTraceable() && isTracingRequested())
+                               result.setTracingId(finalTracingSessionId);
+                       }
+                       catch (Throwable t)
+                       {
+                           JVMStabilityInspector.inspectThrowable(t);
+                           logger.error("Error in tracing cleanup", t);
+                       }
+                   });
         }
 
-        void setTracingRequested()
+        public void setTracingRequested()
         {
             tracingRequested = true;
         }
@@ -313,13 +340,13 @@ public abstract class Message
                 throw new IllegalArgumentException();
         }
 
-        Message setTracingId(TimeUUID tracingId)
+        public Message setTracingId(TimeUUID tracingId)
         {
             this.tracingId = tracingId;
             return this;
         }
 
-        TimeUUID getTracingId()
+        public TimeUUID getTracingId()
         {
             return tracingId;
         }

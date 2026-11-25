@@ -31,7 +31,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.DebuggableTask;
+import org.apache.cassandra.concurrent.ExecutorLocals;
+import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.metrics.ClientMetrics;
@@ -40,13 +43,18 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.writes.thresholds.CoordinatorWriteWarnings;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ClientResourceLimits.Overload;
 import org.apache.cassandra.transport.Flusher.FlushItem;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.EventMessage;
+import org.apache.cassandra.transport.messages.StartupMessage;
+import org.apache.cassandra.utils.Closeable;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoop;
@@ -59,10 +67,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
     private static final Logger logger = LoggerFactory.getLogger(Dispatcher.class);
 
     @VisibleForTesting
-    static final LocalAwareExecutorPlus requestExecutor = SHARED.newExecutor(DatabaseDescriptor.getNativeTransportMaxThreads(),
-                                                                             DatabaseDescriptor::setNativeTransportMaxThreads,
-                                                                             "transport",
-                                                                             "Native-Transport-Requests");
+    static final ExecutorPlus requestExecutor = Stage.NATIVE_TRANSPORT_REQUESTS.executor();
 
     /** CASSANDRA-17812: Rate-limit new client connection setup to avoid overwhelming during bcrypt
      *
@@ -127,7 +132,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                               (request.type == Message.Type.AUTH_RESPONSE || request.type == Message.Type.CREDENTIALS);
 
         // Importantly, the authExecutor will handle the AUTHENTICATE message which may be CPU intensive.
-        LocalAwareExecutorPlus executor = isAuthQuery ? authExecutor : requestExecutor;
+        ExecutorPlus executor = isAuthQuery ? authExecutor : requestExecutor;
 
         executor.submit(new RequestProcessor<>(channel, request, forFlusher, param, backpressure));
         ClientMetrics.instance.markRequestDispatched();
@@ -361,11 +366,41 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         return requestExecutor.oldestTaskQueueTime() < (DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.NANOSECONDS) * threshold);
     }
 
-    /**
-     * Note: this method may be executed on the netty event loop, during initial protocol negotiation; the caller is
-     * responsible for cleaning up any global or thread-local state. (ex. tracing, client warnings, etc.).
-     */
-    private static Message.Response processRequest(ServerConnection connection, Message.Request request, Overload backpressure, RequestTime requestTime)
+    <P> void processRequest(Channel channel, Message.Request request, FlushItemConverter<P> forFlusher, P param, Overload backpressure, RequestTime requestTime)
+    {
+        assert request.connection() instanceof ServerConnection;
+        ServerConnection connection = (ServerConnection) request.connection();
+        try
+        {
+            this.processRequest(connection, request, backpressure, requestTime)
+                .addCallback((response, ex) -> {
+                    FlushItem<?> toFlush;
+                    if (ex == null)
+                    {
+                        toFlush = forFlusher.toFlushItem(param, channel, request, response);
+                        Message.logger.trace("Responding: {}, v={}", response, connection.getVersion());
+                    }
+                    else
+                    {
+                        JVMStabilityInspector.inspectThrowable(ex);
+                        Predicate<Throwable> handler = ExceptionHandlers.getUnexpectedExceptionHandler(channel, true);
+                        ErrorMessage error = ErrorMessage.fromExceptionNoStreamId(ex, handler);
+                        error.setWarnings(ClientWarn.instance.getWarnings());
+                        toFlush = forFlusher.toFlushItem(param, channel, request, error);
+                    }
+                    flush(toFlush);
+                });
+        }
+        finally
+        {
+            // As the warnings and trace state has been potentially propagated and "reset" in another stage, we do reset
+            // again here on the "originating" stage to make sure the next request starts from a clean slate:
+            ClientWarn.instance.resetWarnings();
+            Tracing.instance.set(null);
+        }
+    }
+
+    Future<Message.Response> processRequest(ServerConnection connection, Message.Request request, Overload backpressure, RequestTime requestTime)
     {
         long queueTime = requestTime.timeSpentInQueueNanos();
 
@@ -377,7 +412,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         if (queueTime > DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.NANOSECONDS))
         {
             ClientMetrics.instance.markTimedOutBeforeProcessing();
-            return ErrorMessage.fromTransportException(new OverloadedException("Query timed out before it could start"));
+            return ImmediateFuture.success(ErrorMessage.fromTransportException(new OverloadedException("Query timed out before it could start")));
         }
 
         if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
@@ -428,62 +463,72 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
 
         Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
-        Message.Response response = request.execute(qstate, requestTime);
-
-        if (request.isTrackable())
-        {
-            CoordinatorWarnings.done();
-            CoordinatorWriteWarnings.done();
-        }
-
-        response.attach(connection);
-        connection.applyStateTransition(request.type, response.type);
-        return response;
-    }
-
-    /**
-     * Note: this method may be executed on the netty event loop.
-     */
-    static Message.Response processRequest(Channel channel, Message.Request request, Overload backpressure, RequestTime requestTime)
-    {
-        Message.Response response = null;
+        ExecutorLocals executorLocals = ExecutorLocals.current();
         try
         {
-            response = processRequest((ServerConnection) request.connection(), request, backpressure, requestTime);
+            return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+                // If the request was executed on a different Stage, we need to restore the ExecutorLocals
+                // on the current thread. See CNDB-13432 and CNDB-10759.
+                try (Closeable close = executorLocals.get())
+                {
+                    if (request.isTrackable())
+                    {
+                        CoordinatorWarnings.done();
+                        CoordinatorWriteWarnings.done();
+                    }
+
+                    if (result != null)
+                    {
+                        result.setWarnings(ClientWarn.instance.getWarnings());
+                        result.attach(connection);
+                        connection.applyStateTransition(request.type, result.type);
+                    }
+                }
+                finally
+                {
+                    CoordinatorWarnings.reset();
+                    CoordinatorWriteWarnings.reset();
+                    ClientWarn.instance.resetWarnings();
+                }
+            });
         }
         catch (Throwable t)
         {
-            JVMStabilityInspector.inspectThrowable(t);
-
-            if (request.isTrackable())
-            {
-                CoordinatorWarnings.done();
-                CoordinatorWriteWarnings.done();
-            }
-
-            Predicate<Throwable> handler = ExceptionHandlers.getUnexpectedExceptionHandler(channel, true);
-            response = ErrorMessage.fromExceptionNoStreamId(t, handler);
-        }
-        finally
-        {
-            if (response != null)
-                response.setWarnings(ClientWarn.instance.getWarnings());
             CoordinatorWarnings.reset();
             CoordinatorWriteWarnings.reset();
             ClientWarn.instance.resetWarnings();
+            return ImmediateFuture.failure(t);
         }
-        return response;
     }
 
-    /**
-     * Note: this method is not expected to execute on the netty event loop.
-     */
-    <P> void processRequest(Channel channel, Message.Request request, FlushItemConverter<P> forFlusher, P param, Overload backpressure, RequestTime requestTime)
+    static Future<Message.Response> processInit(ServerConnection connection, StartupMessage request)
     {
-        Message.Response response = processRequest(channel, request, backpressure, requestTime);
-        FlushItem<?> toFlush = forFlusher.toFlushItem(param, channel, request, response);
-        Message.logger.trace("Responding: {}, v={}", response, request.connection().getVersion());
-        flush(toFlush);
+        Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+        if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
+            ClientWarn.instance.captureWarnings();
+
+        QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
+
+        Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
+
+        // Capture ExecutorLocals containing thread-local state (TraceState, ClientWarn, RequestSensors,
+        // OperationContext) before async execution and restore in the callback, which may be on a different thread.
+        ExecutorLocals executorLocals = ExecutorLocals.current();
+        return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+            try (Closeable close = executorLocals.get())
+            {
+                if (result != null)
+                {
+                    result.setWarnings(ClientWarn.instance.getWarnings());
+                    result.attach(connection);
+                    connection.applyStateTransition(request.type, result.type);
+                }
+            }
+            finally
+            {
+                ClientWarn.instance.resetWarnings();
+            }
+        });
     }
 
     private void flush(FlushItem<?> item)
@@ -509,7 +554,6 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
     public static void shutdown()
     {
-        requestExecutor.shutdown();
         authExecutor.shutdown();
     }
 

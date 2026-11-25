@@ -38,6 +38,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -81,6 +82,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -139,6 +141,12 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
      */
     static final ConsistencyLevel DEFAULT_SUPERUSER_CONSISTENCY_LEVEL = ConsistencyLevel.QUORUM;
 
+    // In some cases we want to avoid creating default super user accounts (for security purposes). For example CNDB
+    // can create roles without requiring default SU account. So we need a flag to tell C* to skip creating this role.
+    // Even though this says SKIP it's actually safer to create the user as non super user with no login creds
+    // and a timestamp of 1 in case a user forgets the flag on another node.
+    private static final boolean SKIP_DEFAULT_ROLE_SETUP = CassandraRelevantProperties.SKIP_DEFAULT_ROLE_SETUP.getBoolean();
+
     // Transform a row in the AuthKeyspace.ROLES to a Role instance
     private static final Function<UntypedResultSet.Row, Role> ROW_TO_ROLE = row ->
     {
@@ -177,6 +185,7 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
     private SelectStatement loadRoleStatement;
     private SelectStatement loadIdentityStatement;
     private SelectStatement loadRoleWithWritetimeStatement;
+    private SelectStatement loadRoleMembersStatement;
 
     private final Set<Option> supportedOptions;
     private final Set<Option> alterableOptions;
@@ -221,7 +230,11 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
     public void setup(boolean asyncRoleSetup)
     {
         loadRoleStatement();
-        loadIdentityStatement();
+        if (DatabaseDescriptor.getStorageCompatibilityMode().major >= CassandraVersion.CASSANDRA_5_0.major)
+            loadIdentityStatement();
+        loadRoleMembersStatement = (SelectStatement) prepare("SELECT member FROM %s.%s WHERE role = ?",
+                                                      SchemaConstants.AUTH_KEYSPACE_NAME,
+                                                      AuthKeyspace.ROLE_MEMBERS);
         scheduleDisconnectInvalidRoleTask();
         if (!asyncRoleSetup)
         {
@@ -333,10 +346,13 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
     public void createRole(AuthenticatedUser performer, RoleResource role, RoleOptions options)
     throws RequestValidationException, RequestExecutionException
     {
-        List<String> identitiesOfRole = identitiesForRole(role.getRoleName());
-        if (!identitiesOfRole.isEmpty())
+        if (DatabaseDescriptor.getStorageCompatibilityMode().major >= CassandraVersion.CASSANDRA_5_0.major)
         {
-            throw new IllegalStateException(String.format("Cannot create a role '%s' when identities already exists for it", role.getRoleName()));
+            List<String> identitiesOfRole = identitiesForRole(role.getRoleName());
+            if (!identitiesOfRole.isEmpty())
+            {
+                throw new IllegalStateException(String.format("Cannot create a role '%s' when identities already exists for it", role.getRoleName()));
+            }
         }
         String insertCql = options.getPassword().isPresent() || options.getHashedPassword().isPresent()
                          ? String.format("INSERT INTO %s.%s (role, is_superuser, can_login, salted_hash) VALUES ('%s', %s, %s, '%s')",
@@ -363,7 +379,8 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
                               escape(role.getRoleName())),
                 consistencyForRoleWrite(role.getRoleName()));
         removeAllMembers(role.getRoleName());
-        removeAllIdentitiesOfRole(role.getRoleName());
+        if (DatabaseDescriptor.getStorageCompatibilityMode().major >= CassandraVersion.CASSANDRA_5_0.major)
+            removeAllIdentitiesOfRole(role.getRoleName());
     }
 
     public void alterRole(AuthenticatedUser performer, RoleResource role, RoleOptions options)
@@ -454,6 +471,19 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
                             true,
                             filter(),
                             this::getRole)
+               .collect(Collectors.toSet());
+    }
+
+    public Set<RoleResource> getMembersOf(RoleResource role)
+    {
+        // Get the membership list of the given role
+        QueryOptions options = QueryOptions.forInternalCalls(consistencyForRoleRead(role.getRoleName()),
+                                                             Collections.singletonList(ByteBufferUtil.bytes(role.getRoleName())));
+        ResultMessage.Rows rows = select(loadRoleMembersStatement, options);
+        UntypedResultSet resultSet = UntypedResultSet.create(rows.result);
+
+        return StreamSupport.stream(resultSet.spliterator(), false)
+               .map(row -> RoleResource.role(row.getString("member")))
                .collect(Collectors.toSet());
     }
 
@@ -548,11 +578,15 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
     @VisibleForTesting
     public static String createDefaultRoleQuery()
     {
-        return String.format("INSERT INTO %s.%s (role, is_superuser, can_login, salted_hash) VALUES ('%s', true, true, '%s') USING TIMESTAMP 0",
+        return String.format("INSERT INTO %s.%s (role, is_superuser, can_login, salted_hash) " +
+                             "VALUES ('%s', %s, %s, '%s') USING TIMESTAMP %s",
                              SchemaConstants.AUTH_KEYSPACE_NAME,
                              AuthKeyspace.ROLES,
                              DEFAULT_SUPERUSER_NAME,
-                             escape(hashpw(DEFAULT_SUPERUSER_PASSWORD)));
+                             SKIP_DEFAULT_ROLE_SETUP ? "false" : "true",
+                             SKIP_DEFAULT_ROLE_SETUP ? "false" : "true",
+                             SKIP_DEFAULT_ROLE_SETUP ? "" : escape(hashpw(DEFAULT_SUPERUSER_PASSWORD)),
+                             SKIP_DEFAULT_ROLE_SETUP ? "1" : "0");
     }
 
     @VisibleForTesting
@@ -582,7 +616,7 @@ public class CassandraRoleManager implements IRoleManager, CassandraRoleManagerM
             }
             catch (Exception e)
             {
-                logger.info("Setup task failed with error, rescheduling");
+                logger.info("Setup task failed with error, rescheduling", e);
                 scheduleSetupTask(setupTask);
             }
         }, AuthKeyspace.SUPERUSER_SETUP_DELAY, TimeUnit.MILLISECONDS);

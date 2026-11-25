@@ -33,15 +33,15 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentBuilder;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 import static org.junit.Assert.assertFalse;
 
 public class IndexStreamingFailureTest extends TestBaseImpl
@@ -87,7 +87,7 @@ public class IndexStreamingFailureTest extends TestBaseImpl
         String indexName = table + "_v_index";
         cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v text)", KEYSPACE, table));
         cluster.schemaChange(String.format("CREATE INDEX %s ON %s.%s(v) USING 'sai'", indexName, KEYSPACE, table));
-        SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, indexName);
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE, indexName);
 
         IInvokableInstance first = cluster.get(1);
         IInvokableInstance second = cluster.get(2);
@@ -109,9 +109,26 @@ public class IndexStreamingFailureTest extends TestBaseImpl
         rs = second.executeInternal(String.format("SELECT pk FROM %s.%s WHERE pk = ?", KEYSPACE, table), 1);
         assertThat(rs.length).isEqualTo(0);
 
-        // ...and querying the index also returns nothing, as the index for the streamed SSTable was never built.
-        rs = second.executeInternal(String.format("SELECT pk FROM %s.%s WHERE v = ?", KEYSPACE, table), "v1");
-        assertThat(rs.length).isEqualTo(0);
+        if (streamEntireSSTables)
+        {
+            // ...and querying the index also returns nothing, as the index for the streamed SSTable was never built.
+            rs = second.executeInternal(String.format("SELECT pk FROM %s.%s WHERE v = ?", KEYSPACE, table), "v1");
+            assertThat(rs.length).isEqualTo(0);
+        }
+        else
+        {
+            // The injected ByteBuddy error will cause the index build to fail, so querying the index should fail.
+            try
+            {
+                second.executeInternal(String.format("SELECT pk FROM %s.%s WHERE v = ?", KEYSPACE, table), "v1");
+                fail("Expected IndexNotAvailableException exception");
+            }
+            catch (Exception e)
+            {
+                assertThat(e.getClass().getName()).contains("IndexNotAvailableException");
+                assertThat(e.getMessage()).contains("The secondary index 'non_entire_file_test_v_index' is not yet available");
+            }
+        }
 
         // On restart, ensure that the index remains querable and does not include the data we attempted to stream. 
         ClusterUtils.stopUnchecked(second);
@@ -154,13 +171,14 @@ public class IndexStreamingFailureTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static SegmentMetadata flush(IndexDescriptor indexDescriptor) throws IOException
+        public static SegmentMetadata flush() throws IOException
         {
             throw new IOException(TEST_ERROR_MESSAGE);
         }
 
+        // Object is added here for CC because simply importing another Version confuses AbstractCluster
         @SuppressWarnings("unused")
-        public static void validateChecksum(IndexInput input) throws IOException
+        public static void validateChecksum(IndexInput input, Object version) throws IOException
         {
             throw new CorruptIndexException(TEST_ERROR_MESSAGE, "Test resource");
         }

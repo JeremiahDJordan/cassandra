@@ -24,17 +24,21 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.disk.v1.postings.PostingListRangeIterator;
-import org.apache.cassandra.index.sai.disk.v1.segment.LiteralIndexSegmentTermsReader;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.TermsReader;
+import org.apache.cassandra.index.sai.disk.v1.postings.PostingsReader;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.utils.Throwables;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.Expression.quote;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assume.assumeTrue;
 
 public class SingleNodeQueryFailureTest extends SAITester
 {
@@ -42,10 +46,14 @@ public class SingleNodeQueryFailureTest extends SAITester
                                                         "compaction = {'class' : 'SizeTieredCompactionStrategy', 'enabled' : false }";
 
     @Before
-    public void setup()
+    public void setup() throws Throwable
     {
         requireNetwork();
         setupTableAndIndexes();
+
+        // Disable query optimization for this test so all indexes are queried,
+        // and we can inject failures into any of them.
+        CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.setInt(0);
     }
 
     @After
@@ -58,26 +66,46 @@ public class SingleNodeQueryFailureTest extends SAITester
     @Test
     public void testFailedRangeIteratorOnSingleIndexQuery() throws Throwable
     {
-        testFailedQuery("range_iterator_single", PostingListRangeIterator.class, "getNextRowId", true);
+        testFailedQuery("range_iterator_single", PostingListKeyRangeIterator.class, "getNextRowId", true);
     }
 
     @Test
     public void testFailedTermsReaderOnSingleIndexQuery() throws Throwable
     {
-        testFailedQuery("terms_reader_single", LiteralIndexSegmentTermsReader.TermQuery.class, "lookupPostingsOffset", true);
+        testFailedQuery("terms_reader_single", TermsReader.TermQuery.class, "lookupTermDictionary", true);
     }
 
     // Multi Index Tests
     @Test
     public void testFailedRangeIteratorOnMultiIndexesQuery() throws Throwable
     {
-        testFailedQuery("range_iterator_multi", PostingListRangeIterator.class, "getNextRowId", false);
+        testFailedQuery("range_iterator", PostingListKeyRangeIterator.class, "getNextRowId", false);
     }
 
     @Test
     public void testFailedTermsReaderOnMultiIndexesQuery() throws Throwable
     {
-        testFailedQuery("terms_reader_multi", LiteralIndexSegmentTermsReader.TermQuery.class, "lookupPostingsOffset", false);
+        testFailedQuery("terms_reader", TermsReader.TermQuery.class, "lookupTermDictionary", false);
+    }
+
+    @Test
+    public void testFailedBkdReaderOnMultiIndexesQuery() throws Throwable
+    {
+        testFailedQuery("bkd_reader", PostingsReader.class, "<init>", false);
+    }
+
+    @Test
+    public void testFailedKeyFetcherOnMultiIndexesQuery() throws Throwable
+    {
+        assumeTrue(Version.current(KEYSPACE) == Version.AA);
+        testFailedQuery("key_fetcher", IKeyFetcher.class, "apply", false);
+    }
+
+    @Test
+    public void testFailedKeyReaderOnMultiIndexesQuery() throws Throwable
+    {
+        assumeTrue(Version.current(KEYSPACE) == Version.AA);
+        testFailedQuery("key_reader", IKeyFetcher.class, "createReader", false);
     }
 
     private void setupTableAndIndexes()

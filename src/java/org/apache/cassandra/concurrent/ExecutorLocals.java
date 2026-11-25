@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.concurrent;
 
+import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.context.OperationContext;
 import org.apache.cassandra.tracing.TraceState;
 import org.apache.cassandra.utils.Closeable;
 import org.apache.cassandra.utils.WithResources;
@@ -26,14 +28,14 @@ import org.apache.cassandra.utils.WithResources;
 import io.netty.util.concurrent.FastThreadLocal;
 
 /*
- * This class only knows about Tracing and ClientWarn, so if any different executor locals are added, it must be
+ * This class only knows about fixed locals, so if any different executor locals are added, it must be
  * updated.
  *
  * We don't enumerate the ExecutorLocal.all array each time because it would be much slower.
  */
 public class ExecutorLocals implements WithResources, Closeable
 {
-    private static final ExecutorLocals none = new ExecutorLocals(null, null, false);
+    private static final ExecutorLocals none = new ExecutorLocals(null, null, null, null, false);
     private static final FastThreadLocal<ExecutorLocals> locals = new FastThreadLocal<ExecutorLocals>()
     {
         @Override
@@ -46,21 +48,25 @@ public class ExecutorLocals implements WithResources, Closeable
     public static class Impl
     {
         @SuppressWarnings("resource")
-        protected static void set(TraceState traceState, ClientWarn.State clientWarnState, boolean eligibleForArtificialLatency)
+        public static void set(TraceState traceState, ClientWarn.State clientWarnState, RequestSensors sensors, OperationContext operationContext, boolean eligibleForArtificialLatency)
         {
-            if (traceState == null && clientWarnState == null && !eligibleForArtificialLatency) setLocal(none);
-            else setLocal(new ExecutorLocals(traceState, clientWarnState, eligibleForArtificialLatency));
+            if (traceState == null && clientWarnState == null && sensors == null && operationContext == null && !eligibleForArtificialLatency) setLocal(none);
+            else setLocal(new ExecutorLocals(traceState, clientWarnState, sensors, operationContext, eligibleForArtificialLatency));
         }
     }
 
     public final TraceState traceState;
     public final ClientWarn.State clientWarnState;
+    public final RequestSensors sensors;
+    public final OperationContext operationContext;
     public final boolean eligibleForArtificialLatency;
 
-    protected ExecutorLocals(TraceState traceState, ClientWarn.State clientWarnState, boolean eligibleForArtificialLatency)
+    protected ExecutorLocals(TraceState traceState, ClientWarn.State clientWarnState, RequestSensors sensors, OperationContext operationContext, boolean eligibleForArtificialLatency)
     {
         this.traceState = traceState;
         this.clientWarnState = clientWarnState;
+        this.sensors = sensors;
+        this.operationContext = operationContext;
         this.eligibleForArtificialLatency = eligibleForArtificialLatency;
     }
 
@@ -119,7 +125,13 @@ public class ExecutorLocals implements WithResources, Closeable
     public static ExecutorLocals create(TraceState traceState)
     {
         ExecutorLocals current = current();
-        return current.traceState == traceState ? current : new ExecutorLocals(traceState, current.clientWarnState, current.eligibleForArtificialLatency);
+        return current.traceState == traceState ? current : new ExecutorLocals(traceState, current.clientWarnState, current.sensors, current.operationContext, current.eligibleForArtificialLatency);
+    }
+
+    public static ExecutorLocals create(RequestSensors sensors)
+    {
+        ExecutorLocals current = current();
+        return current.sensors == sensors ? current : new ExecutorLocals(current.traceState, current.clientWarnState, sensors, current.operationContext, current.eligibleForArtificialLatency);
     }
 
     public static void clear()

@@ -71,6 +71,7 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
                 logger.error("Stopping transports as disk_failure_policy is " + DatabaseDescriptor.getDiskFailurePolicy());
                 StorageService.instance.stopTransports();
                 break;
+
         }
     }
 
@@ -103,10 +104,10 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
                 }
 
                 // for both read and write errors mark the path as unwritable.
-                DisallowedDirectories.maybeMarkUnwritable(new File(e.path));
+                DisallowedDirectories.maybeMarkUnwritable(e.file);
                 if (e instanceof FSReadError && shouldMaybeRemoveData(e))
                 {
-                    File directory = DisallowedDirectories.maybeMarkUnreadable(new File(e.path));
+                    File directory = DisallowedDirectories.maybeMarkUnreadable(e.file);
                     if (directory != null)
                         Keyspace.removeUnreadableSSTables(directory);
                 }

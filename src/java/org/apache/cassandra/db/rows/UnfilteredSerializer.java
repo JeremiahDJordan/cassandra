@@ -599,8 +599,8 @@ public class UnfilteredSerializer
             if (header.isForSSTable())
             {
                 long rowSize = in.readUnsignedVInt();
-                in.readUnsignedVInt(); // previous unfiltered size
                 in = helper.trackedDataInputPlus(in, rowSize);
+                in.readUnsignedVInt(); // previous unfiltered size
             }
 
             LivenessInfo rowLiveness = LivenessInfo.EMPTY;
@@ -693,10 +693,10 @@ public class UnfilteredSerializer
                 DeletionTime complexDeletion = header.readDeletionTime(in);
                 if (complexDeletion.localDeletionTime() < 0)
                 {
-                    if (helper.version < MessagingService.VERSION_50)
-                        complexDeletion = DeletionTime.build(complexDeletion.markedForDeleteAt(), Cell.INVALID_DELETION_TIME);
+                    if (MessagingService.Version.supportsExtendedDeletionTime(helper.version))
+                        complexDeletion = DeletionTime.build(complexDeletion.markedForDeleteAt(), CellData.deletionTimeUnsignedIntegerToLong((int) complexDeletion.localDeletionTime()));
                     else
-                        complexDeletion = DeletionTime.build(complexDeletion.markedForDeleteAt(), Cell.deletionTimeUnsignedIntegerToLong((int) complexDeletion.localDeletionTime()));
+                        complexDeletion = DeletionTime.build(complexDeletion.markedForDeleteAt(), Cell.INVALID_DELETION_TIME);
                 }
                 if (!helper.isDroppedComplexDeletion(complexDeletion))
                     builder.addComplexDeletion(column, complexDeletion);

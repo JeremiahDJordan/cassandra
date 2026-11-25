@@ -56,7 +56,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.partitions.FilteredPartition;
-import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -92,6 +91,7 @@ import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -443,7 +443,7 @@ public class ReadCommandTest
         List<ByteBuffer> buffers = new ArrayList<>(groups.length);
         long nowInSeconds = FBUtilities.nowInSeconds();
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(cfs.metadata(), false).build();
-        RowFilter rowFilter = RowFilter.create(true);
+        RowFilter.Builder rowFilter = RowFilter.builder(true);
         Slice slice = Slice.make(BufferClusteringBound.BOTTOM, BufferClusteringBound.TOP);
         ClusteringIndexSliceFilter sliceFilter = new ClusteringIndexSliceFilter(Slices.with(cfs.metadata().comparator, slice), false);
 
@@ -467,7 +467,7 @@ public class ReadCommandTest
                 {
                     RowUpdateBuilder.deleteRow(cfs.metadata(), FBUtilities.timestampMicros(), ByteBufferUtil.bytes(data[1]), data[2]).apply();
                 }
-                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter, DataLimits.NONE, Util.dk(data[1]), sliceFilter));
+                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter.build(), DataLimits.NONE, Util.dk(data[1]), sliceFilter));
             }
 
             Util.flush(cfs);
@@ -553,7 +553,7 @@ public class ReadCommandTest
         ReadCommand readCommand = Util.cmd(cfs, Util.dk("key")).includeRow("dd").build();
         int messagingVersion = MessagingService.current_version;
         FakeOutputStream out = new FakeOutputStream();
-        Tracing.instance.newSession(Tracing.TraceType.QUERY);
+        Tracing.instance.newSession(ClientState.forInternalCalls(), Tracing.TraceType.QUERY);
         Message<ReadCommand> messageOut = Message.out(Verb.READ_REQ, readCommand);
         long size = messageOut.serializedSize(messagingVersion);
         Message.serializer.serialize(messageOut, new WrappedDataOutputStreamPlus(out), messagingVersion);
@@ -609,7 +609,7 @@ public class ReadCommandTest
         List<ByteBuffer> buffers = new ArrayList<>(groups.length);
         long nowInSeconds = FBUtilities.nowInSeconds();
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(cfs.metadata(), false).build();
-        RowFilter rowFilter = RowFilter.create(true);
+        RowFilter.Builder rowFilter = RowFilter.builder(true);
         Slice slice = Slice.make(BufferClusteringBound.BOTTOM, BufferClusteringBound.TOP);
         ClusteringIndexSliceFilter sliceFilter = new ClusteringIndexSliceFilter(
                 Slices.with(cfs.metadata().comparator, slice), false);
@@ -635,7 +635,7 @@ public class ReadCommandTest
                     RowUpdateBuilder.deleteRow(cfs.metadata(), FBUtilities.timestampMicros(),
                             ByteBufferUtil.bytes(data[1]), data[2]).apply();
                 }
-                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter,
+                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter.build(),
                         DataLimits.NONE, Util.dk(data[1]), sliceFilter));
             }
 
@@ -655,7 +655,7 @@ public class ReadCommandTest
             }
         }
 
-        assertEquals(5, cfs.metric.tombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(5, cfs.metric.tombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
 
     @Test
@@ -684,7 +684,7 @@ public class ReadCommandTest
         List<ByteBuffer> buffers = new ArrayList<>(groups.length);
         long nowInSeconds = FBUtilities.nowInSeconds();
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(cfs.metadata(), false).build();
-        RowFilter rowFilter = RowFilter.create(true);
+        RowFilter.Builder rowFilter = RowFilter.builder(true);
         Slice slice = Slice.make(BufferClusteringBound.BOTTOM, BufferClusteringBound.TOP);
         ClusteringIndexSliceFilter sliceFilter = new ClusteringIndexSliceFilter(
                 Slices.with(cfs.metadata().comparator, slice), false);
@@ -710,7 +710,7 @@ public class ReadCommandTest
                     RowUpdateBuilder.deleteRow(cfs.metadata(), FBUtilities.timestampMicros(),
                             ByteBufferUtil.bytes(data[1]), data[2]).apply();
                 }
-                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter,
+                commands.add(SinglePartitionReadCommand.create(cfs.metadata(), nowInSeconds, columnFilter, rowFilter.build(),
                         DataLimits.NONE, Util.dk(data[1]), sliceFilter));
             }
 
@@ -730,7 +730,7 @@ public class ReadCommandTest
             }
         }
 
-        assertEquals(1, cfs.metric.tombstoneScannedHistogram.cf.getSnapshot().getMax());
+        assertEquals(1, cfs.metric.tombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
     }
 
     @Test
@@ -1331,8 +1331,8 @@ public class ReadCommandTest
     private long getAndResetOverreadCount(ColumnFamilyStore cfs)
     {
         // always clear the histogram after reading to make comparisons & asserts easier
-        long rows = cfs.metric.repairedDataTrackingOverreadRows.cf.getSnapshot().getMax();
-        ((ClearableHistogram)cfs.metric.repairedDataTrackingOverreadRows.cf).clear();
+        long rows = cfs.metric.repairedDataTrackingOverreadRows.tableOrKeyspaceHistogram().getSnapshot().getMax();
+        ((ClearableHistogram)cfs.metric.repairedDataTrackingOverreadRows.tableOrKeyspaceHistogram()).clear();
         return rows;
     }
 
@@ -1410,7 +1410,7 @@ public class ReadCommandTest
 
         try (ReadExecutionController controller = command.executionController(true))
         {
-            List<ImmutableBTreePartition> partitions = Util.getAllUnfiltered(command, controller);
+            List<Partition> partitions = Util.getAllUnfiltered(command, controller);
             assertEquals(1, partitions.size());
             ByteBuffer digestWithTombstones = controller.getRepairedDataDigest();
             assertTrue(ByteBufferUtil.compareUnsigned(EMPTY_BYTE_BUFFER, digestWithTombstones) != 0);
@@ -1427,7 +1427,7 @@ public class ReadCommandTest
 
         try (ReadExecutionController controller = command.executionController(true))
         {
-            List<ImmutableBTreePartition> partitions = Util.getAllUnfiltered(command, controller);
+            List<Partition> partitions = Util.getAllUnfiltered(command, controller);
             assertTrue(partitions.isEmpty());
             ByteBuffer digestWithoutTombstones = controller.getRepairedDataDigest();
             assertEquals(0, ByteBufferUtil.compareUnsigned(EMPTY_BYTE_BUFFER, digestWithoutTombstones));
@@ -1466,7 +1466,7 @@ public class ReadCommandTest
         
         try (ReadExecutionController controller = command.executionController(true))
         {
-            List<ImmutableBTreePartition> partitions = Util.getAllUnfiltered(command, controller);
+            List<Partition> partitions = Util.getAllUnfiltered(command, controller);
             assertEquals(1, partitions.size());
             digestWithoutPurgedPartition = controller.getRepairedDataDigest();
             assertTrue(ByteBufferUtil.compareUnsigned(EMPTY_BYTE_BUFFER, digestWithoutPurgedPartition) != 0);
@@ -1480,7 +1480,7 @@ public class ReadCommandTest
 
         try (ReadExecutionController controller = command.executionController(true))
         {
-            List<ImmutableBTreePartition> partitions = Util.getAllUnfiltered(command, controller);
+            List<Partition> partitions = Util.getAllUnfiltered(command, controller);
             assertEquals(1, partitions.size());
             ByteBuffer digestWithPurgedPartition = controller.getRepairedDataDigest();
             assertEquals(0, ByteBufferUtil.compareUnsigned(digestWithPurgedPartition, digestWithoutPurgedPartition));
@@ -1620,7 +1620,7 @@ public class ReadCommandTest
 
         ReadCommand readCommand = Util.cmd(cfs, key).build();
 
-        String result = readCommand.toCQLString();
+        String result = readCommand.toUnredactedCQLString();
 
         assertEquals(result, String.format("SELECT * FROM \"ReadCommandTest\".\"Standard2\" WHERE key = 0x%s ALLOW FILTERING", ByteBufferUtil.bytesToHex(key.getKey())));
     }

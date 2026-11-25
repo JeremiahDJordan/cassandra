@@ -41,9 +41,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -64,12 +67,15 @@ import javax.management.remote.JMXServiceURL;
 import javax.management.remote.rmi.RMIConnectorServer;
 import javax.net.ssl.SSLException;
 
+import com.carrotsearch.randomizedtesting.generators.RandomInts;
+import com.carrotsearch.randomizedtesting.generators.RandomStrings;
 import com.codahale.metrics.Gauge;
 import com.datastax.driver.core.CloseFuture;
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.DataType;
 import com.datastax.driver.core.NettyOptions;
+import com.datastax.driver.core.PoolingOptions;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.Session;
@@ -83,6 +89,7 @@ import com.datastax.driver.core.exceptions.UnauthorizedException;
 import com.datastax.shaded.netty.channel.EventLoopGroup;
 import com.google.common.base.Objects;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 
@@ -95,6 +102,7 @@ import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.rules.TestName;
 import org.junit.rules.TestWatcher;
@@ -177,11 +185,13 @@ import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.TypeSerializer;
 import org.apache.cassandra.service.ClientState;
@@ -189,6 +199,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.execution.AccordCache;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.transport.Event;
@@ -200,13 +211,18 @@ import org.apache.cassandra.transport.TlsTestUtils;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraGenerators;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ConfigGenBuilder;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Generators;
 import org.apache.cassandra.utils.JMXServerUtils;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.LazyToString;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
+
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DISTRIBUTED_DEFAULT_RF;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DRIVER_CONNECTION_TIMEOUT_MS;
@@ -224,7 +240,9 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.createMetric
 import static org.apache.cassandra.schema.SchemaConstants.VIRTUAL_METRICS;
 import static org.apache.cassandra.utils.CassandraGenerators.regularKeyspace;
 import static org.apache.cassandra.utils.CassandraGenerators.regularTable;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -264,7 +282,7 @@ public abstract class CQLTester
     public static final String DATA_CENTER = ServerTestUtils.DATA_CENTER;
     public static final String DATA_CENTER_REMOTE = ServerTestUtils.DATA_CENTER_REMOTE;
     public static final String RACK1 = ServerTestUtils.RACK1;
-    protected static final int ASSERTION_TIMEOUT_SECONDS = 15;
+    private static final int ASSERTION_TIMEOUT_SECONDS = 15;
 
     /**
      * Whether to use coordinator execution in {@link #execute(String, Object...)}, so queries get full validation and
@@ -283,20 +301,27 @@ public abstract class CQLTester
     protected static MBeanServerConnection jmxConnection;
 
     protected static int nativePort;
+    private static volatile Randomization random;
+
     protected static final InetAddress nativeAddr;
     private static final Map<ClusterSettings, Cluster> clusters = new HashMap<>();
     private static final Map<ClusterSettings, Session> sessions = new HashMap<>();
 
     private static Consumer<Cluster.Builder> clusterBuilderConfigurator = builder -> {};
 
+    private static final ThreadPoolExecutor schemaCleanup =
+    new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+
+
     public static final List<ProtocolVersion> PROTOCOL_VERSIONS = new ArrayList<>(ProtocolVersion.SUPPORTED.size());
 
     private static final String CREATE_INDEX_NAME_REGEX = "(\\s*(\\w*|\"\\w*\")\\s*)";
+    private static final String CREATE_INDEX_NAME_QUOTED_REGEX = "(\\s*(\\w*|\"[^\"]*\")\\s*)";
     private static final String CREATE_INDEX_REGEX = String.format("\\A\\s*CREATE(?:\\s+CUSTOM)?\\s+INDEX" +
                                                                    "(?:\\s+IF\\s+NOT\\s+EXISTS)?\\s*" +
                                                                    "%s?\\s*ON\\s+(%<s\\.)?%<s\\s*" +
-                                                                   "(\\((?:\\s*\\w+\\s*\\()?%<s\\))?",
-                                                                   CREATE_INDEX_NAME_REGEX);
+                                                                   "(\\((?:\\s*\\w+\\s*\\()?%s\\))?",
+                                                                   CREATE_INDEX_NAME_REGEX, CREATE_INDEX_NAME_QUOTED_REGEX);
     private static final Pattern CREATE_INDEX_PATTERN = Pattern.compile(CREATE_INDEX_REGEX, Pattern.CASE_INSENSITIVE);
 
     public static final NettyOptions IMMEDIATE_CONNECTION_SHUTDOWN_NETTY_OPTIONS = new NettyOptions()
@@ -336,7 +361,6 @@ public abstract class CQLTester
     private List<String> types = new ArrayList<>();
     private List<String> functions = new ArrayList<>();
     private List<String> aggregates = new ArrayList<>();
-
     private User user;
 
     private boolean useEncryption = false;
@@ -455,6 +479,16 @@ public abstract class CQLTester
         return new JMXServiceURL(String.format("service:jmx:rmi:///jndi/rmi://%s:%d/jmxrmi", jmxHost, jmxPort));
     }
 
+    public static synchronized Randomization getRandom()
+    {
+        if (random == null)
+            random = new Randomization();
+        return random;
+    }
+
+    @Rule
+    public FailureWatcher failureRule = new FailureWatcher();
+
     /**
      * If a fixture needs to use a specific partitioner other than M3P, it should shadow this method
      * with an implementation like:
@@ -479,6 +513,9 @@ public abstract class CQLTester
     {
         CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS.setLong(0);
         daemonInitialization();
+
+        DatabaseDescriptor.setAutoSnapshot(false);
+
         if (ROW_CACHE_SIZE_IN_MIB > 0)
             DatabaseDescriptor.setRowCacheSizeInMiB(ROW_CACHE_SIZE_IN_MIB);
         StorageService.instance.registerMBeans();
@@ -587,6 +624,14 @@ public abstract class CQLTester
         beforeTest();
     }
 
+    /**
+     * Blocks until the previous schema cleanup task finished.
+     */
+    public void waitForSchemaCleanupCompleted(long timeout, TimeUnit unit)
+    {
+        Awaitility.await().atMost(timeout, unit).until(() -> schemaCleanup.getActiveCount() == 0);
+    }
+
     public static List<String> buildNodetoolArgs(List<String> args)
     {
         int port = jmxPort == 0 ? DatabaseDescriptor.getJmxServerOptions().jmx_port : jmxPort;
@@ -635,7 +680,11 @@ public abstract class CQLTester
         DatabaseDescriptor.setAuthenticator(authenticator);
         DatabaseDescriptor.setAuthorizer(new AuthTestUtils.LocalCassandraAuthorizer());
         DatabaseDescriptor.setNetworkAuthorizer(new AuthTestUtils.LocalCassandraNetworkAuthorizer());
-        DatabaseDescriptor.setCIDRAuthorizer(new AuthTestUtils.LocalCassandraCIDRAuthorizer());
+
+        // Only set CIDR authorizer if storage compatibility mode supports it (5.0+)
+        // This matches production behavior in StorageService.doAuthSetup()
+        if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+            DatabaseDescriptor.setCIDRAuthorizer(new AuthTestUtils.LocalCassandraCIDRAuthorizer());
 
         // The CassandraRoleManager constructor set the supported and alterable options based on
         // DatabaseDescriptor authenticator type so it needs to be created only after the authenticator is set.
@@ -644,7 +693,10 @@ public abstract class CQLTester
             public void setup()
             {
                 loadRoleStatement();
-                loadIdentityStatement();
+                // Only load identity statement if storage compatibility mode supports it (5.0+)
+                // This matches CassandraRoleManager.setup() production behavior
+                if (DatabaseDescriptor.getStorageCompatibilityMode().major >= CassandraVersion.CASSANDRA_5_0.major)
+                    loadIdentityStatement();
                 QueryProcessor.executeInternal(createDefaultRoleQuery());
             }
         };
@@ -656,7 +708,12 @@ public abstract class CQLTester
         DatabaseDescriptor.getAuthenticator().setup();
         DatabaseDescriptor.getAuthorizer().setup();
         DatabaseDescriptor.getNetworkAuthorizer().setup();
-        DatabaseDescriptor.getCIDRAuthorizer().setup();
+
+        // Only setup CIDR authorizer if storage compatibility mode supports it (5.0+)
+        // This matches production behavior in StorageService.doAuthSetup()
+        if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+            DatabaseDescriptor.getCIDRAuthorizer().setup();
+
         Schema.instance.registerListener(new AuthSchemaChangeListener());
 
         AuthCacheService.initializeAndRegisterCaches();
@@ -736,7 +793,8 @@ public abstract class CQLTester
     {
         VirtualKeyspaceRegistry.instance.register(VirtualSchemaKeyspace.instance);
         MessagingService.instance().waitUntilListeningUnchecked();
-        StorageService.instance.initServer();
+        if (!StorageService.instance.isInitialized())
+            StorageService.instance.initServer();
         SchemaLoader.startGossiper();
     }
 
@@ -791,7 +849,8 @@ public abstract class CQLTester
                                          .withClusterName("Test Cluster")
                                          .withPort(nativePort)
                                          .withSocketOptions(socketOptions)
-                                         .withNettyOptions(IMMEDIATE_CONNECTION_SHUTDOWN_NETTY_OPTIONS);
+                                         .withNettyOptions(IMMEDIATE_CONNECTION_SHUTDOWN_NETTY_OPTIONS)
+                                         .withPoolingOptions(new PoolingOptions().setPoolTimeoutMillis(10000));
 
         if (user != null)
             builder.withCredentials(user.username, user.password);
@@ -814,13 +873,42 @@ public abstract class CQLTester
         else
             builder = builder.withProtocolVersion(com.datastax.driver.core.ProtocolVersion.fromInt(version.asInt()));
 
-        clusterBuilderConfigurator.accept(builder);
+        if (clusterBuilderConfigurator != null)
+            clusterBuilderConfigurator.accept(builder);
 
         Cluster cluster = builder.build();
 
-        logger.info("Started Java Driver instance for protocol version {}", version);
+        logger.info("Started Java Driver session for {} with protocol version {}", user, version);
 
         return cluster;
+    }
+
+    protected void closeClientCluster(String username, String password)
+    {
+        // Close driver cluster belonging to user
+        User user = new User(username, password);
+        for (ProtocolVersion protocolVersion : PROTOCOL_VERSIONS)
+        {
+            closeClientCluster(user, protocolVersion);
+        }
+    }
+
+    private void closeClientCluster(User user, ProtocolVersion protocolVersion)
+    {
+        Pair<User, ProtocolVersion> key = Pair.create(user, protocolVersion);
+        Session session = sessions.remove(key);
+        if (session != null)
+        {
+            session.close();
+        }
+
+        Cluster cluster = clusters.remove(key);
+        if (cluster != null)
+        {
+            cluster.close();
+        }
+
+        logger.info("Closed Java Driver session for {} with protocol version {}", user, protocolVersion);
     }
 
     protected void dropPerTestKeyspace() throws Throwable
@@ -855,6 +943,16 @@ public abstract class CQLTester
         return Keyspace.open(keyspace).getColumnFamilyStore(table);
     }
 
+    public ColumnMetadata getColumn(String name)
+    {
+        return getCurrentColumnFamilyStore().metadata.get().getColumn(ColumnIdentifier.getInterned(name, true));
+    }
+
+    public ColumnMetadata getDroppedColumn(String name)
+    {
+        return getCurrentColumnFamilyStore().metadata.get().getDroppedColumn(ColumnIdentifier.getInterned(name, true).bytes);
+    }
+
     public void flush(boolean forceFlush)
     {
         if (forceFlush)
@@ -868,7 +966,12 @@ public abstract class CQLTester
 
     public void flush(String keyspace)
     {
-        ColumnFamilyStore store = getCurrentColumnFamilyStore(keyspace);
+        flush(keyspace, currentTable());
+    }
+
+    public void flush(String keyspace, String table)
+    {
+        ColumnFamilyStore store = getColumnFamilyStore(keyspace, table);
         if (store != null)
             Util.flush(store);
     }
@@ -890,16 +993,19 @@ public abstract class CQLTester
 
     public void disableCompaction(String keyspace)
     {
-        ColumnFamilyStore store = getCurrentColumnFamilyStore(keyspace);
-        if (store != null)
-            store.disableAutoCompaction();
+        disableCompaction(keyspace, currentTable());
     }
 
     public void compact()
     {
-         ColumnFamilyStore store = getCurrentColumnFamilyStore();
-         if (store != null)
-             store.forceMajorCompaction();
+        compact(KEYSPACE, currentTable());
+    }
+
+    public void compact(String keyspace, String table)
+    {
+        ColumnFamilyStore store = getColumnFamilyStore(keyspace, table);
+        if (store != null)
+            store.forceMajorCompaction();
     }
 
     public void compact(String keyspace, String table1, String... tables)
@@ -1006,9 +1112,29 @@ public abstract class CQLTester
         return keyspaces.get(keyspaces.size() - 1);
     }
 
+    protected String currentIndex()
+    {
+        if (indexes.isEmpty())
+            return null;
+        return indexes.get(indexes.size() - 1);
+    }
+
+    protected String getIndex(int i)
+    {
+        return indexes.get(i);
+    }
+
     protected Index getIndex(String indexName)
     {
         return getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
+    }
+
+    protected Collection<String> currentTables()
+    {
+        if (tables == null || tables.isEmpty())
+            return ImmutableList.of();
+
+        return new ArrayList<>(tables);
     }
 
     protected ByteBuffer unset()
@@ -1104,7 +1230,12 @@ public abstract class CQLTester
 
     protected String createKeyspace(String query)
     {
-        String currentKeyspace = createKeyspaceName();
+        return createKeyspace(query, null);
+    }
+
+    protected String createKeyspace(String query, @Nullable String keyspaceName)
+    {
+        String currentKeyspace = createKeyspaceName(keyspaceName);
         String fullQuery = String.format(query, currentKeyspace);
         logger.info(fullQuery);
         schemaChange(fullQuery);
@@ -1127,7 +1258,12 @@ public abstract class CQLTester
 
     protected String createKeyspaceName()
     {
-        String currentKeyspace = createSchemaElementName(SchemaElement.SchemaElementType.KEYSPACE, null);
+        return createKeyspaceName(null);
+    }
+
+    protected String createKeyspaceName(@Nullable String keyspaceName)
+    {
+        String currentKeyspace = keyspaceName == null ? createSchemaElementName(SchemaElement.SchemaElementType.KEYSPACE, null) : keyspaceName;
         keyspaces.add(currentKeyspace);
         return currentKeyspace;
     }
@@ -1148,7 +1284,7 @@ public abstract class CQLTester
         return i == 0 ? 1 : (int) (Math.log10(i) + 1);
     }
 
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         return createTable(KEYSPACE, query);
     }
@@ -1301,8 +1437,8 @@ public abstract class CQLTester
                   .atMost(10, TimeUnit.MINUTES)
                   .pollDelay(0, TimeUnit.MILLISECONDS)
                   .pollInterval(1, TimeUnit.MILLISECONDS)
-                  .until(() -> Stage.VIEW_MUTATION.executor().getPendingTaskCount() == 0 &&
-                               Stage.VIEW_MUTATION.executor().getActiveTaskCount() == 0);
+                  .until(() -> Stage.VIEW_MUTATION.getPendingTaskCount() == 0 &&
+                               Stage.VIEW_MUTATION.getActiveTaskCount() == 0);
     }
 
     /**
@@ -1355,7 +1491,7 @@ public abstract class CQLTester
      * @param query the index creation query
      * @return the name of the created index
      */
-    protected String createIndex(String query)
+    public String createIndex(String query)
     {
         return createIndex(KEYSPACE, query);
     }
@@ -1403,6 +1539,7 @@ public abstract class CQLTester
     {
         logger.info(formattedQuery);
         Pair<String, String> qualifiedIndexName = getCreateIndexName(keyspace, formattedQuery);
+        indexes.add(qualifiedIndexName.right);
         schemaChange(formattedQuery);
         return qualifiedIndexName;
     }
@@ -1418,6 +1555,7 @@ public abstract class CQLTester
             keyspace = parsedKeyspace;
 
         String index = matcher.group(2);
+        boolean isQuotedGeneratedIndexName = false;
         if (Strings.isNullOrEmpty(index))
         {
             String table = matcher.group(7);
@@ -1425,31 +1563,41 @@ public abstract class CQLTester
                 throw new IllegalArgumentException("Table name should be specified: " + formattedQuery);
 
             String column = matcher.group(9);
+            isQuotedGeneratedIndexName = ParseUtils.isQuoted(column, '\"');
 
             String baseName = Strings.isNullOrEmpty(column)
-                              ? IndexMetadata.generateDefaultIndexName(table)
+                              ? IndexMetadata.generateDefaultIndexName(table, null)
                               : IndexMetadata.generateDefaultIndexName(table, new ColumnIdentifier(column, true));
 
             KeyspaceMetadata ks = Schema.instance.getKeyspaceMetadata(keyspace);
             assertNotNull(ks);
             index = ks.findAvailableIndexName(baseName);
         }
-
         index = ParseUtils.isQuoted(index, '\"')
                 ? ParseUtils.unDoubleQuote(index)
-                : toLowerCaseLocalized(index);
+                : isQuotedGeneratedIndexName ? index : toLowerCaseLocalized(index);
 
         return Pair.create(keyspace, index);
     }
 
     public void waitForTableIndexesQueryable()
     {
-        waitForTableIndexesQueryable(currentTable());
+        waitForTableIndexesQueryable(60);
     }
 
-    public void waitForTableIndexesQueryable(String table)
+    public void waitForTableIndexesQueryable(int seconds)
     {
-        waitForTableIndexesQueryable(KEYSPACE, table);
+        waitForTableIndexesQueryable(currentTable(), seconds);
+    }
+
+    public void waitForTableIndexesQueryable(String table, int seconds)
+    {
+        waitForTableIndexesQueryable(KEYSPACE, table, seconds);
+    }
+
+    public void waitForTableIndexesQueryable(String keyspace, String table)
+    {
+        waitForTableIndexesQueryable(keyspace, table, 60);
     }
 
     /**
@@ -1457,10 +1605,11 @@ public abstract class CQLTester
      *
      * @param keyspace the table keyspace name
      * @param table the table name
+     * @param seconds the maximum time to wait for the indexes to be queryable
      */
-    public void waitForTableIndexesQueryable(String keyspace, String table)
+    public void waitForTableIndexesQueryable(String keyspace, String table, int seconds)
     {
-        waitForAssert(() -> Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty(), 60, TimeUnit.SECONDS);
+        waitForAssert(() -> Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty(), seconds, TimeUnit.SECONDS);
     }
 
     public void waitForIndexQueryable(String index)
@@ -1476,7 +1625,25 @@ public abstract class CQLTester
      */
     public void waitForIndexQueryable(String keyspace, String index)
     {
-        waitForAssert(() -> assertTrue(isIndexQueryable(keyspace, index)), 60, TimeUnit.SECONDS);
+        waitForIndexQueryable(keyspace, index, 1, TimeUnit.MINUTES);
+    }
+
+    public void waitForIndexQueryableOnFirstNode(String keyspace, String index)
+    {
+        waitForIndexQueryable(keyspace, index);
+    }
+
+    /**
+     * Index creation is asynchronous. This method waits until the specified index is queryable.
+     *
+     * @param keyspace the index keyspace name
+     * @param index the index name
+     * @param timeout the timeout
+     * @param unit the timeout unit
+     */
+    public void waitForIndexQueryable(String keyspace, String index, long timeout, TimeUnit unit)
+    {
+        waitForAssert(() -> assertTrue(isIndexQueryable(keyspace, index)), timeout, unit);
     }
 
     protected void waitForIndexBuilds(String index)
@@ -1487,7 +1654,7 @@ public abstract class CQLTester
     /**
      * Index creation is asynchronous. This method waits until the specified index hasn't any building task running.
      * <p>
-     * This method differs from {@link #waitForIndexQueryable(String, String)} in that it doesn't require the
+     * This method differs from {@link #waitForIndexQueryable(String, String, long, TimeUnit)} in that it doesn't require the
      * index to be fully nor successfully built, so it can be used to wait for failing index builds.
      *
      * @param keyspace the index keyspace name
@@ -1538,6 +1705,34 @@ public abstract class CQLTester
         return manager.isIndexQueryable(index);
     }
 
+    protected boolean areAllTableIndexesQueryable()
+    {
+        return areAllTableIndexesQueryable(KEYSPACE, currentTable());
+    }
+
+    protected boolean areAllTableIndexesQueryable(String keyspace, String table)
+    {
+        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
+        for (Index index : cfs.indexManager.listIndexes())
+        {
+            if (!cfs.indexManager.isIndexQueryable(index))
+                return false;
+        }
+        return true;
+    }
+
+    protected boolean indexNeedsFullRebuild(String index)
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
+        return cfs.indexManager.needsFullRebuild(index);
+    }
+
+    protected void verifyInitialIndexFailed(String indexName)
+    {
+        // Verify that the initial index build fails...
+        waitForAssert(() -> assertTrue(indexNeedsFullRebuild(indexName)));
+    }
+
     @Nullable
     protected SecondaryIndexManager getIndexManager(String keyspace, String indexName)
     {
@@ -1567,11 +1762,28 @@ public abstract class CQLTester
         QueryProcessor.executeOnceInternal(fullQuery);
     }
 
-    protected void dropIndex(String query) throws Throwable
+    public void dropIndex(String query)
     {
         String fullQuery = String.format(query, KEYSPACE);
         logger.info(fullQuery);
         schemaChange(fullQuery);
+    }
+
+    /**
+     *  Because the tracing executor is single threaded, submitting an empty event should ensure
+     *  that all tracing events mutations have been applied.
+     */
+    protected void waitForTracingEvents()
+    {
+        try
+        {
+            Stage.TRACING.submit(() -> {}).get();
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.error("Failed to wait for tracing events: {}", t);
+        }
     }
 
     protected static void assertSchemaChange(String query,
@@ -1589,6 +1801,42 @@ public abstract class CQLTester
         Assert.assertEquals(expectedKeyspace, schemaChange.keyspace);
         Assert.assertEquals(expectedName, schemaChange.name);
         Assert.assertEquals(expectedArgTypes != null ? Arrays.asList(expectedArgTypes) : null, schemaChange.argTypes);
+    }
+
+    /**
+     * Assert a table schema option has the expected value.
+     * @param option The schema option name (e.g., "memtable", "compression")
+     * @param expected The expected value for the option
+     */
+    protected void assertSchemaOption(String option, Object expected) throws Throwable
+    {
+        assertRows(execute(String.format("SELECT " + option + " FROM %s.%s WHERE keyspace_name = ? and table_name = ?;",
+                                         SchemaConstants.SCHEMA_KEYSPACE_NAME,
+                                         SchemaKeyspaceTables.TABLES),
+                           KEYSPACE,
+                           currentTable()),
+                   row(expected));
+    }
+
+    /**
+     * Assert memtable option in HCD_1 mode where schema stores class name in {@code frozen<map<text,text>>}.
+     * @param expectedConfigKey The config key used in CREATE/ALTER TABLE (e.g., "skiplist", "test_fullname")
+     * @param expectedSchemaMap The expected map value in schema (e.g., map("class", "SkipListMemtable"))
+     */
+    protected void assertMemtableOptionVersion4(String expectedConfigKey, Object expectedSchemaMap) throws Throwable
+    {
+        // Assert the schema contains the correct map value
+        Object expectedSchemaValue;
+        if (expectedConfigKey == null || "default".equals(expectedConfigKey))
+        {
+            // Default memtable is not written to schema at all
+            expectedSchemaValue = null;
+        }
+        else
+        {
+            expectedSchemaValue = expectedSchemaMap;
+        }
+        assertSchemaOption("memtable", expectedSchemaValue);
     }
 
     protected static void assertWarningsContain(Message.Response response, String message)
@@ -1646,8 +1894,8 @@ public abstract class CQLTester
         {
             logger.info("Error performing schema change", e);
             if (e instanceof InvalidRequestException)
-                throw new InvalidRequestException(String.format("Error setting schema for test (query was: %s)", query), e);
-            throw new RuntimeException("Error setting schema for test (query was: " + query + ")", e);
+                throw e;
+            throw new RuntimeException(String.format("Error setting schema for test (query was: %s)", query), e);
         }
     }
 
@@ -1688,6 +1936,11 @@ public abstract class CQLTester
         return sessionNet(protocolVersion).execute(statement);
     }
 
+    protected com.datastax.driver.core.ResultSet executeNet(Statement statement)
+    {
+        return sessionNet().execute(statement);
+    }
+
     protected com.datastax.driver.core.ResultSet executeNetWithPaging(ProtocolVersion version, String query, int pageSize, Object... values)
     {
         return sessionNet(version).execute(new SimpleStatement(formatQuery(query), values).setFetchSize(pageSize));
@@ -1708,7 +1961,7 @@ public abstract class CQLTester
         return executeNetWithPaging(query, Integer.MAX_VALUE);
     }
 
-    protected Session sessionNet()
+    public Session sessionNet()
     {
         return sessionNet(getDefaultVersion());
     }
@@ -1737,7 +1990,7 @@ public abstract class CQLTester
                .connect(false, false);
     }
 
-    protected String formatQuery(String query)
+    public String formatQuery(String query)
     {
         return formatQuery(KEYSPACE, query);
     }
@@ -1765,29 +2018,42 @@ public abstract class CQLTester
         return QueryProcessor.parseStatement(formattedQuery, ClientState.forInternalCalls());
     }
 
-    protected ReadCommand parseReadCommand(String query)
+    protected ReadQuery parseReadQuery(String query)
     {
         SelectStatement select = (SelectStatement) parseStatement(query);
-        ReadQuery readQuery = select.getQuery(QueryOptions.DEFAULT, QueryState.forInternalCalls().getNowInSeconds());
-        Assertions.assertThat(readQuery).isInstanceOf(ReadCommand.class);
-        return  (ReadCommand) readQuery;
+        return select.getQuery(QueryOptions.DEFAULT, QueryState.forInternalCalls().getNowInSeconds());
+    }
+
+    protected ReadCommand parseReadCommand(String query)
+    {
+        ReadQuery readQuery = parseReadQuery(query);
+
+        // if it's already a ReadCommand, return it directly
+        if (readQuery instanceof ReadCommand)
+            return (ReadCommand) readQuery;
+
+        // if it's a SinglePartitionReadCommand.Group, extract the single command, or fail if it's not single-command
+        if (readQuery instanceof SinglePartitionReadCommand.Group)
+        {
+            SinglePartitionReadCommand.Group commandGroup = (SinglePartitionReadCommand.Group) readQuery;
+            List<SinglePartitionReadCommand> commands = commandGroup.queries;
+            Assertions.assertThat(commands).as("Expected exactly 1 command in query: %s", query).hasSize(1);
+            return commands.get(0);
+        }
+
+        return Assertions.fail("Unexpected query type %s for query: %s", readQuery.getClass().getName(), query);
     }
 
     protected SinglePartitionReadCommand.Group parseReadCommandGroup(String query)
     {
-        SelectStatement select = (SelectStatement) parseStatement(query);
-        ReadQuery readQuery = select.getQuery(QueryOptions.DEFAULT, QueryState.forInternalCalls().getNowInSeconds());
+        ReadQuery readQuery = parseReadQuery(query);
         Assertions.assertThat(readQuery).isInstanceOf(SinglePartitionReadCommand.Group.class);
         return (SinglePartitionReadCommand.Group) readQuery;
     }
 
     protected List<SinglePartitionReadCommand> parseReadCommandGroupQueries(String query)
     {
-        SelectStatement select = (SelectStatement) parseStatement(query);
-        ReadQuery readQuery = select.getQuery(QueryOptions.DEFAULT, QueryState.forInternalCalls().getNowInSeconds());
-        Assertions.assertThat(readQuery).isInstanceOf(SinglePartitionReadCommand.Group.class);
-        SinglePartitionReadCommand.Group commands = (SinglePartitionReadCommand.Group) readQuery;
-        return commands.queries;
+        return parseReadCommandGroup(query).queries;
     }
 
     protected ResultMessage.Prepared prepare(String query) throws Throwable
@@ -1826,7 +2092,7 @@ public abstract class CQLTester
      * @see #execute
      * @see #executeInternal
      */
-    protected UntypedResultSet execute(String query, Object... values)
+    public UntypedResultSet execute(String query, Object... values)
     {
         return coordinatorExecution
                ? executeWithCoordinator(query, values)
@@ -1882,48 +2148,61 @@ public abstract class CQLTester
     }
 
     private UntypedResultSet executeFormattedQuery(String query, boolean useCoordinator, Object... values)
-    {        
+    {
         if (useCoordinator)
-            requireNetworkWithoutDriver();
-        
-        UntypedResultSet rs;
-        if (usePrepared)
         {
-            if (logger.isTraceEnabled())
-                logger.trace("Executing: {} with values {}", query, formatAllValues(values));
+            requireNetworkWithoutDriver();
+            CoordinatorWarnings.init();
+        }
 
-            Object[] transformedValues = transformValues(values);
-
-            if (reusePrepared)
+        UntypedResultSet rs;
+        try
+        {
+            if (usePrepared)
             {
-                rs = useCoordinator
-                     ? QueryProcessor.execute(query, ConsistencyLevel.ONE, transformedValues)
-                     : QueryProcessor.executeInternal(query, transformedValues);
+                if (logger.isTraceEnabled())
+                    logger.trace("Executing: {} with values {}", query, formatAllValues(values));
 
-                // If a test uses a "USE ...", then presumably its statements use relative table. In that case, a USE
-                // change the meaning of the current keyspace, so we don't want a following statement to reuse a previously
-                // prepared statement at this wouldn't use the right keyspace. To avoid that, we drop the previously
-                // prepared statement.
-                if (query.startsWith("USE"))
-                    QueryProcessor.clearInternalStatementsCache();
+                Object[] transformedValues = transformValues(values);
+
+                if (reusePrepared)
+                {
+                    rs = useCoordinator
+                         ? QueryProcessor.execute(query, ConsistencyLevel.ONE, transformedValues)
+                         : QueryProcessor.executeInternal(query, transformedValues);
+
+                    // If a test uses a "USE ...", then presumably its statements use relative table. In that case, a USE
+                    // change the meaning of the current keyspace, so we don't want a following statement to reuse a previously
+                    // prepared statement at this wouldn't use the right keyspace. To avoid that, we drop the previously
+                    // prepared statement.
+                    if (query.startsWith("USE"))
+                        QueryProcessor.clearInternalStatementsCache();
+                }
+                else
+                {
+                    rs = useCoordinator
+                         ? QueryProcessor.executeOnce(query, ConsistencyLevel.ONE, transformedValues)
+                         : QueryProcessor.executeOnceInternal(query, transformedValues);
+                }
             }
             else
             {
+                query = replaceValues(query, values);
+
+                if (logger.isTraceEnabled())
+                    logger.trace("Executing: {}", query);
+
                 rs = useCoordinator
-                     ? QueryProcessor.executeOnce(query, ConsistencyLevel.ONE, transformedValues)
-                     : QueryProcessor.executeOnceInternal(query, transformedValues);
+                     ? QueryProcessor.executeOnce(query, ConsistencyLevel.ONE)
+                     : QueryProcessor.executeOnceInternal(query);
             }
+            if (useCoordinator)
+                CoordinatorWarnings.done();
         }
-        else
+        finally
         {
-            query = replaceValues(query, values);
-
-            if (logger.isTraceEnabled())
-                logger.trace("Executing: {}", query);
-
-            rs = useCoordinator
-                 ? QueryProcessor.executeOnce(query, ConsistencyLevel.ONE)
-                 : QueryProcessor.executeOnceInternal(query);
+            if (useCoordinator)
+                CoordinatorWarnings.reset();
         }
         if (rs != null)
         {
@@ -2386,6 +2665,29 @@ public abstract class CQLTester
 
     public static void assertRows(UntypedResultSet result, List<Object[]> rows)
     {
+        assertRows(result, false, rows);
+    }
+
+    public static void assertRows(UntypedResultSet result, boolean printAssertedRows, Object[]... rows)
+    {
+        assertRows(result, printAssertedRows, List.of(rows));
+    }
+
+    public static void assertRows(UntypedResultSet result, boolean printAssertedRows, List<Object[]> rows)
+    {
+        // Useful for manual debugging, but generally unnecessary on
+        if (printAssertedRows)
+        {
+            // Print all the rows
+            for (Object[] row : rows)
+            {
+                System.out.print("Expected row:");
+                for (Object column : row)
+                    System.out.print("  " + column);
+                System.out.println();
+            }
+        }
+
         if (result == null)
         {
             if (rows.size() > 0)
@@ -2398,10 +2700,13 @@ public abstract class CQLTester
         int i = 0;
         while (iter.hasNext() && i < rows.size())
         {
+            if (rows.get(i) == null)
+                throw new IllegalArgumentException(String.format("Invalid expected value for row: %d. A row cannot be null.", i));
+
             Object[] expected = rows.get(i);
             UntypedResultSet.Row actual = iter.next();
 
-            Assert.assertEquals(String.format("Invalid number of (expected) values provided for row %d", i), expected == null ? 1 : expected.length, meta.size());
+            Assert.assertEquals(String.format("Invalid number of (expected) values provided for row %d", i), expected.length, meta.size());
 
             StringBuilder error = new StringBuilder();
             for (int j = 0; j < meta.size(); j++)
@@ -2487,6 +2792,41 @@ public abstract class CQLTester
         assertRowsIgnoringOrderInternal(result, true, rows);
     }
 
+    private static int compareTypedLists(List<ColumnSpecification> spec, List<ByteBuffer> a, List<ByteBuffer> b)
+    {
+        var itSpec = spec.iterator();
+        var itA = a.iterator();
+        var itB = b.iterator();
+        while (itSpec.hasNext())
+        {
+            if (!itA.hasNext())
+                return itB.hasNext() ? -1 : 0;
+            if (!itB.hasNext())
+                return 1;
+            var ea = itA.next();
+            var eb = itB.next();
+            var espec = itSpec.next();
+            var diff = 0;
+            if (ea == null || eb == null)
+            {
+                diff = ea == null ? (eb == null ? 0 : -1) : 1;
+            }
+            else try
+            {
+                diff = espec.type.compare(ea, eb);
+            }
+            catch (UnsupportedOperationException e)
+            {
+                diff = ByteBufferUtil.compareUnsigned(ea, eb);
+            }
+
+            if (diff != 0)
+                return diff;
+        }
+        assert !itA.hasNext() && !itB.hasNext();
+        return 0;
+    }
+
     private static void assertRowsIgnoringOrderInternal(UntypedResultSet result, boolean ignoreExtra, Object[]... rows)
     {
         if (result == null)
@@ -2498,7 +2838,7 @@ public abstract class CQLTester
 
         List<ColumnSpecification> meta = result.metadata();
 
-        Set<List<ByteBuffer>> expectedRows = new HashSet<>(rows.length);
+        Set<List<ByteBuffer>> expectedRows = new TreeSet<>((a, b) -> compareTypedLists(meta, a, b));
         for (Object[] expected : rows)
         {
             Assert.assertEquals("Invalid number of (expected) values provided for row", expected.length, meta.size());
@@ -2520,7 +2860,7 @@ public abstract class CQLTester
             expectedRows.add(expectedRow);
         }
 
-        Set<List<ByteBuffer>> actualRows = new HashSet<>(result.size());
+        Set<List<ByteBuffer>> actualRows = new TreeSet<>((a, b) -> compareTypedLists(meta, a, b));
         for (UntypedResultSet.Row actual : result)
         {
             List<ByteBuffer> actualRow = new ArrayList<>(meta.size());
@@ -2720,7 +3060,7 @@ public abstract class CQLTester
         assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), errorMessage, null, query, values);
     }
 
-    protected void assertInvalidThrow(Class<? extends Throwable> exception, String query, Object... values) throws Throwable
+    protected void assertInvalidThrow(Class<? extends Throwable> exception, String query, Object... values)
     {
         assertInvalidThrowMessage(null, exception, query, values);
     }
@@ -2770,6 +3110,42 @@ public abstract class CQLTester
                 assertMessageContains(errorMessage, e);
             }
         }
+    }
+
+    protected void assertClientWarning(String warningMessage,
+                                       String query,
+                                       Object... values) throws Throwable
+    {
+        assertClientWarning(getDefaultVersion(), warningMessage, query, values);
+    }
+
+    protected void assertClientWarning(ProtocolVersion protocolVersion,
+                                       String warningMessage,
+                                       String query,
+                                       Object... values) throws Throwable
+    {
+        assertClientWarning(protocolVersion, Collections.emptyList(), warningMessage, query, values);
+    }
+
+    protected void assertClientWarning(ProtocolVersion protocolVersion,
+                                       List<String> ignoredWarnings,
+                                       String warningMessage,
+                                       String query,
+                                       Object... values)
+    {
+        ResultSet rs = executeNet(protocolVersion, query, values);
+        List<String> warnings = warningsFromResultSet(ignoredWarnings, rs);
+        assertNotNull("Expecting one warning but got none", warnings);
+        assertEquals("Expecting one warning but got " + warnings.size(), 1, warnings.size());
+        assertTrue("Expecting warning message to contains " + warningMessage + " but was: " + warnings.get(0),
+                   warnings.get(0).contains(warningMessage));
+    }
+
+    public static List<String> warningsFromResultSet(List<String> ignoredWarnings, ResultSet rs)
+    {
+        return rs.getExecutionInfo().getWarnings()
+                 .stream().filter(w -> ignoredWarnings.stream().noneMatch(w::contains))
+                 .collect(Collectors.toList());
     }
 
     private static String queryInfo(String query, Object[] values)
@@ -2828,8 +3204,7 @@ public abstract class CQLTester
      */
     private static void assertMessageContains(String text, Exception e)
     {
-        Assert.assertTrue("Expected error message to contain '" + text + "', but got '" + e.getMessage() + "'",
-                e.getMessage().contains(text));
+        Assertions.assertThat(e.getMessage()).contains(text);
     }
 
     /**
@@ -2947,9 +3322,48 @@ public abstract class CQLTester
      */
     public void beforeAndAfterFlush(CheckedFunction runnable) throws Throwable
     {
-        runnable.apply();
+        try
+        {
+            runnable.apply();
+        }
+        catch (Throwable t)
+        {
+            throw new AssertionError("Test failed before flush:\n" + t, t);
+        }
+
         flush();
-        runnable.apply();
+
+        try
+        {
+            runnable.apply();
+        }
+        catch (Throwable t)
+        {
+            throw new AssertionError("Test failed after flush:\n" + t, t);
+        }
+    }
+
+    /**
+     * Runs the given function before a flush, after a flush, and finally after a compaction of the table. This is
+     * useful for checking that behavior is the same whether data is in memtables, memtable-flushed-sstbales,
+     * compaction-built-sstables.
+     * @param runnable
+     * @throws Throwable
+     */
+    public void runThenFlushThenCompact(CheckedFunction runnable) throws Throwable
+    {
+        beforeAndAfterFlush(runnable);
+
+        compact();
+
+        try
+        {
+            runnable.apply();
+        }
+        catch (Throwable t)
+        {
+            throw new AssertionError("Test failed after compact:\n" + t, t);
+        }
     }
 
     private static String replaceValues(String query, Object[] values)
@@ -3255,16 +3669,41 @@ public abstract class CQLTester
     }
 
     /** @return a normalized vector with the given dimension */
-    public Vector<Float> randomVectorBoxed(int dimension)
+    public static Vector<Float> randomVectorBoxed(int dimension)
     {
         float[] floats = randomVector(dimension);
-        return vector(floats);
+        return vectorOf(floats);
     }
 
-    public float[] randomVector(int dimension)
+    protected Vector<Float> vector(float[] v)
     {
-        // this can be called from concurrent threads so don't use getRandom()
-        ThreadLocalRandom R = ThreadLocalRandom.current();
+        return vectorOf(v);
+    }
+
+    @SafeVarargs
+    public static <T> Vector<T> vector(T... values)
+    {
+        return new Vector<>(values);
+    }
+
+    public static Vector<Float> vectorOf(float... v)
+    {
+        var v2 = new Float[v.length];
+        for (int i = 0; i < v.length; i++)
+            v2[i] = v[i];
+        return new Vector<>(v2);
+    }
+
+    public static ByteBuffer randomVectorSerialized(int dimension)
+    {
+        var rawVector = randomVectorBoxed(dimension);
+        return VectorType.getInstance(FloatType.instance, dimension).getSerializer().serialize(rawVector);
+    }
+
+    /** @return a normalized vector with the given dimension */
+    public static float[] randomVector(int dimension)
+    {
+        Random R = getRandom().getRandom();
 
         float[] vector = new float[dimension];
         for (int i = 0; i < dimension; i++)
@@ -3287,20 +3726,6 @@ public abstract class CQLTester
         sum = (float) Math.sqrt(sum);
         for (int i = 0; i < v.length; i++)
             v[i] /= sum;
-    }
-
-    @SafeVarargs
-    protected final <T> Vector<T> vector(T... values)
-    {
-        return new Vector<>(values);
-    }
-
-    protected Vector<Float> vector(float[] v)
-    {
-        var v2 = new Float[v.length];
-        for (int i = 0; i < v.length; i++)
-            v2[i] = v[i];
-        return new Vector<>(v2);
     }
 
     protected Set<Object> set(Object...values)
@@ -3357,6 +3782,7 @@ public abstract class CQLTester
                                                                             : "";
     }
 
+    @Ignore // Check TinySegmentFlushingFailureTest for details why this annotation is needed here despite this is not a test
     public static class Vector<T> extends AbstractList<T>
     {
         private final T[] values;
@@ -3633,6 +4059,11 @@ public abstract class CQLTester
             return Objects.equal(username, u.username)
                 && Objects.equal(password, u.password);
         }
+
+        public String toString()
+        {
+            return username;
+        }
     }
 
     /**
@@ -3824,6 +4255,114 @@ public abstract class CQLTester
         }
     }
 
+    @Ignore // Check TinySegmentFlushingFailureTest for details why this annotation is needed here despite this is not a test
+    public static class Randomization
+    {
+        private long seed;
+        private Random random;
+
+        public Randomization()
+        {
+            if (random == null)
+            {
+                seed = TEST_RANDOM_SEED.getLong(nanoTime());
+                random = new Random(seed);
+            }
+        }
+
+        public void printSeedOnFailure()
+        {
+            System.err.println("Randomized test failed. To rerun test use -Dcassandra.test.random.seed=" + seed);
+        }
+
+        public Random getRandom()
+        {
+            return random;
+        }
+
+        public int nextInt()
+        {
+            return random.nextInt();
+        }
+
+        public int nextIntBetween(int minValue, int maxValue)
+        {
+            return RandomInts.randomIntBetween(random, minValue, maxValue);
+        }
+
+        public float nextFloatBetween(int minValue, int maxValue)
+        {
+            return random.nextFloat() * (maxValue - minValue) + minValue;
+        }
+
+        public long nextLong()
+        {
+            return random.nextLong();
+        }
+
+        public short nextShort()
+        {
+            return (short)random.nextInt(Short.MAX_VALUE + 1);
+        }
+
+        public byte nextByte()
+        {
+            return (byte)random.nextInt(Byte.MAX_VALUE + 1);
+        }
+
+        public BigInteger nextBigInteger(int minNumBits, int maxNumBits)
+        {
+            return new BigInteger(RandomInts.randomIntBetween(random, minNumBits, maxNumBits), random);
+        }
+
+        public BigDecimal nextBigDecimal(int minUnscaledValue, int maxUnscaledValue, int minScale, int maxScale)
+        {
+            return BigDecimal.valueOf(RandomInts.randomIntBetween(random, minUnscaledValue, maxUnscaledValue),
+                                      RandomInts.randomIntBetween(random, minScale, maxScale));
+        }
+
+        public float nextFloat()
+        {
+            return random.nextFloat();
+        }
+
+        public double nextDouble()
+        {
+            return random.nextDouble();
+        }
+
+        public String nextAsciiString(int minLength, int maxLength)
+        {
+            return RandomStrings.randomAsciiOfLengthBetween(random, minLength, maxLength);
+        }
+
+        public String nextTextString(int minLength, int maxLength)
+        {
+            return RandomStrings.randomRealisticUnicodeOfLengthBetween(random, minLength, maxLength);
+        }
+
+        public boolean nextBoolean()
+        {
+            return random.nextBoolean();
+        }
+
+        public void nextBytes(byte[] bytes)
+        {
+            random.nextBytes(bytes);
+        }
+    }
+
+    @Ignore // Check TinySegmentFlushingFailureTest for details why this annotation is needed here despite this is not a test
+    public static class FailureWatcher extends TestWatcher
+    {
+        @Override
+        protected void failed(Throwable e, Description description)
+        {
+            if (random != null)
+                random.printSeedOnFailure();
+        }
+    }
+
     protected PlanSelectionAssertion assertThatIndexQueryPlanFor(String query, Object[]... expectedRows)
     {
         // First execute the query capturing warnings and check the query results
@@ -3836,19 +4375,21 @@ public abstract class CQLTester
         ReadCommand command = parseReadCommand(query);
         Index.QueryPlan queryPlan = command.indexQueryPlan();
         if (queryPlan == null)
-            return new PlanSelectionAssertion(null);
+            return new PlanSelectionAssertion(null, warnings);
 
         Set<String> indexes = queryPlan.getIndexes().stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toSet());
-        return new PlanSelectionAssertion(indexes);
+        return new PlanSelectionAssertion(indexes, warnings);
     }
 
     protected static class PlanSelectionAssertion
     {
+        private final List<String> warnings;
         private final Set<String> selectedIndexes;
 
-        protected PlanSelectionAssertion(@Nullable Set<String> selectedIndexes)
+        protected PlanSelectionAssertion(@Nullable Set<String> selectedIndexes, @Nullable List<String> warnings)
         {
             this.selectedIndexes = selectedIndexes;
+            this.warnings = warnings;
         }
 
         public PlanSelectionAssertion selects(String... indexes)
@@ -3878,6 +4419,47 @@ public abstract class CQLTester
         {
             Assertions.assertThat(selectedIndexes).isNull();
             return this;
+        }
+
+        public void doesntWarn()
+        {
+            Assert.assertNull(warnings);
+        }
+
+        public void warns(String expectedWarning)
+        {
+            Assert.assertNotNull(warnings);
+            Assert.assertEquals(1, warnings.size());
+            Assert.assertEquals(expectedWarning, warnings.get(0));
+        }
+    }
+
+    public static String defaultCompressorClassName()
+    {
+        return CompressionParams.forNewTables(KEYSPACE).getSstableCompressor().getClass().getName();
+    }
+
+    @FunctionalInterface
+    public interface ThrowingConsumer<T>
+    {
+        void accept(T t) throws Throwable;
+    }
+
+    public void withLogAppender(Class<?> clazz, ThrowingConsumer<ListAppender<ILoggingEvent>> logAppenderConsumer) throws Throwable
+    {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(clazz);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+
+        try
+        {
+            logAppenderConsumer.accept(appender);
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+            appender.stop();
         }
     }
 }

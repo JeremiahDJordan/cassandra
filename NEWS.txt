@@ -74,6 +74,109 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
+SCHEMA TABLES IN STORAGE COMPATIBILITY MODE CASSANDRA_4
+=======================================================
+
+With storage_compatibility_mode CASSANDRA_4, system_schema.functions and system_schema.aggregates have the columns of
+Cassandra 4.x and 5.0, without the deterministic, monotonic and monotonic_on columns of the other modes, and the
+memtable column of system_schema.tables and system_schema.views is text, as in Cassandra 4.1 and 5.0, not the map of
+HCD_1:
+    - CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and CREATE AGGREGATE with DETERMINISTIC, are refused.
+    - Functions and aggregates created in another mode, or by an earlier release, are neither deterministic nor
+      monotonic, so GROUP BY on a monotonic user function fails.
+    - Nodes that use different definitions of the function tables report different schema versions as soon as a
+      function or aggregate exists: during a rolling upgrade in CASSANDRA_4 from an earlier release, which uses the
+      other definitions, and while some nodes are in CASSANDRA_4 and others in another mode. Avoid schema changes
+      until every node runs the same release in the same mode.
+    - Earlier releases wrote the three function columns in CASSANDRA_4 too, and Cassandra 4.x can't read sstables
+      that have them. Before a rollback to Cassandra 4.x, run
+      `nodetool upgradesstables -a system_schema functions aggregates` on every node in CASSANDRA_4, then drain it.
+    - Earlier releases also wrote the memtable option as a map in CASSANDRA_4, which Cassandra 4.1 reads as an invalid
+      memtable configuration, or fails to read. Before a rollback, once every node runs this release, rewrite the
+      schema of each table and view with a non-default memtable by changing one of its options, for example its
+      comment, and set its memtable option in the same statement if DESCRIBE doesn't show the intended configuration;
+      setting the memtable option to its current value alone doesn't rewrite it. Then drain the nodes.
+    - As in Cassandra 5.0.8 and later, `-Dcassandra.autorepair.enable=true` adds the auto_repair column to
+      system_schema.tables and system_schema.views in CASSANDRA_4 too; HCD_1 and earlier releases don't have it.
+      Nodes with and without the column report different schema versions, so enable the property for the first time
+      only once every node runs this release in a mode other than HCD_1, and not on a cluster that may roll back to
+      Cassandra 4.x, which can't read the column. Nodes that already have it enabled, such as Cassandra 5.0.8 nodes
+      being upgraded, keep it enabled (see the 5.0.8 upgrading notes).
+
+UPGRADING FROM HCD 1.2 (HCD-632)
+================================
+
+An HCD 1.2 cassandra.yaml is accepted with these differences:
+    - `enable_uuid_sstable_identifiers` is a deprecated alias of `uuid_sstable_identifiers_enabled`.
+    - `hints_request_timeout_in_ms` is a deprecated alias of `hints_request_timeout`.
+    - `repair_prepare_message_timeout_in_ms` is a deprecated alias of `repair_prepare_message_timeout`. The alias
+      accepts a number of milliseconds (HCD 1.2) as well as a duration such as `10000ms` (earlier HCD 2.0 builds).
+    - `aggregation_subpage_size_in_kb` is a deprecated alias of `aggregation_subpage_size` (e.g. `2048KiB`).
+    - `sai_options.segment_write_buffer_space_mb` is a deprecated alias of `sai_options.segment_write_buffer_size`
+      (e.g. `1024MiB`), the name used by Apache Cassandra 5.0 and by the cassandra.yaml comments.
+The following HCD 1.2 properties are not accepted and must be removed or translated before the upgrade,
+otherwise the node does not start ("Invalid yaml. Please remove properties [...]"):
+    - the `guardrails:` block (commented out in the HCD 1.2 cassandra.yaml): guardrails are top-level
+      properties with different names, see the `*_warn_threshold`, `*_fail_threshold` and `*_enabled`
+      guardrail properties in cassandra.yaml.
+    - `max_total_hints_size_in_mb`: there is no node-wide limit any more, see `max_hints_size_per_host`.
+    - the HCD 1.2 `memtable:` default options map (e.g. `memtable: {class: TrieMemtable}`): use
+      `memtable.configurations` and its `default` entry instead.
+    - `commitlog_sync_batch_window_in_ms`, `commitlog_periodic_queue_size`, `concurrent_replicates` and
+      `native_transport_max_negotiable_protocol_version`, removed in 5.0.
+Behaviour that differs from HCD 1.2:
+    - Existing tables with a duration where values are sorted (in a primary key column, or in the keys or elements of
+      a non-frozen map or set) now always load, from `system_schema`, from a peer's schema and from sstable headers,
+      and can be altered. Apache Cassandra creates such tables (e.g. `s set<frozen<tuple<duration, int>>>`), and so did
+      nodes before CNDB-9753 (e.g. `pk frozen<map<duration, text>>`). Loading such a column logs a warning, at most
+      once per hour per column. `cassandra.types.map.duration_in_map_compatibility_mode` (CNDB-9753), which HCD 1.2
+      needs to load durations in map keys, is no longer needed and is ignored. CREATE TABLE, ALTER TABLE ADD and
+      ALTER TYPE still reject such a type for a new column, and slice restrictions and CREATE INDEX on such a column
+      are still rejected.
+    - Speculative retry measures the table's sampled read latency from when the coordinator started processing the
+      request, as Apache Cassandra 5.0 does (CASSANDRA-19534). HCD 1.2 measured it from when the replica reads were
+      sent (CNDB-8423). The difference is the coordinator's own work before it sends the reads, so it is usually
+      small. Read repair after a digest mismatch uses the same deadline: when the first replica round trip was
+      already as slow as the sampled latency, the additional repair read is sent right away instead of after
+      another wait, so read repair can send more additional reads while replicas are slow.
+    - Compressed and encrypted SSTable writers honour `trickle_fsync` (CASSANDRA-21487), which is `true` in the
+      default cassandra.yaml: SSTable writes of compressed or encrypted tables (flush, compaction, streaming that
+      doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
+      encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
+      `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+
+DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
+=======================================================
+
+These deliberate differences from Apache Cassandra 5.0 matter when upgrading from Apache Cassandra 5.0 or running a
+cluster that mixes it with this version. All but the last affect which schemas are accepted:
+    - Storage-attached indexes (SAI) on partition key or clustering columns with a non-default case_sensitive,
+      normalize or ascii option are accepted, and only log a warning ("Schema contains an invalid index analyzer on
+      primary key column"). Apache Cassandra 5.0 rejects any of those options on those columns ("Analysis options are
+      not supported on primary key columns", CASSANDRA-18782). This keeps existing DataStax schemas loading. The
+      options have no effect on those columns: a restriction on such a column matches its values as written, so with
+      case_sensitive set to false, c = 'b' doesn't find a row whose c is 'B'. There is no option to reject them: to keep
+      a schema Apache Cassandra 5.0 can use, don't create such indexes. (The index_analyzer and query_analyzer options
+      are DataStax-only: Apache Cassandra 5.0 rejects them on any column.)
+    - Vector types may only have float elements: vector<int, N> and other non-float vectors are rejected ("vectors
+      may only use float"), which Apache Cassandra 5.0 accepts. Start every node with
+      -Dcassandra.float_only_vectors=false to accept them, e.g. before upgrading from an Apache Cassandra 5.0 cluster
+      whose schema has them. As in Apache Cassandra 5.0, CREATE INDEX of an SAI index on a non-float vector is
+      rejected ("SAI ANN indexes are only allowed on vector columns with float elements"). An existing such index,
+      created by an earlier DataStax version, is kept and doesn't block other schema changes (Apache Cassandra 5.0
+      checks it on every change of the table), but SAI reads the bytes of its vectors as floats (and fails on
+      variable-length elements), so its results are meaningless: drop it.
+    - New vector types may have at most 8192 dimensions: the vector_dimensions_fail_threshold guardrail defaults to
+      8192, whatever the guardrails profile, while Apache Cassandra 5.0 disables it (-1). Like any guardrail, it is
+      checked when a table or type is created or altered by a user it applies to (not a superuser), so existing
+      schemas with larger vectors still load. Set vector_dimensions_fail_threshold: -1 in cassandra.yaml to remove the
+      limit, as in Apache Cassandra 5.0.
+    - A full rebuild of a single SAI index (nodetool rebuild_index <keyspace> <table> <index>) also rewrites the
+      per-SSTable index files of every sstable, which all the SAI indexes of the table share (primary keys, tokens,
+      offsets). Apache Cassandra 5.0 keeps them when they are complete and pass checksum validation
+      (CASSANDRA-21515). Here, this rebuild is how damaged per-SSTable files are repaired, and how they are upgraded to
+      the current on-disk format. It costs a pass over the keys of each sstable and the writes of those files.
+
 
 6.0
 ===
@@ -84,6 +187,36 @@ New features
       no overlapping sstables to compact and one of its shards holds more than this factor times the level's fanout
       sstables, all sstables in that shard are compacted together. Set it to 0 to keep the previous behaviour.
       (CASSANDRA-21615)
+    - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
+      FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
+      wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a
+      query is now rejected with the usual "use ALLOW FILTERING" message, including a LIKE on a clustering column
+      within a partition. Filtering matches the pattern against the raw values, while an SAI index with the
+      case_sensitive: false, normalize or ascii options matches it against the normalized values: with such an index
+      on ci, ci LIKE 'QUICK%' matches 'quick fox' through the index, but not when the index isn't used (for instance
+      with ALLOW FILTERING and WITH excluded_indexes = {*}). (CASSANDRA-17198)
+    - Storage-attached indexes (SAI) support blob columns, and the elements, keys, values and entries of non-frozen
+      collections of blobs. They serve equality (=, IN, CONTAINS, CONTAINS KEY, map entry equality) and ORDER BY;
+      other operators on blobs are filtered. A new guardrail, sai_blob_term_size_warn_threshold and
+      sai_blob_term_size_fail_threshold (1KiB and 8KiB by default), named as in Apache Cassandra 6.0, limits the size
+      of indexed blob terms as the other sai_*_term_size guardrails limit theirs (see Upgrading, CASSANDRA-19493): a
+      client write of a larger blob term gets a warning or fails, and the failure threshold is the maximum size of an
+      indexed blob term. Frozen collections of blobs keep sai_frozen_term_size, and map entries with a blob key or
+      value sai_string_term_size. Blob terms have no system property of their own: if set,
+      -Dcassandra.sai.max_string_term_size_kb sets their maximum size too, as it does for strings. (CASSANDRA-20012)
+    - A storage-attached index (SAI) build that doesn't rebuild every index of the table (the initial build of an
+      index created on an existing table, or the build of the indexes missing on streamed or imported sstables)
+      validates the checksums of the per-SSTable index files it would otherwise reuse, and if they fail, rewrites them
+      and rebuilds every index of that sstable, as Apache Cassandra does (CASSANDRA-18490). This reads all the
+      per-SSTable index files of each sstable such a build covers.
+      -Dcassandra.sai.validate_per_sstable_checksum_on_partial_build=false turns it off, which keeps the previous
+      behaviour: those files are then only checksum-validated when the sstable is loaded at startup, streamed or
+      imported, and a full rebuild (nodetool rebuild_index) always rewrites them.
+    - The virtual table system_views.sstable_index_segments, of SAI index segments, is also available under its
+      Apache Cassandra name, system_views.sai_sstable_index_segments, with the same columns.
+    - Storage-attached indexes (SAI) on non-tokenized string columns support LIKE restrictions with the '%' and
+      '_' wildcards and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. No index rebuild, new index
+      version or messaging change is needed.
     - Query paging supports byte budgets for client fetch pages and internal replica reads (CASSANDRA-11745).
       Set a byte fetch size through a supporting client using native protocol v5 or later; replica reads inherit
       that budget. For aggregation queries without a client page size, configure aggregation_subpage_size in
@@ -253,6 +386,383 @@ Upgrading
     return the same value as the address column. This avoids the risk of client connections overwhelming
     DNS. (CASSANDRA-21539)
 
+    - This release speaks messaging version DS 21 (111), which tells the other nodes that it supports LIKE and blob
+      indexes, and serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes,
+      repair, hints, batches, streaming, commit logs and Paxos state work across an upgrade and a downgrade. Upgrade
+      from an earlier 5.0 release in two rolling restarts: first start 5.0.10 with -Dds.current_messaging_version=110,
+      then, once every node runs 5.0.10, remove the option. A node started with the option speaks DS 20, so schema
+      changes reach every node during the upgrade; without it, the earlier releases neither pull schema from 5.0.10
+      nodes nor push schema to them. LIKE and blob indexes stay unavailable until the option is removed: a node
+      started with it counts as a node that supports neither.
+    - The sstable versions written by default follow storage_compatibility_mode. In CASSANDRA_4, UPGRADING and NONE,
+      the modes of Apache Cassandra 5.0, a node and its offline tools write what Apache Cassandra 5.0 writes: big "nb"
+      in CASSANDRA_4 and "oa" in the others, and bti "da" (in CASSANDRA_4, where bti can't be the selected format, for
+      the bti tables it receives by partitions). In HCD_1, the DataStax mode, they write big "nb" and bti "cc", the
+      versions its releases read. Earlier releases wrote bti "cc" in every mode, which can't hold local deletion times
+      after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version still sets the bti version
+      in every mode, see the entry about the sstable versions read for its values; a node in HCD_1 that it makes write
+      a version later than "cc" logs a warning at startup.
+      A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
+      every node runs this release. In CASSANDRA_4, UPGRADING and NONE an upgraded node writes bti "da" (in
+      CASSANDRA_4, for the bti tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an
+      entire "da" sstable but don't read it, so a node streams its "da" sstables by partitions to the nodes of earlier
+      DataStax 5.0 messaging versions: those of the earlier releases, and those of this release started with
+      -Dds.current_messaging_version=110, which advertise the same version. The DataStax nodes before 5.0 (HCD 1.x,
+      DSE 6.8) can't decode them even by partitions, so a stream of a "da" sstable to them, or to a node whose
+      messaging version isn't known yet, fails, naming the sstable to rewrite as "cc" first: a cluster that still has
+      such nodes must neither import "da" sstables nor set -Dcassandra.trie_index_format_version=da. Apache Cassandra
+      nodes and nodes of this release's messaging version receive "da" sstables entire, as before. Starting each
+      upgraded node with -Dcassandra.trie_index_format_version=cc until every node runs this release avoids writing
+      "da" at all, so that a rollback needs no rewrite; set -Dcassandra.trie_index_format_version=da only once every
+      node runs this release. Nodes in UPGRADING and NONE stream "da" sstables entire to nodes of this release in
+      HCD_1, which read them with the warning described in the entry about the sstable versions read. In UPGRADING and
+      NONE, flushes and compactions write "da", and nodetool upgradesstables, or automatic_sstable_upgrade if enabled,
+      rewrites the "cc" sstables as "da".
+      The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
+      storage_compatibility_mode of their cassandra.yaml, HCD_1 if it sets none, as in Apache Cassandra, instead of
+      NONE: they write the versions of that mode and, in CASSANDRA_4, refuse big "oa" as the node does. Clients run in
+      NONE, as in Apache Cassandra, but unless their configuration sets one of its modes they write the versions of
+      HCD_1, bti "cc" and big "nb" (instead of "oa" before), and limit expirations to 2038 as HCD_1 does.
+      sstableloader takes the storage_compatibility_mode of its --conf-path file: without one or with HCD_1, it writes
+      the versions of HCD_1 and so streams big "oa" sstables by partitions; with CASSANDRA_4, UPGRADING or NONE, the
+      file doesn't set its stream_entire_sstables, as in Apache Cassandra. It doesn't know the messaging versions of
+      the nodes it loads into, so it always streams bti "da" sstables by partitions; don't load them into DataStax
+      nodes before 5.0.
+      To roll back to an earlier release that ran in HCD_1, restart every node in HCD_1 without
+      -Dcassandra.trie_index_format_version set to a version later than "cc", rewrite the sstables of every node with
+      nodetool upgradesstables -a, and check that no node logs the warning about sstables of versions newer than a
+      release of HCD_1 reads when it next starts. For an earlier release that ran in CASSANDRA_4, UPGRADING or NONE,
+      keep the mode, restart every node with -Dcassandra.trie_index_format_version=cc, rewrite the sstables of every
+      node with nodetool upgradesstables -a, and check that no live bti sstable of major version "d" is left (no file
+      named d*-bti-Data.db in the data directories, outside of snapshots and backups). Only then install the earlier
+      release. Do this before 2038-01-19T03:14:06Z: a rewrite as "cc" or "nb" records the partition deletions made
+      after that date as that time (see the next entry), which these checks, that only look at sstable versions, don't
+      show.
+    - The sstable versions without unsigned deletion times (BTI cc and earlier, BIG nb and earlier) can't represent a
+      local deletion time after 2038-01-19T03:14:06Z in their metadata, their partition deletions and the copies of
+      open range tombstones kept in their row indexes; the expiration times of cells and rows are encoded separately.
+      BTI cc is the default BTI version in HCD_1, and was in every storage_compatibility_mode that allows BTI before
+      this release, including NONE, where data can expire up to 2106, and UPGRADING, where it can once every node
+      supports it (BIG writes oa in those modes). This has two consequences. First, an sstable holding only data with
+      a TTL, whose latest expiration is after 2038, recorded 2038-01-19T03:14:06Z as its maximum local deletion time,
+      so from that date plus gc_grace_seconds compaction could drop it whole as fully expired, losing the data that is
+      still live. Such a maximum, or one equal to that time, is now recorded as unknown, and the 2038 value written by
+      earlier releases is read as unknown too, so no rewrite is needed while running this release. On this release,
+      such sstables are not dropped whole once their data expires: compaction purges the expired data when it rewrites
+      them and the data is purgeable, but TimeWindowCompactionStrategy, which runs no single-sstable tombstone
+      compactions by default, keeps them until something rewrites them, such as nodetool garbagecollect. After a
+      downgrade, earlier releases read the 2038 value as a real time again, in the sstables that weren't rewritten and
+      in the ones they write, and can drop them whole too early. Second, from 2038-01-19 on, a partition deletion
+      written in these versions is recorded as 2038-01-19T03:14:06Z, so once that date plus gc_grace_seconds has
+      passed it can be purged as soon as it is written, and a replica that missed the deletion can bring the deleted
+      data back; reads that start inside a range tombstone through the row index can likewise drop it too early. Every
+      node must write sstables in a version with unsigned deletion times before 2038, then rewrite its older sstables
+      with nodetool upgradesstables -a: BTI da (sstable.selected_format: bti, with storage_compatibility_mode NONE or
+      UPGRADING, or in HCD_1 with -Dcassandra.trie_index_format_version=da, both once every node runs this release) or
+      BIG oa (sstable.selected_format: big with storage_compatibility_mode NONE or UPGRADING).
+    - A node that ran an earlier release with -Dcassandra.trie_index_format_version=da and SAI on-disk version aa
+      (-Dcassandra.sai.latest.version=aa, or a version selector that selects it) wrote wrong entries for some values
+      of DESC bigint clustering columns into the SAI indexes of its "da" sstables, so that queries on those columns
+      can miss rows. This release writes them correctly; once every node runs it, rebuild those indexes with nodetool
+      rebuild_index.
+    - On a node with several data directories, a flush of a table with a storage-attached index (SAI) on a vector
+      writes a single sstable, in one of the directories, rather than one sstable per directory, which failed (Apache
+      Cassandra rejects such indexes on such nodes, CASSANDRA-18715). Until compaction moves its data to the
+      directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
+      with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
+      deleted.
+    - GROUP BY queries with a limit or a page size, at consistency levels that read several replicas, now make short
+      read protection requests when a replica returns as many groups as the limit and the reconciled result doesn't
+      have as many groups, or doesn't have all the rows of the replica's last group: such a replica may have more
+      groups, and it used to be taken for a replica without more data, so groups were lost. This applies to queries
+      over several partitions, and to queries restricted to one partition when the replicas' digests don't match. When
+      the replicas return the same groups, no such request is made, except for queries with a PER PARTITION LIMIT or a
+      filter on a static column. (CASSANDRA-XXXXX)
+    - Replica filtering protection now caches whole partitions for GROUP BY queries with a filter that are restricted
+      to one partition, as it already did for queries over several partitions, and the rows of the short read
+      protection requests above add to the rows it caches, so GROUP BY queries with a filter can now reach the
+      cached_rows_fail_threshold of replica_filtering_protection. (CASSANDRA-XXXXX)
+    - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal now index their values
+      in non-reversed order, as Apache Cassandra 5.0 does, so range queries through them return the right rows, and
+      flushing an inet or varint index and querying a flushed decimal one work (CASSANDRA-20100). The
+      sstable indexes of a DESC decimal column flushed by an earlier version can't be read: the initial build of the
+      index on restart, imports and nodetool rebuild_index rebuild them, and an index that finds one in any other way
+      is not queryable until it is rebuilt. Entire-SSTable streaming of such an sstable fails, as the receiver
+      validates the streamed index; stream_entire_sstables: false on the sending nodes avoids that. Such an sstable
+      index whose min and max terms are both raw decimals of exactly 24 bytes (a 20-byte unscaled value) is not
+      detected and gives incomplete results: rebuild the indexes of DESC decimal columns holding such values with
+      nodetool rebuild_index after upgrading.
+    - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
+      sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
+      term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left
+      out of the index. The failure threshold is also the largest term indexed; a
+      -Dcassandra.sai.max_*_term_size_kb property takes its place if set, or if the threshold is disabled (8KiB by
+      default, vectors unbounded), and client writes over it are rejected. The guardrails don't apply to superusers,
+      internal writes or, with authentication disabled, any client: their oversized terms are written but not indexed.
+      -Dcassandra.sai.validate_max_term_size_at_coordinator=true checks every write against the largest indexed size
+      instead of the guardrails, and =false accepts oversized writes unindexed. An analyzed value whose terms add up
+      to cassandra.sai.max_analyzed_size_kb (8KiB) is accepted unindexed. String, frozen and analyzed terms over 32766
+      bytes are never indexed, and client writes of them are rejected; such terms already on disk (e.g. from Apache
+      Cassandra 5.0) are left out of the index, with a warning, on compaction or index rebuild.
+    - SELECT queries using the parts of the WHERE and ORDER BY clauses that only DataStax supports, or that nodes on a
+      messaging version below DS 10, such as Apache Cassandra 5.0 nodes, would evaluate differently, are rejected
+      with an InvalidRequestException while the query can contact such a node: the OR operator (nested
+      restrictions), NOT CONTAINS and NOT CONTAINS KEY, map entry comparisons other than = (e.g. m['a'] > 1),
+      GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns, and the : operator, which is what = means on an
+      analyzed index by default (equals_behaviour_when_analyzed), unless every index of the column that supports it
+      is only case_sensitive, normalize or ascii and also supports =. NOT IN, != and ANN queries are accepted. A query
+      can contact the nodes of the local datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, and every node of
+      the keyspace at the other consistency levels. Nodes known to be below DS 10 count, and so do live nodes whose
+      version isn't known yet. A read that still reaches such a node fails for that node. Queries that only run
+      locally, such as internal queries on non-system keyspaces, are rejected too.
+    - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
+      messaging version below DS 21 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
+      features above, including nodes of this release started with -Dds.current_messaging_version=110. Apache
+      Cassandra 5.0 nodes, and DataStax 5.0 nodes before 5.0.10, filter a pattern without wildcards or with inner
+      wildcards as a plain "contains" (LIKE 'abc' returns 'xabcx'). The new_feature_peer_version_check setting in
+      cassandra.yaml can turn this check off. (CASSANDRA-17198)
+    - CREATE INDEX of a storage-attached index on blob values (see New features) is rejected while any node, in any
+      datacenter, is on a messaging version below DS 21 (the messaging version of 5.0.10), as the schema reaches every
+      node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
+      unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
+      downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)
+    - The completion marker of the files of a storage-attached index (SAI) on an sstable now holds a digest of the index
+      definition (its kind and options), and an index doesn't use files whose marker holds the digest of another
+      definition: it builds the sstable from the data instead. So the files written for a dropped index, e.g. by a
+      flush, compaction or stream that completes after CREATE INDEX of the same name or after a restart, are no longer
+      used by a new index of that name and another column or other options. Markers written before the upgrade are
+      empty, and the markers of the index files written by Apache Cassandra 5.0 don't hold a definition either: their
+      files are used as before. An index created on an existing table (CREATE INDEX) deletes the files of its name on
+      the table's sstables that weren't built for its definition, so that it also builds over such files from the data.
+      Files written before the upgrade, or by Apache Cassandra, can still be used by an index of the same name and
+      another definition on sstables imported or streamed once it exists, and after a restart that follows a CREATE
+      INDEX that couldn't list the sstable files (an error is logged): run nodetool rebuild_index on the nodes
+      concerned. Older versions ignore the content of the marker.
+    - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
+      named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
+      that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or
+      streamed into the table. CREATE INDEX on an existing table never uses Apache files already on disk, which may be
+      left by a dropped index of the same name: it removes those of its name and builds the index from the data, so
+      importing Apache sstables into a table without indexes and then creating the indexes rebuilds them. Apache files
+      are never written: any index build on an sstable that has them (CREATE INDEX, rebuild_index, a rebuild after
+      corruption) replaces all of them for every index of the table, and compaction writes the current format. DROP
+      INDEX deletes that index's Apache files. -Dcassandra.sai.read_apache_format=false ignores Apache's files, which
+      are then rebuilt like missing ones.
+    - A node that receives SSTables by streaming (repair, rebuild, bootstrap, decommission...) without entire-SSTable
+      streaming, or by nodetool import, builds only the storage-attached indexes those SSTables are missing before
+      adding them. A failure or stop of that build (nodetool stop INDEX_BUILD, a major compaction...) fails the
+      stream or the import, which don't add the SSTables, without making the index non-queryable on the node. Once
+      the SSTables are added, an index still missing some of them is built on them by its initial build if that is
+      running, and is made non-queryable otherwise, until nodetool rebuild_index or a restart.
+    - Storage-attached indexes (SAI) on a clustering column ordered DESC now behave as on the same column ordered ASC,
+      as Apache Cassandra 5.0's do. An index on a DESC text, varchar, ascii or boolean clustering column, or on a DESC
+      frozen tuple or UDT clustering column, indexes the empty value, so c = '' or c IN ('', 'a') find the rows whose
+      clustering value is empty. Indexes built by earlier DataStax versions lack those entries until they are rebuilt
+      or their SSTables compacted: if you query such columns for the empty value, rebuild those indexes on each node
+      after upgrading it, with nodetool rebuild_index. The index on a DESC text, varchar, ascii, boolean or uuid
+      clustering column doesn't serve != and NOT IN, nor range restrictions on uuid, like the index on an ASC column:
+      such queries need ALLOW FILTERING or another index.
+    - Non-analyzed storage-attached indexes (SAI) on text, varchar, ascii, boolean, frozen tuple and frozen UDT
+      columns, and on the elements of collections of those types, now index the empty value written by an update of
+      a row already in the memtable, e.g. UPDATE ... SET v = '' on a row that had another value or none. Earlier
+      versions skipped it, so restrictions such as v = '' missed the row, from the memtable and from the SSTable it
+      was flushed to. If you query such columns for the empty value, rebuild those indexes on each node after
+      upgrading it, with nodetool rebuild_index: the SSTables flushed before the upgrade keep missing such rows until
+      then, or until compacted.
+    - Storage-attached indexes (SAI) on a component of a composite partition key (e.g. pk1 in
+      PRIMARY KEY ((pk1, pk2), ck)) now index static rows when they are built and when sstables are compacted, as
+      Apache Cassandra does. Before, an index written by an index build or a compaction missed partitions that
+      contain only a static row, and queries on that index returned fewer rows than the same query with
+      ALLOW FILTERING (indexes flushed from memtables were not affected). There is no new index version or
+      messaging change, but sstable indexes written before this release stay incomplete until their sstable is
+      compacted again. On tables with static columns, rebuild such indexes with
+      nodetool rebuild_index <keyspace> <table> <index>:
+        - only once every node runs this release, because streaming whole sstables copies their SAI files as they
+          are, so an incomplete index can come back from a node that wasn't upgraded yet;
+        - on one node at a time, because the index can't be queried on a node while it rebuilds it.
+      Such a rebuild may also rebuild the other SAI indexes of the table, see below.
+    - A nodetool rebuild_index of SAI indexes, on any table, now waits for the other SAI index builds of each
+      sstable it rebuilds (e.g. of a CREATE INDEX) to finish, and they wait for it, since it rewrites the SAI files
+      that all the indexes of the sstable share. It still repairs those files when they are damaged on disk: when
+      it can't read them, it rebuilds every SAI index of the table on that sstable.
+    - Creating an SAI index on a table with static columns no longer fails, with the index never becoming
+      queryable, when the sstables already have SAI files for another index of the table.
+    - The per-SSTable SAI files, which number the rows of an sstable for all its SAI indexes, were written by the
+      index builds of earlier releases (the first index created on existing sstables, or any nodetool rebuild_index)
+      with a row ID for the empty static row of each partition without one, in tables with static columns. They stay
+      in use: a CREATE INDEX that reuses them numbers its rows the same way, and a nodetool rebuild_index that
+      replaces them rebuilds every SAI index of the table on that sstable, which also repairs indexes that an earlier
+      rebuild_index of other indexes left pointing to the wrong rows. A rebuild_index also rebuilds every SAI index of
+      the table on the sstables holding data older than the drop of one of its columns, even once compacted, so
+      rebuilding one index of such a table can take as long as rebuilding all of them, and if it fails they all become
+      non-queryable on the node. An index build that finds per-SSTable files whose row count doesn't match the rows it
+      numbered fails, and the index stays non-queryable: then rebuild all the SAI indexes of the table in one command,
+      nodetool rebuild_index <keyspace> <table> <index> [<index> ...].
+    - A query that combines a static column and a regular column in an OR, e.g. WHERE v = 1 OR s = 2, now returns
+      the rows that satisfy either side, with or without indexes, including the static row of a partition without
+      other rows if it satisfies the OR. Before, it only returned rows that satisfied both sides without indexes,
+      and with SAI it could return fewer rows with LIMIT or paging than without. Run such queries only once every
+      node runs this release, because each replica filters the rows it returns.
+    - Creating a storage-attached index (CREATE INDEX) now also stops a running major compaction of the table, on
+      every node, as it already did for other compactions: nodetool compact fails with a
+      CompactionInterruptedException, and its work is discarded. The initial build of the index waits for the
+      compaction to stop; if it can't stop within 2 minutes, the build fails on that node, and the index needs
+      nodetool rebuild_index there.
+    - SAI queries at consistency levels that need reconciliation (above ONE/LOCAL_ONE, with more than one replica)
+      whose WHERE clause restricts more than one non-primary key column can miss rows whose columns were written to
+      different replicas, as each replica filters strictly on its own data. Apache Cassandra 5.0 finds those rows
+      (CASSANDRA-19018, CASSANDRA-20189), and so do the queries that this release reads non-strictly: those
+      coordinated by a node with `sai_options.non_strict_replica_filtering_enabled: true` in cassandra.yaml (default
+      false; also the setSAINonStrictReplicaFilteringEnabled operation of the StorageService MBean), and, whatever the
+      setting, those that can contact a node below messaging version DS 10, such as an Apache Cassandra node (counted
+      as for the DataStax-only SELECT features above). Their replicas return the rows matching any of those
+      restrictions on unrepaired data, and the coordinator filters the reconciled rows, which costs more the more
+      unrepaired rows the restrictions match beyond the whole WHERE clause. Replicas of this release relax their
+      filtering only for coordinators that ask with the "ds.sai.nonstrict" message parameter, so the reads of earlier
+      DataStax and Apache Cassandra coordinators can miss such rows.
+    - The coordinator caches the candidate rows of the replicas to filter them (replica filtering protection).
+      Queries over several partitions, and queries without a limit or page size, cache whole partitions before
+      filtering them, as in Apache Cassandra, and so do partition-restricted queries with GROUP BY, whatever they
+      filter on, including a single column. On partitions with many more candidate rows than matches, these queries
+      can time out, or fail with OverloadedException once the coordinator caches more than
+      replica_filtering_protection.cached_rows_fail_threshold rows (32000 by default). Other partition-restricted
+      queries with a limit, a page size or a per-partition limit read their partition in steps instead. Replica
+      filtering protection can also read a whole partition from a replica whose static row is older than the other
+      replicas', even when that replica's index already returned the matching rows.
+    - To take fewer round trips, short read protection asks the replicas of filtering queries for twice as many rows
+      as the previous time, up to 4096 rows per request whatever their size, and each request also stops at the byte
+      limit of the read, if it has one (a page size in bytes, or the page weight guardrail). This applies to the
+      queries whose candidate rows the coordinator caches by whole partitions, including those that filter on a
+      single column, and to the queries read non-strictly, including ALLOW FILTERING queries on several regular
+      columns without an index or with a legacy index.
+    - Partition-restricted SAI queries of that kind that are read non-strictly are read as range reads of their
+      partition, as in Apache Cassandra (CASSANDRA-19968), including those whose index restrictions are nested in
+      conjunctions and disjunctions, such as k = 0 AND ((a = 1 AND b = 2) OR a = 3). At SERIAL and LOCAL_SERIAL,
+      these range reads don't run Paxos: they read a quorum of replicas, without the linearizability of serial reads.
+      Such queries that restrict several partitions with IN, which is only allowed when their index restrictions are
+      nested in a disjunction, such as k IN (0, 1) AND ((a = 1 AND b = 2) OR a = 3), are single-partition reads that
+      read data from all the replicas they contact, so that the coordinator filters the reconciled rows. Other
+      partition-restricted queries are single-partition reads, with digest reads and speculative retry, which run
+      Paxos at SERIAL and LOCAL_SERIAL. Queries of full primary keys of that kind use the index instead of skipping it.
+    - On the skip-list memtables (SkipListMemtable, the default in the shipped cassandra.yaml, and
+      ShardedSkipListMemtable), the writes to one partition of a table with a storage-attached index (SAI) are now
+      applied one at a time, under a lock of the partition, as the trie memtables apply the writes of a shard: writes
+      racing on a partition could make SAI's in-memory index lose rows that hold a value, also after flush. Writes to
+      different partitions, and tables without SAI, are unaffected. Concurrent inserts into a single partition can be
+      slower: about half the throughput with many writers, and several times slower with a vector index (one partition
+      per tenant or per document ingests on one thread per partition). A legacy or custom index on such a table also
+      runs under the lock. An SAI index that fails on a write now leaves the write applied and fails it, as on the
+      trie memtables; the failing index misses the row until it is rebuilt with nodetool rebuild_index.
+    - nodetool rebuild_index flushes the table before it rebuilds the indexes, also when they were already writable,
+      so that the rebuild repairs an index that missed a write still in the memtable: an SAI index that failed on a
+      write, on any memtable, or another index that failed on a write after it was applied (on the trie memtables, or
+      when the index finishes the update, on any memtable). A write that fails this way while the rebuild runs is
+      missed again, and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild can't
+      repair such a row.
+    - Storage-attached indexes (SAI) on the entries of a map with decimal keys or values now find the entries whose
+      decimal equals the queried one whatever its scale (2.5 and 2.50), for indexes written at the on-disk versions
+      before "db" (e.g. "aa"). Before, they only found the entries written with the queried bytes, and after a
+      compaction an entry whose decimal key was written as 2.5 wasn't found at all. The SSTable indexes written by an
+      earlier version still find the entries queried with the bytes they were written with, but not with another
+      scale, so results on such maps can be incomplete until those indexes are rebuilt with nodetool rebuild_index,
+      or rewritten by compaction. Conversely, the indexes this version writes hold the decimals in a canonical form
+      (that of 2.5 is 2.50), which a node of an earlier version looks up as written: after a downgrade, or for
+      SSTables streamed with their indexes to a node not upgraded yet, rebuild the indexes on that node.
+    - Storage-attached indexes (SAI) on varints and on frozen values (tuples, UDTs, frozen collections, as columns,
+      set or list elements, map keys or values) and map entries holding decimals or varints now find the values equal
+      to the queried one whatever the serialization of their decimals and varints (2.5 and 2.50, 0x0001 and 0x01), at
+      every on-disk version. The SSTable indexes written by an earlier version only find the values queried as they
+      were written: rebuild every index of these types with nodetool rebuild_index after upgrading (compaction also
+      rewrites them), and on a node that gets SSTables with their indexes from this version before it is upgraded. The
+      term size guardrails and the maximum indexed term size apply to the canonical form of such a term, which can be
+      larger (2.50 for 2.5, a tuple given its missing fields) or smaller (a varint with redundant sign bytes) than the
+      value as written; the error, and a second warning, say so when the sizes differ. A value that only fits as
+      written, written without these checks or already on disk, is indexed as written, except where the trie memtable
+      stores it in canonical form: a set element or map key is then left out of the index once its SSTable is
+      compacted or its index rebuilt, and a frozen clustering column value is never indexed.
+    - Writes of a map entry whose key is larger than 65534 bytes, or whose value is larger than 65535 bytes, to a map
+      with a storage-attached index (SAI) on its entries are now rejected with an InvalidRequestException. The sizes are
+      those of the key and value in canonical form when they hold decimals or varints (see above); an entry already
+      stored that only fits as written is indexed as written, as before this version. Before, such writes failed with a
+      write failure after their data had been written, and an index created on a table holding such an entry couldn't be
+      built. Rows that already hold an entry too large as written (written before this version, or arriving without that
+      validation, through hints, commit log replay, streaming or repair) are kept, but the entry is left out of the
+      index, with a warning in the log, like other terms too large to be indexed: queries served by the index don't
+      return such a row for restrictions on that entry's key (e.g. m[k] > v, m[k] != v), while the same restriction with
+      ALLOW FILTERING on an unindexed column does. Delete or rewrite such entries to make them queryable again.
+    - ANN queries (ORDER BY v ANN OF [...]) on a storage-attached index on a vector in the partition key, e.g. v in
+      PRIMARY KEY ((k, v), c), of a table with static columns now return every live row of a matching partition, and a
+      partition left with its static row alone. An index flushed from a memtable by an earlier release kept, for each
+      partition, only the key of its static row or only the keys of its rows, whichever was written first: plain ANN
+      queries, and those the planner runs by sorting first, are right on such indexes without a rebuild, but queries
+      that filter first and then sort by the vector (e.g. WHERE s = 1 ORDER BY v ANN OF [...] with an index on s,
+      which the planner can choose, or WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}) miss the
+      rows of partitions whose static row was written before their rows, and partitions left with their static row
+      alone whose earlier rows were deleted or expired, until the sstable is compacted. Unless every sstable of the
+      table has been compacted since the upgrade, rebuild such indexes with nodetool rebuild_index once every node
+      runs this release, one node at a time.
+    - ORDER BY on a clustering column is rejected with "ORDER BY with 2ndary indexes is not supported." when an
+      index serves restrictions nested in conjunctions and disjunctions, as it is when the index restrictions are at
+      the top level of the WHERE clause, e.g. k = 0 AND ((a = 1 AND b = 2) OR (a = 3 AND b = 4)) ORDER BY c ASC.
+      These queries are rejected when they are executed rather than when they are prepared, and only if the read
+      uses an index: a read of full primary keys whose row filter is strict skips the index (unless
+      cassandra.index.skip_on_full_primary_keys is set to false), so
+      k = 0 AND c IN (0, 1) AND ((a = 1 AND b = 2) OR (a = 3 AND b = 4)) ORDER BY c DESC is accepted, unless it is
+      read non-strictly (at the consistency levels that need reconciliation if the keyspace has more than one
+      replica). Conversely, ORDER BY on a clustering column is accepted when the index restrictions are in a
+      disjunction with a branch that no index supports, which no index can serve, such as
+      k = 0 AND (x = 1 OR a = 1) ORDER BY c DESC with x unindexed.
+    - With the guardrail non_partition_restricted_index_query_enabled set to false, queries that don't restrict the
+      partition key fail when an index serves restrictions nested in conjunctions and disjunctions, such as
+      (a = 1 AND b = 2) OR (a = 3 AND b = 4), as they do when the index restrictions are at the top level of the
+      WHERE clause. Queries whose index restrictions are in a disjunction with a branch that no index supports don't
+      use an index, and are allowed, such as x = 1 OR a = 1 with x unindexed. With the guardrail enabled, its
+      default, all these queries are allowed.
+    - Flushes and compactions of a table whose distinct partition keys share a token (Murmur3 token collisions,
+      which can be crafted) succeed when its storage-attached indexes (SAI) are at the on-disk version "ga". SAI
+      queries on such keys in different SSTables return their rows, on the on-disk versions "ba" and later and on the
+      SAI files of Apache Cassandra 5.0, instead of failing with "skipTo skipped to an item smaller than the target"
+      or, with assertions disabled, missing rows of "ga" SSTables or of Apache Cassandra 5.0's. ANN queries
+      restricted to a token range return the rows of an SSTable that holds several keys of the last token of the range.
+    - Storage-attached index (SAI) queries on inet columns now match a 4-byte IPv4 address and its 16-byte
+      IPv4-mapped IPv6 form (::ffff:a.b.c.d) as different values, and order inet values as the column type does, by
+      their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
+      addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
+      release, the replicas of an earlier release still select rows as before.
+    - A node reads the sstables of every version this release supports, up to big "o" ("oa") and bti "d" ("da", the
+      version of Apache Cassandra 5.0), whatever version it writes, except for big "oa" in storage_compatibility_mode
+      CASSANDRA_4: in CASSANDRA_4, UPGRADING and NONE, the modes of Apache Cassandra 5.0, a node reads what Apache
+      Cassandra 5.0 reads, so CASSANDRA_4 refuses big "oa" at startup and on import, and reads bti "da". A node
+      writing bti "cc" no longer needs -Dcassandra.trie_index_format_version=da to start with, import or load "da"
+      sstables, and the offline tools read them too. Compaction rewrites them in the version written ("cc" can't hold
+      deletion times after 2038, see the entry about them). An sstable of a version newer than the one written is
+      streamed by partitions instead of as an entire sstable, so that the receiver writes its data in its own version.
+      In HCD_1, the DataStax mode, a node reads the sstables of a major version later than the releases of that mode
+      read (big after "n", bti after "c"), such as those it imports or receives as entire sstables by streaming from
+      nodes in UPGRADING or NONE, but those releases can't, so the node logs a warning that a downgrade isn't possible
+      while they exist, at startup and when such sstables are added (at most once an hour per table). Before such a
+      downgrade, rewrite them with nodetool upgradesstables -a in HCD_1 without -Dcassandra.trie_index_format_version
+      set to a version later than "cc", so that they are written as big "nb" and bti "cc", and check that the node no
+      longer logs the warning when it starts.
+      To switch a node that has big "oa" sstables to CASSANDRA_4, restart it in HCD_1 with the big sstable format,
+      rewrite every sstable with nodetool upgradesstables -a, which writes them as "nb", the version Apache Cassandra
+      4.x reads, then restart it in CASSANDRA_4. Apache Cassandra 4.x doesn't read bti sstables, which a node in
+      CASSANDRA_4 writes when it streams a bti table by partitions, so they need that rewrite too.
+      -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
+      other values fail startup.
+      Snapshots and backups taken outside of the mode aren't rewritten.
+    - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
+      leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
+      pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
+      match more rows; use ESCAPE to match them literally.
+    - Use LIKE on SAI-indexed columns only once all nodes are upgraded: older replicas don't serve it from the index
+      and filter it with the old semantics.
+    - When more than one index exists on a single column, the new flag `sai_options.prioritize_over_legacy_index` in
+      `cassandra.yaml`, or `setPrioritizeSAIOverLegacyIndex(boolean)` in the JMX MBean
+      `org.apache.cassandra.db:type=StorageService`, determines whether storage-attached indexes (SAI) or legacy
+      table-backed indexes are prioritized. It defaults to `true` (Apache Cassandra: `false`), so SAI takes
+      precedence; set it to `false` to prioritize legacy indexes.
+
 Deprecation
 -----------
     - `use_deterministic_table_id` is no longer supported and should be removed from cassandra.yaml. Table IDs may still be supplied explicitly on CREATE.
@@ -305,7 +815,6 @@ New features
       src/java/org/apache/cassandra/db/compaction/UnifiedCompactionStrategy.md
     - New `VectorType` (cql `vector<element_type, dimension>`) which adds new fixed-length element arrays. See CASSANDRA-18504
     - Added new vector similarity functions `similarity_cosine`, `similarity_euclidean` and `similarity_dot_product`.
-    - Added ANN vector similarity search via ORDER BY ANN OF syntax on SAI indexes (using jvector library).
     - Removed UDT type migration logic for 3.6+ clusters upgrading to 4.0.  If migration has been disabled, it must be
       enabled before upgrading to 5.0 if the cluster used UDTs. See CASSANDRA-18504
     - Entended max expiration time from 2038-01-19T03:14:06+00:00 to 2106-02-07T06:28:13+00:00
@@ -490,6 +999,11 @@ Deprecation
       Cluster hosts running with dual native ports were not correctly identified in the system.peers tables and server-sent EVENTs,
       causing clients that encrypt traffic to fail to maintain correct connection pools. For more information, see CASSANDRA-19392.
     - Deprecated `use_deterministic_table_id` in cassandra.yaml. Table IDs may still be supplied explicitly on CREATE.
+    - Chronicle Queue has changed the enums used for log rolling (cassandra.yaml -> full_query_logging_options:roll_cycle).
+    Older legacy options will still work for the foreseeable future but you will see warnings in logs and future dependency
+    upgrades may break your log rolling param. The default log rolling param will be changed with the next major release
+    from HOURLY to FAST_HOURLY, primarily different on how frequently indexes are built (256 in FAST_HOURLY vs. 16 in HOURLY).
+    For more info refer to: net.openhft.chronicle.queue.RollCycles
 
 4.1
 ===
@@ -613,6 +1127,7 @@ Upgrading
       being null again. In the JMX MBean `org.apache.cassandra.db:type=StorageService`, the setter method
       `setSSTablePreemptiveOpenIntervalInMB`still takes `intervalInMB` negative numbers for disabled.
     - `enable_uuid_sstable_identifiers` parameter from 4.1 alpha1 was renamed to `uuid_sstable_identifiers_enabled`.
+      The old name is still accepted as a deprecated alias, see "UPGRADING FROM HCD 1.2" (HCD-632).
     - `index_summary_resize_interval_in_minutes = -1` is equivalent to index_summary_resize_interval being set to `null` or
       disabled. In the JMX MBean `org.apache.cassandra.db:type=IndexSummaryManager`, the setter method `setResizeIntervalInMinutes` still takes
       `resizeIntervalInMinutes = -1` for disabled.

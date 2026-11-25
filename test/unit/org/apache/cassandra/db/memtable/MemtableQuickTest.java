@@ -22,6 +22,7 @@ import java.util.Collection;
 import java.util.List;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -32,12 +33,26 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Refs;
 
 @RunWith(Parameterized.class)
@@ -60,10 +75,24 @@ public class MemtableQuickTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static List<Object> parameters()
     {
-        return ImmutableList.of("skiplist",
-                                "skiplist_sharded",
-                                "skiplist_sharded_locking",
-                                "trie");
+        // Sharded memtables require Cassandra 5.0+, skip them in compatibility mode
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean skipSharded = mode != null && mode.isBefore(CassandraVersion.CASSANDRA_5_0.major);
+
+        ImmutableList.Builder<Object> params = ImmutableList.builder();
+        params.add("skiplist");
+        if (!skipSharded)
+        {
+            params.add("skiplist_sharded");
+            params.add("skiplist_sharded_locking");
+        }
+        params.add("trie");
+        params.add("trie_stage1");
+        params.add("trie_stage2",
+                                "trie_stage3",
+                                "persistent_memory");
+
+        return params.build();
     }
 
     @BeforeClass
@@ -139,38 +168,156 @@ public class MemtableQuickTest extends CQLTester
         UntypedResultSet result = execute("SELECT * FROM " + table);
         assertRowCount(result, rowsPerPartition * (partitions - deletedPartitions) - deletedRows);
 
-        Util.flush(cfs);
+        Memtable memtable = cfs.getCurrentMemtable();
 
-        logger.info("Selecting *");
-        result = execute("SELECT * FROM " + table);
-        assertRowCount(result, rowsPerPartition * (partitions - deletedPartitions) - deletedRows);
-
-        try (Refs<SSTableReader> refs = new Refs())
+        // Check individual partitions are properly returned by getPartition
+        for (i = 0; i < limit; ++i)
         {
-            Collection<SSTableReader> sstables = cfs.getLiveSSTables();
-            if (sstables.isEmpty()) // persistent memtables won't flush
+            Partition p = memtable.getPartition(partitionKey(cfs, i));
+            int rowCount = rowsPerPartition;
+            if (i >= deletedRowsStart && i < deletedRowsEnd)
+                --rowCount;
+            if (i >= deletedPartitionsStart && i < deletedPartitionsEnd)
+                rowCount = 0;
+
+            // rowCount and rows include deleted rows. Filter explicitly to get only the live data.
+            Assert.assertEquals(rowCount, Iterators.size(UnfilteredRowIterators.filter(p.unfilteredIterator(), FBUtilities.nowInSeconds())));
+        }
+
+        // Check cells are properly returned by getCellByKey
+        ColumnMetadata column = cfs.metadata().regularColumns().getSimple(0);
+        for (i = 0; i < limit; ++i)
+        {
+            int start = 0;
+            if (i >= deletedRowsStart && i < deletedRowsEnd)
+                start = 1;
+            if (i >= deletedPartitionsStart && i < deletedPartitionsEnd)
+                start = rowsPerPartition;
+            DecoratedKey dk = partitionKey(cfs, i);
+
+            for (long j = -1; j <= rowsPerPartition; ++j)
             {
-                assert cfs.streamFromMemtable();
-                cfs.writeAndAddMemtableRanges(null,
-                                              () -> ImmutableList.of(new Range(Util.testPartitioner().getMinimumToken().minKeyBound(),
-                                                                               Util.testPartitioner().getMinimumToken().minKeyBound())),
-                                              refs);
-                sstables = refs;
-                Assert.assertTrue(cfs.getLiveSSTables().isEmpty());
+                var cell = memtable.getCellForKey(dk, cfs.getComparator().make(j), column);
+                if (j < start || j >= rowsPerPartition)
+                    Assert.assertNull(cell);
+                else
+                {
+                    Assert.assertNotNull(cell);
+                    Assert.assertEquals(i + j, LongType.instance.compose(cell.buffer()).longValue());
+                }
+            }
+        }
+
+        Cell<?> cell, cellAfterFlush;
+        Row row, rowAfterFlush;
+        // Make sure flush can succeed while someone holds read order
+        try (var protectData = cfs.readOrdering.start())
+        {
+            cell = memtable.getCellForKey(partitionKey(cfs, 3L), cfs.getComparator().make(2L), column);
+            Assert.assertEquals(5, LongType.instance.compose(cell.buffer()).longValue());
+            row = memtable.getPartition(partitionKey(cfs, 9L)).getRow(cfs.getComparator().make(0L));
+            Assert.assertEquals(9, LongType.instance.compose(row.getCell(column).buffer()).longValue());
+
+            Memtable.FlushablePartitionSet<?> flushSet = memtable.getFlushSet(null, null);
+            Assert.assertEquals(partitions, flushSet.partitionCount());
+            double expectedKeySize = partitions * 8;
+            // expected key size must be within 5% of actual
+            Assert.assertEquals(expectedKeySize, flushSet.partitionKeysSize(), expectedKeySize * 0.05);
+
+            Util.flush(cfs);
+
+            logger.info("Selecting *");
+            result = execute("SELECT * FROM " + table);
+            assertRowCount(result, rowsPerPartition * (partitions - deletedPartitions) - deletedRows);
+
+            try (Refs<SSTableReader> refs = new Refs())
+            {
+                Collection<SSTableReader> sstables = cfs.getLiveSSTables();
+                if (sstables.isEmpty()) // persistent memtables won't flush
+                {
+                    assert cfs.streamFromMemtable();
+                    cfs.writeAndAddMemtableRanges(null,
+                                                  () -> ImmutableList.of(new Range(Util.testPartitioner().getMinimumToken().minKeyBound(),
+                                                                                   Util.testPartitioner().getMinimumToken().minKeyBound())),
+                                                  refs);
+                    sstables = refs;
+                    Assert.assertTrue(cfs.getLiveSSTables().isEmpty());
+                }
+
+                // make sure the row counts are correct in both the metadata as well as the cardinality estimator
+                // (see CASSANDRA-18123)
+                long totalPartitions = 0;
+                for (SSTableReader sstable : sstables)
+                {
+                    long sstableKeys = sstable.estimatedKeys();
+                    long cardinality = SSTableReader.getApproximateKeyCount(ImmutableList.of(sstable));
+                    // should be within 10% of each other
+                    Assert.assertEquals((double) sstableKeys, (double) cardinality, sstableKeys * 0.1);
+                    totalPartitions += sstableKeys;
+                }
+                Assert.assertEquals((double) partitions, (double) totalPartitions, partitions * 0.1);
             }
 
-            // make sure the row counts are correct in both the metadata as well as the cardinality estimator
-            // (see CASSANDRA-18123)
-            long totalPartitions = 0;
-            for (SSTableReader sstable : sstables)
-            {
-                long sstableKeys = sstable.estimatedKeys();
-                long cardinality = SSTableReader.getApproximateKeyCount(ImmutableList.of(sstable));
-                // should be within 10% of each other
-                Assert.assertEquals((double) sstableKeys, (double) cardinality, sstableKeys * 0.1);
-                totalPartitions += sstableKeys;
-            }
-            Assert.assertEquals((double) partitions, (double) totalPartitions, partitions * 0.1);
+            // Make sure cell value survived the flush.
+            Assert.assertEquals(5, LongType.instance.compose(cell.buffer()).longValue());
+            Assert.assertEquals(9, LongType.instance.compose(row.getCell(column).buffer()).longValue());
+
+            cellAfterFlush = memtable.getCellForKey(partitionKey(cfs, 7L), cfs.getComparator().make(1L), column);
+            Assert.assertEquals(8, LongType.instance.compose(cellAfterFlush.buffer()).longValue());
+            rowAfterFlush = memtable.getPartition(partitionKey(cfs, 1L)).getRow(cfs.getComparator().make(3L));
+            Assert.assertEquals(4, LongType.instance.compose(rowAfterFlush.getCell(column).buffer()).longValue());
+
+            // Overwrite all data. Do this before we drop the opOrder to avoid races with normal cleanup.
+            ((AbstractAllocatorMemtable) memtable).overwriteAllData();
         }
+
+        // Make sure cell values are not overwritten when we dropped the oporder.
+        Assert.assertEquals(5, LongType.instance.compose(cell.buffer()).longValue());
+        Assert.assertEquals(8, LongType.instance.compose(cellAfterFlush.buffer()).longValue());
+
+        Assert.assertEquals(9, LongType.instance.compose(row.getCell(column).buffer()).longValue());
+        Assert.assertEquals(4, LongType.instance.compose(rowAfterFlush.getCell(column).buffer()).longValue());
+    }
+
+    @Test
+    public void testMinLocalDeletionTime() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+        Assert.assertEquals(Long.MAX_VALUE, cfs.getCurrentMemtable().getMinLocalDeletionTime());
+
+        long before = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 1) USING TTL 1000");
+        long after = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (3, 1, 1)");
+        long minLocalDeletionTime = cfs.getCurrentMemtable().getMinLocalDeletionTime();
+        Assert.assertTrue("TTL expiration " + minLocalDeletionTime + " not in [" + (before + 1000) + ", " + (after + 1000) + ']',
+                          minLocalDeletionTime >= before + 1000 && minLocalDeletionTime <= after + 1000);
+
+        before = FBUtilities.nowInSeconds();
+        execute("DELETE FROM %s WHERE k = 4 AND c = 1");
+        after = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (5, 1, 1)");
+        minLocalDeletionTime = cfs.getCurrentMemtable().getMinLocalDeletionTime();
+        Assert.assertTrue("deletion time " + minLocalDeletionTime + " not in [" + before + ", " + after + ']',
+                          minLocalDeletionTime >= before && minLocalDeletionTime <= after);
+    }
+
+    @Test
+    public void testMinLocalDeletionTimeOfPartitionDeletionUpdate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        long nowInSec = FBUtilities.nowInSeconds() - 100;
+        new Mutation(PartitionUpdate.fullPartitionDelete(cfs.metadata(), Util.dk(ByteBufferUtil.bytes(1)), FBUtilities.timestampMicros(), nowInSec)).apply();
+        Assert.assertEquals(nowInSec, cfs.getCurrentMemtable().getMinLocalDeletionTime());
+    }
+
+    private static DecoratedKey partitionKey(ColumnFamilyStore cfs, long i)
+    {
+        return cfs.getPartitioner().decorateKey(LongType.instance.decompose(i));
     }
 }

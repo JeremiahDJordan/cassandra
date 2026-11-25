@@ -29,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -44,7 +47,6 @@ import org.slf4j.helpers.MessageFormatter;
 
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.BatchQueryOptions;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -63,6 +65,7 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -73,6 +76,10 @@ import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
@@ -80,10 +87,8 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.TimestampSource;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 
@@ -101,6 +106,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         LOGGED, UNLOGGED, COUNTER
     }
 
+    private final String rawCQLStatement;
     public final Type type;
     private final VariableSpecifications bindVariables;
     private final List<ModificationStatement> statements;
@@ -118,10 +124,6 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
     private static final Logger logger = LoggerFactory.getLogger(BatchStatement.class);
 
-    private static final String UNLOGGED_BATCH_WARNING = "Unlogged batch covering {} partitions detected " +
-                                                         "against table{} {}. You should use a logged batch for " +
-                                                         "atomicity, or asynchronous writes for performance.";
-
     private static final String LOGGED_BATCH_LOW_GCGS_WARNING = "Executing a LOGGED BATCH on table{} {}, configured with a " +
                                                                 "gc_grace_seconds of 0. The gc_grace_seconds is used to TTL " +
                                                                 "batchlog entries, so setting gc_grace_seconds too low on " +
@@ -137,8 +139,10 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
      * @param statements the list of statements in the batch
      * @param attrs      additional attributes for statement (CL, timestamp, timeToLive)
      */
-    public BatchStatement(Type type, VariableSpecifications bindVariables, List<ModificationStatement> statements, Attributes attrs)
+    public BatchStatement(String queryString, Type type, VariableSpecifications bindVariables,
+                          List<ModificationStatement> statements, Attributes attrs)
     {
+        this.rawCQLStatement = queryString;
         this.type = type;
         this.bindVariables = bindVariables;
         this.statements = statements;
@@ -208,6 +212,12 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
     }
 
     @Override
+    public String getRawCQLStatement()
+    {
+        return rawCQLStatement;
+    }
+
+    @Override
     public ImmutableList<ColumnSpecification> getBindVariables()
     {
         return bindVariables.getImmutableBindVariables();
@@ -217,13 +227,13 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
     public short[] getPartitionKeyBindVariableIndexes()
     {
         boolean affectsMultipleTables =
-            !statements.isEmpty() && !statements.stream().map(s -> s.metadata().id).allMatch(isEqual(statements.get(0).metadata().id));
+        !statements.isEmpty() && !statements.stream().map(s -> s.metadata().id).allMatch(isEqual(statements.get(0).metadata().id));
 
         // Use the TableMetadata of the first statement for partition key bind indexes.  If the statements affect
         // multiple tables, we won't send partition key bind indexes.
         return (affectsMultipleTables || statements.isEmpty())
-             ? null
-             : bindVariables.getPartitionKeyBindVariableIndexes(statements.get(0).metadata(), statements.get(0).attrs);
+               ? null
+               : bindVariables.getPartitionKeyBindVariableIndexes(statements.get(0).metadata(), statements.get(0).attrs);
     }
 
     @Override
@@ -334,8 +344,12 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
     // The batch itself will be validated in either Parsed#prepare() - for regular CQL3 batches,
     //   or in QueryProcessor.processBatch() - for native protocol batches.
+    @Override
     public void validate(ClientState state) throws InvalidRequestException
     {
+        if (isLogged())
+            Guardrails.loggedBatchEnabled.ensureEnabled(state);
+
         for (ModificationStatement statement : statements)
             statement.validate(state);
     }
@@ -400,7 +414,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
             String suffix = tablesWithZeroGcGs.size() == 1 ? "" : "s";
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES, LOGGED_BATCH_LOW_GCGS_WARNING,
                              suffix, tablesWithZeroGcGs);
-            ClientWarn.instance.warn(MessageFormatter.arrayFormat(LOGGED_BATCH_LOW_GCGS_WARNING, new Object[] { suffix, tablesWithZeroGcGs })
+            ClientWarn.instance.warn(MessageFormatter.arrayFormat(LOGGED_BATCH_LOW_GCGS_WARNING, new Object[]{ suffix, tablesWithZeroGcGs })
                                                      .getMessage());
         }
         // local is either executeWithoutConditions modifying a virtual table (doesn't support txns) or executeLocal
@@ -413,16 +427,15 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
      *
      * @param mutations - the batch mutations.
      */
-    private static void verifyBatchSize(Collection<? extends IMutation> mutations) throws InvalidRequestException
+    private static void verifyBatchSize(Collection<? extends IMutation> mutations, ClientState clientState) throws InvalidRequestException
     {
         // We only warn for batch spanning multiple mutations (#10876)
         if (mutations.size() <= 1)
             return;
 
-        long warnThreshold = DatabaseDescriptor.getBatchSizeWarnThreshold();
         long size = IMutation.dataSize(mutations);
 
-        if (size > warnThreshold)
+        if (Guardrails.batchSize.triggersOn(size, clientState))
         {
             Set<String> tableNames = new HashSet<>();
             for (IMutation mutation : mutations)
@@ -431,27 +444,11 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
                     tableNames.add(update.metadata().toString());
             }
 
-            long failThreshold = DatabaseDescriptor.getBatchSizeFailThreshold();
-
-            String format = "Batch for {} is of size {}, exceeding specified threshold of {} by {}.{}";
-            if (size > failThreshold)
-            {
-                Tracing.trace(format, tableNames, FBUtilities.prettyPrintMemory(size), FBUtilities.prettyPrintMemory(failThreshold),
-                              FBUtilities.prettyPrintMemory(size - failThreshold), " (see batch_size_fail_threshold)");
-                logger.error(format, tableNames, FBUtilities.prettyPrintMemory(size), FBUtilities.prettyPrintMemory(failThreshold),
-                             FBUtilities.prettyPrintMemory(size - failThreshold), " (see batch_size_fail_threshold)");
-                throw new InvalidRequestException("Batch too large");
-            }
-            else if (logger.isWarnEnabled())
-            {
-                logger.warn(format, tableNames, FBUtilities.prettyPrintMemory(size), FBUtilities.prettyPrintMemory(warnThreshold),
-                            FBUtilities.prettyPrintMemory(size - warnThreshold), "");
-            }
-            ClientWarn.instance.warn(MessageFormatter.arrayFormat(format, new Object[] {tableNames, size, warnThreshold, size - warnThreshold, ""}).getMessage());
+            Guardrails.batchSize.guard(size, tableNames.toString(), false, clientState);
         }
     }
 
-    private void verifyBatchType(Collection<? extends IMutation> mutations)
+    private void verifyBatchType(Collection<? extends IMutation> mutations, ClientState clientState)
     {
         if (!isLogged() && mutations.size() > 1)
         {
@@ -470,13 +467,9 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
             // CASSANDRA-11529: log only if we have more than a threshold of keys, this was also suggested in the
             // original ticket that introduced this warning, CASSANDRA-9282
-            if (keySet.size() > DatabaseDescriptor.getUnloggedBatchAcrossPartitionsWarnThreshold())
+            if (Guardrails.unloggedBatchAcrossPartitions.triggersOn(keySet.size(), clientState))
             {
-                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES, UNLOGGED_BATCH_WARNING,
-                                 keySet.size(), tableNames.size() == 1 ? "" : "s", tableNames);
-
-                ClientWarn.instance.warn(MessageFormatter.arrayFormat(UNLOGGED_BATCH_WARNING, new Object[]{keySet.size(),
-                                                    tableNames.size() == 1 ? "" : "s", tableNames}).getMessage());
+                Guardrails.unloggedBatchAcrossPartitions.guard(keySet.size(), tableNames.toString(), false, clientState);
             }
         }
     }
@@ -493,16 +486,21 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         long timestamp = options.getTimestamp(queryState);
         long nowInSeconds = options.getNowInSeconds(queryState);
 
-        if (options.getConsistency() == null)
+        ConsistencyLevel cl = options.getConsistency();
+        if (cl == null)
             throw new InvalidRequestException("Invalid empty consistency level");
-        if (options.getSerialConsistency() == null)
+
+        if (options.getSerialConsistency(queryState) == null)
             throw new InvalidRequestException("Invalid empty serial consistency level");
 
         ClientState clientState = queryState.getClientState();
         if (Guardrails.writeConsistencyLevels.enabled(clientState)) // to avoid EnumSet allocation
             Guardrails.writeConsistencyLevels.guard(EnumSet.of(options.getConsistency(),
-                                                               options.getSerialConsistency()),
+                                                               options.getSerialConsistency(queryState)),
                                                     clientState);
+
+        for (int i = 0; i < statements.size(); i++)
+            statements.get(i).validateConsistency(cl, clientState);
 
         // resolved once for the whole batch, the guardrail checks are not cheap enough to repeat per statement
         DiskUsageCheck diskUsageCheck = ModificationStatement.diskUsageCheck(clientState);
@@ -510,61 +508,103 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
             for (int i = 0; i < statements.size(); i++)
                 statements.get(i).validateDiskUsage(options.forStatement(i), clientState, diskUsageCheck);
 
+        ResultMessage<?> result;
         if (hasConditions)
-            return executeWithConditions(options, queryState, requestTime);
-
-        if (updatesVirtualTables)
-            executeInternalWithoutCondition(queryState, options, requestTime);
+            result = executeWithConditions(options, queryState, requestTime);
         else
         {
-            AccordTimestamps accordTimestamps;
-            TimestampSource.Collector collector;
-            if (attrs.isTimestampSet())
-            {
-                accordTimestamps = AccordTimestamps.DECLARED;
-                collector = null;
-            }
+            if (updatesVirtualTables)
+                executeInternalWithoutCondition(queryState, options, requestTime);
             else
             {
-                accordTimestamps = AccordTimestamps.OVERWRITE;
-                collector = new TimestampSource.Collector();
+                AccordTimestamps accordTimestamps;
+                TimestampSource.Collector collector;
+                if (attrs.isTimestampSet())
+                {
+                    accordTimestamps = AccordTimestamps.DECLARED;
+                    collector = null;
+                }
+                else
+                {
+                    accordTimestamps = AccordTimestamps.OVERWRITE;
+                    collector = new TimestampSource.Collector();
+                }
+                List<? extends IMutation> mutations = getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, collector);
+                if (!mutations.isEmpty() && collector != null)
+                    accordTimestamps = accordTimestamps.merge(collector.get());
+                executeWithoutConditions(mutations, clientState, options.getConsistency(), requestTime, accordTimestamps);
             }
-            List<? extends IMutation> mutations = getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, collector);
-            if (!mutations.isEmpty() && collector != null)
-                accordTimestamps = accordTimestamps.merge(collector.get());
-            executeWithoutConditions(mutations, options.getConsistency(), requestTime, accordTimestamps);
+            result = new ResultMessage.Void();
         }
 
-        return new ResultMessage.Void();
+        Map<TableId, TableMetadata> tableMetadataById = statements.stream()
+                                                                  .map(ModificationStatement::metadata)
+                                                                  .collect(Collectors.toMap(metadata -> metadata.id, Function.identity(), (existing, replacement) -> existing));
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null && !tableMetadataById.isEmpty())
+        {
+            sensors.syncAllSensors();
+
+            for (TableMetadata metadata : tableMetadataById.values())
+            {
+                Context context = Context.from(metadata);
+                SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, context, org.apache.cassandra.sensors.Type.WRITE_BYTES);
+                SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, context, org.apache.cassandra.sensors.Type.INDEX_WRITE_BYTES);
+                SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, context, org.apache.cassandra.sensors.Type.WRITE_EXECUTION_TIME);
+                if (hasConditions)
+                {
+                    // Conditional batches route through StorageProxy.cas(), which records both
+                    // READ_BYTES (Paxos read phase) and READ_EXECUTION_TIME (precondition read)
+                    SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, context, org.apache.cassandra.sensors.Type.READ_BYTES);
+                    SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, context, org.apache.cassandra.sensors.Type.READ_EXECUTION_TIME);
+                }
+            }
+            // READ_COST, WRITE_COST and TOTAL_COST are request-scoped — one entry covering all tables in the batch.
+            Context requestContext = Context.from(sensors);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, requestContext, org.apache.cassandra.sensors.Type.READ_COST);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, requestContext, org.apache.cassandra.sensors.Type.WRITE_COST);
+            SensorsCustomParams.addSensorToCQLResponse(result, options.wrapped.getProtocolVersion(), sensors, requestContext, org.apache.cassandra.sensors.Type.TOTAL_COST);
+        }
+        return result;
     }
 
-    private void executeWithoutConditions(List<? extends IMutation> mutations, ConsistencyLevel cl, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps) throws RequestExecutionException, RequestValidationException
+    private void executeWithoutConditions(List<? extends IMutation> mutations,
+                                          ClientState clientState,
+                                          ConsistencyLevel cl,
+                                          Dispatcher.RequestTime requestTime,
+                                          AccordTimestamps accordTimestamps) throws RequestExecutionException, RequestValidationException
     {
         if (mutations.isEmpty())
             return;
 
-        verifyBatchSize(mutations);
-        verifyBatchType(mutations);
+        verifyBatchSize(mutations, clientState);
+        verifyBatchType(mutations, clientState);
 
-        updatePartitionsPerBatchMetrics(mutations.size());
+        updatePerBatchMetrics(mutations);
 
         // We special case single token batch statements that span both Accord and non-Accord
         // tables to go through the batch log in order to preserve all or nothing application
         // see CASSANDRA-20588 for more details
         boolean mutateAtomic = (isLogged() && mutations.size() > 1) || (isSingleTokenStatementSpanningAccordAndNonAccordTables(ClusterMetadata.current(), mutations.get(0)));
-        StorageProxy.mutateWithTriggers(mutations, cl, mutateAtomic, requestTime, accordTimestamps);
+        StorageProxy.mutateWithTriggers(mutations, cl, mutateAtomic, requestTime, accordTimestamps, clientState);
         ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
     }
 
-    private void updatePartitionsPerBatchMetrics(int updatedPartitions)
+    private void updatePerBatchMetrics(Collection<? extends IMutation> mutations)
     {
-        if (isLogged()) {
-            metrics.partitionsPerLoggedBatch.update(updatedPartitions);
-        } else if (isCounter()) {
-            metrics.partitionsPerCounterBatch.update(updatedPartitions);
-        } else {
-            metrics.partitionsPerUnloggedBatch.update(updatedPartitions);
+        int nrUpdatedPartitions = mutations.size();
+        int nrUpdatedRows = 0;
+        int nrUpdatedColumns = 0;
+        for (IMutation mutation : mutations)
+        {
+            for (PartitionUpdate update : mutation.getPartitionUpdates())
+            {
+                nrUpdatedRows += update.rowCount();
+                for (Row row : update.rows())
+                    nrUpdatedColumns += row.columnCount();
+            }
         }
+        metrics.update(type, nrUpdatedPartitions, nrUpdatedRows, nrUpdatedColumns);
     }
 
     private ResultMessage executeWithConditions(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
@@ -580,7 +620,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
                                                    tableName,
                                                    casRequest.key,
                                                    casRequest,
-                                                   options.getSerialConsistency(),
+                                                   options.getSerialConsistency(state),
                                                    options.getConsistency(),
                                                    state.getClientState(),
                                                    options.getNowInSeconds(state),
@@ -596,7 +636,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         }
     }
 
-    private Pair<CQL3CasRequest,Set<ColumnMetadata>> makeCasRequest(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
+    private Pair<CQL3CasRequest, Set<ColumnMetadata>> makeCasRequest(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
     {
         long batchTimestamp = options.getTimestamp(state);
         long nowInSeconds = options.getNowInSeconds(state);
@@ -624,7 +664,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
             checkFalse(statement.getRestrictions().clusteringKeyRestrictionsHasIN(),
                        "IN on the clustering key columns is not supported with conditional %s",
-                       statement.type.isUpdate()? "updates" : "deletions");
+                       statement.type.isUpdate() ? "updates" : "deletions");
 
             if (statement.hasSlices())
             {
@@ -640,7 +680,6 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
                 {
                     casRequest.addRangeDeletion(slice, statement, statementOptions, timestamp, nowInSeconds);
                 }
-
             }
             else
             {
@@ -702,13 +741,13 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         try (RowIterator result = ModificationStatement.casInternal(state.getClientState(), request, timestamp, nowInSeconds))
         {
             ResultSet resultSet =
-                ModificationStatement.buildCasResultSet(ksName,
-                                                        tableName,
-                                                        result,
-                                                        columnsWithConditions,
-                                                        true,
-                                                        state,
-                                                        options.forStatement(0));
+            ModificationStatement.buildCasResultSet(ksName,
+                                                    tableName,
+                                                    result,
+                                                    columnsWithConditions,
+                                                    true,
+                                                    state,
+                                                    options.forStatement(0));
             return new ResultMessage.Rows(resultSet);
         }
     }
@@ -744,6 +783,12 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
                 statement.setKeyspace(state);
         }
 
+        public void setKeyspace(Function<ModificationStatement.Parsed, String> convertKeyspace) throws InvalidRequestException
+        {
+            for (ModificationStatement.Parsed statement : parsedStatements)
+                statement.setKeyspace(convertKeyspace.apply(statement));
+        }
+
         @Override
         public String keyspace()
         {
@@ -770,15 +815,18 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
             return currentKeyspace;
         }
 
-        public BatchStatement prepare(ClientState state)
+        @Override
+        public BatchStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
+            setKeyspace(state);
+
             List<ModificationStatement> statements = new ArrayList<>(parsedStatements.size());
-            parsedStatements.forEach(s -> statements.add(s.prepare(state, bindVariables)));
+            parsedStatements.forEach(s -> statements.add(s.prepare(state, bindVariables, keyspaceMapper)));
 
             Attributes prepAttrs = attrs.prepare("[batch]", "[batch]");
             prepAttrs.collectMarkerSpecification(bindVariables);
 
-            BatchStatement batchStatement = new BatchStatement(type, bindVariables, statements, prepAttrs);
+            BatchStatement batchStatement = new BatchStatement(rawCQLStatement, type, bindVariables, statements, prepAttrs);
             batchStatement.validate();
 
             return batchStatement;

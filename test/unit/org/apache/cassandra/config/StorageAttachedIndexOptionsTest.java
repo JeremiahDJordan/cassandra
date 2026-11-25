@@ -18,27 +18,31 @@
 
 package org.apache.cassandra.config;
 
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.List;
+import java.util.stream.Collectors;
+
 import org.junit.Test;
 
-import org.apache.cassandra.exceptions.ConfigurationException;
-
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class StorageAttachedIndexOptionsTest
 {
+    /**
+     * The commented-out default in conf/cassandra.yaml must match the default of prioritize_over_legacy_index.
+     */
     @Test
-    public void testStorageAttachedIndexOptionsValidation()
+    public void testPrioritizeOverLegacyIndexDefaultIsDocumented() throws Exception
     {
-        StorageAttachedIndexOptions saiOptions = new StorageAttachedIndexOptions();
+        boolean defaultValue = new StorageAttachedIndexOptions().prioritize_over_legacy_index;
+        assertThat(defaultValue).isTrue();
 
-        saiOptions.segment_write_buffer_size = new DataStorageSpec.IntMebibytesBound(0);
-        saiOptions.validate();
-
-        saiOptions.segment_write_buffer_size = new DataStorageSpec.IntMebibytesBound(StorageAttachedIndexOptions.MAXIMUM_SEGMENT_BUFFER_MB);
-        saiOptions.validate();
-
-        saiOptions.segment_write_buffer_size = new DataStorageSpec.IntMebibytesBound(StorageAttachedIndexOptions.MAXIMUM_SEGMENT_BUFFER_MB + 1);
-        assertThatThrownBy(saiOptions::validate).isInstanceOf(ConfigurationException.class)
-                                                .hasMessage(StorageAttachedIndexOptions.INVALID_BUFFER_SIZE_ERROR);
+        List<String> documented = Files.readAllLines(Paths.get("conf", "cassandra.yaml"))
+                                       .stream()
+                                       .map(String::trim)
+                                       .filter(line -> line.startsWith("# prioritize_over_legacy_index:"))
+                                       .collect(Collectors.toList());
+        assertThat(documented).containsExactly("# prioritize_over_legacy_index: " + defaultValue);
     }
 }

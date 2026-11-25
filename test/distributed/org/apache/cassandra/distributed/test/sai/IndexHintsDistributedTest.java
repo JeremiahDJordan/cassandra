@@ -25,12 +25,12 @@ import net.bytebuddy.implementation.MethodDelegation;
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.net.MessagingService.Version;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -47,38 +47,54 @@ public class IndexHintsDistributedTest extends TestBaseImpl
     private static final int NUM_REPLICAS = 2;
     private static final int RF = 2;
 
+    /**
+     * Test that index hints are accepted in clusters with all nodes in DS 12.
+     */
     @Test
-    public void testIndexHintsWithCurrentVersion() throws Throwable
+    public void testIndexHintsWithAllDS12() throws Throwable
     {
+        CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.setInt(MessagingService.VERSION_DS_12);
+
         try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).set("storage_compatibility_mode", "NONE"))
-                                           .start(), RF))
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start(),
+                                    RF))
         {
             // null indicates that the query should succeed
             testSelectWithIndexHints(cluster, null);
         }
     }
 
+    /**
+     * Test that index hints are rejected in clusters with all nodes below DS 12.
+     */
     @Test
-    public void testIndexHintsWithAllOldVersion() throws Throwable
+    public void testIndexHintsWithAllDS11() throws Throwable
     {
+        CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.setInt(MessagingService.VERSION_DS_11);
+
         try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).set("storage_compatibility_mode", "CASSANDRA_4"))
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), RF))
         {
-            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below 14.");
+            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below DS 12.");
         }
     }
 
+    /**
+     * Test that index hints are rejected in clusters with some nodes below DS 12.
+     */
     @Test
-    public void testIndexHintsWithMixedVersions() throws Throwable
+    public void testIndexHintsWithMixedDS11AndDS12() throws Throwable
     {
+        assert CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt() >= MessagingService.VERSION_DS_12;
+
         try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
                                            .withInstanceInitializer(BB::install)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).with(NATIVE_PROTOCOL).set("storage_compatibility_mode", "NONE"))
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).with(NATIVE_PROTOCOL))
                                            .start(), RF))
         {
-            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below 14.");
+            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below DS 12.");
         }
     }
 
@@ -86,26 +102,30 @@ public class IndexHintsDistributedTest extends TestBaseImpl
     {
         // create a schema with various indexes in the same column, so we can provide hints to select between them
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v text)"));
-        cluster.schemaChange(withKeyspace("CREATE INDEX legacy_idx ON %s.t(v) USING 'legacy_local_table'"));
-        cluster.schemaChange(withKeyspace("CREATE INDEX non_analyzed_sai_idx ON %s.t(v) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+        cluster.schemaChange(withKeyspace("CREATE INDEX legacy_idx ON %s.t(v)"));
+        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX non_analyzed_sai_idx ON %s.t(v) USING 'StorageAttachedIndex'"));
+        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX analyzed_sai_idx ON %s.t(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }"));
+        // Wait for index to be queryable on all nodes since test queries from all coordinators
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
 
         // insert some data
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (0, 'apple banana')"), ConsistencyLevel.ALL);
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (1, 'apple')"), ConsistencyLevel.ALL);
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (2, 'orange')"), ConsistencyLevel.ALL);
 
         // prepare a template query that will behave differently depending on index hints
         String select = withKeyspace("SELECT * FROM %s.t WHERE v = 'apple'");
-        Object[][] eqRows = new Object[][]{ row(1, "apple") };
+        Object[][] eqRows = new Object[][]{ row(1, "apple") }; // without analyzer
+        Object[][] matchRows = new Object[][]{ row(1, "apple"), row(0, "apple banana") }; // with analyzer
 
         beforeAndAfterFlush(cluster, KEYSPACE, () -> {
             // test included indexes
             assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {legacy_idx}", eqRows);
             assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {non_analyzed_sai_idx}", eqRows);
+            assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {analyzed_sai_idx}", matchRows);
 
             // test excluded indexes
-            assertSelect(cluster, expectedErrorMessage, select + " WITH excluded_indexes = {legacy_idx}", eqRows);
-            assertSelect(cluster, expectedErrorMessage, select + " WITH excluded_indexes = {non_analyzed_sai_idx}", eqRows);
+            assertSelect(cluster, expectedErrorMessage, select + " WITH excluded_indexes = {legacy_idx, non_analyzed_sai_idx}", matchRows);
             assertSelect(cluster, expectedErrorMessage, select + " ALLOW FILTERING WITH excluded_indexes = {*}", eqRows);
         });
     }
@@ -124,11 +144,10 @@ public class IndexHintsDistributedTest extends TestBaseImpl
     }
 
     /**
-     * Injection to set the current version of the first cluster node to VERSION_40.
+     * Injection to set the current version of the first cluster node to DS 11.
      */
     public static class BB
     {
-        @SuppressWarnings("resource")
         public static void install(ClassLoader classLoader, int node)
         {
             if (node == 1)
@@ -142,9 +161,9 @@ public class IndexHintsDistributedTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static Version currentVersion()
+        public static int currentVersion()
         {
-            return Version.VERSION_40;
+            return MessagingService.VERSION_DS_11;
         }
     }
 }

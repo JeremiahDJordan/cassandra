@@ -116,6 +116,19 @@ public class RandomPartitionerTest extends PartitionerTestCase
     }
 
     @Test
+    public void testNextValidToken()
+    {
+        Token token = new RandomPartitioner.BigIntegerToken(BigInteger.ONE);
+        assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.TWO));
+
+        token = RandomPartitioner.instance.getMaximumToken();
+        assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.ZERO));
+
+        token = RandomPartitioner.instance.getMinimumToken();
+        assertThat(token.nextValidToken()).isEqualTo(new RandomPartitioner.BigIntegerToken(BigInteger.ZERO));
+    }
+
+    @Test
     public void testPrevValidToken()
     {
         Token token = new RandomPartitioner.BigIntegerToken(BigInteger.ONE);

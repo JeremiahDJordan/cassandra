@@ -19,9 +19,9 @@ package org.apache.cassandra.cql3.functions;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.Map;
 
 import javax.annotation.Nullable;
 
@@ -72,7 +72,8 @@ public final class FunctionResolver
                                UserFunctions functions)
     throws InvalidRequestException
     {
-        Collection<Function> candidates = collectCandidates(keyspace, name, receiverKeyspace, receiverTable, providedArgs, receiverType, functions);
+        Map<Function, FunctionFactory> factories = new IdentityHashMap<>();
+        Collection<Function> candidates = collectCandidates(keyspace, name, receiverKeyspace, receiverTable, providedArgs, receiverType, functions, factories);
 
         if (candidates.isEmpty())
             return null;
@@ -81,11 +82,11 @@ public final class FunctionResolver
         if (candidates.size() == 1)
         {
             Function fun = candidates.iterator().next();
-            validateTypes(keyspace, fun, providedArgs, receiverKeyspace, receiverTable);
+            validateTypes(keyspace, fun, factories.get(fun), providedArgs, receiverKeyspace, receiverTable);
             return fun;
         }
 
-        return pickBestMatch(keyspace, name, providedArgs, receiverKeyspace, receiverTable, receiverType, candidates);
+        return pickBestMatch(keyspace, name, providedArgs, receiverKeyspace, receiverTable, receiverType, candidates, factories);
     }
 
     private static Collection<Function> collectCandidates(String keyspace,
@@ -94,7 +95,8 @@ public final class FunctionResolver
                                                           String receiverTable,
                                                           List<? extends AssignmentTestable> providedArgs,
                                                           AbstractType<?> receiverType,
-                                                          UserFunctions functions)
+                                                          UserFunctions functions,
+                                                          Map<Function, FunctionFactory> factories)
     {
         Collection<Function> candidates = new ArrayList<>();
 
@@ -103,10 +105,7 @@ public final class FunctionResolver
             // function name is fully qualified (keyspace + name)
             candidates.addAll(functions.get(name));
             candidates.addAll(NativeFunctions.instance.getFunctions(name));
-            candidates.addAll(NativeFunctions.instance.getFactories(name).stream()
-                                            .map(f -> f.getOrCreateFunction(providedArgs, receiverType, receiverKeyspace, receiverTable))
-                                            .filter(Objects::nonNull)
-                                            .collect(Collectors.toList()));
+            addBuiltFunctions(name, providedArgs, receiverType, receiverKeyspace, receiverTable, candidates, factories);
         }
         else
         {
@@ -117,13 +116,29 @@ public final class FunctionResolver
             // add 'SYSTEM' (native) candidates
             FunctionName nativeName = name.asNativeFunction();
             candidates.addAll(NativeFunctions.instance.getFunctions(nativeName));
-            candidates.addAll(NativeFunctions.instance.getFactories(nativeName).stream()
-                                            .map(f -> f.getOrCreateFunction(providedArgs, receiverType, receiverKeyspace, receiverTable))
-                                            .filter(Objects::nonNull)
-                                            .collect(Collectors.toList()));
+            addBuiltFunctions(nativeName, providedArgs, receiverType, receiverKeyspace, receiverTable, candidates, factories);
         }
 
         return candidates;
+    }
+
+    private static void addBuiltFunctions(FunctionName name,
+                                          List<? extends AssignmentTestable> providedArgs,
+                                          AbstractType<?> receiverType,
+                                          String receiverKeyspace,
+                                          String receiverTable,
+                                          Collection<Function> candidates,
+                                          Map<Function, FunctionFactory> factories)
+    {
+        for (FunctionFactory factory : NativeFunctions.instance.getFactories(name))
+        {
+            NativeFunction function = factory.getOrCreateFunction(providedArgs, receiverType, receiverKeyspace, receiverTable);
+            if (function != null)
+            {
+                candidates.add(function);
+                factories.put(function, factory);
+            }
+        }
     }
 
     private static Function pickBestMatch(String keyspace,
@@ -132,14 +147,15 @@ public final class FunctionResolver
                                           String receiverKeyspace,
                                           String receiverTable,
                                           AbstractType<?> receiverType,
-                                          Collection<Function> candidates)
+                                          Collection<Function> candidates,
+                                          Map<Function, FunctionFactory> factories)
     {
         List<Function> compatibles = null;
         for (Function toTest : candidates)
         {
             if (matchReturnType(toTest, receiverType))
             {
-                AssignmentTestable.TestResult r = matchAguments(keyspace, toTest, providedArgs, receiverKeyspace, receiverTable);
+                AssignmentTestable.TestResult r = matchAguments(keyspace, toTest, factories.get(toTest), providedArgs, receiverKeyspace, receiverTable);
                 switch (r)
                 {
                     case EXACT_MATCH:
@@ -220,6 +236,7 @@ public final class FunctionResolver
     // case where there is no override for a given function. This is thus probably worth the minor code duplication.
     private static void validateTypes(String keyspace,
                                       Function fun,
+                                      @Nullable FunctionFactory factory,
                                       List<? extends AssignmentTestable> providedArgs,
                                       String receiverKeyspace,
                                       String receiverTable)
@@ -238,7 +255,7 @@ public final class FunctionResolver
                 continue;
 
             ColumnSpecification expected = makeArgSpec(receiverKeyspace, receiverTable, fun, i);
-            if (!provided.testAssignment(keyspace, expected).isAssignable())
+            if (!testArgument(keyspace, factory, providedArgs, i, expected).isAssignable())
                 throw invalidRequest("Type error: %s cannot be passed as argument %d of function %s of type %s",
                                      provided, i, fun.name(), expected.type.asCQL3Type());
         }
@@ -246,6 +263,7 @@ public final class FunctionResolver
 
     private static AssignmentTestable.TestResult matchAguments(String keyspace,
                                                                Function fun,
+                                                               @Nullable FunctionFactory factory,
                                                                List<? extends AssignmentTestable> providedArgs,
                                                                String receiverKeyspace,
                                                                String receiverTable)
@@ -265,13 +283,27 @@ public final class FunctionResolver
             }
 
             ColumnSpecification expected = makeArgSpec(receiverKeyspace, receiverTable, fun, i);
-            AssignmentTestable.TestResult argRes = provided.testAssignment(keyspace, expected);
+            AssignmentTestable.TestResult argRes = testArgument(keyspace, factory, providedArgs, i, expected);
             if (argRes == AssignmentTestable.TestResult.NOT_ASSIGNABLE)
                 return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
             if (argRes == AssignmentTestable.TestResult.WEAKLY_ASSIGNABLE)
                 res = AssignmentTestable.TestResult.WEAKLY_ASSIGNABLE;
         }
         return res;
+    }
+
+    /** @param factory the factory that built the candidate, or {@code null} for a function with declared argument types */
+    private static AssignmentTestable.TestResult testArgument(String keyspace,
+                                                              @Nullable FunctionFactory factory,
+                                                              List<? extends AssignmentTestable> providedArgs,
+                                                              int i,
+                                                              ColumnSpecification expected)
+    {
+        AssignmentTestable.TestResult result = providedArgs.get(i).testAssignment(keyspace, expected);
+        if (result == AssignmentTestable.TestResult.NOT_ASSIGNABLE && factory != null)
+            return factory.testArgumentAgainstInferredType(keyspace, providedArgs, i, expected);
+
+        return result;
     }
 
     private static String format(Collection<Function> funs)

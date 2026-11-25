@@ -55,6 +55,8 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -63,11 +65,17 @@ import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 
 public class Mutation implements IMutation, Supplier<Mutation>
 {
-    public static final MutationSerializer serializer = new MutationSerializer();
+    public static final MutationSerializer serializer = new MutationSerializer(PartitionUpdate.serializer);
     public static final int ALLOW_POTENTIAL_TRANSACTION_CONFLICTS = 0x01;
 
 
@@ -87,7 +95,20 @@ public class Mutation implements IMutation, Supplier<Mutation>
         AtomicLongFieldUpdater.newUpdater(Mutation.class, "viewLockAcquireStart");
     volatile long viewLockAcquireStart;
 
+    // Where this mutation came from, when it arrived over the wire. Set by the verb handler before the
+    // apply -- and, in MutationVerbHandler, before the payload can be handed to the forwarding path -- then
+    // read by the keyspace write handler, which passes it to secondary indexes through the write context.
+    // Never serialized, and never part of the mutation's identity.
+    //
+    // The handler thread that writes it is also the one that reads it back through Keyspace.apply, and the
+    // one re-dispatch that changes threads (Keyspace.applyInternal deferring on MV lock contention) goes
+    // through an executor, which already publishes safely. Volatile anyway: this is one field written once
+    // per inbound message on a path that is otherwise easy to get subtly wrong, and it costs nothing next
+    // to the commit log append that follows.
+    private volatile WriteOrigin origin = WriteOrigin.LOCAL;
+
     private final boolean cdcEnabled;
+    private final RequestTracker requestTracker;
 
     private static final int SERIALIZATION_VERSION_COUNT = MessagingService.Version.values().length;
     // Contains serialized representations of this mutation.
@@ -126,6 +147,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         this.cdcEnabled = cdcEnabled;
         this.approxCreatedAtNanos = approxCreatedAtNanos;
         this.potentialTxnConflicts = potentialTxnConflicts;
+        this.requestTracker = RequestTracker.instance;
     }
 
     private static boolean cdcEnabled(Iterable<PartitionUpdate> modifications)
@@ -159,7 +181,9 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
         Map<TableId, PartitionUpdate> updates = builder.build();
         checkState(!updates.isEmpty(), "Updates should not be empty");
-        return new Mutation(keyspaceName, key, builder.build(), approxCreatedAtNanos, potentialTxnConflicts);
+        Mutation filtered = new Mutation(keyspaceName, key, builder.build(), approxCreatedAtNanos, potentialTxnConflicts);
+        filtered.origin = origin;
+        return filtered;
     }
 
     public @Nullable Mutation without(TableId tableId)
@@ -167,9 +191,30 @@ public class Mutation implements IMutation, Supplier<Mutation>
         return filter(otherTableId -> !tableId.equals(otherTableId));
     }
 
+    /**
+     * Records where this mutation came from, for the benefit of the replica-side apply path. Called by the
+     * verb handlers before the apply; {@link WriteOrigin#LOCAL} otherwise.
+     */
+    public Mutation withOrigin(WriteOrigin origin)
+    {
+        this.origin = origin == null ? WriteOrigin.LOCAL : origin;
+        return this;
+    }
+
+    /** Never null; {@link WriteOrigin#LOCAL} for a mutation that did not arrive over the wire. */
+    public WriteOrigin origin()
+    {
+        return origin;
+    }
+
     public String getKeyspaceName()
     {
         return keyspaceName;
+    }
+
+    public Keyspace getKeyspace()
+    {
+        return Keyspace.open(keyspaceName);
     }
 
     public Collection<TableId> getTableIds()
@@ -280,31 +325,43 @@ public class Mutation implements IMutation, Supplier<Mutation>
             if (updates.isEmpty())
                 continue;
 
-            modifications.put(table, updates.size() == 1 ? updates.get(0) : PartitionUpdate.merge(updates));
+            modifications.put(table, PartitionUpdate.merge(updates));
             updates.clear();
         }
-        return new Mutation(ks, key, modifications.build(), approxTime.now(), potentialTxnConflicts);
+
+        Mutation merged = new Mutation(ks, key, modifications.build(), approxTime.now(), potentialTxnConflicts);
+        // All inputs were checked to share a keyspace and a key above, so they came from one inbound
+        // message and share an origin; keep it rather than silently reverting the merged result to LOCAL.
+        merged.origin = mutations.iterator().next().origin;
+        return merged;
     }
 
-    public Future<?> applyFuture()
+    public Future<?> applyFuture(WriteOptions writeOptions)
+    {
+        return applyFuture(writeOptions, false);
+    }
+
+    /**
+     * @param captureWarnings whether the value of the future is the client warnings the write raised (see
+     *                        {@link org.apache.cassandra.service.ReplicaWarnings}), instead of {@code null}
+     */
+    public Future<List<String>> applyFuture(WriteOptions writeOptions, boolean captureWarnings)
     {
         Keyspace ks = Keyspace.open(keyspaceName);
-        return ks.applyFuture(this, Keyspace.open(keyspaceName).getMetadata().params.durableWrites, true);
+        return ks.applyFuture(this, writeOptions, true, captureWarnings).addListener(f -> {
+            RequestSensors sensors = requestTracker.get();
+            if (sensors != null)
+                sensors.syncAllSensors();
+        });
     }
 
-    private void apply(Keyspace keyspace, boolean durableWrites, boolean isDroppable)
+    public void apply(WriteOptions writeOptions)
     {
-        keyspace.apply(this, durableWrites, true, isDroppable);
-    }
+        Keyspace.open(keyspaceName).apply(this, writeOptions);
 
-    public void apply(boolean durableWrites, boolean isDroppable)
-    {
-        apply(Keyspace.open(keyspaceName), durableWrites, isDroppable);
-    }
-
-    public void apply(boolean durableWrites)
-    {
-        apply(durableWrites, true);
+        RequestSensors sensors = requestTracker.get();
+        if (sensors != null)
+            sensors.syncAllSensors();
     }
 
     /*
@@ -313,13 +370,12 @@ public class Mutation implements IMutation, Supplier<Mutation>
      */
     public void apply()
     {
-        Keyspace keyspace = Keyspace.open(keyspaceName);
-        apply(keyspace, keyspace.getMetadata().params.durableWrites, true);
+        apply(WriteOptions.DEFAULT);
     }
 
     public void applyUnsafe()
     {
-        apply(false);
+        apply(WriteOptions.DEFAULT_WITHOUT_COMMITLOG);
     }
 
     public long getTimeout(TimeUnit unit)
@@ -399,6 +455,11 @@ public class Mutation implements IMutation, Supplier<Mutation>
     private int serializedSize40;
     private int serializedSize50;
     private int serializedSize51;
+    private int serializedSizeDS10;
+    private int serializedSizeDS11;
+    private int serializedSizeDS12;
+    private int serializedSizeDS20;
+    private int serializedSizeDSE68;
 
     public int serializedSize(int version)
     {
@@ -416,6 +477,27 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 if (serializedSize51 == 0)
                     serializedSize51 = (int) serializer.serializedSize(this, VERSION_60);
                 return serializedSize51;
+            case VERSION_DS_10:
+                if (serializedSizeDS10 == 0)
+                    serializedSizeDS10 = (int) serializer.serializedSize(this, VERSION_DS_10);
+                return serializedSizeDS10;
+            case VERSION_DS_11:
+                if (serializedSizeDS11 == 0)
+                    serializedSizeDS11 = (int) serializer.serializedSize(this, VERSION_DS_11);
+                return serializedSizeDS11;
+            case VERSION_DS_12:
+                if (serializedSizeDS12 == 0)
+                    serializedSizeDS12 = (int) serializer.serializedSize(this, VERSION_DS_12);
+                return serializedSizeDS12;
+            case VERSION_DS_20:
+            case VERSION_DS_21: // serialized as VERSION_DS_20
+                if (serializedSizeDS20 == 0)
+                    serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
+                return serializedSizeDS20;
+            case VERSION_DSE_68:
+                if (serializedSizeDSE68 == 0)
+                    serializedSizeDSE68 = (int) serializer.serializedSize(this, VERSION_DSE_68);
+                return serializedSizeDSE68;
             default:
                 throw new IllegalStateException("Unknown serialization version: " + version);
         }
@@ -496,9 +578,16 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
     public static class MutationSerializer implements IVersionedSerializer<Mutation>
     {
+        private final PartitionUpdate.PartitionUpdateSerializer partitionUpdateSerializer;
+
+        public MutationSerializer(PartitionUpdate.PartitionUpdateSerializer partitionUpdateSerializer)
+        {
+            this.partitionUpdateSerializer = partitionUpdateSerializer;
+        }
+
         public void serialize(Mutation mutation, DataOutputPlus out, int version) throws IOException
         {
-            serialization(mutation, version).serialize(PartitionUpdate.serializer, mutation, out, version);
+            serialization(mutation, version).serialize(partitionUpdateSerializer, mutation, out, version);
         }
 
         /**
@@ -525,13 +614,13 @@ public class Mutation implements IMutation, Supplier<Mutation>
         @SuppressWarnings("JavadocReference")
         private Serialization serialization(Mutation mutation, int version)
         {
-            int versionOrdinal = MessagingService.getVersionOrdinal(version);
+            int versionOrdinal = cachedSerializationOrdinal(version);
             // Retrieves the cached version, or build+cache it if it's not cached already.
             Serialization serialization = mutation.cachedSerializations[versionOrdinal];
             if (serialization == null)
             {
                 serialization = new SizeOnlyCacheableSerialization();
-                long serializedSize = serialization.serializedSize(PartitionUpdate.serializer, mutation, version);
+                long serializedSize = serialization.serializedSize(partitionUpdateSerializer, mutation, version);
 
                 // Excessively large mutation objects cause GC pressure and huge allocations when serialized.
                 // so we only cache serialized mutations when they are below the defined limit.
@@ -539,7 +628,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 {
                     try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
                     {
-                        serializeInternal(PartitionUpdate.serializer, mutation, dob, version);
+                        serializeInternal(partitionUpdateSerializer, mutation, dob, version);
                         serialization = new CachedSerialization(dob.unsafeToByteArray());
                     }
                     catch (IOException e)
@@ -551,6 +640,16 @@ public class Mutation implements IMutation, Supplier<Mutation>
             }
 
             return serialization;
+        }
+
+        /**
+         * {@link MessagingService#VERSION_DS_21} shares the cached serialization of the version it's serialized as, as
+         * it shares its cached sizes (see {@link Mutation#serializedSize(int)}). The cached serialization of a received
+         * mutation is the bytes it was received as, which may differ from what the mutation serializes to.
+         */
+        private static int cachedSerializationOrdinal(int version)
+        {
+            return MessagingService.getVersionOrdinal(MessagingService.serializationVersion(version));
         }
 
         static void serializeInternal(PartitionUpdate.PartitionUpdateSerializer serializer,
@@ -595,7 +694,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 int size = teeIn.readUnsignedVInt32();
                 assert size > 0;
 
-                PartitionUpdate update = PartitionUpdate.serializer.deserialize(teeIn, version, flag);
+                PartitionUpdate update = partitionUpdateSerializer.deserialize(teeIn, version, flag);
                 if (size == 1)
                 {
                     m = new Mutation(update, potentialTxnConflicts);
@@ -608,7 +707,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                     modifications.put(update.metadata().id, update);
                     for (int i = 1; i < size; ++i)
                     {
-                        update = PartitionUpdate.serializer.deserialize(teeIn, version, flag);
+                        update = partitionUpdateSerializer.deserialize(teeIn, version, flag);
                         modifications.put(update.metadata().id, update);
                     }
                     m = new Mutation(update.metadata().keyspace, dk, modifications.build(), approxTime.now(), potentialTxnConflicts);
@@ -616,7 +715,8 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
                 //Only cache serializations that don't hit the limit
                 if (!teeIn.isLimitReached())
-                    m.cachedSerializations[MessagingService.getVersionOrdinal(version)] = new CachedSerialization(dob.unsafeToByteArray());
+                    m.cachedSerializations[cachedSerializationOrdinal(version)] =
+                        new CachedSerialization(dob.unsafeToByteArray());
 
                 return m;
             }
@@ -629,7 +729,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
         public long serializedSize(Mutation mutation, int version)
         {
-            return serialization(mutation, version).serializedSize(PartitionUpdate.serializer, mutation, version);
+            return serialization(mutation, version).serializedSize(partitionUpdateSerializer, mutation, version);
         }
     }
 

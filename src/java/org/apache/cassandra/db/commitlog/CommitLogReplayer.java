@@ -29,26 +29,34 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Predicate;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Ordering;
+import com.google.common.util.concurrent.FutureCallback;
 
 import org.apache.commons.lang3.StringUtils;
-import org.cliffc.high_scale_lib.NonBlockingHashSet;
+import org.apache.commons.lang3.tuple.Triple;
+import org.jctools.maps.NonBlockingHashMap;
+import org.jctools.maps.NonBlockingHashSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -59,15 +67,23 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.WrappedRunnable;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.Promise;
 
 import static java.lang.String.format;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_IGNORE_REPLAY_ERRORS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_MAX_OUTSTANDING_REPLAY_BYTES;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_MAX_OUTSTANDING_REPLAY_COUNT;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMIT_LOG_REPLAY_LIST;
+import static org.apache.cassandra.config.CassandraRelevantProperties.*;
 
+/**
+ * Replays commit logs (reads commit logs and flushes new sstables).
+ *
+ * Note that instances of this class are meant to be used for a single replay only. Do not reuse the same
+ * instance for another replay as internal accumulated state (keyspacesReplayed) is not
+ * reset before the replay.
+ */
 public class CommitLogReplayer implements CommitLogReadHandler
 {
     @VisibleForTesting
@@ -75,12 +91,14 @@ public class CommitLogReplayer implements CommitLogReadHandler
     @VisibleForTesting
     public static MutationInitiator mutationInitiator = new MutationInitiator();
     private static final Logger logger = LoggerFactory.getLogger(CommitLogReplayer.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 10, TimeUnit.SECONDS);
     private static final int MAX_OUTSTANDING_REPLAY_COUNT = COMMITLOG_MAX_OUTSTANDING_REPLAY_COUNT.getInt();
 
-    private final Set<Keyspace> keyspacesReplayed;
+    private final Map<Keyspace, AtomicInteger> keyspacesReplayed;
     private final Queue<Future<Integer>> futures;
 
-    private final AtomicInteger replayedCount;
+    private final Set<String> segmentsWithFailedMutations; // mutations that failed to apply
+
     private final Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted;
     private final CommitLogPosition globalPosition;
 
@@ -96,15 +114,16 @@ public class CommitLogReplayer implements CommitLogReadHandler
     @VisibleForTesting
     protected CommitLogReader commitLogReader;
 
+    private volatile boolean replayed = false;
+
     CommitLogReplayer(CommitLog commitLog,
                       CommitLogPosition globalPosition,
                       Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted,
                       ReplayFilter replayFilter)
     {
-        this.keyspacesReplayed = new NonBlockingHashSet<>();
+        this.keyspacesReplayed = new NonBlockingHashMap<>();
         this.futures = new ArrayDeque<>();
-        // count the number of replayed mutation. We don't really care about atomicity, but we need it to be a reference.
-        this.replayedCount = new AtomicInteger();
+        this.segmentsWithFailedMutations = new NonBlockingHashSet<>();
         this.cfPersisted = cfPersisted;
         this.globalPosition = globalPosition;
         this.replayFilter = replayFilter;
@@ -181,20 +200,54 @@ public class CommitLogReplayer implements CommitLogReadHandler
             cfPersisted.put(cfs.metadata.id, filter);
         }
         CommitLogPosition globalPosition = firstNotCovered(cfPersisted.values());
-        logger.debug("Global replay position is {} from columnfamilies {}", globalPosition, FBUtilities.toString(cfPersisted));
+
+        // Limit the amount of column family data logged to prevent massive log lines
+        if (logger.isDebugEnabled())
+        {
+            int maxColumnFamiliesToLog = 10;
+            int cfCount = cfPersisted.size();
+            if (cfCount <= maxColumnFamiliesToLog)
+            {
+                logger.debug("Global replay position is {} from {} columnfamilies: {}",
+                            globalPosition, cfCount, FBUtilities.toString(cfPersisted));
+            }
+            else
+            {
+                // For large numbers of column families, just log the count and a sample
+                Map<TableId, IntervalSet<CommitLogPosition>> sample = new HashMap<>();
+                int count = 0;
+                for (Map.Entry<TableId, IntervalSet<CommitLogPosition>> entry : cfPersisted.entrySet())
+                {
+                    if (count++ >= maxColumnFamiliesToLog)
+                        break;
+                    sample.put(entry.getKey(), entry.getValue());
+                }
+                logger.debug("Global replay position is {} from {} columnfamilies (showing first {}): {}",
+                            globalPosition, cfCount, maxColumnFamiliesToLog, FBUtilities.toString(sample));
+                logger.debug("Use TRACE level to see all {} columnfamilies", cfCount);
+                logger.trace("Full columnfamilies list: {}", FBUtilities.toString(cfPersisted));
+            }
+        }
+
         return new CommitLogReplayer(commitLog, globalPosition, cfPersisted, replayFilter);
     }
 
     public void replayPath(File file, boolean tolerateTruncation) throws IOException
     {
+        Preconditions.checkArgument(!replayed, "CommitlogReplayer can only replay once");
+
         sawCDCMutation = false;
         commitLogReader.readCommitLogSegment(this, file, globalPosition, CommitLogReader.ALL_MUTATIONS, tolerateTruncation);
         if (sawCDCMutation)
             handleCDCReplayCompletion(file);
+
+        replayed = true;
     }
 
     public void replayFiles(File[] clogs) throws IOException
     {
+        Preconditions.checkArgument(!replayed, "CommitlogReplayer can only replay once");
+
         List<File> filteredLogs = CommitLogReader.filterCommitLogFiles(clogs);
         int i = 0;
         for (File file: filteredLogs)
@@ -205,6 +258,8 @@ public class CommitLogReplayer implements CommitLogReadHandler
             if (sawCDCMutation)
                 handleCDCReplayCompletion(file);
         }
+
+        replayed = true;
     }
 
 
@@ -215,7 +270,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
     private void handleCDCReplayCompletion(File f) throws IOException
     {
         // Can only reach this point if CDC is enabled, thus we have a CDCSegmentManager
-        ((CommitLogSegmentManagerCDC)CommitLog.instance.segmentManager).addCDCSize(f.length());
+        ((CommitLogSegmentManagerCDC)CommitLog.instance.getSegmentManager()).addCDCSize(f.length());
 
         File dest = new File(DatabaseDescriptor.getCDCLogLocation(), f.name());
 
@@ -238,9 +293,10 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
     /**
      * Flushes all keyspaces associated with this replayer in parallel, blocking until their flushes are complete.
-     * @return the number of mutations replayed
+     * @param flushReason the reason for flushing
+     * @return keyspaces and the corresponding number of partition updates
      */
-    public int blockForWrites()
+    public Map<Keyspace, Integer> blockForWrites(ColumnFamilyStore.FlushReason flushReason)
     {
         for (Map.Entry<TableId, AtomicInteger> entry : commitLogReader.getInvalidMutations())
             logger.warn("Skipped {} mutations from unknown (probably removed) CF with id {}", entry.getValue(), entry.getKey());
@@ -254,12 +310,28 @@ public class CommitLogReplayer implements CommitLogReadHandler
         boolean flushingSystem = false;
 
         List<Future<?>> futures = new ArrayList<Future<?>>();
-        for (Keyspace keyspace : keyspacesReplayed)
+        for (Keyspace keyspace : keyspacesReplayed.keySet())
         {
             if (keyspace.getName().equals(SchemaConstants.SYSTEM_KEYSPACE_NAME))
                 flushingSystem = true;
 
-            futures.addAll(keyspace.flush(ColumnFamilyStore.FlushReason.STARTUP));
+            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+            {
+                Future<CommitLogPosition> f = cfs.forceFlush(flushReason);
+                futures.add(f);
+                f.addCallback(new FutureCallback<CommitLogPosition>()
+                {
+                    public void onSuccess(CommitLogPosition result)
+                    {
+                        mutationInitiator.onFlushed(cfs.metadata.id);
+                    }
+
+                    public void onFailure(Throwable t)
+                    {
+                        // no-op
+                    }
+                }, ImmediateExecutor.INSTANCE);
+            }
         }
 
         // also flush batchlog incase of any MV updates
@@ -270,7 +342,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
         FBUtilities.waitOnFutures(futures);
 
-        return replayedCount.get();
+        return Collections.unmodifiableMap(Maps.transformValues(keyspacesReplayed, AtomicInteger::get));
     }
 
     /*
@@ -280,8 +352,15 @@ public class CommitLogReplayer implements CommitLogReadHandler
     @VisibleForTesting
     public static class MutationInitiator
     {
+        protected void onInvalidMutation(TableId id)
+        {
+            logger.debug("Invalid mutation detected for table id {}", id);
+        }
+
+        protected void onFailedMutation(String keyspace, Collection<TableId> tableIds) {}
+
         protected Future<Integer> initiateMutation(final Mutation mutation,
-                                                   final long segmentId,
+                                                   final CommitLogDescriptor desc,
                                                    final int serializedSize,
                                                    final int entryLocation,
                                                    final CommitLogReplayer commitLogReplayer)
@@ -303,6 +382,8 @@ public class CommitLogReplayer implements CommitLogReadHandler
                     // or c) are part of a cf that was dropped.
                     // Keep in mind that the cf.name() is suspect. do every thing based on the cfid instead.
                     Mutation.PartitionUpdateCollector newPUCollector = null;
+                    List<Triple<PartitionUpdate, Long, Integer>> updatesAndPositions = new ArrayList<>();
+                    int replayedCount = 0;
                     for (PartitionUpdate update : commitLogReplayer.replayFilter.filter(mutation))
                     {
                         if (Schema.instance.getTableMetadata(update.metadata().id) == null)
@@ -310,24 +391,78 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
                         // replay if current segment is newer than last flushed one or,
                         // if it is the last known segment, if we are after the commit log segment position
-                        if (commitLogReplayer.shouldReplay(update.metadata().id, new CommitLogPosition(segmentId, entryLocation)))
+                        if (shouldReplay(update.metadata().id, commitLogReplayer, desc.id, entryLocation))
                         {
                             if (newPUCollector == null)
                                 newPUCollector = new Mutation.PartitionUpdateCollector(mutation.getKeyspaceName(), mutation.key());
                             newPUCollector.add(update);
-                            commitLogReplayer.replayedCount.incrementAndGet();
+                            replayedCount++;
+                            updatesAndPositions.add(Triple.of(update, desc.id, entryLocation));
+                        }
+                        else
+                        {
+                            onSkipped(update);
                         }
                     }
                     if (newPUCollector != null)
                     {
                         assert !newPUCollector.isEmpty();
 
-                        Keyspace.open(newPUCollector.getKeyspaceName()).apply(newPUCollector.build(), false, true, false);
-                        commitLogReplayer.keyspacesReplayed.add(keyspace);
+                        Keyspace.open(newPUCollector.getKeyspaceName()).applyFuture(newPUCollector.build(), WriteOptions.FOR_COMMITLOG_REPLAY, false)
+                                .addListener(() -> {
+                                    for (Triple<PartitionUpdate, Long, Integer> updateAndPosition : updatesAndPositions)
+                                        onReplayed(updateAndPosition.getLeft(), updateAndPosition.getMiddle(), updateAndPosition.getRight());
+                                });
+
+                        commitLogReplayer.keyspacesReplayed.computeIfAbsent(keyspace, k -> new AtomicInteger(0))
+                                .addAndGet(replayedCount);
                     }
                 }
             };
-            return Stage.MUTATION.submit(runnable, serializedSize);
+            Promise<Integer> returnFuture = new AsyncPromise<>();
+            Future<Integer> mutationFuture = Stage.MUTATION.submit(runnable, serializedSize);//.addCallback((integer, ex) -> {
+            mutationFuture.addListener(() ->
+            {
+                try
+                {
+                    Integer result = mutationFuture.get();
+                    returnFuture.trySuccess(result);
+                }
+                catch (Throwable t)
+                {
+                    noSpamLogger.warn("Failed applying mutation for keyspace {}", mutation.getKeyspaceName(), t);
+                    onFailedMutation(mutation.getKeyspaceName(), mutation.getTableIds());
+                    commitLogReplayer.segmentsWithFailedMutations.add(desc.fileName());
+                    returnFuture.tryFailure(Throwables.unchecked(t.getCause()));
+                }
+            }, ImmediateExecutor.INSTANCE);
+            return returnFuture;
+        }
+
+        /**
+         * Return true if mutation at given commitlog position should be replayed into memtable
+         */
+        protected boolean shouldReplay(TableId tableId, CommitLogReplayer commitLogReplayer, long segmentId, int entryLocation)
+        {
+            return commitLogReplayer.shouldReplay(tableId, new CommitLogPosition(segmentId, entryLocation));
+        }
+
+        /**
+         * Called when a table is flushed successfully, including table without replayed mutation
+         */
+        protected void onFlushed(TableId tableId)
+        {
+            // CNDB will override it to monitor flush status
+        }
+
+        protected void onReplayed(PartitionUpdate update, long segmentId, int entryLocation)
+        {
+            // Override for test purposes
+        }
+
+        protected void onSkipped(PartitionUpdate update)
+        {
+            // Override for test purposes
         }
     }
 
@@ -352,7 +487,25 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
         if (!skippedSSTables.isEmpty()) {
             logger.warn("Origin of {} sstables is unknown or doesn't match the local node; commitLogIntervals for them were ignored", skippedSSTables.size());
-            logger.debug("Ignored commitLogIntervals from the following sstables: {}", skippedSSTables);
+
+            // Limit the number of SSTable names logged to prevent massive log lines
+            int maxSSTablesToLog = 100;
+            if (skippedSSTables.size() <= maxSSTablesToLog) {
+                logger.debug("Ignored commitLogIntervals from the following sstables: {}", skippedSSTables);
+            } else {
+                List<String> sample = new ArrayList<>();
+                int count = 0;
+                for (String sstable : skippedSSTables)
+                {
+                    if (count++ >= maxSSTablesToLog)
+                        break;
+                    sample.add(sstable);
+                }
+                logger.debug("Ignored commitLogIntervals from {} sstables (showing first {}): {}",
+                            skippedSSTables.size(), maxSSTablesToLog, sample);
+                logger.debug("Use TRACE level to see all {} skipped sstables", skippedSSTables.size());
+                logger.trace("Full list of ignored sstables: {}", skippedSSTables);
+            }
         }
 
         if (truncatedAt != null)
@@ -380,7 +533,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
                 .get(); // iteration is per known-CF, there must be at least one.
     }
 
-    abstract static class ReplayFilter
+    public abstract static class ReplayFilter
     {
         public abstract Iterable<PartitionUpdate> filter(Mutation mutation);
 
@@ -395,8 +548,18 @@ public class CommitLogReplayer implements CommitLogReadHandler
         {
             String replayList = COMMIT_LOG_REPLAY_LIST.getString();
 
+            // If no replaylist is supplied an empty array of strings is used to replay everything.
             if (replayList == null)
+            {
+                String customReplayFilter = CUSTOM_REPLAY_FILTER_CLASS.getString();
+                if (customReplayFilter != null)
+                    return FBUtilities.construct(customReplayFilter, "custom_replay_filter");
                 return new AlwaysReplayFilter();
+            }
+            else
+            {
+                logger.info("Commit log replay list set by cassandra.replayList property to: {}", replayList);
+            }
 
             Multimap<String, String> toReplay = HashMultimap.create();
             for (String rawPair : replayList.split(","))
@@ -495,7 +658,8 @@ public class CommitLogReplayer implements CommitLogReadHandler
      */
     private boolean shouldReplay(TableId tableId, CommitLogPosition position)
     {
-        return !cfPersisted.get(tableId).contains(position);
+        IntervalSet<CommitLogPosition> intervalSet = cfPersisted.get(tableId);
+        return intervalSet == null || !intervalSet.contains(position);
     }
 
     protected boolean pointInTimeExceeded(Mutation fm)
@@ -508,6 +672,25 @@ public class CommitLogReplayer implements CommitLogReadHandler
         return false;
     }
 
+    public Set<String> getSegmentWithFailedMutations()
+    {
+        return segmentsWithFailedMutations;
+    }
+
+    /**
+     * Get segments with invalid mutations.
+     * Invalid mutations are mutations for which the table can not be found.
+     */
+    public Set<String> getSegmentWithInvalidMutations()
+    {
+        return commitLogReader.getSegmentsWithInvalidMutations();
+    }
+
+    public void handleInvalidMutation(TableId id)
+    {
+        mutationInitiator.onInvalidMutation(id);
+    }
+
     public void handleMutation(Mutation m, int size, int entryLocation, CommitLogDescriptor desc)
     {
         if (DatabaseDescriptor.isCDCEnabled() && m.trackedByCDC())
@@ -515,7 +698,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
         pendingMutationBytes += size;
         futures.offer(mutationInitiator.initiateMutation(m,
-                                                         desc.id,
+                                                         desc,
                                                          size,
                                                          entryLocation,
                                                          this));

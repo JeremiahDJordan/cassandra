@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -25,6 +26,9 @@ import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.transport.Dispatcher;
 
 public class BatchlogResponseHandler<T> extends AbstractWriteResponseHandler<T>
@@ -44,7 +48,7 @@ public class BatchlogResponseHandler<T> extends AbstractWriteResponseHandler<T>
         this.cleanup = cleanup;
     }
 
-    protected int ackCount()
+    public int ackCount()
     {
         return wrapped.ackCount();
     }
@@ -71,24 +75,52 @@ public class BatchlogResponseHandler<T> extends AbstractWriteResponseHandler<T>
         wrapped.get();
     }
 
-    protected int blockFor()
+    @Override
+    public int blockFor()
     {
         return wrapped.blockFor();
     }
 
-    protected int candidateReplicaCount()
+    public int candidateReplicaCount()
     {
         return wrapped.candidateReplicaCount();
     }
 
-    protected boolean waitingFor(InetAddressAndPort from)
+    public boolean waitingFor(InetAddressAndPort from)
     {
         return wrapped.waitingFor(from);
     }
 
-    protected void signal()
+    public void signal()
     {
         wrapped.signal();
+    }
+
+    // Delegate sensor methods to wrapped so that accumulateExecutionTimeSensor feeds wrapped's
+    // accumulator and wrapped.onResponse fires it — keeping one accumulator per write phase.
+
+    @Override
+    public RequestSensors getRequestSensors()
+    {
+        return wrapped.getRequestSensors();
+    }
+
+    @Override
+    public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+        wrapped.accumulateExecutionTimeSensor(context, type, value);
+    }
+
+    @Override
+    public void addReplicaWarnings(Message<?> response)
+    {
+        wrapped.addReplicaWarnings(response);
+    }
+
+    @Override
+    public void addReplicaWarnings(List<String> warnings)
+    {
+        wrapped.addReplicaWarnings(warnings);
     }
 
     public static class BatchlogCleanup

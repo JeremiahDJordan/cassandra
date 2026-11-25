@@ -28,51 +28,21 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
  * <p>
  * The main utility of this class is the {@link #nextPayloadedNode()} method, which lists all nodes that contain a
  * payload within the requested bounds. The treatment of the bounds is non-standard (see
- * {@link #ValueIterator(Rebufferer, long, ByteComparable, ByteComparable, boolean)}), necessary to properly walk
- * tries of prefixes and separators.
+ * {@link #ValueIterator(Rebufferer, long, ByteComparable, ByteComparable, LeftBoundTreatment, boolean, ByteComparable.Version)}), necessary to
+ * properly walk tries of prefixes and separators.
  */
 @NotThreadSafe
-public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Walker<CONCRETE>
+public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends BaseValueIterator<CONCRETE>
 {
-    private final ByteSource limit;
-    private final TransitionBytesCollector collector;
-    protected IterationPosition stack;
-    private long next;
 
-    public static class IterationPosition
+    protected ValueIterator(Rebufferer source, long root, ByteComparable.Version version)
     {
-        final long node;
-        final int limit;
-        final IterationPosition prev;
-        int childIndex;
-
-        public IterationPosition(long node, int childIndex, int limit, IterationPosition prev)
-        {
-            super();
-            this.node = node;
-            this.childIndex = childIndex;
-            this.limit = limit;
-            this.prev = prev;
-        }
-
-        @Override
-        public String toString()
-        {
-            return String.format("[Node %d, child %d, limit %d]", node, childIndex, limit);
-        }
+        this(source, root, false, version);
     }
 
-    protected ValueIterator(Rebufferer source, long root)
+    protected ValueIterator(Rebufferer source, long root, boolean collecting, ByteComparable.Version version)
     {
-        this(source, root, false);
-    }
-    
-    protected ValueIterator(Rebufferer source, long root, boolean collecting)
-    {
-        super(source, root);
-        limit = null;
-        collector = collecting ? new TransitionBytesCollector() : null;
-
+        super(source, root, null, true, version);
         try
         {
             initializeNoLeftBound(root, 256);
@@ -84,32 +54,31 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Wal
         }
     }
 
-    protected ValueIterator(Rebufferer source, long root, ByteComparable start, ByteComparable end, boolean admitPrefix)
+    protected ValueIterator(Rebufferer source, long root, ByteComparable start, ByteComparable end, LeftBoundTreatment admitPrefix, ByteComparable.Version version)
     {
-        this(source, root, start, end, admitPrefix, false);
+        this(source, root, start, end, admitPrefix, false, version);
     }
 
     /**
-     * Constrained iterator. The end position is always treated as inclusive, and we have two possible treatments for
-     * the start:
+     * Constrained iterator. The end position is always treated as inclusive, and we have three possible treatments for
+     * the start, specified in admitPrefix:
      * <ul>
-     *   <li> When {@code admitPrefix=false}, exact matches and any prefixes of the start are excluded.
-     *   <li> When {@code admitPrefix=true}, the longest prefix of the start present in the trie is also included,
+     *   <li> When {@code GREATER}, exact matches and any prefixes of the start are excluded.
+     *   <li> When {@code ADMIT_EXACT}, exact matches are included.
+     *   <li> When {@code ADMIT_PREFIXES}, the longest prefix of the start present in the trie is also included,
      *        provided that there is no entry in the trie between that prefix and the start. An exact match also
      *        satisfies this and is included.
      * </ul>
      * This behaviour is shared with the reverse counterpart {@link ReverseValueIterator}.
      */
-    protected ValueIterator(Rebufferer source, long root, ByteComparable start, ByteComparable end, boolean admitPrefix, boolean collecting)
+    protected ValueIterator(Rebufferer source, long root, ByteComparable start, ByteComparable end, LeftBoundTreatment admitPrefix, boolean collecting, ByteComparable.Version version)
     {
-        super(source, root);
-        limit = end != null ? end.asComparableBytes(BYTE_COMPARABLE_VERSION) : null;
-        collector = collecting ? new TransitionBytesCollector() : null;
+        super(source, root, end != null ? end.asComparableBytes(version) : null, collecting, version);
 
         try
         {
             if (start != null)
-                initializeWithLeftBound(root, start.asComparableBytes(BYTE_COMPARABLE_VERSION), admitPrefix, limit != null);
+                initializeWithLeftBound(root, start.asComparableBytes(byteComparableVersion), admitPrefix, limit != null);
             else
                 initializeNoLeftBound(root, limit != null ? limit.next() : 256);
         }
@@ -120,56 +89,9 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Wal
         }
     }
 
-    private void initializeWithLeftBound(long root, ByteSource startStream, boolean admitPrefix, boolean atLimit)
+    private void initializeWithLeftBound(long root, ByteSource start, LeftBoundTreatment admitPrefix, boolean atLimit)
     {
-        IterationPosition prev = null;
-        int childIndex;
-        int limitByte;
-        long payloadedNode = -1;
-
-        // Follow start position while we still have a prefix, stacking path and saving prefixes.
-        go(root);
-        while (true)
-        {
-            int s = startStream.next();
-            childIndex = search(s);
-
-            // For a separator trie the latest payload met along the prefix is a potential match for start
-            if (admitPrefix)
-            {
-                if (childIndex == 0 || childIndex == -1)
-                {
-                    if (hasPayload())
-                        payloadedNode = position;
-                }
-                else
-                {
-                    payloadedNode = -1;
-                }
-            }
-
-            limitByte = 256;
-            if (atLimit)
-            {
-                limitByte = limit.next();
-                if (s < limitByte)
-                    atLimit = false;
-            }
-            if (childIndex < 0)
-                break;
-
-            prev = new IterationPosition(position, childIndex, limitByte, prev);
-            go(transition(childIndex)); // child index is positive, transition must exist
-        }
-
-        childIndex = -1 - childIndex - 1;
-        stack = new IterationPosition(position, childIndex, limitByte, prev);
-
-        // Advancing now gives us first match if we didn't find one already.
-        if (payloadedNode != -1)
-            next = payloadedNode;
-        else
-            next = advanceNode();
+        descendWith(start.next(), start, atLimit ? limit.next() : 256, null, root, admitPrefix);
     }
 
     private void initializeNoLeftBound(long root, int limitByte)
@@ -180,32 +102,130 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Wal
         if (hasPayload())
             next = root;
         else
-            next = advanceNode();
+            next = NOT_PREPARED;
     }
 
     /**
-     * Returns the payload node position without advancing.
+     * Skips forward to the given key: the next {@link #nextPayloadedNode()} returns the least entry greater than or
+     * equal to the key (strictly greater when admitPrefix = GREATER; ADMIT_PREFIXES is not supported) within the
+     * iterator's end bound. The walk restarts from the deepest node shared by the current position and the key.
+     * <p>
+     * The iterator never moves backwards: a key before the current position leaves it where it is, so that the
+     * entries are returned in order and at most once; a key equal to the entry last returned prepares that entry
+     * again, so it is returned a second time.
+     * Requires that the iterator is collecting bytes.
      */
-    protected long peekNode()
+    protected void skipTo(ByteComparable skipTo, LeftBoundTreatment admitPrefix)
     {
-        return next;
+        assert skipTo != null;
+        assert collector != null : "Cannot skip without collecting bytes";
+        // TODO: Figure out what you need to know to say if an earlier prefix would still be acceptable
+        // to support skipping with ADMIT_PREFIXES.
+        assert admitPrefix != LeftBoundTreatment.ADMIT_PREFIXES : "Skipping with ADMIT_PREFIXES is not supported";
+        if (stack == null)
+            return; // exhausted whole trie
+        ByteSource skipToBytes = skipTo.asComparableBytes(byteComparableVersion);
+        int pos;
+        int nextByte = skipToBytes.next();
+        final int collectedLength = collector.pos;
+        final byte[] collectedBytes = collector.bytes;
+        for (pos = 0; pos < collectedLength; ++pos)
+        {
+            // the trie is ordered by unsigned bytes, the values ByteSource produces
+            int collectedByte = collectedBytes[pos] & 0xFF;
+            if (nextByte != collectedByte)
+            {
+                if (nextByte < collectedByte)
+                    return;    // the position we are already advanced to is beyond skipTo
+                else
+                    break;     // matched a prefix of skipTo, now we need to advance through the rest of it
+            }
+            nextByte = skipToBytes.next();
+        }
+        int upLevels = collectedLength - pos;
+        IterationPosition stack = this.stack;
+        for (int i = 0; i < upLevels; ++i)
+            stack = stack.prev;
+        collector.pos = pos;
+
+        descendWith(nextByte, skipToBytes, stack.limit, stack.prev, stack.node, admitPrefix);
     }
 
-    /**
-     * Returns the position of the next node with payload contained in the iterated span.
-     */
-    protected long nextPayloadedNode()
+    private void descendWith(int skipToFirstByte, ByteSource skipToRest, int limitByte, IterationPosition stackPrev, long startNode, LeftBoundTreatment admitPrefix)
     {
-        long toReturn = next;
-        if (next != -1)
-            next = advanceNode();
-        return toReturn;
+        int childIndex;
+        long payloadedNode = NOT_PREPARED;
+        // Follow start position while we still have a prefix, stacking path and saving prefixes.
+        go(startNode);
+        while (true)
+        {
+            childIndex = search(skipToFirstByte);
+
+            // For a separator trie the latest payload met along the prefix is a potential match for start
+            payloadedNode = maybeCollectPayloadedNode(admitPrefix, childIndex, payloadedNode);
+
+            if (childIndex < 0)
+                break;
+
+            stackPrev = new IterationPosition(position, childIndex, limitByte, stackPrev);
+            if (collector != null)
+                collector.add(skipToFirstByte);
+            go(transition(childIndex)); // child index is positive, transition must exist
+
+            if (limitByte < 256)
+            {
+                if (skipToFirstByte == limitByte)
+                    limitByte = limit.next();
+                else if (skipToFirstByte < limitByte)
+                    limitByte = 256;
+                else // went beyond the limit
+                {
+                    stack = null;
+                    next = NONE;
+                    return;
+                }
+            }
+            skipToFirstByte = skipToRest.next();
+        }
+
+        childIndex = -1 - childIndex - 1;
+        stack = new IterationPosition(position, childIndex, limitByte, stackPrev);
+
+        // Advancing now gives us first match if we didn't find one already.
+        next = maybeAcceptPayloadedNode(admitPrefix, skipToFirstByte, payloadedNode);
     }
 
-    protected ByteComparable nextCollectedValue()
+    private long maybeAcceptPayloadedNode(LeftBoundTreatment admitPrefix, int trailingByte, long payloadedNode)
     {
-        assert collector != null : "Cannot get a collected value from a non-collecting iterator";
-        return collector.toByteComparable();
+        switch (admitPrefix)
+        {
+            case ADMIT_PREFIXES:
+                return payloadedNode;
+            case ADMIT_EXACT:
+                if (trailingByte == ByteSource.END_OF_STREAM && hasPayload())
+                    return position;
+                // else fall through
+            case GREATER:
+            default:
+                return NOT_PREPARED;
+        }
+    }
+
+    private long maybeCollectPayloadedNode(LeftBoundTreatment admitPrefix, int childIndex, long payloadedNode)
+    {
+        if (admitPrefix == LeftBoundTreatment.ADMIT_PREFIXES)
+        {
+            if (childIndex == 0 || childIndex == -1)
+            {
+                if (hasPayload())
+                    payloadedNode = position;
+            }
+            else
+            {
+                payloadedNode = NOT_PREPARED;
+            }
+        }
+        return payloadedNode;
     }
 
     protected long advanceNode()
@@ -226,7 +246,7 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Wal
                 if (collector != null)
                     collector.pop();
                 if (stack == null)        // exhausted whole trie
-                    return -1;
+                    return NONE;
                 go(stack.node);
                 continue;
             }

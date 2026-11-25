@@ -18,13 +18,25 @@
 package org.apache.cassandra.db;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import com.codahale.metrics.Histogram;
+import com.codahale.metrics.Snapshot;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.metrics.DecayingEstimatedHistogramReservoir;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.context.OperationContext;
+import org.apache.cassandra.service.context.OperationContextTracker;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -48,6 +60,16 @@ public class ReadExecutionController implements AutoCloseable
 
     private final RepairedDataInfo repairedDataInfo;
     private long oldestUnrepairedTombstone = Long.MAX_VALUE;
+    // The memtables opened by a read of a table that only purges repaired tombstones. Their min local deletion time goes
+    // down when they get older tombstones, which the read may see, so the read takes their current one
+    private Memtable openedMemtable;
+    private List<Memtable> otherOpenedMemtables;
+
+    private final Histogram sstablesScannedPerRowRead;
+
+    private ScannedTombstones scannedTombstones = ScannedTombstones.NONE;
+
+    private boolean mayNeedSkippedCells;
 
     ReadExecutionController(ReadCommand command,
                             OpOrder.Group baseOp,
@@ -67,6 +89,11 @@ public class ReadExecutionController implements AutoCloseable
         this.command = command;
         this.createdAtNanos = createdAtNanos;
 
+        // This is expensive to create, and since this is on the query hot path, we must only make it when we need it.
+        this.sstablesScannedPerRowRead = Tracing.isTracing()
+                ? new Histogram(new DecayingEstimatedHistogramReservoir(true))
+                : null;
+
         if (trackRepairedStatus)
         {
             DataLimits.Counter repairedReadCount = command.limits().newCounter(command.nowInSec(),
@@ -79,6 +106,9 @@ public class ReadExecutionController implements AutoCloseable
         {
             repairedDataInfo = RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO;
         }
+
+        if (Tracing.isTracing())
+            Tracing.instance.setRangeQuery(isRangeCommand());
     }
 
     public boolean isRangeCommand()
@@ -98,12 +128,54 @@ public class ReadExecutionController implements AutoCloseable
 
     long oldestUnrepairedTombstone()
     {
-        return oldestUnrepairedTombstone;
+        long oldest = oldestUnrepairedTombstone;
+        if (openedMemtable != null)
+            oldest = Math.min(oldest, openedMemtable.getMinLocalDeletionTime());
+        if (otherOpenedMemtables != null)
+        {
+            for (Memtable other : otherOpenedMemtables)
+                oldest = Math.min(oldest, other.getMinLocalDeletionTime());
+        }
+        return oldest;
+    }
+
+    void updateMinOldestUnrepairedTombstone(Memtable opened, boolean onlyPurgeRepairedTombstones)
+    {
+        if (!onlyPurgeRepairedTombstones)
+        {
+            updateMinOldestUnrepairedTombstone(opened.getMinLocalDeletionTime());
+        }
+        else if (openedMemtable == null)
+        {
+            openedMemtable = opened;
+        }
+        else if (openedMemtable != opened)
+        {
+            if (otherOpenedMemtables == null)
+                otherOpenedMemtables = new ArrayList<>(1);
+            if (!otherOpenedMemtables.contains(opened))
+                otherOpenedMemtables.add(opened);
+        }
     }
     
     void updateMinOldestUnrepairedTombstone(long candidate)
     {
         oldestUnrepairedTombstone = Math.min(oldestUnrepairedTombstone, candidate);
+    }
+
+    /**
+     * Lowers the oldest unrepaired tombstone to the min local deletion time of the memtables and unrepaired sstables
+     * of the view, for reads that build their purge before they read these sources.
+     */
+    void updateMinOldestUnrepairedTombstone(ColumnFamilyStore.ViewFragment view)
+    {
+        for (Memtable memtable : view.memtables)
+            updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+        for (SSTableReader sstable : view.sstables)
+        {
+            if (!sstable.isRepaired())
+                updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
+        }
     }
 
     boolean validForReadOn(ColumnFamilyStore cfs)
@@ -132,6 +204,8 @@ public class ReadExecutionController implements AutoCloseable
         ColumnFamilyStore indexCfs = maybeGetIndexCfs(command);
 
         long createdAtNanos = baseCfs.metric.topLocalReadQueryTime.isEnabled() ? clock.now() : NO_SAMPLING;
+
+        OperationContextTracker.start(OperationContext.FACTORY.forRead(command, baseCfs));
 
         if (indexCfs == null)
             return new ReadExecutionController(command, baseCfs.readOrdering.start(), baseCfs.metadata(), null, null, createdAtNanos, trackRepairedStatus);
@@ -166,6 +240,7 @@ public class ReadExecutionController implements AutoCloseable
                 if (indexController != null)
                     indexController.close();
             }
+            OperationContextTracker.endCurrent();
             throw e;
         }
     }
@@ -207,9 +282,21 @@ public class ReadExecutionController implements AutoCloseable
             }
         }
 
+        OperationContextTracker.endCurrent();
+
         if (createdAtNanos != NO_SAMPLING)
             addSample();
-    }
+
+        if (sstablesScannedPerRowRead != null)
+        {
+            Snapshot sstablesHistogram = sstablesScannedPerRowRead.getSnapshot();
+            Tracing.trace("Scanned {} rows; average {} sstables scanned per row with stdev {} and max {}",
+                          sstablesScannedPerRowRead.getCount(),
+                          sstablesHistogram.getMean(),
+                          sstablesHistogram.getStdDev(),
+                          sstablesHistogram.getMax());
+        }
+}
 
     public boolean isTrackingRepairedStatus()
     {
@@ -227,18 +314,88 @@ public class ReadExecutionController implements AutoCloseable
     {
         return repairedDataInfo.isConclusive();
     }
-    
+
     public RepairedDataInfo getRepairedDataInfo()
     {
         return repairedDataInfo;
     }
 
+    /**
+     * The read's count of the tombstones that an index searcher scans but doesn't return; {@link
+     * ScannedTombstones#NONE} for a read that counts no tombstones.
+     */
+    public ScannedTombstones scannedTombstones()
+    {
+        return scannedTombstones;
+    }
+
+    void setScannedTombstones(ScannedTombstones scannedTombstones)
+    {
+        this.scannedTombstones = scannedTombstones;
+    }
+
+    /**
+     * Counts what an index searcher scans but the read doesn't see against the read's tombstone thresholds, metrics and
+     * trace: the tombstones it drops, and those it holds until it knows whether it returns them.
+     */
+    public interface ScannedTombstones
+    {
+        ScannedTombstones NONE = new ScannedTombstones()
+        {
+            @Override
+            public void countDropped(DecoratedKey partitionKey, Unfiltered dropped)
+            {
+            }
+
+            @Override
+            public void checkHeld(DecoratedKey partitionKey, Unfiltered held, long heldTombstones)
+            {
+            }
+        };
+
+        /**
+         * Counts the tombstones of what the searcher drops in the given partition (see
+         * {@link ReadCommand#countedTombstones}), failing the read once there are too many.
+         */
+        void countDropped(DecoratedKey partitionKey, Unfiltered dropped);
+
+        /**
+         * Fails the read if counting the given number of tombstones, which the searcher holds for the given partition
+         * until it knows whether it returns them, would cross the failure threshold; {@code held} is the last of them.
+         */
+        void checkHeld(DecoratedKey partitionKey, Unfiltered held, long heldTombstones);
+    }
+
+    /**
+     * Whether sstables of the read skipped cells that a row merged with memtable data may need, see
+     * {@link ReadCommand#sstableColumnFilter}, since the last call.
+     */
+    boolean takeMayNeedSkippedCells()
+    {
+        boolean value = mayNeedSkippedCells;
+        mayNeedSkippedCells = false;
+        return value;
+    }
+
+    void setMayNeedSkippedCells()
+    {
+        mayNeedSkippedCells = true;
+    }
+
     private void addSample()
     {
-        String cql = command.toCQLString();
+        String cql = command.toCQLString(Redaction.REDACT);
         int timeMicros = (int) Math.min(TimeUnit.NANOSECONDS.toMicros(clock.now() - createdAtNanos), Integer.MAX_VALUE);
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(baseMetadata.id);
         if (cfs != null)
             cfs.metric.topLocalReadQueryTime.addSample(cql, timeMicros);
+    }
+
+    public void updateSstablesIteratedPerRow(int mergedSSTablesIterated)
+    {
+        if (sstablesScannedPerRowRead != null)
+        {
+            sstablesScannedPerRowRead.update(mergedSSTablesIterated);
+        }
     }
 }

@@ -18,82 +18,132 @@
 
 package org.apache.cassandra.index.sai.memory;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.function.Function;
+
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
-import org.apache.cassandra.index.sai.disk.v1.vector.PrimaryKeyWithScore;
+import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.index.sai.utils.MemtableOrdering;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 
 public interface MemtableIndex extends MemtableOrdering
 {
+    Memtable getMemtable();
+
     long writeCount();
 
-    long estimatedMemoryUsed();
+    long estimatedOnHeapMemoryUsed();
+
+    long estimatedOffHeapMemoryUsed();
 
     boolean isEmpty();
 
-    Memtable getMemtable();
-
+    // Returns the minimum indexed term in the combined memory indexes.
+    // This can be null if the indexed memtable was empty. Users of the
+    // {@code MemtableIndex} requiring a non-null minimum term should
+    // use the {@link MemtableIndex#isEmpty} method.
+    // Note: Individual index shards can return null here if the index
+    // didn't receive any terms within the token range of the shard
+    @Nullable
     ByteBuffer getMinTerm();
 
+    // Returns the maximum indexed term in the combined memory indexes.
+    // This can be null if the indexed memtable was empty. Users of the
+    // {@code MemtableIndex} requiring a non-null maximum term should
+    // use the {@link MemtableIndex#isEmpty} method.
+    // Note: Individual index shards can return null here if the index
+    // didn't receive any terms within the token range of the shard
+    @Nullable
     ByteBuffer getMaxTerm();
 
-    long index(DecoratedKey key, Clustering<?> clustering, ByteBuffer value);
+    void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup);
 
-    /** Implementation only for Vector Indexes */
-    default long update(DecoratedKey key, Clustering<?> clustering, ByteBuffer oldValue, ByteBuffer newValue)
+    /**
+     * Indexes the value of the given row, warning the client if it isn't (fully) indexed and is live in that row.
+     */
+    default void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup, Row row)
     {
-        throw new UnsupportedOperationException();
+        index(key, clustering, value, memtable, opGroup);
+    }
+
+    void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup);
+    void update(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Iterator<ByteBuffer> newValues, Memtable memtable, OpOrder.Group opGroup);
+
+    /**
+     * Updates the value of the given new row, warning the client if the new value isn't (fully) indexed and is live in
+     * that row.
+     */
+    default void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup, Row newRow)
+    {
+        update(key, clustering, oldValue, newValue, memtable, opGroup);
+    }
+
+    /**
+     * Updates the values of the given new row, warning the client if a new value isn't (fully) indexed and is live in
+     * that row.
+     */
+    default void update(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Iterator<ByteBuffer> newValues, Memtable memtable, OpOrder.Group opGroup, Row newRow)
+    {
+        update(key, clustering, oldValues, newValues, memtable, opGroup);
+    }
+
+    /** Removes a value the memtable no longer holds for a row (see {@link IndexContext#removeRowData}); not a write. */
+    default void remove(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, Memtable memtable, OpOrder.Group opGroup)
+    {
+        update(key, clustering, oldValue, null, memtable, opGroup);
+    }
+
+    /** Removes values the memtable no longer holds for a row (see {@link IndexContext#removeRowData}); not a write. */
+    default void remove(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Memtable memtable, OpOrder.Group opGroup)
+    {
+        update(key, clustering, oldValues, Collections.emptyIterator(), memtable, opGroup);
     }
 
     KeyRangeIterator search(QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange);
 
     /**
-     * Returns an iterator over the in-memory index in ascending term order.
-     * <p>
-     * Returned data may contain keys outside [minKey, maxKey]. The bounds
-     * are used for shard selection only; implementations without sharding may
-     * ignore them.
-     * <p>
-     * Callers should invoke this method only when the source Memtable is no longer accepting
-     * writes. Otherwise, concurrent inserts may be observed partway through iteration.
+     * Estimates the number of rows that would be returned by this index given the predicate.
+     * The estimate is intended for query plan optimization and is
+     * not guaranteed to be very accurate, but should be usually at the right
+     * level of magnitude. Being off by +/-50% is not a bug.
+     *
+     * @param expression predicate to match
+     * @return an approximate number of the matching rows
      */
-    Iterator<Pair<ByteComparable, Iterator<PrimaryKey>>> iterator(DecoratedKey min, DecoratedKey max);
+    long estimateMatchingRowsCount(Expression expression);
 
-    /** Implementation only for Vector Indexes */
-    default SegmentMetadata.ComponentMetadataMap writeDirect(IndexDescriptor indexDescriptor,
-                                                             IndexIdentifier indexIdentifier,
-                                                             Function<PrimaryKey, Integer> postingTransformer) throws IOException
+    Iterator<Pair<ByteComparable.Preencoded, List<MemoryIndex.PkWithFrequency>>> iterator(DecoratedKey min, DecoratedKey max);
+
+    static MemtableIndex createIndex(IndexContext indexContext, Memtable mt)
     {
-        throw new UnsupportedOperationException();
+        return indexContext.isVector() ? new VectorMemtableIndex(indexContext, mt) : new TrieMemtableIndex(indexContext, mt);
     }
 
-    @Override
-    default CloseableIterator<PrimaryKeyWithScore> orderBy(QueryContext queryContext, Expression orderer, AbstractBounds<PartitionPosition> keyRange)
-    {
-        throw new UnsupportedOperationException();
-    }
+    /**
+     * @return num of rows in the memtable index
+     */
+    int getRowCount();
 
-    @Override
-    default CloseableIterator<PrimaryKeyWithScore> orderResultsBy(QueryContext queryContext, List<PrimaryKey> results, Expression orderer)
-    {
-        throw new UnsupportedOperationException();
-    }
+    /**
+     * Approximate total count of terms in the memtable index.
+     * The count is approximate because some deletions are not accounted for in the current implementation.
+     *
+     * @return total count of terms for indexes rows.
+     */
+    long getApproximateTermCount();
 }

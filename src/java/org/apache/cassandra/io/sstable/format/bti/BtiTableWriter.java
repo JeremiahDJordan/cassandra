@@ -19,8 +19,11 @@ package org.apache.cassandra.io.sstable.format.bti;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
@@ -28,6 +31,9 @@ import com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -42,17 +48,28 @@ import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.OpenReason;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SortedTableWriter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat.Components;
+import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
+import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
+import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.TableMetadata;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
@@ -71,6 +88,12 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         super(builder, txn, owner);
     }
 
+    @VisibleForTesting
+    IndexWriter indexWriter()
+    {
+        return indexWriter;
+    }
+
     @Override
     protected TrieIndexEntry createRowIndexEntry(DecoratedKey key, DeletionTime partitionLevelDeletion, long finishResult) throws IOException
     {
@@ -82,25 +105,32 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         return entry;
     }
 
+    /**
+     * Opens a reader over what has been written so far.
+     *
+     * @param partitionIndex the partition index of the reader, not null. This method takes ownership of it as soon as
+     *                       it is called: it is handed to the returned reader, or closed if the open fails. Callers
+     *                       must therefore not do anything that can throw between obtaining the index and calling
+     *                       this method.
+     */
     @SuppressWarnings({ "resource", "RedundantSuppression" }) // dataFile is closed along with the reader
-    private BtiTableReader openInternal(OpenReason openReason, boolean isFinal, Supplier<PartitionIndex> partitionIndexSupplier)
+    private BtiTableReader openInternal(OpenReason openReason, long lengthOverride, PartitionIndex partitionIndex)
     {
         IFilter filter = null;
         FileHandle dataFile = null;
-        PartitionIndex partitionIndex = null;
         FileHandle rowIndexFile = null;
-
-        BtiTableReader.Builder builder = unbuildTo(new BtiTableReader.Builder(descriptor), true).setMaxDataAge(maxDataAge)
-                                                                                                .setSerializationHeader(header)
-                                                                                                .setOpenReason(openReason);
 
         try
         {
-            builder.setStatsMetadata(statsMetadata());
+            BtiTableReader.Builder builder = unbuildTo(new BtiTableReader.Builder(descriptor), true).setMaxDataAge(maxDataAge)
+                                                                                                    .setSerializationHeader(header)
+                                                                                                    .setOpenReason(openReason);
+            Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
+            builder.setStatsMetadata((StatsMetadata) finalMetadata.get(MetadataType.STATS));
+            builder.setCompactionMetadata(Optional.ofNullable((CompactionMetadata)finalMetadata.get(MetadataType.COMPACTION)));
 
-            partitionIndex = partitionIndexSupplier.get();
             rowIndexFile = indexWriter.rowIndexFHBuilder.complete();
-            dataFile = openDataFile(isFinal ? NO_LENGTH_OVERRIDE : dataWriter.getLastFlushOffset(), builder.getStatsMetadata());
+            dataFile = openDataFile(lengthOverride, builder.getStatsMetadata());
             filter = indexWriter.getFilterCopy();
 
             return builder.setPartitionIndex(partitionIndex)
@@ -113,8 +143,9 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         }
         catch (RuntimeException | Error ex)
         {
-            JVMStabilityInspector.inspectThrowable(ex);
             Throwables.closeNonNullAndAddSuppressed(ex, filter, dataFile, rowIndexFile, partitionIndex);
+            // last, as it rethrows some errors (e.g. OutOfMemoryError)
+            JVMStabilityInspector.inspectThrowable(ex);
             throw ex;
         }
     }
@@ -122,11 +153,24 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
     @Override
     public void openEarly(Consumer<SSTableReader> callWhenReady)
     {
-        long dataLength = dataWriter.position();
+        // Because the partition index writer is one partition behind, we want the file to stop at the start of the
+        // last partition that was written.
+        long dataLength = partitionWriter.getInitialPosition();
         indexWriter.buildPartial(dataLength, partitionIndex ->
         {
-            indexWriter.rowIndexFHBuilder.withLengthOverride(indexWriter.rowIndexWriter.getLastFlushOffset());
-            BtiTableReader reader = openInternal(OpenReason.EARLY, false, () -> partitionIndex);
+            // openInternal takes ownership of the partial partition index and closes it if the open fails; the only
+            // statement before it hands the index over is a plain setter of the file handle builder's length.
+            indexWriter.rowIndexWriter.updateFileHandle(indexWriter.rowIndexFHBuilder);
+            BtiTableReader reader;
+            try
+            {
+                reader = openInternal(OpenReason.EARLY, dataLength, partitionIndex);
+            }
+            finally
+            {
+                // also when the open failed: the index handles it completed may have cached partial chunks
+                indexWriter.invalidateChunkCacheIfTruncated();
+            }
             callWhenReady.accept(reader);
         });
     }
@@ -138,7 +182,6 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         indexWriter.complete(); // This will be called by completedPartitionIndex() below too, but we want it done now to
         // ensure outstanding openEarly actions are not triggered.
         dataWriter.sync();
-        indexWriter.rowIndexWriter.sync();
         // Note: Nothing must be written to any of the files after this point, as the chunk cache could pick up and
         // retain a partially-written page.
 
@@ -152,7 +195,24 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         if (maxDataAge < 0)
             maxDataAge = Clock.Global.currentTimeMillis();
 
-        return openInternal(openReason, true, indexWriter::completedPartitionIndex);
+        // If completedPartitionIndex() throws, there is no index to release; once it returns, openInternal owns it.
+        PartitionIndex partitionIndex;
+        try
+        {
+            partitionIndex = indexWriter.completedPartitionIndex();
+        }
+        catch (RuntimeException | Error e)
+        {
+            JVMStabilityInspector.inspectThrowable(e);
+            throw e;
+        }
+        return openInternal(openReason, NO_LENGTH_OVERRIDE, partitionIndex);
+    }
+
+    @Override
+    public void openResult(@javax.annotation.Nullable org.apache.cassandra.io.sstable.StorageHandler storageHandler)
+    {
+        txnProxy.openResult(storageHandler);
     }
 
     /**
@@ -169,18 +229,108 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         private DataPosition riMark;
         private DataPosition piMark;
 
+        @Nullable
+        private final ChunkCache chunkCache;
+        // set once resetAndTruncate has truncated the index files, see invalidateChunkCacheIfTruncated
+        private boolean truncated;
+
+        @Nullable
+        private final TableMetrics tableMetrics;
+
+        // Encryption-only metadata handed to the index FileHandle builders when encryption is enabled;
+        // the builders keep this same instance until FileHandle.Builder.complete() takes its own shared
+        // copy, so it must stay open for the writer's whole lifetime and be released on cleanup.
+        // Null when encryption is not used.
+        @Nullable
+        final CompressionMetadata indexEncryptionMetadata;
+
         IndexWriter(Builder b, SequentialWriter dataWriter)
         {
             super(b);
-            rowIndexWriter = new SequentialWriter(descriptor.fileFor(Components.ROW_INDEX), b.getIOOptions().writerOptions);
-            rowIndexFHBuilder = IndexComponent.fileBuilder(Components.ROW_INDEX, b).withMmappedRegionsCache(b.getMmappedRegionsCache());
-            partitionIndexWriter = new SequentialWriter(descriptor.fileFor(Components.PARTITION_INDEX), b.getIOOptions().writerOptions);
-            partitionIndexFHBuilder = IndexComponent.fileBuilder(Components.PARTITION_INDEX, b).withMmappedRegionsCache(b.getMmappedRegionsCache());
-            partitionIndex = new PartitionIndexBuilder(partitionIndexWriter, partitionIndexFHBuilder);
-            // register listeners to be alerted when the data files are flushed
-            partitionIndexWriter.setPostFlushListener(partitionIndex::markPartitionIndexSynced);
-            rowIndexWriter.setPostFlushListener(partitionIndex::markRowIndexSynced);
-            dataWriter.setPostFlushListener(partitionIndex::markDataSynced);
+            chunkCache = b.getChunkCache();
+
+            // The indexes are encrypted with the encryptor of the parameters the data file is written with: those
+            // are the ones stored in the compression info file, which readers take the index encryptor from. They
+            // may differ from the table's schema parameters, as the data writer's are chosen by the pluggable
+            // CompressionParams.Selector (forFlush/forCompaction).
+            TableMetadata metadata = b.getTableMetadataRef().getLocal();
+            CompressionParams params = dataParams(dataWriter, b.getComponents().contains(SSTableFormat.Components.COMPRESSION_INFO));
+            ICompressor compressor = params.getSstableCompressor();
+            ICompressor encryptor = compressor != null && b.descriptor.version.indicesAreEncrypted() ? compressor.encryptionOnly()
+                                                                                                     : null;
+            // Build into locals so that a failure partway through construction can release whatever was
+            // already created: SortedTableWriter's constructor only sees a null indexWriter in that case
+            // and cannot close any of it (including the bloom filter created by the super constructor).
+            CompressionMetadata encryptionMetadata = null;
+            SequentialWriter riWriter = null;
+            SequentialWriter piWriter = null;
+            PartitionIndexBuilder pIndexBuilder = null;
+            try
+            {
+                if (encryptor != null)
+                {
+                    // Create encrypted writers and configure FileHandle builders for encryption. The index
+                    // encryption helper always configures encryption here: its condition (indices encrypted and a
+                    // compressor with an encryption-only part) is the one that made encryptor non-null.
+                    encryptionMetadata = CompressionMetadata.encryptedOnly(params);
+                    riWriter = new EncryptedSequentialWriter(descriptor.fileFor(Components.ROW_INDEX),
+                                                             b.getIOOptions().writerOptions,
+                                                             encryptor);
+                    rowIndexFHBuilder = BtiTableReaderLoadingBuilder.withIndexEncryption(IndexComponent.fileBuilder(Components.ROW_INDEX, b, b.operationType)
+                                                                                                       .withMmappedRegionsCache(b.getMmappedRegionsCache()),
+                                                                                         descriptor,
+                                                                                         encryptionMetadata);
+
+                    piWriter = new EncryptedSequentialWriter(descriptor.fileFor(Components.PARTITION_INDEX),
+                                                             b.getIOOptions().writerOptions,
+                                                             encryptor);
+                    partitionIndexFHBuilder = BtiTableReaderLoadingBuilder.withIndexEncryption(IndexComponent.fileBuilder(Components.PARTITION_INDEX, b, b.operationType)
+                                                                                                             .withMmappedRegionsCache(b.getMmappedRegionsCache()),
+                                                                                               descriptor,
+                                                                                               encryptionMetadata);
+                }
+                else
+                {
+                    // Create regular writers
+                    riWriter = new SequentialWriter(descriptor.fileFor(Components.ROW_INDEX), b.getIOOptions().writerOptions);
+                    rowIndexFHBuilder = IndexComponent.fileBuilder(Components.ROW_INDEX, b, b.operationType)
+                                                      .withMmappedRegionsCache(b.getMmappedRegionsCache());
+                    piWriter = new SequentialWriter(descriptor.fileFor(Components.PARTITION_INDEX), b.getIOOptions().writerOptions);
+                    partitionIndexFHBuilder = IndexComponent.fileBuilder(Components.PARTITION_INDEX, b, b.operationType)
+                                                            .withMmappedRegionsCache(b.getMmappedRegionsCache());
+                }
+                pIndexBuilder = new PartitionIndexBuilder(piWriter, partitionIndexFHBuilder, descriptor.version.getByteComparableVersion());
+
+                // register listeners to be alerted when the data files are flushed
+                piWriter.setPostFlushListener(pIndexBuilder::markPartitionIndexSynced);
+                riWriter.setPostFlushListener(pIndexBuilder::markRowIndexSynced);
+                dataWriter.setPostFlushListener(pIndexBuilder::markDataSynced);
+            }
+            catch (RuntimeException | Error ex)
+            {
+                Throwables.closeNonNullAndAddSuppressed(ex, pIndexBuilder, piWriter, riWriter, encryptionMetadata, bf);
+                throw ex;
+            }
+            indexEncryptionMetadata = encryptionMetadata;
+            rowIndexWriter = riWriter;
+            partitionIndexWriter = piWriter;
+            partitionIndex = pIndexBuilder;
+
+            // Everything from here on must not throw and must not open further resources: a failure past
+            // the catch above would leak all of the above, since this instance never reaches the caller
+            // and doPostCleanup never runs. In particular the bloom filter memory accounting must stay
+            // last -- doPostCleanup's matching decrement does not run on the construction-failure path,
+            // so the increment may only happen once construction can no longer fail.
+
+            // The per-table bloom filter memory is tracked when:
+            // 1. Periodic early open: Opens incomplete sstables when size threshold is hit during writing.
+            //    The BF memory usage is tracked via Tracker.
+            // 2. Completion early open: Opens completed sstables when compaction results in multiple sstables.
+            //    The BF memory usage is tracked via Tracker.
+            // 3. A new sstable is first created here if early-open is not enabled.
+            tableMetrics = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB() <= 0 ? ColumnFamilyStore.metricsForIfPresent(metadata.id) : null;
+            if (tableMetrics != null && bf != null)
+                tableMetrics.inFlightBloomFilterOffHeapMemoryUsed.getAndAdd(bf.offHeapSize());
         }
 
         public long append(DecoratedKey key, AbstractRowIndexEntry indexEntry) throws IOException
@@ -229,19 +379,66 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
             // we can't un-set the bloom filter addition, but extra keys in there are harmless.
             // we can't reset dbuilder either, but that is the last thing called in after append, so
             // we assume that if that worked then we won't be trying to reset.
+            // A reset within the writer's buffer changes nothing on disk. Otherwise the writer truncates the file
+            // (which moves its last flush offset back) and rewrites the chunk containing the mark.
+            long riFlushed = rowIndexWriter.getLastFlushOffset();
+            long piFlushed = partitionIndexWriter.getLastFlushOffset();
             rowIndexWriter.resetAndTruncate(riMark);
             partitionIndexWriter.resetAndTruncate(piMark);
+            if (rowIndexWriter.getLastFlushOffset() == riFlushed && partitionIndexWriter.getLastFlushOffset() == piFlushed)
+                return;
+
+            // A reader opened early may have cached the chunk containing the mark, and the cache would serve that
+            // stale content to the handles opened later (as the final reader's) for the same file. Give the files a
+            // fresh id in the chunk cache so that handles opened from now on do not see what was cached before.
+            // Handles already open keep the old id, but they only read the index entries of partitions written
+            // before the mark, which the truncation does not change.
+            truncated = true;
+            invalidateChunkCache();
+        }
+
+        /**
+         * After a truncation, a plain (unencrypted) index writer flushes at positions that are no longer aligned to
+         * the chunk size, so a reader opened early at such a boundary may cache a partial last chunk that later
+         * handles for the same file would be served. Called after each early open, this makes the handles opened
+         * later use a fresh chunk cache id. Without truncations flushes are aligned and cached chunks are shared.
+         */
+        void invalidateChunkCacheIfTruncated()
+        {
+            if (truncated)
+                invalidateChunkCache();
+        }
+
+        /**
+         * Opens a handle on what was flushed of the row index so far, like an early open does.
+         */
+        @VisibleForTesting
+        FileHandle openRowIndexHandle()
+        {
+            rowIndexWriter.updateFileHandle(rowIndexFHBuilder);
+            return rowIndexFHBuilder.complete();
+        }
+
+        private void invalidateChunkCache()
+        {
+            // This assumes that the index file handles use the builder's chunk cache, as the default StorageProvider
+            // does. A provider substituting another cache in primaryIndexWriteTimeFileHandleBuilderFor must
+            // invalidate that one itself (ChunkCache.invalidateFile only affects the instance it is called on).
+            if (chunkCache == null)
+                return;
+            chunkCache.invalidateFile(descriptor.fileFor(Components.ROW_INDEX));
+            chunkCache.invalidateFile(descriptor.fileFor(Components.PARTITION_INDEX));
         }
 
         protected void doPrepare()
         {
             flushBf();
 
-            // truncate index file
-            rowIndexWriter.prepareToCommit();
-            rowIndexFHBuilder.withLengthOverride(rowIndexWriter.getLastFlushOffset());
-
             complete();
+
+            // release channels and file buffers
+            rowIndexWriter.prepareToCommit();
+            partitionIndexWriter.prepareToCommit();
         }
 
         void complete() throws FSWriteError
@@ -251,6 +448,9 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
 
             try
             {
+                rowIndexWriter.sync();
+                rowIndexWriter.updateFileHandle(rowIndexFHBuilder);
+
                 partitionIndex.complete();
                 partitionIndexCompleted = true;
             }
@@ -263,11 +463,9 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         PartitionIndex completedPartitionIndex()
         {
             complete();
-            rowIndexFHBuilder.withLengthOverride(NO_LENGTH_OVERRIDE);
-            partitionIndexFHBuilder.withLengthOverride(NO_LENGTH_OVERRIDE);
             try
             {
-                return PartitionIndex.load(partitionIndexFHBuilder, metadata.getLocal().partitioner, false);
+                return PartitionIndex.load(partitionIndexFHBuilder, metadata.getLocal().partitioner, false, descriptor.version.getByteComparableVersion());
             }
             catch (IOException e)
             {
@@ -288,7 +486,9 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         @Override
         protected Throwable doPostCleanup(Throwable accumulate)
         {
-            return Throwables.close(accumulate, bf, partitionIndex, rowIndexWriter, partitionIndexWriter);
+            if (tableMetrics != null && bf != null)
+                tableMetrics.inFlightBloomFilterOffHeapMemoryUsed.getAndAdd(-bf.offHeapSize());
+            return Throwables.close(accumulate, bf, partitionIndex, rowIndexWriter, partitionIndexWriter, indexEncryptionMetadata);
         }
     }
 
@@ -326,6 +526,12 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         }
 
         @Override
+        protected OperationType getOperationType()
+        {
+            return ensuringInBuildInternalContext(operationType);
+        }
+
+        @Override
         protected SequentialWriter openDataWriter()
         {
             checkState(!dataWriterOpened, "Data writer has been already opened.");
@@ -335,7 +541,6 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
                                                                           getIOOptions().writerOptions,
                                                                           getMetadataCollector(),
                                                                           ensuringInBuildInternalContext(operationType),
-                                                                          getIOOptions().flushCompression,
                                                                           getCompressionDictionaryManager());
             dataWriterOpened = true;
 
@@ -387,7 +592,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
             }
             catch (RuntimeException | Error ex)
             {
-                Throwables.closeAndAddSuppressed(ex, mmappedRegionsCache);
+                Throwables.closeNonNullAndAddSuppressed(ex, mmappedRegionsCache);
                 throw ex;
             }
             finally

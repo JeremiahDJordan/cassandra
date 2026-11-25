@@ -18,62 +18,86 @@
 
 package org.apache.cassandra.index.sai.view;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
-import org.apache.cassandra.index.sai.disk.SSTableIndex;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.plan.Expression;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
 import org.apache.cassandra.io.sstable.Descriptor;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.Interval;
+import org.apache.cassandra.utils.IntervalTree;
 
-/**
- * The View is an immutable, point in time, view of the avalailable {@link SSTableIndex}es for an index.
- * <p>
- * The view maintains a {@link RangeTermTree} for querying the view by value range. This is used by the
- * {@link org.apache.cassandra.index.sai.plan.QueryViewBuilder} to select the set of {@link SSTableIndex}es
- * to perform a query without needing to query indexes that are known not to contain to the requested
- * expression value range.
- */
 public class View implements Iterable<SSTableIndex>
 {
     private final Map<Descriptor, SSTableIndex> view;
+    private final AtomicInteger references = new AtomicInteger(1);
+    private volatile boolean indexWasDropped;
 
-    private final RangeTermTree rangeTermTree;
+    private final TermTree termTree;
+    private final AbstractType<?> keyValidator;
+    private final IntervalTree<Key, SSTableIndex, Interval<Key, SSTableIndex>> keyIntervalTree;
 
-    public View(IndexTermType indexTermType, Collection<SSTableIndex> indexes)
+    /**
+     * Construct a threadsafe view.
+     * @param context the index context
+     * @param indexes the indexes. Note that the referencing logic for these indexes is handled
+     *                outside of this constructor and all indexes are assumed to have been referenced already.
+     *                The view will release the indexes when it is finally released.
+     */
+    public View(IndexContext context, Collection<SSTableIndex> indexes)
     {
         this.view = new HashMap<>();
+        this.keyValidator = context.keyValidator();
 
-        RangeTermTree.Builder rangeTermTreeBuilder = new RangeTermTree.Builder(indexTermType);
+        AbstractType<?> validator = context.getValidator();
 
+        TermTree.Builder termTreeBuilder = new RangeTermTree.Builder(validator);
+
+        List<Interval<Key, SSTableIndex>> keyIntervals = new ArrayList<>();
         for (SSTableIndex sstableIndex : indexes)
         {
             this.view.put(sstableIndex.getSSTable().descriptor, sstableIndex);
-            // Skip vector indexes, since they are scatter gather for all terms. Skip empty indexes since they
-            // cannot be inserted into the tree due to the lack of min and max terms.
-            if (!indexTermType.isVector() && sstableIndex.getRowCount() > 0)
-                rangeTermTreeBuilder.add(sstableIndex);
+            if (!sstableIndex.getIndexContext().isVector())
+                termTreeBuilder.add(sstableIndex);
+
+            keyIntervals.add(Interval.create(new Key(sstableIndex.minKey()),
+                                             new Key(sstableIndex.maxKey()),
+                                             sstableIndex));
         }
 
-        this.rangeTermTree = rangeTermTreeBuilder.build();
+        this.termTree = termTreeBuilder.build();
+        this.keyIntervalTree = IntervalTree.build(keyIntervals);
     }
 
     /**
      * Search for a list of {@link SSTableIndex}es that contain values within
-     * the value range requested in the {@link Expression}
+     * the value range requested in the {@link Expression}. Expressions associated with ORDER BY are not
+     * expected, and will throw an exception.
      */
-    public Collection<SSTableIndex> match(Expression expression)
+    public Set<SSTableIndex> match(Expression expression)
     {
-        if (expression.getIndexOperator() == Expression.IndexOperator.ANN)
-            return getIndexes();
-
-        return rangeTermTree.search(expression);
+        if (expression.getOp() == Expression.Op.ORDER_BY)
+            throw new IllegalArgumentException("ORDER BY expression is not supported");
+        if (expression.getOp() == Expression.Op.BOUNDED_ANN || expression.getOp().isNonEquality())
+            return new HashSet<>(getIndexes());
+        return termTree.search(expression);
     }
 
-    @Override
+    public List<SSTableIndex> match(DecoratedKey minKey, DecoratedKey maxKey)
+    {
+        return keyIntervalTree.search(Interval.create(new Key(minKey), new Key(maxKey), null));
+    }
+
     public Iterator<SSTableIndex> iterator()
     {
         return view.values().iterator();
@@ -84,9 +108,35 @@ public class View implements Iterable<SSTableIndex>
         return view.values();
     }
 
-    public boolean containsSSTable(SSTableReader sstable)
+    public boolean reference()
     {
-        return view.containsKey(sstable.descriptor);
+        while (true)
+        {
+            int n = references.get();
+            if (n <= 0)
+                return false;
+            if (references.compareAndSet(n, n + 1))
+            {
+                return true;
+            }
+        }
+    }
+
+    public void release()
+    {
+        int n = references.decrementAndGet();
+        if (n == 0)
+            if (indexWasDropped)
+                view.values().forEach(SSTableIndex::markIndexDropped);
+            else
+                view.values().forEach(SSTableIndex::release);
+    }
+
+    public void markIndexWasDropped()
+    {
+        // This ordering allows us to guarantee that in flight queries will not be interrupted in problematic ways.
+        indexWasDropped = true;
+        release();
     }
 
     public int size()
@@ -94,9 +144,63 @@ public class View implements Iterable<SSTableIndex>
         return view.size();
     }
 
+    /**
+     * Tells if an index for the given sstable exists.
+     * It's equivalent to {@code getSSTableIndex(descriptor) != null }.
+     * @param descriptor identifies the sstable
+     */
+    public boolean containsSSTableIndex(Descriptor descriptor)
+    {
+        return view.containsKey(descriptor);
+    }
+
+    /**
+     * Tells if the view is aware of the given sstable.
+     * @param descriptor identifies the sstable
+     */
+    public boolean isAwareOfSSTable(Descriptor descriptor)
+    {
+        return view.containsKey(descriptor);
+    }
+
+    /**
+     * Get the SSTableIndex for the given sstable descriptor
+     * @param descriptor identifies the sstable
+     * @return the SSTableIndex or null if not found
+     */
+    public SSTableIndex getSSTableIndex(Descriptor descriptor)
+    {
+        return view.get(descriptor);
+    }
+
+    /**
+     * This is required since IntervalTree doesn't support custom Comparator
+     * implementations and relied on items to be comparable which "raw" keys are not.
+     */
+    private static class Key implements Comparable<Key>
+    {
+        private final DecoratedKey key;
+
+        public Key(DecoratedKey key)
+        {
+            this.key = key;
+        }
+
+        public int compareTo(Key o)
+        {
+            if (key == null && o.key == null)
+                return 0;
+            if (key == null)
+                return -1;
+            if (o.key == null)
+                return 1;
+            return key.compareTo(o.key);
+        }
+    }
+
     @Override
     public String toString()
     {
-        return String.format("View{view=%s}", view);
+        return String.format("View{view=%s, keyValidator=%s, keyIntervalTree=%s}", view, keyValidator, keyIntervalTree);
     }
 }

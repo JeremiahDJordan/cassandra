@@ -27,10 +27,12 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.primitives.Longs;
 
 import org.apache.cassandra.db.TypeSizes;
@@ -42,6 +44,7 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
@@ -49,6 +52,8 @@ import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.io.util.SafeMemory;
+import org.apache.cassandra.io.util.SliceDescriptor;
+import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
@@ -61,25 +66,111 @@ import org.apache.cassandra.utils.concurrent.WrappedSharedCloseable;
  */
 public class CompressionMetadata extends WrappedSharedCloseable
 {
-    // dataLength can represent either the true length of the file
-    // or some shorter value, in the case we want to impose a shorter limit on readers
-    // (when early opening, we want to ensure readers cannot read past fully written sections)
+    /**
+     * This class extends Memory.LongArray in order to record the memory usage.
+     */
+    public static class ChunkOffsetMemory extends Memory.LongArray
+    {
+
+        public ChunkOffsetMemory(long size)
+        {
+            super(size);
+        }
+
+        public ChunkOffsetMemory(SafeMemory memory, long cnt)
+        {
+            super(memory, cnt);
+        }
+    }
+
+    /**
+     * Compatibility adapter for callers that construct metadata with the legacy {@link ChunkOffsetMemory} type.
+     */
+    private static final class LegacyChunkOffsets implements CompressionChunkOffsets
+    {
+        private final ChunkOffsetMemory offsets;
+        private final long compressedFileLength;
+
+        private LegacyChunkOffsets(ChunkOffsetMemory offsets, long compressedFileLength)
+        {
+            this.offsets = offsets;
+            this.compressedFileLength = compressedFileLength;
+        }
+
+        public long get(int index)
+        {
+            return offsets.get(index);
+        }
+
+        public int size()
+        {
+            return Math.toIntExact(offsets.size());
+        }
+
+        public long offHeapMemoryUsed()
+        {
+            return offsets.memoryUsed();
+        }
+
+        public void addTo(Ref.IdentityCollection identities)
+        {
+            if (offsets.memory != null)
+                identities.add(offsets.memory);
+        }
+
+        public long compressedFileLength()
+        {
+            return compressedFileLength;
+        }
+
+        public void close()
+        {
+            NATIVE_MEMORY_USAGE.addAndGet(-offsets.memoryUsed());
+            offsets.close();
+        }
+    }
+
+    public static final AtomicLong NATIVE_MEMORY_USAGE = new AtomicLong(0);
+    /**
+     * DataLength can represent either the true length of the file
+     * or some shorter value, in the case we want to impose a shorter limit on readers
+     * (when early opening, we want to ensure readers cannot read past fully written sections).
+     * If zero copy metadata is present, this is the uncompressed length of the partial data file.
+     */
     public final long dataLength;
+
+    /**
+     * Length of the compressed file in bytes. This refers to the partial file length if zero copy metadata is present.
+     */
     public final long compressedFileLength;
-    private final Memory chunkOffsets;
-    public final long chunkOffsetsSize;
+
+    /**
+     * Offsets of consecutive chunks in the (compressed) data file. The length of this array is equal to the number of
+     * chunks. Each item is of Long type, thus 8 bytes long. Note that even if we deal with a partial data file (zero
+     * copy metadata is present), we store offsets of all chunks for the original (compressed) data file.
+     */
+    private final CompressionChunkOffsets chunkOffsets;
     public final File chunksIndexFile;
     public final CompressionParams parameters;
     @Nullable // null when no dictionary
     private final CompressionDictionary compressionDictionary;
     private volatile ICompressor resolvedCompressor;
 
-    @VisibleForTesting
-    public static CompressionMetadata open(File chunksIndexFile,
-                                           long compressedLength,
-                                           boolean hasMaxCompressedSize)
+    /**
+     * The length of the chunk in bits. The chunk length must be a power of 2, so this is the number of trailing zeros
+     * in the chunk length.
+     */
+    private final int chunkLengthBits;
+
+    /**
+     * If we don't want to load the all offsets into memory, for example when we deal with a slice, this is the index of
+     * the first offset we loaded.
+     */
+    private final int startChunkIndex;
+
+    public static CompressionMetadata open(File chunksIndexFile, long compressedLength, boolean hasMaxCompressedSize)
     {
-        return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, null);
+        return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, SliceDescriptor.NONE);
     }
 
     @VisibleForTesting
@@ -88,37 +179,183 @@ public class CompressionMetadata extends WrappedSharedCloseable
                                            boolean hasMaxCompressedSize,
                                            @Nullable CompressionDictionaryManager compressionDictionaryManager)
     {
+        return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, SliceDescriptor.NONE, CompressionMetadataReaderType.READ_TIME, compressionDictionaryManager);
+    }
+
+    /**
+     * Create a CompressionMetadata for encryption-only (no compression) files, i.e. files written by
+     * {@link EncryptedSequentialWriter}, which carries nothing but the compression parameters (and thus the
+     * encryptor).
+     * <p>
+     * The returned instance has no chunk offsets ({@link #hasOffsets()} and {@link #isEncryptionOnly()} return
+     * respectively {@code false} and {@code true}), and its {@link #dataLength} and {@link #compressedFileLength}
+     * are {@code -1}: every accessor that needs the chunk offsets ({@link #chunkFor(long)},
+     * {@link #getTotalSizeForSections(Collection)}, {@link #getChunksForSections(Collection)}) throws
+     * {@link IllegalStateException}. The instance is only valid together with
+     * {@link org.apache.cassandra.io.util.FileHandle.Builder#encryptionOnly()}, which reads the file through an
+     * {@link org.apache.cassandra.io.util.EncryptedChunkReader} and takes the lengths from the file itself.
+     * It allocates no off-heap memory.
+     *
+     * @param compressionParams The compression parameters containing the encryptor
+     * @return A CompressionMetadata instance suitable for encryption-only files
+     */
+    public static CompressionMetadata encryptedOnly(CompressionParams compressionParams)
+    {
+        int chunkLength = EncryptedSequentialWriter.CHUNK_SIZE;
+        int chunkLengthBits = Integer.numberOfTrailingZeros(chunkLength);
+
+        return new CompressionMetadata(null, // chunksIndexFile
+                compressionParams,
+                                       (CompressionChunkOffsets) null,
+                -1L,
+                -1L,
+                chunkLengthBits,
+                0,
+                (Ref<? extends CompressionDictionary>) null);
+    }
+
+    /**
+     * Reads only the header of a compression info file and returns the compression parameters, without loading any
+     * chunk offsets.
+     * <p>
+     * Callers that need nothing but {@link CompressionParams} should use this rather than
+     * {@link #open(File, long, boolean)}: it allocates no off-heap memory, opens no channel for the offsets, creates
+     * no ref-counted resource to release, and reads only the first few bytes of the file.
+     *
+     * @param chunksIndexFile      the compression info file
+     * @param hasMaxCompressedSize whether the file stores the max compressed length, i.e.
+     *                             {@code descriptor.version.hasMaxCompressedLength()}. Passing the wrong value
+     *                             misaligns the stream for everything that follows the parameters.
+     * @param readerType           {@link CompressionMetadataReaderType#WRITE_TIME} when the file is read while the
+     *                             sstable is still being written and may not have been uploaded to remote storage yet
+     */
+    public static CompressionParams readCompressionParams(File chunksIndexFile, boolean hasMaxCompressedSize,
+                                                          CompressionMetadataReaderType readerType)
+    {
+        try (FileInputStreamPlus inputStream = openInputStream(chunksIndexFile, readerType))
+        {
+            return readParams(new TrackedDataInputPlus(inputStream), hasMaxCompressedSize);
+        }
+        catch (FileNotFoundException | NoSuchFileException e)
+        {
+            throw new RuntimeException(e);
+        }
+        catch (IOException e)
+        {
+            throw new CorruptSSTableException(e, chunksIndexFile);
+        }
+    }
+
+    /**
+     * Reads the parameters section of a compression info file, leaving the stream positioned just after it.
+     */
+    private static CompressionParams readParams(TrackedDataInputPlus stream, boolean hasMaxCompressedSize) throws IOException
+    {
+        String compressorName = stream.readUTF();
+        int optionCount = stream.readInt();
+        Map<String, String> options = new HashMap<>(optionCount);
+        for (int i = 0; i < optionCount; ++i)
+        {
+            String key = stream.readUTF();
+            String value = stream.readUTF();
+            options.put(key, value);
+        }
+        int chunkLength = stream.readInt();
+        int maxCompressedSize = Integer.MAX_VALUE;
+        if (hasMaxCompressedSize)
+            maxCompressedSize = stream.readInt();
+
+        try
+        {
+            return new CompressionParams(compressorName, chunkLength, maxCompressedSize, options);
+        }
+        catch (ConfigurationException e)
+        {
+            throw new RuntimeException("Cannot create CompressionParams for stored parameters", e);
+        }
+    }
+
+    @VisibleForTesting
+    public static CompressionMetadata open(File chunksIndexFile, long compressedLength, boolean hasMaxCompressedSize, SliceDescriptor sliceDescriptor)
+    {
+        return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, sliceDescriptor, CompressionMetadataReaderType.READ_TIME);
+    }
+
+    /**
+     * Same as {@link #open(File, long, boolean, SliceDescriptor)} but with an explicit reader type. Pass
+     * {@link CompressionMetadataReaderType#WRITE_TIME} when the compression info file is read while the sstable is
+     * still being written: in CNDB the file may not have been uploaded to remote storage yet, so it has to be read
+     * through {@link org.apache.cassandra.io.storage.StorageProvider#writeTimeReadFileChannelFor(File)} rather than
+     * through a plain local channel.
+     */
+    public static CompressionMetadata open(File chunksIndexFile, long compressedLength, boolean hasMaxCompressedSize,
+                                           SliceDescriptor sliceDescriptor, CompressionMetadataReaderType readerType)
+    {
+        return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, sliceDescriptor, readerType, null);
+    }
+
+    public static CompressionMetadata open(File chunksIndexFile, long compressedLength, boolean hasMaxCompressedSize,
+                                           SliceDescriptor sliceDescriptor, CompressionMetadataReaderType readerType,
+                                           @Nullable CompressionDictionaryManager compressionDictionaryManager)
+    {
+        long uncompressedOffset = sliceDescriptor.exists() ? sliceDescriptor.sliceStart : 0;
+        long uncompressedLength = sliceDescriptor.exists() ? sliceDescriptor.dataEnd - sliceDescriptor.sliceStart : -1;
+
         CompressionParams parameters;
         long dataLength;
-        Memory chunkOffsets;
+        CompressionChunkOffsets chunkOffsets;
+        long compressedFileLength;
+        int chunkLengthBits;
+        int startChunkIndex;
         Ref<? extends CompressionDictionary> compressionDictionaryRef = null;
 
-        try (FileInputStreamPlus stream = chunksIndexFile.newInputStream())
+        try (FileInputStreamPlus inputStream = openInputStream(chunksIndexFile, readerType))
         {
-            String compressorName = stream.readUTF();
-            int optionCount = stream.readInt();
-            Map<String, String> options = new HashMap<>(optionCount);
-            for (int i = 0; i < optionCount; ++i)
+            TrackedDataInputPlus stream = new TrackedDataInputPlus(inputStream);
+            parameters = readParams(stream, hasMaxCompressedSize);
+            int chunkLength = parameters.chunkLength();
+
+            if (compressedLength < 0)
             {
-                String key = stream.readUTF();
-                String value = stream.readUTF();
-                options.put(key, value);
-            }
-            int chunkLength = stream.readInt();
-            int maxCompressedSize = Integer.MAX_VALUE;
-            if (hasMaxCompressedSize)
-                maxCompressedSize = stream.readInt();
-            try
-            {
-                parameters = new CompressionParams(compressorName, chunkLength, maxCompressedSize, options);
-            }
-            catch (ConfigurationException e)
-            {
-                throw new RuntimeException("Cannot create CompressionParams for stored parameters", e);
+                // This is a request to only read the encryption configuration. Do not read the chunk offsets.
+                return encryptedOnly(parameters);
             }
 
-            dataLength = stream.readLong();
-            chunkOffsets = readChunkOffsets(stream);
+            assert Integer.bitCount(chunkLength) == 1;
+            chunkLengthBits = Integer.numberOfTrailingZeros(chunkLength);
+            long readDataLength = stream.readLong();
+            dataLength = uncompressedLength >= 0 ? uncompressedLength : readDataLength;
+
+            startChunkIndex = Math.toIntExact(uncompressedOffset >> chunkLengthBits);
+            assert uncompressedOffset == (long) startChunkIndex << chunkLengthBits;
+
+            int endChunkIndex = Math.toIntExact((uncompressedOffset + dataLength - 1) >> chunkLengthBits) + 1;
+
+            final int chunkCount;
+            try
+            {
+                chunkCount = stream.readInt();
+                if (chunkCount < 0)
+                    throw new IOException("Compressed file with a negative chunk count encountered: " + chunksIndexFile);
+            }
+            catch (IOException e)
+            {
+                throw new FSReadError(e, chunksIndexFile.toPath());
+            }
+
+            long offsetsStart = stream.getBytesRead();
+            chunkOffsets = CompressionChunkOffsetsFactory.instance.getInstance(chunksIndexFile,
+                                                                                stream,
+                                                                                offsetsStart,
+                                                                                startChunkIndex,
+                                                                                endChunkIndex,
+                                                                                chunkCount,
+                                                                                compressedLength,
+                                                                                readerType);
+            compressedFileLength = chunkOffsets.compressedFileLength();
+
+            // the compression dictionary, if any, follows the chunk offsets
+            stream.skipBytesFully(Math.toIntExact(offsetsStart + (long) chunkCount * Long.BYTES - stream.getBytesRead()));
             compressionDictionaryRef = CompressionDictionary.deserialize(stream, compressionDictionaryManager);
         }
         catch (FileNotFoundException | NoSuchFileException e)
@@ -133,9 +370,14 @@ public class CompressionMetadata extends WrappedSharedCloseable
             throw new CorruptSSTableException(e, chunksIndexFile);
         }
 
-        return new CompressionMetadata(chunksIndexFile, parameters,
-                                       chunkOffsets, chunkOffsets.size(), dataLength,
-                                       compressedLength, compressionDictionaryRef);
+        return new CompressionMetadata(chunksIndexFile, parameters, chunkOffsets, dataLength, compressedFileLength, chunkLengthBits, startChunkIndex, compressionDictionaryRef);
+    }
+
+    private static FileInputStreamPlus openInputStream(File chunksIndexFile, CompressionMetadataReaderType readerType) throws IOException
+    {
+        if (readerType == CompressionMetadataReaderType.WRITE_TIME)
+            return new FileInputStreamPlus(StorageProvider.instance.writeTimeReadFileChannelFor(chunksIndexFile), chunksIndexFile);
+        return chunksIndexFile.newInputStream();
     }
 
     // Do not call this constructor from outside this class file, except in tests.
@@ -143,13 +385,33 @@ public class CompressionMetadata extends WrappedSharedCloseable
     @VisibleForTesting
     public CompressionMetadata(File chunksIndexFile,
                                CompressionParams parameters,
-                               Memory chunkOffsets,
-                               long chunkOffsetsSize,
+                               ChunkOffsetMemory chunkOffsets,
                                long dataLength,
                                long compressedFileLength,
+                               int chunkLengthBits,
+                               int startChunkIndex,
                                CompressionDictionary compressionDictionary)
     {
-        this(chunksIndexFile, parameters, chunkOffsets, chunkOffsetsSize, dataLength, compressedFileLength,
+        this(chunksIndexFile,
+             parameters,
+             new LegacyChunkOffsets(chunkOffsets, compressedFileLength),
+             dataLength,
+             compressedFileLength,
+             chunkLengthBits,
+             startChunkIndex,
+             compressionDictionary);
+    }
+
+    private CompressionMetadata(File chunksIndexFile,
+                                CompressionParams parameters,
+                                CompressionChunkOffsets chunkOffsets,
+                                long dataLength,
+                                long compressedFileLength,
+                                int chunkLengthBits,
+                                int startChunkIndex,
+                                @Nullable CompressionDictionary compressionDictionary)
+    {
+        this(chunksIndexFile, parameters, chunkOffsets, dataLength, compressedFileLength, chunkLengthBits, startChunkIndex,
              tryRef(chunkOffsets, compressionDictionary));
     }
 
@@ -159,10 +421,11 @@ public class CompressionMetadata extends WrappedSharedCloseable
      */
     private CompressionMetadata(File chunksIndexFile,
                                 CompressionParams parameters,
-                                Memory chunkOffsets,
-                                long chunkOffsetsSize,
+                                CompressionChunkOffsets chunkOffsets,
                                 long dataLength,
                                 long compressedFileLength,
+                                int chunkLengthBits,
+                                int startChunkIndex,
                                 @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef)
     {
         // Build array with chunkOffsets and a wrapper that releases dictionary ref
@@ -172,12 +435,13 @@ public class CompressionMetadata extends WrappedSharedCloseable
         this.dataLength = dataLength;
         this.compressedFileLength = compressedFileLength;
         this.chunkOffsets = chunkOffsets;
-        this.chunkOffsetsSize = chunkOffsetsSize;
+        this.chunkLengthBits = chunkLengthBits;
+        this.startChunkIndex = startChunkIndex;
         this.compressionDictionary = compressionDictionaryRef == null ? null : compressionDictionaryRef.get();
     }
 
     @Nullable
-    private static Ref<? extends CompressionDictionary> tryRef(Memory chunkOffsets, @Nullable CompressionDictionary dictionary)
+    private static Ref<? extends CompressionDictionary> tryRef(@Nullable CompressionChunkOffsets chunkOffsets, @Nullable CompressionDictionary dictionary)
     {
         if (dictionary == null)
             return null;
@@ -188,19 +452,20 @@ public class CompressionMetadata extends WrappedSharedCloseable
             // Close chunkOffsets before throwing to prevent resource leak.
             // The CompressionMetadata constructor will not complete if we throw here,
             // so we must clean up resources that were passed in.
-            chunkOffsets.close();
+            if (chunkOffsets != null)
+                chunkOffsets.close();
             throw new IllegalStateException("Failed to acquire reference to compression dictionary");
         }
 
         return dictRef;
     }
 
-    private static AutoCloseable[] buildCloseableArray(Memory chunkOffsets, @Nullable Ref<? extends CompressionDictionary> dictRef)
+    private static AutoCloseable[] buildCloseableArray(@Nullable CompressionChunkOffsets chunkOffsets, @Nullable Ref<? extends CompressionDictionary> dictRef)
     {
         if (dictRef == null)
-            return new AutoCloseable[] { chunkOffsets };
+            return chunkOffsets != null ? new AutoCloseable[] { chunkOffsets } : new AutoCloseable[] {};
 
-        return new AutoCloseable[] { chunkOffsets, dictRef::release };
+        return chunkOffsets != null ? new AutoCloseable[] { chunkOffsets, dictRef::release } : new AutoCloseable[] { dictRef::release };
     }
 
     /**
@@ -224,9 +489,15 @@ public class CompressionMetadata extends WrappedSharedCloseable
         this.dataLength = copy.dataLength;
         this.compressedFileLength = copy.compressedFileLength;
         this.chunkOffsets = copy.chunkOffsets;
-        this.chunkOffsetsSize = copy.chunkOffsetsSize;
+        this.chunkLengthBits = copy.chunkLengthBits;
+        this.startChunkIndex = copy.startChunkIndex;
         this.compressionDictionary = copy.compressionDictionary;
         this.resolvedCompressor = copy.resolvedCompressor;
+    }
+
+    public static long nativeMemoryAllocated()
+    {
+        return NATIVE_MEMORY_USAGE.get();
     }
 
     public ICompressor compressor()
@@ -298,14 +569,40 @@ public class CompressionMetadata extends WrappedSharedCloseable
      */
     public long offHeapSize()
     {
-        return chunkOffsets.size();
+        return chunkOffsets != null ? chunkOffsets.offHeapMemoryUsed() : 0;
+    }
+
+    /**
+     * @return {@code true} if this metadata has at least one chunk offset; {@code false} for an
+     * {@link #encryptedOnly(CompressionParams) encryption-only} instance, which has none, and for the metadata of an
+     * empty compressed file
+     */
+    public boolean hasOffsets()
+    {
+        return chunkOffsets != null && chunkOffsets.size() > 0;
+    }
+
+    /**
+     * @return {@code true} if this is an {@link #encryptedOnly(CompressionParams) encryption-only} instance, which
+     * carries only the compression parameters: no chunk offsets and no lengths
+     */
+    public boolean isEncryptionOnly()
+    {
+        return chunkOffsets == null;
+    }
+
+    private void checkOffsets()
+    {
+        if (chunkOffsets == null)
+            throw new IllegalStateException("encryption-only compression metadata has no chunk offsets");
     }
 
     @Override
     public void addTo(Ref.IdentityCollection identities)
     {
         super.addTo(identities);
-        identities.add(chunkOffsets);
+        if (chunkOffsets != null)
+            chunkOffsets.addTo(identities);
         // Note: compressionDictionary ref is managed by WrappedSharedCloseable,
         // so it's already tracked through the parent's identity collection
     }
@@ -317,96 +614,81 @@ public class CompressionMetadata extends WrappedSharedCloseable
     }
 
     /**
-     * Read offsets of the individual chunks from the given input.
+     * Get a chunk of compressed data (offset, length) corresponding to given position
      *
-     * @param input Source of the data.
-     *
-     * @return collection of the chunk offsets.
+     * @param uncompressedDataPosition Position in the uncompressed data. If we deal with a slice, this is the position
+     *                                 in the original uncompressed data.
+     * @return A pair of chunk offset and length. If we deal with a slice, the chunk offset refers to the position in
+     * the compressed slice.
      */
-    private static Memory readChunkOffsets(FileInputStreamPlus input)
+    public Chunk chunkFor(long uncompressedDataPosition)
     {
-        final int chunkCount;
-        try
-        {
-            chunkCount = input.readInt();
-            if (chunkCount <= 0)
-                throw new IOException("Compressed file with 0 chunks encountered: " + input);
-        }
-        catch (IOException e)
-        {
-            throw new FSReadError(e, input.file);
-        }
+        checkOffsets();
+        int chunkIdx = chunkIndex(uncompressedDataPosition);
+        return chunk(chunkIdx);
+    }
 
-        Memory offsets = Memory.allocate(chunkCount * 8L);
-        int i = 0;
-        try
-        {
+    private Chunk chunk(long chunkOffset, long nextChunkOffset)
+    {
+        return new Chunk(chunkOffset, Math.toIntExact(nextChunkOffset - chunkOffset - 4)); // "4" bytes reserved for checksum
+    }
 
-            for (i = 0; i < chunkCount; i++)
-            {
-                offsets.setLong(i * 8L, input.readLong());
-            }
+    private Chunk chunk(int chunkIdx)
+    {
+        long chunkOffset = chunkOffset(chunkIdx);
+        long nextChunkOffset = nextChunkOffset(chunkIdx);
+        return chunk(chunkOffset, nextChunkOffset);
+    }
 
-            return offsets;
-        }
-        catch (IOException e)
-        {
-            if (offsets != null)
-                offsets.close();
+    private long nextChunkOffset(int chunkIdx)
+    {
+        if (chunkIdx == chunkOffsets.size() - 1)
+            return compressedFileLength + chunkOffsets.get(0);
+        return chunkOffset(chunkIdx + 1);
+    }
 
-            if (e instanceof EOFException)
-            {
-                String msg = String.format("Corrupted Index File %s: read %d but expected %d chunks.",
-                                           input.file.path(), i, chunkCount);
-                throw new CorruptSSTableException(new IOException(msg, e), input.file);
-            }
-            throw new FSReadError(e, input.file);
-        }
+    private long chunkOffset(int chunkIdx)
+    {
+        if (chunkIdx >= chunkOffsets.size())
+            throw new CorruptSSTableException(new EOFException(String.format("Chunk %d out of bounds: %d", chunkIdx, chunkOffsets.size())), chunksIndexFile);
+
+        return chunkOffsets.get(chunkIdx);
+    }
+
+    private int chunkIndex(long uncompressedDataPosition)
+    {
+        return Math.toIntExact(uncompressedDataPosition >> chunkLengthBits) - startChunkIndex;
     }
 
     /**
-     * Get a chunk of compressed data (offset, length) corresponding to given position
-     *
-     * @param position Position in the file.
-     * @return pair of chunk offset and length.
+     * Searches for the chunk with the given offset and returns the offset of uncompressed data for the found chunk.
+     * @param chunkOffset exact chunk offset to search for; if we deal with a slice this is a chunk offset
+     *                    in the original compressed file
+     * @return offset of uncompressed data for the found chunk; if we deal with a slice this is the offset
+     * in the original uncompressed data
+     * @throws IllegalArgumentException if no chunk with the given offset is found
      */
-    public Chunk chunkFor(long position)
-    {
-        // position of the chunk
-        long idx = 8 * (position / parameters.chunkLength());
-
-        if (idx >= chunkOffsetsSize)
-            throw new CorruptSSTableException(new EOFException(), chunksIndexFile);
-
-        if (idx < 0)
-            throw new CorruptSSTableException(new IllegalArgumentException(String.format("Invalid negative chunk index %d with position %d", idx, position)),
-                                              chunksIndexFile);
-
-        long chunkOffset = chunkOffsets.getLong(idx);
-        long nextChunkOffset = (idx + 8 == chunkOffsetsSize)
-                                ? compressedFileLength
-                                : chunkOffsets.getLong(idx + 8);
-
-        return new Chunk(chunkOffset, (int) (nextChunkOffset - chunkOffset - 4)); // "4" bytes reserved for checksum
-    }
-
     public long getDataOffsetForChunkOffset(long chunkOffset)
     {
-        long l = 0;
-        long h = (chunkOffsetsSize >> 3) - 1;
-        long idx, offset;
+        if (!hasOffsets())
+            return chunkOffset;
+
+        int l = 0;
+        int h = chunkOffsets.size() - 1;
+        int idx;
+        long offset;
 
         while (l <= h)
         {
             idx = (l + h) >>> 1;
-            offset = chunkOffsets.getLong(idx << 3);
+            offset = chunkOffsets.get(idx);
 
             if (offset < chunkOffset)
                 l = idx + 1;
             else if (offset > chunkOffset)
                 h = idx - 1;
             else
-                return idx * parameters.chunkLength();
+                return ((long) idx + startChunkIndex) << chunkLengthBits;
         }
 
         throw new IllegalArgumentException("No chunk with offset " + chunkOffset);
@@ -418,59 +700,46 @@ public class CompressionMetadata extends WrappedSharedCloseable
      */
     public long getTotalSizeForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
     {
+        checkOffsets();
+
         long size = 0;
-        long lastOffset = -1;
+        int lastIncludedChunkIdx = -1;
         for (SSTableReader.PartitionPositionBounds section : sections)
         {
-            int startIndex = (int) (section.lowerPosition / parameters.chunkLength());
+            int sectionStartIdx = Math.max(chunkIndex(section.lowerPosition), lastIncludedChunkIdx + 1);
+            int sectionEndIdx = chunkIndex(section.upperPosition - 1); // we need to include the last byte of the seciont but not the upper position (which is excludded)
 
-            int endIndex = (int) (section.upperPosition / parameters.chunkLength());
-            if (section.upperPosition % parameters.chunkLength() == 0)
-                endIndex--;
-
-            for (int i = startIndex; i <= endIndex; i++)
+            for (int idx = sectionStartIdx; idx <= sectionEndIdx; idx++)
             {
-                long offset = i * 8L;
-                long chunkOffset = chunkOffsets.getLong(offset);
-                if (chunkOffset > lastOffset)
-                {
-                    lastOffset = chunkOffset;
-                    long nextChunkOffset = offset + 8 == chunkOffsetsSize
-                                                   ? compressedFileLength
-                                                   : chunkOffsets.getLong(offset + 8);
-                    size += (nextChunkOffset - chunkOffset);
-                }
+                long chunkOffset = chunkOffset(idx);
+                long nextChunkOffset = nextChunkOffset(idx);
+                size += nextChunkOffset - chunkOffset;
             }
+            lastIncludedChunkIdx = sectionEndIdx;
         }
         return size;
     }
 
     /**
-     * @param sections Collection of sections in uncompressed file
-     * @return Array of chunks which corresponds to given sections of uncompressed file, sorted by chunk offset
+     * @param sections Collection of sections in uncompressed data. If we deal with a slice, the sections refer to the
+     *                 positions in the original uncompressed data.
+     * @return Array of chunks which corresponds to given sections of uncompressed file, sorted by chunk offset.
+     * Note that if we deal with a slice, the chunk offsets refer to the positions in the compressed slice.
      */
     public Chunk[] getChunksForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
     {
+        checkOffsets();
+
         // use SortedSet to eliminate duplicates and sort by chunk offset
         SortedSet<Chunk> offsets = new TreeSet<>((o1, o2) -> Longs.compare(o1.offset, o2.offset));
 
         for (SSTableReader.PartitionPositionBounds section : sections)
         {
-            int startIndex = (int) (section.lowerPosition / parameters.chunkLength());
+            int sectionStartIdx = chunkIndex(section.lowerPosition);
+            int sectionEndIdx = chunkIndex(section.upperPosition - 1); // we need to include the last byte of the seciont but not the upper position (which is excludded)
 
-            int endIndex = (int) (section.upperPosition / parameters.chunkLength());
-            if (section.upperPosition % parameters.chunkLength() == 0)
-                endIndex--;
-
-            for (int i = startIndex; i <= endIndex; i++)
-            {
-                long offset = i * 8L;
-                long chunkOffset = chunkOffsets.getLong(offset);
-                long nextChunkOffset = offset + 8 == chunkOffsetsSize
-                                     ? compressedFileLength
-                                     : chunkOffsets.getLong(offset + 8);
-                offsets.add(new Chunk(chunkOffset, (int) (nextChunkOffset - chunkOffset - 4))); // "4" bytes reserved for checksum
-            }
+            for (int idx = sectionStartIdx; idx <= sectionEndIdx; idx++)
+                offsets.add(chunk(idx));
         }
 
         return offsets.toArray(new Chunk[offsets.size()]);
@@ -482,7 +751,7 @@ public class CompressionMetadata extends WrappedSharedCloseable
         private final CompressionParams parameters;
         private final File file;
         private int maxCount = 100;
-        private SafeMemory offsets = new SafeMemory(maxCount * 8L);
+        private SafeMemory offsets;
         private int count = 0;
 
         // provided by user when setDescriptor
@@ -496,6 +765,8 @@ public class CompressionMetadata extends WrappedSharedCloseable
         {
             this.parameters = parameters;
             this.file = file;
+            offsets = new SafeMemory(maxCount * 8L);
+            NATIVE_MEMORY_USAGE.addAndGet(offsets.size());
             this.compressionDictionary = compressionDictionaryRef == null ? null : compressionDictionaryRef.get();
             // keeps the dictionary alive during SSTable write
             this.compressionDictionaryRef = compressionDictionaryRef;
@@ -520,6 +791,7 @@ public class CompressionMetadata extends WrappedSharedCloseable
             if (count == maxCount)
             {
                 SafeMemory newOffsets = offsets.copy((maxCount *= 2L) * 8L);
+                NATIVE_MEMORY_USAGE.addAndGet(newOffsets.size() - offsets.size());
                 offsets.close();
                 offsets = newOffsets;
             }
@@ -530,7 +802,7 @@ public class CompressionMetadata extends WrappedSharedCloseable
         {
             try
             {
-                out.writeUTF(parameters.getSstableCompressor().getClass().getSimpleName());
+                out.writeUTF(CompressionParams.prepareCompressorName(parameters.getSstableCompressor().getClass()));
                 out.writeInt(parameters.getOtherOptions().size());
                 for (Map.Entry<String, String> entry : parameters.getOtherOptions().entrySet())
                 {
@@ -584,7 +856,16 @@ public class CompressionMetadata extends WrappedSharedCloseable
             if (offsets.size() != count * 8L)
             {
                 SafeMemory tmp = offsets;
-                offsets = offsets.copy(count * 8L);
+                if (count > 0)
+                {
+                    offsets = offsets.copy(count * 8L);
+                    NATIVE_MEMORY_USAGE.addAndGet(offsets.size() - tmp.size());
+                }
+                else
+                {
+                    offsets = null;
+                    NATIVE_MEMORY_USAGE.addAndGet(-tmp.size());
+                }
                 tmp.free();
             }
 
@@ -623,13 +904,39 @@ public class CompressionMetadata extends WrappedSharedCloseable
             if (tCount < this.count)
                 compressedLength = tOffsets.getLong(tCount * 8L);
 
-            return new CompressionMetadata(file, parameters,
-                                           tOffsets, tCount * 8L, dataLength,
-                                           compressedLength, compressionDictionary);
+            Memory.LongArray memory = new Memory.LongArray(tOffsets, tCount);
+            long offsetsStart = file.length() - (long) this.count * Long.BYTES;
+            boolean isCompressionInfoWritten = file.length() > 0;
+            if (isCompressionInfoWritten)
+                Preconditions.checkArgument(offsetsStart >= 0, "Expected non-negative offsets start but got %s", offsetsStart);
+
+            try
+            {
+                CompressionChunkOffsets chunkOffsets = CompressionChunkOffsetsFactory.instance.getInstanceOnWriterComplete(file,
+                                                                                                                            memory,
+                                                                                                                            offsetsStart,
+                                                                                                                            0,
+                                                                                                                            tCount,
+                                                                                                                            tCount,
+                                                                                                                            compressedLength,
+                                                                                                                            isCompressionInfoWritten);
+                return new CompressionMetadata(file,
+                                               parameters,
+                                               chunkOffsets,
+                                               dataLength,
+                                               compressedLength,
+                                               Integer.numberOfTrailingZeros(parameters.chunkLength()),
+                                               0,
+                                               compressionDictionary);
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
         }
 
         /**
-         * Get a chunk offset by it's index.
+         * Get a chunk offset by its index.
          *
          * @param chunkIndex Index of the chunk.
          *
@@ -654,7 +961,12 @@ public class CompressionMetadata extends WrappedSharedCloseable
         @Override
         protected Throwable doPostCleanup(Throwable failed)
         {
-            return offsets.close(failed);
+            if (offsets != null)
+            {
+                NATIVE_MEMORY_USAGE.addAndGet(-offsets.size());
+                return offsets.close(failed);
+            }
+            return failed;
         }
 
         @Override
@@ -694,7 +1006,7 @@ public class CompressionMetadata extends WrappedSharedCloseable
 
         public Chunk(long offset, int length)
         {
-            assert(length > 0);
+            assert(length >= 0);
 
             this.offset = offset;
             this.length = length;

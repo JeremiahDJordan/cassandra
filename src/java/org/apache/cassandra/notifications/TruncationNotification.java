@@ -19,6 +19,7 @@ package org.apache.cassandra.notifications;
 
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
 
 /**
  * Fired during truncate, after the memtable has been flushed but before any
@@ -27,16 +28,19 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 public class TruncationNotification implements INotification
 {
     public final ColumnFamilyStore cfs;
+    public final CommitLogPosition replayAfter;
     public final boolean disableSnapshot;
     public final long truncatedAt;
     public final DurationSpec.IntSecondsBound ttl;
 
     public TruncationNotification(ColumnFamilyStore cfs,
+                                  CommitLogPosition replayAfter,
                                   boolean disableSnapshot,
                                   long truncatedAt,
                                   DurationSpec.IntSecondsBound ttl)
     {
         this.cfs = cfs;
+        this.replayAfter = replayAfter;
         this.disableSnapshot = disableSnapshot;
         this.truncatedAt = truncatedAt;
         this.ttl = ttl;

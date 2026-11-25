@@ -77,7 +77,7 @@ public class LongType extends NumberType<Long>
     {
         if (accessor.isEmpty(data))
             return null;
-        if (version == ByteComparable.Version.LEGACY)
+        if (version != ByteComparable.Version.OSS50)
             return ByteSource.signedFixedLengthNumber(accessor, data);
         else
             return ByteSource.variableLengthInteger(accessor.getLong(data, 0));
@@ -88,7 +88,7 @@ public class LongType extends NumberType<Long>
     {
         if (comparableBytes == null)
             return accessor.empty();
-        if (version == ByteComparable.Version.LEGACY)
+        if (version != ByteComparable.Version.OSS50)
             return ByteSourceInverse.getSignedFixedLength(accessor, comparableBytes, 8);
         else
             return accessor.valueOf(ByteSourceInverse.getVariableLengthInteger(comparableBytes));
@@ -142,9 +142,9 @@ public class LongType extends NumberType<Long>
     }
 
     @Override
-    public boolean isValueCompatibleWithInternal(AbstractType<?> otherType)
+    protected boolean isValueCompatibleWithInternal(AbstractType<?> previous)
     {
-        return this == otherType || otherType == DateType.instance || otherType == TimestampType.instance;
+        return this == previous || previous == DateType.instance || previous == TimestampType.instance;
     }
 
     public CQL3Type asCQL3Type()

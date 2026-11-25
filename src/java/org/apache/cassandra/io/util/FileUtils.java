@@ -19,8 +19,14 @@ package org.apache.cassandra.io.util;
 
 import java.io.BufferedWriter;
 import java.io.Closeable;
+import java.io.DataInput;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
@@ -44,9 +50,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.RateLimiter;
 import com.sun.nio.file.ExtendedOpenOption;
@@ -56,6 +63,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.utils.DseLegacy;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.SyncUtil;
 
@@ -74,6 +82,41 @@ public final class FileUtils
     public static final long ONE_TIB = 1024 * ONE_GIB;
 
     private static final DecimalFormat df = new DecimalFormat("#.##");
+    private static final Class clsDirectBuffer;
+    private static final MethodHandle mhDirectBufferCleaner;
+    private static final MethodHandle mhDirectBufferAttachment;
+    private static final MethodHandle mhCleanerClean;
+
+    static
+    {
+        try
+        {
+            clsDirectBuffer = Class.forName("sun.nio.ch.DirectBuffer");
+            Method mDirectBufferCleaner = clsDirectBuffer.getMethod("cleaner");
+            mhDirectBufferCleaner = MethodHandles.lookup().unreflect(mDirectBufferCleaner);
+            Method mDirectBufferAttachment = clsDirectBuffer.getMethod("attachment");
+            mhDirectBufferAttachment = MethodHandles.lookup().unreflect(mDirectBufferAttachment);
+            Method mCleanerClean = mDirectBufferCleaner.getReturnType().getMethod("clean");
+            mhCleanerClean = MethodHandles.lookup().unreflect(mCleanerClean);
+
+            ByteBuffer buf = ByteBuffer.allocateDirect(1);
+            clean(buf);
+        }
+        catch (IllegalAccessException e)
+        {
+            logger.error("FATAL: Cassandra is unable to access required classes. This usually means it has been " +
+                "run without the aid of the standard startup scripts or the scripts have been edited. If this was " +
+                "intentional, and you are attempting to use Java 11+ you may need to add the --add-exports and " +
+                "--add-opens jvm options from either jvm11-server.options or jvm11-client.options", e);
+            throw new RuntimeException(e);  // causes ExceptionInInitializerError, will prevent startup
+        }
+        catch (Throwable t)
+        {
+            logger.error("FATAL: Cannot initialize optimized memory deallocator.", t);
+            JVMStabilityInspector.inspectThrowable(t);
+            throw new RuntimeException(t); // causes ExceptionInInitializerError, will prevent startup
+        }
+    }
 
     private static final File tempDir = new File(JAVA_IO_TMPDIR.getString());
     private static final AtomicLong tempFileNum = new AtomicLong();
@@ -199,7 +242,8 @@ public final class FileUtils
     {
         try
         {
-            Files.copy(from.toPath(), to.toPath());
+            if (from.exists())
+                Files.copy(from.toPath(), to.toPath());
         }
         catch (IOException e)
         {
@@ -231,7 +275,11 @@ public final class FileUtils
 
     public static void truncate(String path, long size)
     {
-        File file = new File(path);
+        truncate(new File(path), size);
+    }
+
+    public static void truncate(File file, long size)
+    {
         try (FileChannel channel = file.newReadWriteChannel())
         {
             channel.truncate(size);
@@ -268,15 +316,15 @@ public final class FileUtils
         }
     }
 
-    public static void close(Closeable... cs) throws IOException
+    public static void close(AutoCloseable... cs) throws IOException
     {
         close(Arrays.asList(cs));
     }
 
-    public static void close(Iterable<? extends Closeable> cs) throws IOException
+    public static void close(Iterable<? extends AutoCloseable> cs) throws IOException
     {
         Throwable e = null;
-        for (Closeable c : cs)
+        for (AutoCloseable c : cs)
         {
             try
             {
@@ -291,6 +339,17 @@ public final class FileUtils
             }
         }
         maybeFail(e, IOException.class);
+    }
+
+    public static void closeQuietly(Closeable... cs)
+    {
+        closeQuietly(Arrays.asList(cs));
+    }
+
+    public static void closeQuietly(AutoCloseable... cs)
+    {
+        for (AutoCloseable c : cs)
+            closeQuietly(c);
     }
 
     public static void closeQuietly(Iterable<? extends AutoCloseable> cs)
@@ -323,6 +382,52 @@ public final class FileUtils
     public static boolean isContained(File folder, File file)
     {
         return folder.isAncestorOf(file);
+    }
+
+    public static void clean(ByteBuffer buffer, boolean withAttachment)
+    {
+        if (buffer == null || !buffer.isDirect())
+            return;
+
+        // TODO Once we can get rid of Java 8, it's simpler to call sun.misc.Unsafe.invokeCleaner(ByteBuffer),
+        // but need to take care of the attachment handling (i.e. whether 'buf' is a duplicate or slice) - that
+        // is different in sun.misc.Unsafe.invokeCleaner and this implementation.
+
+        try
+        {
+            Object buf = buffer;
+            if (withAttachment)
+            {
+                while (mhDirectBufferCleaner.bindTo(buf).invoke() == null && mhDirectBufferAttachment.bindTo(buf).invoke() != null && mhDirectBufferAttachment.bindTo(buf).invoke().getClass().isInstance(clsDirectBuffer))
+                {
+                    buf = mhDirectBufferAttachment.bindTo(buf).invoke();
+                }
+            }
+
+            Object cleaner = mhDirectBufferCleaner.bindTo(buf).invoke();
+            if (cleaner != null)
+            {
+                mhCleanerClean.bindTo(cleaner).invoke();
+            }
+        }
+        catch (RuntimeException e)
+        {
+            throw e;
+        }
+        catch (Throwable e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public static void clean(ByteBuffer buffer)
+    {
+        clean(buffer, false);
+    }
+
+    public static void cleanWithAttachment(ByteBuffer buffer)
+    {
+        clean(buffer, true);
     }
 
     public static long parseFileSize(String value)
@@ -504,6 +609,26 @@ public final class FileUtils
         }
     }
 
+    public static void copyTo(DataInput in, OutputStream out, int length) throws IOException
+    {
+        byte[] buffer = new byte[64 * 1024];
+        int copiedBytes = 0;
+
+        while (copiedBytes + buffer.length < length)
+        {
+            in.readFully(buffer);
+            out.write(buffer);
+            copiedBytes += buffer.length;
+        }
+
+        if (copiedBytes < length)
+        {
+            int left = length - copiedBytes;
+            in.readFully(buffer, 0, left);
+            out.write(buffer, 0, left);
+        }
+    }
+
     public static void append(File file, String ... lines)
     {
         if (file.exists())
@@ -669,6 +794,16 @@ public final class FileUtils
     {
         return parent.isAncestorOf(child);
     }
+    
+    /**
+     * Handle large file system by returning {@code Long.MAX_VALUE} when the size overflows.
+     * @param size returned by the Java's FileStore methods
+     * @return the size or {@code Long.MAX_VALUE} if the size was bigger than {@code Long.MAX_VALUE}
+     */
+    public static long handleLargeFileSystem(long size)
+    {
+        return size < 0 ? Long.MAX_VALUE : size;
+    }
 
     /** @deprecated See CASSANDRA-16926 */
     @Deprecated(since = "4.1")
@@ -735,15 +870,15 @@ public final class FileUtils
      * @param source the directory containing the files to move
      * @param target the directory where the files must be moved
      */
-    public static void moveRecursively(Path source, Path target) throws IOException
+    public static void moveRecursively(File source, File target) throws IOException
     {
         logger.info("Moving {} to {}" , source, target);
 
-        if (Files.isDirectory(source))
+        if (source.isDirectory())
         {
-            Files.createDirectories(target);
+            target.tryCreateDirectories();
 
-            for (File f : new File(source).tryList())
+            for (File f : source.tryList())
             {
                 String fileName = f.name();
                 moveRecursively(source.resolve(fileName), target.resolve(fileName));
@@ -753,40 +888,44 @@ public final class FileUtils
         }
         else
         {
-            if (Files.exists(target))
+            if (target.exists())
             {
                 logger.warn("Cannot move the file {} to {} as the target file already exists." , source, target);
             }
             else
             {
-                Files.copy(source, target, StandardCopyOption.COPY_ATTRIBUTES);
-                Files.delete(source);
+                source.copy(target, StandardCopyOption.COPY_ATTRIBUTES);
+                source.delete();
             }
         }
+    }
+
+    @VisibleForTesting
+    /** @deprecated See CNDB-1707 */
+    @Deprecated(since = "5.0")
+    public static void moveRecursively(Path source, Path target) throws IOException
+    {
+        moveRecursively(new File(source), new File(target));
     }
 
     /**
      * Deletes the specified directory if it is empty
      *
-     * @param path the path to the directory
+     * @param file the path to the directory
      */
-    public static void deleteDirectoryIfEmpty(Path path) throws IOException
+    public static void deleteDirectoryIfEmpty(File file) throws IOException
     {
-        Preconditions.checkArgument(Files.isDirectory(path), String.format("%s is not a directory", path));
+        Preconditions.checkArgument(file.isDirectory(), String.format("%s is not a directory", file));
 
         try
         {
-            logger.info("Deleting directory {}", path);
-            Files.delete(path);
+            logger.info("Deleting directory {}", file);
+            Files.delete(file.toPath());
         }
         catch (DirectoryNotEmptyException e)
         {
-            try (Stream<Path> paths = Files.list(path))
-            {
-                String content = paths.map(p -> p.getFileName().toString()).collect(Collectors.joining(", "));
-
-                logger.warn("Cannot delete the directory {} as it is not empty. (Content: {})", path, content);
-            }
+            String content = Arrays.stream(file.tryList()).map(File::name).collect(Collectors.joining(", "));
+            logger.warn("Cannot delete the directory {} as it is not empty. (Content: {})", file, content);
         }
     }
 
@@ -834,6 +973,21 @@ public final class FileUtils
 
     private static final ConcurrentHashMap<String, Integer> blockSizeByDirectory = new ConcurrentHashMap<>();
 
+    @VisibleForTesting
+    /** @deprecated See CNDB-1707 */
+    @Deprecated(since = "5.0")
+    public static void deleteDirectoryIfEmpty(Path path) throws IOException
+    {
+        deleteDirectoryIfEmpty(new File(path));
+    }
+
+    /** @deprecated See CNDB-1707 */
+    @Deprecated(since = "5.0")
+    public static long size(Path path)
+    {
+        return PathUtils.size(path);
+    }
+
     public static int getBlockSize(File directory)
     {
         return blockSizeByDirectory.computeIfAbsent(directory.absolutePath(), ignored -> probeBlockSize(directory));
@@ -870,4 +1024,114 @@ public final class FileUtils
             super(message);
         }
     }
+
+    @DseLegacy
+    public static void deleteRecursive(Path dir)
+    {
+        deleteRecursive(dir, false);
+    }
+
+    @DseLegacy
+    public static void deleteRecursive(Path dir, boolean failOnError)
+    {
+        if (failOnError)
+        {
+            PathUtils.deleteRecursive(dir);
+        }
+        else
+        {
+            PathUtils.deleteQuietly(dir);
+        }
+    }
+
+    @DseLegacy
+    public static Path getPath(String pathOrURI)
+    {
+        return PathUtils.getPath(pathOrURI);
+    }
+
+    @DseLegacy
+    public static void createDirectory(Path directory)
+    {
+        // yes, use create*Directories*, because that's the semantics of createDirectory in DSE
+        PathUtils.createDirectoriesIfNotExists(directory);
+    }
+
+    @DseLegacy
+    public static void appendAndSync(Path file, String... lines)
+    {
+        appendAndSync(new File(file), lines);
+    }
+
+    @DseLegacy
+    public static void delete(Path path)
+    {
+        PathUtils.delete(path);
+    }
+
+    @DseLegacy
+    public static void deleteContent(Path path)
+    {
+        PathUtils.deleteContent(path);
+    }
+
+    @DseLegacy
+    public static List<Path> listPaths(Path dir)
+    {
+        return PathUtils.listPaths(dir);
+    }
+
+    @DseLegacy
+    public static List<Path> listPaths(Path dir, Predicate<Path> filter)
+    {
+        return PathUtils.listPaths(dir, filter);
+    }
+
+    /**
+     * List paths that match this absolute path.
+     *
+     * This method is more efficient than {@link #listPaths(Path, Predicate)} if underlying file system can apply
+     * prefix filter earlier.
+     */
+    public static List<Path> listPathsWithAbsolutePath(String absolutePath)
+    {
+        return listPathsWithAbsolutePath(FileUtils.getPath(absolutePath));
+    }
+
+    public static List<Path> listPathsWithAbsolutePath(Path absolutePath)
+    {
+        Path parent = absolutePath.getParent();
+        String prefix = absolutePath.getFileName().toString();
+
+        return FileUtils.listPaths(parent, p -> FileUtils.fileNameMatchesPrefix(p.toString(), prefix));
+    }
+
+    /**
+     * Memory optimized, zero-copy version of the common {@code FileUtils.getFileName(path).startsW
+     * ith(prefix)} idiom.
+     *
+     * @param pathStr The path whose filename portion we want to match against.
+     * @param prefix The prefix to match.
+     *
+     * @return True if matching, false otherwise.
+     */
+    public static boolean fileNameMatchesPrefix(String pathStr, String prefix)
+    {
+        int pathLen = pathStr.length();
+        int prefixLen = prefix.length();
+        if (pathLen == 0)
+            return false;
+
+        int sepIndex = pathLen - 2; // Skip the separator if the strings ends with it
+        for (; sepIndex >= 0; sepIndex--)
+            if (pathStr.charAt(sepIndex) == '/')
+                break;
+
+        return pathStr.regionMatches(false, // Linux is case-sensitive, so let's optimize for that
+                                     sepIndex >= 0 ? sepIndex + 1 : 0,
+                                     prefix,
+                                     0,
+                                     prefixLen);
+    }
+
 }

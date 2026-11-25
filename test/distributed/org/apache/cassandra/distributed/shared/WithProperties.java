@@ -52,6 +52,16 @@ public final class WithProperties implements AutoCloseable
         return set(prop, () -> prop.setString(value));
     }
 
+    public WithProperties clear(CassandraRelevantProperties prop)
+    {
+        return set(prop, () -> {
+            // null for an absent property, not the default getString() returns for it: close() must clear it again
+            String prev = prop.isPresent() ? prop.getString() : null;
+            prop.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
+            return prev;
+        });
+    }
+
     public WithProperties set(CassandraRelevantProperties prop, String... values)
     {
         return set(prop, Arrays.asList(values));

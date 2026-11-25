@@ -32,6 +32,7 @@ import org.github.jamm.Unmetered;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.AtomicBTreePartition;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdater;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -142,9 +144,20 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing)
     {
+        // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update is
+        // visible, for the reads that purge the tombstones older than it
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
         DecoratedKey key = update.partitionKey();
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         return shard.put(key, update, indexer, opGroup, assumeMissing);
+    }
+
+    @Override
+    public boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        // AtomicBTreePartition.addAll merges and applies such an update under the partition's lock.
+        return true;
     }
 
     /**
@@ -195,12 +208,33 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     }
 
     @Override
-    public long getMinLocalDeletionTime()
+    public void signalFlushRequired(ColumnFamilyStore.FlushReason flushReason, boolean skipIfSignaled)
     {
-        long min = Long.MAX_VALUE;
-        for (MemtableShard shard : shards)
-            min = Long.min(min, shard.minLocalDeletionTime());
-        return min;
+        owner.signalFlushRequired(this, flushReason);
+    }
+
+    @Override
+    public DecoratedKey minPartitionKey()
+    {
+        for (int i = 0; i < shards.length; i++)
+        {
+            MemtableShard shard = shards[i];
+            if (!shard.isClean())
+                return shard.minPartitionKey();
+        }
+        return null;
+    }
+
+    @Override
+    public DecoratedKey maxPartitionKey()
+    {
+        for (int i = shards.length - 1; i >= 0; i--)
+        {
+            MemtableShard shard = shards[i];
+            if (!shard.isClean())
+                return shard.maxPartitionKey();
+        }
+        return null;
     }
 
     @Override
@@ -259,7 +293,7 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         return iterator;
     }
 
-    private Partition getPartition(DecoratedKey key)
+    public Partition getPartition(DecoratedKey key)
     {
         int shardIndex = boundaries.getShardForKey(key);
         return shards[shardIndex].partitions.get(key);
@@ -348,7 +382,6 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
 
         // The smallest timestamp for all partitions stored in this shard
         private final AtomicLong minTimestamp = new AtomicLong(Long.MAX_VALUE);
-        private final AtomicLong minLocalDeletionTime = new AtomicLong(Long.MAX_VALUE);
 
         private final AtomicLong liveDataSize = new AtomicLong(0);
 
@@ -400,13 +433,14 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
                 }
             }
 
-            BTreePartitionUpdater updater = previous.addAll(update, cloner, opGroup, indexer);
-            updateMin(minTimestamp, update.stats().minTimestamp);
-            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-            liveDataSize.addAndGet(initialSize + updater.dataSize);
-            columnsCollector.update(update.columns());
-            statsCollector.update(update.stats());
-            currentOperations.addAndGet(update.operationCount());
+            long addedSize = initialSize;
+            BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
+                updateMin(minTimestamp, update.stats().minTimestamp);
+                liveDataSize.addAndGet(addedSize + applied.dataSize);
+                columnsCollector.update(update.columns());
+                statsCollector.update(update.stats());
+                currentOperations.addAndGet(update.operationCount());
+            });
             return updater.colUpdateTimeDelta;
         }
 
@@ -461,9 +495,20 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
             return currentOperations.get();
         }
 
-        public long minLocalDeletionTime()
+        public DecoratedKey minPartitionKey()
         {
-            return minLocalDeletionTime.get();
+            Map.Entry<PartitionPosition, AtomicBTreePartition> entry = partitions.firstEntry();
+            return (entry != null)
+                   ? entry.getValue().partitionKey()
+                   : null;
+        }
+
+        public DecoratedKey maxPartitionKey()
+        {
+            Map.Entry<PartitionPosition, AtomicBTreePartition> entry = partitions.lastEntry();
+            return (entry != null)
+                   ? entry.getValue().partitionKey()
+                   : null;
         }
     }
 
@@ -518,6 +563,10 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         @Override
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing)
         {
+            // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update
+            // is visible, for the reads that purge the tombstones older than it
+            if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+                updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
             DecoratedKey key = update.partitionKey();
             MemtableShard shard = shards[boundaries.getShardForKey(key)];
             synchronized (shard)

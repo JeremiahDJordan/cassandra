@@ -51,7 +51,8 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
  */
 public class DeleteStatement extends ModificationStatement
 {
-    private DeleteStatement(VariableSpecifications bindVariables,
+    private DeleteStatement(String queryString,
+                            VariableSpecifications bindVariables,
                             TableMetadata cfm,
                             Operations operations,
                             StatementRestrictions restrictions,
@@ -59,13 +60,13 @@ public class DeleteStatement extends ModificationStatement
                             Attributes attrs,
                             StatementSource source)
     {
-        super(StatementType.DELETE, bindVariables, cfm, operations, restrictions, conditions, attrs, source);
+        super(queryString, StatementType.DELETE, bindVariables, cfm, operations, restrictions, conditions, attrs, source);
     }
 
     @Override
     protected ModificationStatement withOperations(Operations operations)
     {
-        return new DeleteStatement(bindVariables, metadata, operations, restrictions, conditions, attrs, source);
+        return new DeleteStatement(getRawCQLStatement(), bindVariables, metadata, operations, restrictions, conditions, attrs, source);
     }
 
     @Override
@@ -187,7 +188,8 @@ public class DeleteStatement extends ModificationStatement
 
             StatementRestrictions restrictions = newRestrictions(state, metadata, bindVariables, operations, whereClause, conditions, attrs);
 
-            DeleteStatement stmt = new DeleteStatement(bindVariables,
+            DeleteStatement stmt = new DeleteStatement(rawCQLStatement,
+                                                       bindVariables,
                                                        metadata,
                                                        operations,
                                                        restrictions,

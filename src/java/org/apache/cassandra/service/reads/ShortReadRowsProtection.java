@@ -18,19 +18,27 @@
 
 package org.apache.cassandra.service.reads;
 
+import java.util.NoSuchElementException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.MoreRows;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.locator.Replica;
@@ -46,18 +54,24 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     private final Function<ReadCommand, UnfilteredPartitionIterator> commandExecutor;
     private final TableMetadata metadata;
     private final DecoratedKey partitionKey;
+    private final BooleanSupplier hasNextPartition; // whether the replica's response has a partition after this one
+    private final boolean inFirstResponse; // whether the partition is from the replica's response to the command
 
     private Clustering<?> lastClustering; // clustering of the last observed row
+    private boolean hasObservedMarkers; // whether any range tombstone marker was observed
+    private ClusteringBound<?> lastClosingBound; // bound of the last observed item, if it is a marker that closes an RT
 
     private int lastCounted = 0; // last seen recorded # before attempting to fetch more rows
     private int lastFetched = 0; // # rows returned by last attempt to get more (or by the original read command)
     private int lastQueried = 0; // # extra rows requested from the replica last time
     private int lastQueriedBytes = DataLimits.NO_LIMIT;
     private DataLimits.Counter lastRetryCounter;
+    private int lastBytesCounted = 0; // last seen recorded # of bytes before attempting to fetch more rows
 
     ShortReadRowsProtection(DecoratedKey partitionKey, ReadCommand command, Replica source,
                             Function<ReadCommand, UnfilteredPartitionIterator> commandExecutor,
-                            DataLimits.Counter singleResultCounter, DataLimits.Counter mergedResultCounter)
+                            DataLimits.Counter singleResultCounter, DataLimits.Counter mergedResultCounter,
+                            BooleanSupplier hasNextPartition, boolean inFirstResponse)
     {
         this.command = command;
         this.source = source;
@@ -66,13 +80,24 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         this.mergedResultCounter = mergedResultCounter;
         this.metadata = command.metadata();
         this.partitionKey = partitionKey;
+        this.hasNextPartition = hasNextPartition;
+        this.inFirstResponse = inFirstResponse;
     }
 
     @Override
     public Row applyToRow(Row row)
     {
         lastClustering = row.clustering();
+        lastClosingBound = null;
         return row;
+    }
+
+    @Override
+    public RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
+    {
+        hasObservedMarkers = true;
+        lastClosingBound = marker.isClose(command.isReversed()) ? marker.closeBound(command.isReversed()) : null;
+        return marker;
     }
 
     /*
@@ -83,7 +108,9 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     public UnfilteredRowIterator moreContents()
     {
         // never try to request additional rows from replicas if our reconciled partition is already filled to the limit
-        assert !mergedResultCounter.isDoneForPartition();
+        // (the first phase of replica filtering protection doesn't stop at the limit, see DataResolver)
+        if (mergedResultCounter.isDoneForPartition())
+            return null;
 
         // we do not apply short read protection when we have no limits at all
         assert !command.limits().isUnlimited();
@@ -94,7 +121,18 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
          * Can only take the short cut if there is no per partition limit set. Otherwise it's possible to hit false
          * positives due to some rows being uncounted for in certain scenarios (see CASSANDRA-13911).
          */
-        if (command.limits().isExhausted(singleResultCounter) && command.limits().perPartitionCount() == DataLimits.NO_LIMIT)
+        if (command.limits().isReplicaExhausted(singleResultCounter) && command.limits().perPartitionCount() == DataLimits.NO_LIMIT)
+            return null;
+
+        /*
+         * A replica without a per partition limit only goes on to another partition once this one has no more rows. A
+         * GROUP BY response needs this: the replica that returned as many groups as the limit isn't exhausted, as far
+         * as the counter can tell, even when its last group is followed by the partition that closed it.
+         */
+        if (command.limits().perPartitionCount() == DataLimits.NO_LIMIT && hasNextPartition.getAsBoolean())
+            return null;
+
+        if (isCompleteWithLastRow())
             return null;
 
         /*
@@ -117,6 +155,15 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
             return null;
 
         /*
+         * If the replica returned range tombstone markers but no rows in the partition, the merged result needs nothing
+         * more of it: either the replica read the whole partition, or its limits stopped as the partition started, or,
+         * in the partition a page continues, at the first row of the next group, where the merged result's open group,
+         * the page's continued group, ends as well.
+         */
+        if (lastClustering == null && hasObservedMarkers)
+            return null;
+
+        /*
          * This is a table with no clustering columns, and has at most one row per partition - with EMPTY clustering.
          * We already have the row, so there is no point in asking for more from the partition.
          */
@@ -125,9 +172,13 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
 
         lastFetched = singleResultCounter.rowsCountedInCurrentPartition() - lastCounted;
         lastCounted = singleResultCounter.rowsCountedInCurrentPartition();
+        int lastFetchedBytes = singleResultCounter.bytesCounted() - lastBytesCounted;
+        lastBytesCounted = singleResultCounter.bytesCounted();
 
-        // Count each retry separately: its byte limit includes static data returned again on that request.
-        if (lastQueried > 0 && lastFetched < lastQueried && lastRetryCounter.bytesCounted() < lastQueriedBytes)
+        // getting back fewer rows than we asked for means the partition on the replica has been fully consumed, unless
+        // the replica stopped at the byte limit of the request (byte-sized pages or the page weight guardrail); each
+        // retry is also counted separately, as its byte limit includes static data returned again on that request
+        if (lastQueried > 0 && lastFetched < lastQueried && !reachedBytesLimit(lastFetchedBytes) && lastRetryCounter.bytesCounted() < lastQueriedBytes)
             return null;
 
         /*
@@ -164,7 +215,11 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
          *
          * See CASSANDRA-13794 for more details.
          */
-        lastQueried = Math.min(command.limits().count(), command.limits().perPartitionCount());
+        int missing = Math.min(command.limits().count(), command.limits().perPartitionCount());
+        lastQueried = ShortReadProtection.fetchSize(command, missing, lastQueried > 0 ? lastQueried : missing);
+        // The request keeps the per-partition limit (see DataLimits#forShortReadRetry), so the replica never returns more
+        // rows than that. Asking for more would make the check above take a full response for the end of the partition.
+        lastQueried = Math.min(lastQueried, command.limits().perPartitionCount());
 
         ColumnFamilyStore.metricsFor(metadata.id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", lastQueried, source);
@@ -172,7 +227,125 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         SinglePartitionReadCommand cmd = makeFetchAdditionalRowsReadCommand(lastQueried);
         lastQueriedBytes = cmd.limits().bytes();
         lastRetryCounter = cmd.limits().newCounter(cmd.nowInSec(), false, cmd.selectsFullPartition(), metadata.enforceStrictLiveness()).onlyCount();
-        return lastRetryCounter.applyTo(UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), cmd));
+        UnfilteredRowIterator rows = lastRetryCounter.applyTo(UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), cmd));
+        return null == lastClosingBound ? rows : new RowsAfterClosingBound(rows, lastClosingBound);
+    }
+
+    /**
+     * Whether the merged result needs no more rows from the replica, whose last row so far is the last row of this
+     * partition (see DataLimits#isCompleteWithLastRowOf). GROUP BY responses need this: a replica that returned as many
+     * groups as the limit isn't exhausted, as far as its counter can tell, also when the replicas agree.
+     */
+    boolean isCompleteWithLastRow()
+    {
+        return command.limits().isCompleteWithLastRowOf(mergedResultCounter,
+                                                        inFirstResponse && lastQueried == 0 ? singleResultCounter : null,
+                                                        lastClustering == null ? null : partitionKey,
+                                                        lastClustering,
+                                                        metadata.comparator,
+                                                        command.isReversed());
+    }
+
+    /**
+     * Skips the items of a short read protection response up to the RT closing bound that the replica returned last.
+     * The response starts after the last row that the replica returned, so it repeats the RT bound markers between that
+     * row and that closing bound: the bound where the RT ends, or the bound that RTBoundCloser adds where the replica
+     * stopped in the RT, which can be right before a row that the replica read without returning it. An RT that is
+     * still open at that closing bound is opened again at the same position.
+     */
+    private static final class RowsAfterClosingBound implements WrappingUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator wrapped;
+        private final ClusteringBound<?> closingBound;
+        private boolean isPastClosingBound;
+        private Unfiltered next;
+        private Unfiltered afterNext;
+
+        private RowsAfterClosingBound(UnfilteredRowIterator wrapped, ClusteringBound<?> closingBound)
+        {
+            this.wrapped = wrapped;
+            this.closingBound = closingBound;
+        }
+
+        @Override
+        public UnfilteredRowIterator wrapped()
+        {
+            return wrapped;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (null != next)
+                return true;
+
+            if (null != afterNext)
+            {
+                next = afterNext;
+                afterNext = null;
+            }
+            else if (!isPastClosingBound)
+            {
+                skipToClosingBound();
+            }
+            else if (wrapped.hasNext())
+            {
+                next = wrapped.next();
+            }
+            return null != next;
+        }
+
+        private void skipToClosingBound()
+        {
+            isPastClosingBound = true;
+            DeletionTime openDeletion = null;
+            while (wrapped.hasNext())
+            {
+                Unfiltered unfiltered = wrapped.next();
+                int cmp = metadata().comparator.compare(unfiltered.clustering(), closingBound);
+                if (isReverseOrder() ? cmp < 0 : cmp > 0)
+                {
+                    if (null == openDeletion)
+                    {
+                        next = unfiltered;
+                    }
+                    else
+                    {
+                        next = new RangeTombstoneBoundMarker(closingBound.invert(), openDeletion);
+                        afterNext = unfiltered;
+                    }
+                    return;
+                }
+
+                if (unfiltered.isRangeTombstoneMarker())
+                {
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
+                    openDeletion = marker.isOpen(isReverseOrder()) ? marker.openDeletionTime(isReverseOrder()) : null;
+                }
+            }
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+
+            Unfiltered unfiltered = next;
+            next = null;
+            return unfiltered;
+        }
+    }
+
+    /**
+     * Whether a replica response of the given size reached the byte limit of the read. The requests of short read
+     * protection keep that limit (see {@link DataLimits#forShortReadRetry}), and the replica stops after the row that
+     * reaches it. The unmerged counter of the replica's responses counts the same rows, so it counts the same bytes.
+     */
+    private boolean reachedBytesLimit(int fetchedBytes)
+    {
+        int bytesLimit = command.limits().bytes();
+        return bytesLimit != DataLimits.NO_LIMIT && fetchedBytes >= bytesLimit;
     }
 
     private SinglePartitionReadCommand makeFetchAdditionalRowsReadCommand(int toQuery)

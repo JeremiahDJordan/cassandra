@@ -160,7 +160,7 @@ The supported types are: `ASCII, BIGINT, BLOB, BOOLEAN, DATE, DECIMAL, DOUBLE, F
 
 [NOTE]
 ====
-* The `BLOB` support was new starting with Cassandra 6.0.
+* The `BLOB` support is new in 5.0.10. `BLOB` indexes serve equality and ORDER BY, and can only be created once all nodes run 5.0.10 or later.
 * SAI also supports collections -- see the xref:#saiCollectionColumnFaq[next FAQ].
 ====
 

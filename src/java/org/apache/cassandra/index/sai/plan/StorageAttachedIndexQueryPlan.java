@@ -17,9 +17,10 @@
  */
 package org.apache.cassandra.index.sai.plan;
 
-import java.util.Map;
+import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import javax.annotation.Nullable;
@@ -27,90 +28,172 @@ import javax.annotation.Nullable;
 import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
-import org.apache.cassandra.schema.TableMetadata;
 
 public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 {
     public static final String UNSUPPORTED_NON_STRICT_OPERATOR =
-            "Operator %s is only supported in intersections for reads that do not require replica reconciliation.";
+    "Operator %s is only supported in intersections for reads that do not require replica reconciliation.";
 
     private final ColumnFamilyStore cfs;
     private final TableQueryMetrics queryMetrics;
+
+    /**
+     * postIndexFilter comprised by those expressions in the read command row filter that can't be handled by
+     * {@link FilterTree#isSatisfiedBy(DecoratedKey, Unfiltered, Row)}. That includes expressions targeted
+     * at {@link RowFilter.UserExpression}s like those used by RLAC.
+     */
     private final RowFilter postIndexFilter;
-    private final RowFilter indexFilter;
     private final Set<Index> indexes;
-    private final boolean isTopK;
+    private final IndexFeatureSet indexFeatureSet;
+    private final Orderer orderer;
+    private final boolean usesIndexFiltering;
 
     private StorageAttachedIndexQueryPlan(ColumnFamilyStore cfs,
                                           TableQueryMetrics queryMetrics,
-                                          RowFilter postIndexFilter,
-                                          RowFilter indexFilter,
-                                          ImmutableSet<Index> indexes)
+                                          RowFilter filter,
+                                          ImmutableSet<Index> indexes,
+                                          IndexFeatureSet indexFeatureSet)
     {
         this.cfs = cfs;
         this.queryMetrics = queryMetrics;
-        this.postIndexFilter = postIndexFilter;
-        this.indexFilter = indexFilter;
+        this.postIndexFilter = filter.restrict(RowFilter.Expression::isUserDefined);
         this.indexes = indexes;
-        this.isTopK = indexes.stream().anyMatch(i -> i instanceof StorageAttachedIndex && ((StorageAttachedIndex) i).termType().isVector());
+        this.indexFeatureSet = indexFeatureSet;
+        this.orderer = Orderer.from(cfs.getIndexManager(), filter);
+        this.usesIndexFiltering = hasIndexFilters(filter, indexes);
     }
 
     @Nullable
     public static StorageAttachedIndexQueryPlan create(ColumnFamilyStore cfs,
                                                        TableQueryMetrics queryMetrics,
-                                                       Set<StorageAttachedIndex> indexes,
-                                                       RowFilter filter)
+                                                       Set<StorageAttachedIndex> allIndexes,
+                                                       RowFilter rowFilter)
     {
-        ImmutableSet.Builder<Index> selectedIndexesBuilder = ImmutableSet.builder();
+        // collect the indexes that can be used with the provided row filter
+        Set<StorageAttachedIndex> selectedIndexes = new HashSet<>();
+        if (!selectedIndexes(rowFilter.root, allIndexes, selectedIndexes, rowFilter.indexHints))
+            return null;
 
-        RowFilter indexFilter = filter;
-        RowFilter postIndexFilter = filter;
+        // collect the features of the selected indexes
+        Version version = Version.current(cfs.keyspace.getName());
+        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version);
+        for (StorageAttachedIndex index : selectedIndexes)
+            accumulator.accumulate(index.getIndexContext().indexFeatureSet());
 
-        for (RowFilter.Expression expression : filter)
+        return new StorageAttachedIndexQueryPlan(cfs,
+                                                 queryMetrics,
+                                                 rowFilter,
+                                                 ImmutableSet.copyOf(selectedIndexes),
+                                                 accumulator.complete());
+    }
+
+    /**
+     * Collects the indexes that can be used with the specified filtering tree without doing a full index scan.
+     * </p>
+     * The selected indexes are those that can satisfy at least one of the expressions of the filter, and that
+     * aren't part of an OR operation that contains not indexed expressions, unless that OR operation is nested inside
+     * an AND operation that has at least one indexed operation.
+     * </p>
+     * For example, for {@code x AND y} we can use any index in {@code x}, {@code y}, or both.
+     * </p>
+     * For {@code x OR y} we can't use a single index on {@code x} or {@code y} because we would need to do a full index
+     * scan because of the unidexed expression. However, if both columns were indexed, we could use those two indexes.
+     * </p>
+     * For {@code (x OR y) AND z}, where {@code x} and {@code z} are indexed, we can use the index on {@code z}, even
+     * though we will ignore the index on {@code x}.
+     *
+     * @param element a row filter tree node
+     * @param allIndexes all the indexes in the index group
+     * @param selectedIndexes the set of indexes where we'll add those indexes can be used with the specified expression
+     * @param hints the user-provided index hints for the query, used to exclude indexes
+     * @return {@code true} if this has collected any indexes, {@code false} otherwise
+     */
+    private static boolean selectedIndexes(RowFilter.FilterElement element,
+                                           Set<StorageAttachedIndex> allIndexes,
+                                           Set<StorageAttachedIndex> selectedIndexes,
+                                           IndexHints hints)
+    {
+        if (element.isDisjunction()) // OR, all restrictions should have an index
         {
-            // We ignore any expressions here (user-defined expressions and SAI unsupported operators) where we don't have a way to
-            // translate their #isSatifiedBy method, they will be included in the filter returned by 
-            // QueryPlan#postIndexQueryFilter(). If strict filtering is not allowed, we must reject the query until the
-            // expression(s) in question are compatible with #isSatifiedBy.
-            //
-            // Note: For both the pre- and post-filters we need to check that the expression exists before removing it
-            // because the without method assert if the expression doesn't exist. This can be the case if we are given
-            // a duplicate expression - a = 1 and a = 1. The without method removes all instances of the expression.
-            if (!Expression.supportsOperator(expression.operator()) || expression.isUserDefined())
+            Set<StorageAttachedIndex> orIndexes = new HashSet<>();
+            for (RowFilter.Expression expression : element.expressions())
             {
-                if (!filter.isStrict())
-                    throw new InvalidRequestException(String.format(UNSUPPORTED_NON_STRICT_OPERATOR, expression.operator()));
-
-                if (indexFilter.getExpressions().contains(expression))
-                    indexFilter = indexFilter.without(expression);
-                continue;
+                if (!selectedIndexes(expression, allIndexes, orIndexes, hints))
+                    return false;
             }
-
-            if (postIndexFilter.getExpressions().contains(expression))
-                postIndexFilter = postIndexFilter.without(expression);
-
-            for (StorageAttachedIndex index : indexes)
+            for (RowFilter.FilterElement child : element.children())
             {
-                if (index.supportsExpression(expression) && !filter.indexHints.excludes(index))
-                {
-                    selectedIndexesBuilder.add(index);
-                }
+                if (!selectedIndexes(child, allIndexes, orIndexes, hints))
+                    return false;
+            }
+            selectedIndexes.addAll(orIndexes);
+            return !orIndexes.isEmpty();
+        }
+        else // AND, only one restriction needs to have an index
+        {
+            boolean hasIndex = false;
+            for (RowFilter.Expression expression : element.expressions())
+            {
+                hasIndex |= selectedIndexes(expression, allIndexes, selectedIndexes, hints);
+            }
+            for (RowFilter.FilterElement child : element.children())
+            {
+                hasIndex |= selectedIndexes(child, allIndexes, selectedIndexes, hints);
+            }
+            return hasIndex;
+        }
+    }
+
+    /**
+     * Collects the indexes that can be used with the specified expression.
+     *
+     * @param expression a row filter expression
+     * @param allIndexes all the indexes in the index group
+     * @param selectedIndexes the set of indexes where we'll add those indexes can be used with the specified expression
+     * @param hints the user-provided index hints for the query, used to exclude indexes
+     * @return {@code true} if this has collected any indexes, {@code false} otherwise
+     */
+    private static boolean selectedIndexes(RowFilter.Expression expression,
+                                           Set<StorageAttachedIndex> allIndexes,
+                                           Set<StorageAttachedIndex> selectedIndexes,
+                                           IndexHints hints)
+    {
+        // we ignore user-defined expressions here because we don't have a way to translate their #isSatifiedBy
+        // method, they will be included in the filter returned by QueryPlan#postIndexQueryFilter()
+        if (expression.isUserDefined())
+            return false;
+
+        // collect the indexes that support the specified expression
+        Set<StorageAttachedIndex> candidates = new HashSet<>();
+        for (StorageAttachedIndex index : allIndexes)
+        {
+            if (index.supportsExpression(expression))
+            {
+                candidates.add(index);
             }
         }
 
-        ImmutableSet<Index> selectedIndexes = selectedIndexesBuilder.build();
-        if (selectedIndexes.isEmpty())
-            return null;
+        // let the hints choose the best index from those supporting the expression
+        Optional<StorageAttachedIndex> preferred = hints.getBestIndexFor(candidates, p -> true, expression.operator().isAnyContains());
+        preferred.ifPresent(selectedIndexes::add);
 
-        return new StorageAttachedIndexQueryPlan(cfs, queryMetrics, postIndexFilter, indexFilter, selectedIndexes);
+        return preferred.isPresent();
     }
 
     @Override
@@ -132,13 +215,13 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     @Override
-    public Index.Searcher searcherFor(ReadCommand command)
+    public StorageAttachedIndexSearcher searcherFor(ReadCommand command)
     {
         return new StorageAttachedIndexSearcher(cfs,
                                                 queryMetrics,
                                                 command,
-                                                indexFilter,
-                                                DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS));
+                                                orderer,
+                                                indexFeatureSet);
     }
 
     /**
@@ -151,13 +234,11 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             return partitions -> partitions;
 
         // in case of top-k query, filter out rows that are not actually global top-K
-        return partitions -> (PartitionIterator) new VectorTopKProcessor(command).consumeSortByScoreAndTakeTopK(partitions);
+        return partitions -> new TopKProcessor(command).reorder(partitions);
     }
 
     /**
-     * @return a filter with all the expressions that are user-defined or for a non-indexed partition key column
-     * <p>
-     * (currently index on partition columns is not supported, see {@link StorageAttachedIndex#validateOptions(Map, TableMetadata)})
+     * @return a filter with all the expressions that are user-defined
      */
     @Override
     public RowFilter postIndexQueryFilter()
@@ -166,8 +247,143 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     @Override
+    public boolean supportsMultiRangeReadCommand()
+    {
+        return true;
+    }
+
+    /**
+     * Replicas relax the filtering of reads whose row filter isn't strict, unless they are top-K queries, which always
+     * filter strictly (see {@code QueryController#usesStrictFiltering}).
+     */
+    @Override
+    public boolean returnsCandidatesForNonStrictFilters()
+    {
+        return !isTopK();
+    }
+
+    @Override
     public boolean isTopK()
     {
-        return isTopK;
+        return orderer != null;
+    }
+
+    /**
+     * Validates the command against the indexes, and rejects ordering by an index on a table with clustering columns
+     * if any of the indexes used by the query isn't row-aware, as the replicas would do (see
+     * {@link QueryController#isOrderingSupported}). This only sees the indexes of this node, so replicas check it too.
+     * <p>
+     * If an index isn't queryable (for example a vector index that couldn't be built with the current version), the
+     * replicas report that instead, so we don't check it here.
+     */
+    @Override
+    public void validate(ReadCommand command) throws InvalidRequestException
+    {
+        Index.QueryPlan.super.validate(command);
+        validatePatterns(command.rowFilter().root(), command.rowFilter().indexHints);
+
+        if (orderer != null
+            && !QueryController.isOrderingSupported(indexFeatureSet, cfs.metadata())
+            && indexes.stream().allMatch(cfs.indexManager::isIndexQueryable))
+        {
+            throw new InvalidRequestException(QueryController.orderingNotSupportedMessage(orderer, cfs.metadata()));
+        }
+    }
+
+    /**
+     * Rejects a LIKE suffix or contains literal that the replicas search with an automaton, if the automaton can't be
+     * compiled. Filtering compares the bytes of such a literal (see Expression#isSatisfiedBy), so the coordinator only
+     * checks the LIKE patterns with inner wildcards (see LikeRestriction#addToRowFilter).
+     */
+    private void validatePatterns(RowFilter.FilterElement element, IndexHints hints)
+    {
+        if (element.isDisjunction() && !searchesIndexes(element, hints))
+            return;
+
+        for (RowFilter.Expression expression : element.expressions())
+        {
+            if (expression.operator() != Operator.LIKE_SUFFIX && expression.operator() != Operator.LIKE_CONTAINS)
+                continue;
+
+            Optional<StorageAttachedIndex> index = cfs.indexManager.getBestIndexFor(expression, hints, StorageAttachedIndex.class);
+            if (index.isEmpty())
+                continue;
+
+            ByteBuffer literal = Operation.analyzeLiteral(index.get().getIndexContext().getQueryAnalyzerFactory(), expression.getIndexValue());
+            if (literal != null)
+                LikePatterns.forPatternOperator(expression.operator(), literal, expression.column().name);
+        }
+        for (RowFilter.FilterElement child : element.children())
+            validatePatterns(child, hints);
+    }
+
+    /**
+     * Whether the replicas search the indexes of an element, as they decide it on the tree they build from it (see
+     * Operation.Node#usesIndexes): a conjunction with an expression an index serves, or a disjunction whose expressions
+     * an index all serve and whose nested operations all search the indexes. Unlike {@link #selectedIndexes}, an IN is
+     * judged as the equalities to its elements, which is how the replicas search it.
+     */
+    private boolean searchesIndexes(RowFilter.FilterElement element, IndexHints hints)
+    {
+        if (element.isDisjunction())
+        {
+            if (element.expressions().isEmpty() && element.children().isEmpty())
+                return false;
+            for (RowFilter.Expression expression : element.expressions())
+                if (!searchesIndex(expression, hints))
+                    return false;
+            for (RowFilter.FilterElement child : element.children())
+                if (!searchesIndexes(child, hints))
+                    return false;
+            return true;
+        }
+
+        for (RowFilter.Expression expression : element.expressions())
+            if (searchesIndex(expression, hints))
+                return true;
+        for (RowFilter.FilterElement child : element.children())
+            if (searchesIndexes(child, hints))
+                return true;
+        return false;
+    }
+
+    private boolean searchesIndex(RowFilter.Expression expression, IndexHints hints)
+    {
+        if (expression.isUserDefined())
+            return false;
+
+        if (expression.operator() == Operator.IN)
+        {
+            // an IN without elements matches nothing, which needs no index
+            expression = Operation.Node.firstInElement(expression);
+            if (expression == null)
+                return true;
+        }
+        return cfs.indexManager.getBestIndexFor(expression, hints, StorageAttachedIndex.class).isPresent();
+    }
+
+    @Override
+    public boolean isBM25()
+    {
+        return orderer != null && orderer.isBM25();
+    }
+
+    @Override
+    public boolean usesIndexFiltering()
+    {
+        return usesIndexFiltering;
+    }
+
+    public static boolean hasIndexFilters(RowFilter filter, Set<Index> indexes)
+    {
+        for (RowFilter.Expression e : filter.expressions())
+        {
+            for (Index index : indexes)
+            {
+                if (index.supportsExpression(e) && !Orderer.isFilterExpressionOrderer(e))
+                    return true;
+            }
+        }
+        return false;
     }
 }

@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.net;
 
+import java.util.Objects;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
@@ -348,6 +350,13 @@ public class OutboundConnectionSettings
 
     public InetAddressAndPort from()
     {
+        InetAddressAndPort from = this.from;
+        InetAddressAndPort preferredLocalAddress = DatabaseDescriptor.getEndpointSnitch() != null
+                                                   ? DatabaseDescriptor.getEndpointSnitch().getPreferredAddress(connectTo())
+                                                   : null;
+        if (!Objects.equals(preferredLocalAddress, from))
+            from = preferredLocalAddress;
+
         return from != null ? from : FBUtilities.getBroadcastAddressAndPort();
     }
 
@@ -476,7 +485,10 @@ public class OutboundConnectionSettings
                                               applicationSendQueueReserveGlobalCapacityInBytes(),
                                               tcpNoDelay(), flushLowWaterMark, flushHighWaterMark,
                                               tcpConnectTimeoutInMS(), tcpUserTimeoutInMS(category), acceptVersions(category),
-                                              from(), socketFactory(), callbacks(), debug(), endpointToVersion());
+                                              from(), socketFactory(), callbacks(), debug(),
+                                              // If a set of versions is passed, make sure we do a copy of it, as the version might be later updated
+                                              // depending on the handshake result (i.e. nodes might handshake a different version)
+                                              endpointToVersion().copy());
     }
 
     private static boolean isInLocalDC(InetAddressAndPort localHost, InetAddressAndPort remoteHost)

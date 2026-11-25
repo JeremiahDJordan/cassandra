@@ -25,6 +25,8 @@ import java.util.Objects;
 
 import com.google.common.base.Preconditions;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
@@ -41,6 +43,8 @@ import org.apache.cassandra.utils.TimeUUID;
 
 public class PrepareMessage extends RepairMessage
 {
+    private static final boolean ALLOW_MIXED_REPAIR = CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean();
+    
     public final List<TableId> tableIds;
     public final IPartitioner partitioner;
     public final Collection<Range<Token>> ranges;
@@ -95,14 +99,16 @@ public class PrepareMessage extends RepairMessage
     private static final String MIXED_MODE_ERROR = "Some nodes involved in repair are on an incompatible major version. " +
                                                    "Repair is not supported in mixed major version clusters (%d vs %d). Note that " +
                                                    "5.x nodes running in storage compatibility mode = 4 are considered " +
-                                                   "4.x nodes.";
+                                                   "4.x nodes. " +
+                                                   "To allow repair during rolling upgrades, set -Dcassandra.allow_mixed_repair=true";
 
     public static final IVersionedSerializer<PrepareMessage> serializer = new IVersionedSerializer<PrepareMessage>()
     {
         public void serialize(PrepareMessage message, DataOutputPlus out, int version) throws IOException
         {
-            Preconditions.checkArgument(version == MessagingService.current_version,
-                                        String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
+            if (!ALLOW_MIXED_REPAIR)
+                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version),
+                                            String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
 
             out.writeInt(message.tableIds.size());
             for (TableId tableId : message.tableIds)
@@ -121,8 +127,10 @@ public class PrepareMessage extends RepairMessage
 
         public PrepareMessage deserialize(DataInputPlus in, int version) throws IOException
         {
-            Preconditions.checkArgument(version == MessagingService.current_version,
-                                        String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
+            if (!ALLOW_MIXED_REPAIR)
+                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version),
+                                            String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
+
             int tableIdCount = in.readInt();
             List<TableId> tableIds = new ArrayList<>(tableIdCount);
             for (int i = 0; i < tableIdCount; i++)

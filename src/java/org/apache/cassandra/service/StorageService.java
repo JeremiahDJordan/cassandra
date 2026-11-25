@@ -33,6 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
@@ -50,6 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -65,6 +67,7 @@ import javax.management.openmbean.TabularDataSupport;
 import com.codahale.metrics.Meter;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -93,7 +96,6 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.PaxosStatePurging;
-import org.apache.cassandra.config.Converters;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryHandler;
@@ -107,9 +109,12 @@ import org.apache.cassandra.db.SystemPeersValidator;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.compression.CompressionDictionary.LightweightCompressionDictionary;
 import org.apache.cassandra.db.compression.CompressionDictionaryDetailsTabularData;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.guardrails.GuardrailsConfig;
+import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.IPartitioner;
@@ -161,6 +166,7 @@ import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.metrics.SamplingManager;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.autorepair.AutoRepair;
@@ -231,6 +237,7 @@ import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 import org.apache.cassandra.utils.progress.ProgressEvent;
 import org.apache.cassandra.utils.progress.ProgressEventType;
@@ -278,6 +285,7 @@ import static org.apache.cassandra.tcm.membership.NodeState.JOINED;
 import static org.apache.cassandra.tcm.membership.NodeState.MOVING;
 import static org.apache.cassandra.tcm.membership.NodeState.REGISTERED;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.PojoToString.pojoMapToString;
 
@@ -298,7 +306,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         PathUtils.setDeletionListener(path -> {
             if (isDaemonSetupCompleted())
                 PathUtils.setDeletionListener(ignore -> {});
-            else
+            else if (logger.isTraceEnabled())
                 logger.trace("Deleting file during startup: {}", path);
         });
     }
@@ -308,16 +316,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private static int getRingDelay()
     {
-        String newdelay = CassandraRelevantProperties.RING_DELAY.getString();
-        if (newdelay != null)
-        {
-            logger.info("Overriding RING_DELAY to {}ms", newdelay);
-            return Integer.parseInt(newdelay);
-        }
-        else
-        {
-            return 30 * 1000;
-        }
+        int defaultDelay = 30 * 1000;
+        int newDelay = CassandraRelevantProperties.RING_DELAY.getInt(defaultDelay);
+        Preconditions.checkArgument(newDelay >= 0, "%s must be >= 0", CassandraRelevantProperties.RING_DELAY.getKey());
+        if (newDelay != defaultDelay)
+            logger.info("Overriding {} to {}ms", CassandraRelevantProperties.RING_DELAY.getKey(), newDelay);
+        return newDelay;
     }
 
     public volatile VersionedValue.VersionedValueFactory valueFactory =
@@ -332,6 +336,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private final SamplingManager samplingManager = new SamplingManager();
 
+    // Newer versions of mockito contain mockito-inline which creates an issue in our test environment. Without this
+    // change, mocking of static methods is a problem with our DTest framework
     @VisibleForTesting // this is used for dtests only, see CASSANDRA-18152
     public volatile boolean skipNotificationListeners = false;
 
@@ -486,6 +492,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private final List<IEndpointLifecycleSubscriber> lifecycleSubscribers = new CopyOnWriteArrayList<>();
 
+    /** Hooks run by {@link #decommission(boolean)} once this node has left the ring; see {@link DecommissionHook}. */
+    private final List<DecommissionHook> decommissionHooks = new CopyOnWriteArrayList<>();
+
     private final String jmxObjectName;
 
     public static final AtomicInteger nextRepairCommand = new AtomicInteger();
@@ -533,6 +542,24 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void unregister(IEndpointLifecycleSubscriber subscriber)
     {
         lifecycleSubscribers.remove(subscriber);
+    }
+
+    /**
+     * Registers work to run on this node while it is being decommissioned, after it has left the
+     * ring and before anything is shut down. Hooks run in registration order; see
+     * {@link DecommissionHook} for the full contract.
+     */
+    public void registerDecommissionHook(DecommissionHook hook)
+    {
+        // Fail the caller now rather than during the decommission: CopyOnWriteArrayList accepts
+        // nulls, and by the time hooks run there is no safe way to fail.
+        decommissionHooks.add(Objects.requireNonNull(hook, "decommission hook must not be null"));
+    }
+
+    /** @return true if {@code hook} was registered. */
+    public boolean unregisterDecommissionHook(DecommissionHook hook)
+    {
+        return decommissionHooks.remove(hook);
     }
 
     // should only be called via JMX
@@ -770,7 +797,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 }
             }
         }, "StorageServiceShutdownHook");
-        Runtime.getRuntime().addShutdownHook(drainOnShutdown);
+        JVMStabilityInspector.registerShutdownHook(drainOnShutdown, this::onShutdownHookRemoved);
+
+        // Register signal handlers to log received signals for shutdown investigation
+        registerSignalHandlers();
 
         Schema.instance.saveSystemKeyspace();
         DatabaseDescriptor.getInternodeAuthenticator().setupInternode();
@@ -926,6 +956,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * In the event of forceful termination we need to remove the shutdown hook to prevent hanging (OOM for instance)
      */
+    public void onShutdownHookRemoved()
+    {
+        PathUtils.clearOnExitThreads();
+    }
+
     public void removeShutdownHook()
     {
         PathUtils.clearOnExitThreads();
@@ -953,6 +988,57 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         InetAddressAndPort replaceAddress = DatabaseDescriptor.getReplaceAddress();
         return replaceAddress != null && replaceAddress.equals(getBroadcastAddressAndPort());
+    }
+
+    private void registerSignalHandlers()
+    {
+        registerSignalHandlersInternal(new String[]{"TERM", "INT", "HUP"});
+    }
+
+    @VisibleForTesting
+    void registerSignalHandlersForTest(String[] testSignals)
+    {
+        registerSignalHandlersInternal(testSignals);
+    }
+
+    private void registerSignalHandlersInternal(String[] signals)
+    {
+        try
+        {
+            for (String signalName : signals)
+            {
+                try
+                {
+                    sun.misc.Signal signal = new sun.misc.Signal(signalName);
+                    // Use an array to hold the old handler reference so it can be captured in the inner class
+                    final sun.misc.SignalHandler[] oldHandlerHolder = new sun.misc.SignalHandler[1];
+                    oldHandlerHolder[0] = sun.misc.Signal.handle(signal,
+                        new sun.misc.SignalHandler()
+                        {
+                            @Override
+                            public void handle(sun.misc.Signal sig)
+                            {
+                                logger.info("Received signal: SIG{} ({})", sig.getName(), sig.getNumber());
+                                // Chain to the previous handler to ensure normal shutdown proceeds
+                                if (oldHandlerHolder[0] != null && oldHandlerHolder[0] != sun.misc.SignalHandler.SIG_DFL &&
+                                    oldHandlerHolder[0] != sun.misc.SignalHandler.SIG_IGN)
+                                {
+                                    oldHandlerHolder[0].handle(sig);
+                                }
+                            }
+                        });
+                }
+                catch (IllegalArgumentException e)
+                {
+                    logger.debug("Signal SIG{} is not available on this platform", signalName);
+                }
+            }
+        }
+        catch (Throwable t)
+        {
+            // Don't let signal handler registration failure prevent startup
+            logger.warn("Failed to register signal handlers for shutdown logging", t);
+        }
     }
 
     public synchronized void joinRing() throws IOException
@@ -1138,7 +1224,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             DatabaseDescriptor.getAuthenticator().setup();
             DatabaseDescriptor.getAuthorizer().setup();
             DatabaseDescriptor.getNetworkAuthorizer().setup();
-            DatabaseDescriptor.getCIDRAuthorizer().setup();
+            if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+                DatabaseDescriptor.getCIDRAuthorizer().setup();
             AuthCacheService.initializeAndRegisterCaches();
             Schema.instance.registerListener(new AuthSchemaChangeListener());
             authSetupComplete = true;
@@ -1485,6 +1572,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         logger.info("set compressed read ahead buffer size to {}KiB", sizeInKb);
     }
 
+
     public int getBatchlogReplayThrottleInKB()
     {
         return DatabaseDescriptor.getBatchlogReplayThrottleInKiB();
@@ -1621,7 +1709,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             {
                 for (final ColumnFamilyStore store : cfs.concatWithIndexes())
                 {
-                    store.invalidateLocalRanges();
+                    store.invalidateLocalRangesAndDiskBoundaries();
                 }
             }
         }
@@ -1808,15 +1896,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return map;
     }
 
-    /**
-     * Return the native address associated with an endpoint as a string.
-     * @param endpoint The endpoint to get rpc address for
-     * @return the native address
-     */
-    public String getNativeaddress(InetAddressAndPort endpoint, boolean withPort)
+    public InetAddressAndPort getNativeAddressAndPort(InetAddressAndPort endpoint)
     {
+        InetAddressAndPort addr = Nodes.getNativeTransportAddressAndPort(endpoint, null);
+        if (addr != null)
+            return addr;
+
         if (endpoint.equals(getBroadcastAddressAndPort()))
-            return FBUtilities.getBroadcastNativeAddressAndPort().getHostAddress(withPort);
+            return FBUtilities.getBroadcastNativeAddressAndPort();
 
         ClusterMetadata metadata = ClusterMetadata.current();
         Directory directory = metadata.directory;
@@ -1825,7 +1912,17 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             throw new RuntimeException("Unknown endpoint " + endpoint);
 
         NodeAddresses addresses = directory.getNodeAddresses(id);
-        return addresses.nativeAddress.getHostAddress(withPort);
+        return addresses.nativeAddress;
+    }
+
+    /**
+     * Return the native address associated with an endpoint as a string.
+     * @param endpoint The endpoint to get rpc address for
+     * @return the native address
+     */
+    public String getNativeAddress(InetAddressAndPort endpoint, boolean withPort)
+    {
+        return getNativeAddressAndPort(endpoint).getHostAddress(withPort);
     }
 
     public Map<List<String>, List<String>> getRangeToRpcaddressMap(String keyspace)
@@ -1852,7 +1949,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             List<String> rpcaddrs = new ArrayList<>(entry.getValue().size());
             for (Replica replicas: entry.getValue())
             {
-                rpcaddrs.add(getNativeaddress(replicas.endpoint(), withPort));
+                rpcaddrs.add(getNativeAddress(replicas.endpoint(), withPort));
             }
             map.put(entry.getKey().asList(), rpcaddrs);
         }
@@ -2665,7 +2762,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return getCanonicalPaths(DatabaseDescriptor.getAllDataFileLocations());
     }
 
-    private String[] getCanonicalPaths(String[] paths)
+    private String[] getCanonicalPaths(File[] paths)
     {
         String[] locations = new String[paths.length];
         for (int i = 0; i < paths.length; i++)
@@ -2732,6 +2829,30 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return scrub(disableSnapshot, options, jobs, keyspaceName, tableNames);
     }
 
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
+        IScrubber.OverwriteTTLMode mode = overwriteTTLMode == null || overwriteTTLMode.isEmpty()
+                                          ? IScrubber.OverwriteTTLMode.NONE
+                                          : IScrubber.OverwriteTTLMode.valueOf(overwriteTTLMode);
+        return scrub(disableSnapshot, skipCorrupted, checkData, mode, bumpTTLTimestamp, jobs, keyspaceName, tableNames);
+    }
+
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, IScrubber.OverwriteTTLMode overwriteTTLMode, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
+        return scrub(disableSnapshot, skipCorrupted, checkData, overwriteTTLMode, false, jobs, keyspaceName, tableNames);
+    }
+
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, IScrubber.OverwriteTTLMode overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
+        IScrubber.Options options = IScrubber.options()
+                                             .skipCorrupted(skipCorrupted)
+                                             .checkData(checkData)
+                                             .overwriteTTLMode(overwriteTTLMode)
+                                             .bumpTTLTimestamp(bumpTTLTimestamp)
+                                             .build();
+        return scrub(disableSnapshot, options, jobs, keyspaceName, tableNames);
+    }
+
     public int scrub(boolean disableSnapshot, IScrubber.Options options, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
@@ -2755,24 +2876,37 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     /**
      * Kept for backward compatibility with existing clients.
+     * @deprecated See CNDB-10054
      */
+    @Deprecated(since = "CC4.0")
     public int verify(boolean extendedVerify, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
-        return verify(extendedVerify, checkVersion, diskFailurePolicy, mutateRepairStatus, checkOwnsTokens, quick, false, false, keyspaceName, tableNames);
+        return verify(extendedVerify, false, checkVersion, diskFailurePolicy, mutateRepairStatus, checkOwnsTokens, quick, keyspaceName, tableNames);
+    }
+
+    public int verify(boolean extendedVerify, boolean validateAllRows, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
+        return verify(extendedVerify, validateAllRows, checkVersion, diskFailurePolicy, mutateRepairStatus, checkOwnsTokens, quick, false, false, keyspaceName, tableNames);
     }
 
     public int verify(boolean extendedVerify, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, boolean onlySai, boolean includeSai, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
+        return verify(extendedVerify, false, checkVersion, diskFailurePolicy, mutateRepairStatus, checkOwnsTokens, quick, onlySai, includeSai, keyspaceName, tableNames);
+    }
+
+    private int verify(boolean extendedVerify, boolean validateAllRows, boolean checkVersion, boolean diskFailurePolicy, boolean mutateRepairStatus, boolean checkOwnsTokens, boolean quick, boolean onlySai, boolean includeSai, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
         IVerifier.Options options = IVerifier.options().invokeDiskFailurePolicy(diskFailurePolicy)
                                              .extendedVerification(extendedVerify)
+                                             .validateAllRows(validateAllRows)
                                              .checkVersion(checkVersion)
                                              .mutateRepairStatus(mutateRepairStatus)
                                              .checkOwnsTokens(checkOwnsTokens)
                                              .quick(quick)
                                              .onlySai(onlySai)
                                              .includeSai(includeSai).build();
-        logger.info("Staring {} on {}.{} with options = {}", OperationType.VERIFY, keyspaceName, Arrays.toString(tableNames), options);
+        logger.info("Starting {} on {}.{} with options = {}", OperationType.VERIFY, keyspaceName, Arrays.toString(tableNames), options);
         for (ColumnFamilyStore cfStore : getValidColumnFamilies(false, false, keyspaceName, tableNames))
         {
             CompactionManager.AllSSTableOpStatus oneStatus = cfStore.verify(options);
@@ -2828,7 +2962,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         List<Pair<String, String>> statements = new ArrayList<>();
         for (Entry<MD5Digest, QueryHandler.Prepared> e : QueryProcessor.instance.getPreparedStatements().entrySet())
-            statements.add(Pair.create(e.getKey().toString(), e.getValue().rawCQLStatement));
+            statements.add(Pair.create(e.getKey().toString(), e.getValue().statement.getRawCQLStatement()));
         return statements;
     }
 
@@ -3147,8 +3281,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 Iterables.addAll(option.getRanges(), getLocalReplicas(keyspace).onlyFull().ranges());
             }
         }
-        if (option.getRanges().isEmpty() || Keyspace.open(keyspace).getReplicationStrategy().getReplicationFactor().allReplicas < 2)
+        if (option.getRanges().isEmpty() || Keyspace.open(keyspace).getReplicationStrategy().getReplicationFactor().allReplicas < 2
+            || getTokenMetadata().getAllEndpoints().size() < 2)
+        {
             return Pair.create(0, ImmediateFuture.success(null));
+        }
 
         int cmd = nextRepairCommand.incrementAndGet();
         return Pair.create(cmd, repairCommandExecutor().submit(createRepairTask(cmd, keyspace, option, listeners)));
@@ -3534,6 +3671,168 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return keys;
     }
 
+    /**
+     * Runs the registered {@link DecommissionHook}s in registration order, on the decommission
+     * thread, blocking for as long as they take.
+     *
+     * Never throws. That is the whole point: this runs past leaveRing(), the one window where
+     * NEEDS_BOOTSTRAP is already persisted but DECOMMISSIONED is not, so anything escaping here
+     * strands the node (see the caller). Every hook runs even if an earlier one fails, so one
+     * broken hook cannot silently skip the rest.
+     *
+     * @return the names of the hooks that did not complete, in order; empty if all succeeded.
+     */
+    private List<String> runDecommissionHooks()
+    {
+        // Snapshot: a hook is free to unregister itself (or another) while we are iterating.
+        List<DecommissionHook> hooks = new ArrayList<>(decommissionHooks);
+        if (hooks.isEmpty())
+            return Collections.emptyList();
+
+        logger.info("Running {} decommission hook(s)", hooks.size());
+        List<String> failed = new ArrayList<>();
+        for (int i = 0; i < hooks.size(); i++)
+        {
+            DecommissionHook hook = hooks.get(i);
+            String name = hookName(hook);
+            setMode(Mode.LEAVING, "running decommission hook " + name, true);
+            long startedAt = nanoTime();
+            try
+            {
+                hook.onDecommission();
+                logger.info("Decommission hook {} completed in {} ms", name, elapsedMillis(startedAt));
+            }
+            catch (InterruptedException e)
+            {
+                // Report and stop, without re-asserting the interrupt (throwing InterruptedException
+                // already cleared it). Re-asserting would fail every remaining hook the moment it
+                // blocked, and this runs on a pooled JMX handler thread, so the flag would leak onto
+                // whatever that thread ran next.
+                logger.error("Decommission hook {} was interrupted after {} ms; skipping the remaining hook(s)",
+                             name, elapsedMillis(startedAt), e);
+                failed.add(name + " (interrupted)");
+                for (int j = i + 1; j < hooks.size(); j++)
+                    failed.add(hookName(hooks.get(j)) + " (not run)");
+                break;
+            }
+            catch (Throwable t)
+            {
+                // Deliberately no JVMStabilityInspector.inspectThrowable(t): it rethrows an
+                // OutOfMemoryError found anywhere in the cause chain, and acts on FSError, either of
+                // which would escape and strand the node here. A hook is plugin code; its failure is
+                // reported, not escalated into a JVM-stability event.
+                logger.error("Decommission hook {} failed after {} ms", name, elapsedMillis(startedAt), t);
+                failed.add(name);
+            }
+            finally
+            {
+                // A hook can hand us back an interrupted thread whichever way it leaves: by catching
+                // InterruptedException and restoring the flag before returning (the standard idiom),
+                // or by restoring it and then throwing something else. Consume it here, on every
+                // path, so it can never reach the next hook -- which is entitled to a clear flag and
+                // would otherwise fail the moment it blocked -- nor the shutdown below, which waits
+                // on futures that fail instantly with the flag set. The decommission cannot be
+                // abandoned this late, so there is nothing the flag could usefully signal.
+                if (Thread.interrupted())
+                    logger.warn("Decommission hook {} left the interrupt flag set; clearing it", name);
+            }
+        }
+
+        // Logged here as well as reported by the caller: if the shutdown sequence after this point
+        // throws, the caller never gets to report, and a hook failure must not be silent.
+        if (!failed.isEmpty())
+            logger.error("{} of {} decommission hook(s) did not complete: {}",
+                         failed.size(), hooks.size(), String.join(", ", failed));
+
+        // The flag must not outlive this method: the shutdown below, and the JMX thread we borrow,
+        // both misbehave with an interrupted thread.
+        if (Thread.interrupted())
+            logger.warn("Decommission thread was left interrupted by the hooks; clearing the flag");
+
+        return failed;
+    }
+
+    /**
+     * unbootstrap() transferred the hints, but this node kept coordinating writes, and so writing hints for the
+     * replicas that were down or timed out, until shutdownClientServers() just before this runs, decommission
+     * hooks included. Hand those over too while messaging is still up, or they would be left on a node that is
+     * going away.
+     *
+     * Best effort, and never throws: like the hooks, this runs past leaveRing(), where anything escaping strands
+     * the node. A failure is only reported, and the interrupt flag is consumed for the same reason as in
+     * runDecommissionHooks().
+     */
+    private void transferHintsWrittenAfterLeaving(boolean transferHints)
+    {
+        if (!transferHints || !DatabaseDescriptor.hintedHandoffEnabled())
+            return;
+
+        try
+        {
+            // Let the writes still in flight complete or time out: a hint is written when the write's callback
+            // expires, which the callback reporter checks every getMinRpcTimeout() / 2 (the delay excise() uses
+            // for the same reason); this node hints as a counter leader too, with the counter write timeout.
+            // Requests still queued in the native transport when it stopped are not covered.
+            long inFlightWrites = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS)
+                                  + Math.max(DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS),
+                                             DatabaseDescriptor.getCounterWriteRpcTimeout(MILLISECONDS));
+            setMode(Mode.LEAVING, "waiting " + inFlightWrites + " ms for the in-flight writes to complete", true);
+            Thread.sleep(inFlightWrites);
+            // the hints of the writes that timed out are written on the mutation stage: give them as long again
+            long deadline = nanoTime() + MILLISECONDS.toNanos(inFlightWrites);
+            while (StorageMetrics.totalHintsInProgress.getCount() > 0 && nanoTime() < deadline)
+                Thread.sleep(100);
+
+            setMode(Mode.LEAVING, "streaming the hints written after leaving the ring to other nodes", true);
+            HintsService.instance.transferHints(this::getPreferredHintsStreamTarget).get();
+            int filesLeft = HintsService.instance.getPendingHintsInfo().stream().mapToInt(info -> info.totalFiles).sum();
+            if (filesLeft == 0)
+                logger.info("Transferred the hints written after leaving the ring");
+            else
+                logger.warn("{} hints files are still on this node after transferring the hints written after " +
+                            "leaving the ring; run a full repair to make sure the replicas they were for have the data",
+                            filesLeft);
+        }
+        catch (InterruptedException e)
+        {
+            // the transfer, if started, runs on; it cannot be cancelled
+            logger.error("Interrupted while transferring the hints written after leaving the ring; whatever it does " +
+                         "not deliver is left on this node, run a full repair to make sure the replicas they were for " +
+                         "have the data");
+        }
+        catch (Throwable t)
+        {
+            logger.error("Failed to transfer the hints written after leaving the ring; they are left on this node, " +
+                         "run a full repair to make sure the replicas they were for have the data", t);
+        }
+        finally
+        {
+            if (Thread.interrupted())
+                logger.warn("The hints transfer left the interrupt flag set; clearing it");
+        }
+    }
+
+    /** A hook is third-party code: even name() may misbehave, and must not abort the run. */
+    private static String hookName(DecommissionHook hook)
+    {
+        if (hook == null)
+            return "null";
+        try
+        {
+            String name = hook.name();
+            return name == null ? hook.getClass().getName() : name;
+        }
+        catch (Throwable t)
+        {
+            return hook.getClass().getName();
+        }
+    }
+
+    private static long elapsedMillis(long startedAtNanos)
+    {
+        return TimeUnit.NANOSECONDS.toMillis(nanoTime() - startedAtNanos);
+    }
+
     public void decommission(boolean force)
     {
         SingleNodeSequences.decommission(true, force);
@@ -3569,7 +3868,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return HintsService.instance.transferHints(this::getPreferredHintsStreamTarget);
     }
 
-    private static EndpointsForRange getStreamCandidates(Collection<InetAddressAndPort> endpoints)
+    @VisibleForTesting
+    public static EndpointsForRange getStreamCandidates(Collection<InetAddressAndPort> endpoints)
     {
         endpoints = endpoints.stream()
                              .filter(endpoint -> FailureDetector.instance.isAlive(endpoint) && !getBroadcastAddressAndPort().equals(endpoint))
@@ -3864,6 +4164,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         assert !isShutdown;
         isShutdown = true;
 
+        logger.info("Running StorageService shutdown hook");
+
         runPreShutdownHooks();
 
         try
@@ -3894,6 +4196,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.stop();
             ActiveRepairService.instance().stop();
 
+            logger.info("DRAINING: shutting down MessageService");
             if (!isFinalShutdown)
             {
                 logger.debug("shutting down MessageService");
@@ -3931,17 +4234,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // ScheduledExecutors shuts down after MessagingService, as MessagingService may issue tasks to it.
             ScheduledExecutors.optionalTasks.shutdown();
-
-            if (!isFinalShutdown)
-            {
-                logger.debug("clearing mutation stage");
-                transientMode = Optional.of(Mode.DRAINING);
-            }
-            Stage.shutdownAndAwaitMutatingExecutors(false,
-                                                    DRAIN_EXECUTOR_TIMEOUT_MS.getInt(), TimeUnit.MILLISECONDS);
-
-            StorageProxy.instance.verifyNoHintsInProgress();
-
             if (!isFinalShutdown)
             {
                 logger.debug("flushing column families");
@@ -4000,6 +4292,31 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                     flushes.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.DRAIN));
             }
             FBUtilities.waitOnFutures(flushes);
+
+            // Now that client requests, messaging service and compactions are shutdown, there shouldn't be any more
+            // mutations so let's wait for any pending mutations and then clear the stages. Note that the compaction
+            // manager can generated mutations, for example because of the view builder or the sstable_activity updates
+            // in the SSTableReader.GlobalTidy, so we do this step quite late, but before shutting down the CL
+            if (!isFinalShutdown)
+            {
+                logger.debug("stopping mutations");
+                transientMode = Optional.of(Mode.DRAINING);
+            }
+
+            List<OpOrder.Barrier> barriers = StreamSupport.stream(Keyspace.all().spliterator(), false)
+                                                          .map(Keyspace::stopMutations)
+                                                          .collect(Collectors.toList());
+            barriers.forEach(OpOrder.Barrier::await); // we could parallelize this...
+
+            if (!isFinalShutdown)
+            {
+                logger.debug("clearing mutation stage");
+                transientMode = Optional.of(Mode.DRAINING);
+            }
+            Stage.shutdownAndAwaitMutatingExecutors(false,
+                                                    DRAIN_EXECUTOR_TIMEOUT_MS.getInt(), TimeUnit.MILLISECONDS);
+
+            StorageProxy.instance.verifyNoHintsInProgress();
 
             SnapshotManager.instance.shutdownAndWait(1L, MINUTES);
             HintsService.instance.shutdownBlocking();
@@ -4177,7 +4494,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         try
         {
-            StorageProxy.truncateBlocking(keyspace, table);
+            StorageProxy.instance.truncateBlocking(keyspace, table);
         }
         catch (UnavailableException e)
         {
@@ -4772,11 +5089,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
     }
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public boolean getMigrateKeycacheOnCompaction()
     {
         return DatabaseDescriptor.shouldMigrateKeycacheOnCompaction();
     }
 
+    /** @deprecated CPU-intensive optimization that visibly slows down compaction but does not provide a clear benefit (see STAR-782) */
+    @Deprecated(since = "CC 4.0")
     public void setMigrateKeycacheOnCompaction(boolean invalidateKeyCacheOnCompaction)
     {
         DatabaseDescriptor.setMigrateKeycacheOnCompaction(invalidateKeyCacheOnCompaction);
@@ -4805,12 +5126,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int getTombstoneWarnThreshold()
     {
-        return DatabaseDescriptor.getTombstoneWarnThreshold();
+        return GuardrailsConfigProvider.instance.getOrCreate(null).getTombstoneWarnThreshold();
     }
 
     public void setTombstoneWarnThreshold(int threshold)
     {
-        DatabaseDescriptor.setTombstoneWarnThreshold(threshold);
+        GuardrailsConfig guardrailsConfig = GuardrailsConfigProvider.instance.getOrCreate(null);
+        guardrailsConfig.setTombstonesThreshold(threshold, guardrailsConfig.getTombstoneFailThreshold());
         logger.info("updated tombstone_warn_threshold to {}", threshold);
     }
 
@@ -4827,12 +5149,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int getTombstoneFailureThreshold()
     {
-        return DatabaseDescriptor.getTombstoneFailureThreshold();
+        return GuardrailsConfigProvider.instance.getOrCreate(null).getTombstoneFailThreshold();
     }
 
     public void setTombstoneFailureThreshold(int threshold)
     {
-        DatabaseDescriptor.setTombstoneFailureThreshold(threshold);
+        GuardrailsConfig guardrailsConfig = GuardrailsConfigProvider.instance.getOrCreate(null);
+        guardrailsConfig.setTombstonesThreshold(guardrailsConfig.getTombstoneWarnThreshold(), threshold);
         logger.info("updated tombstone_failure_threshold to {}", threshold);
     }
 
@@ -4902,7 +5225,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @Override
     public void setColumnIndexCacheSize(int cacheSizeInKB)
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(cacheSizeInKB);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(cacheSizeInKB);
         logger.info("Updated column_index_cache_size to {}", cacheSizeInKB);
     }
 
@@ -4922,7 +5245,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         try
         {
-            DatabaseDescriptor.setColumnIndexCacheSize(cacheSizeInKiB);
+            DatabaseDescriptor.setColumnIndexCacheSizeInKiB(cacheSizeInKiB);
         }
         catch (ConfigurationException e)
         {
@@ -5294,42 +5617,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setAutoOptimisePreviewRepairStreams(boolean enabled)
     {
         DatabaseDescriptor.setAutoOptimisePreviewRepairStreams(enabled);
-    }
-
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    public int getTableCountWarnThreshold()
-    {
-        return (int) Converters.TABLE_COUNT_THRESHOLD_TO_GUARDRAIL.unconvert(Guardrails.instance.getTablesWarnThreshold());
-    }
-
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    public void setTableCountWarnThreshold(int value)
-    {
-        if (value < 0)
-            throw new IllegalStateException("Table count warn threshold should be positive, not "+value);
-        logger.info("Changing table count warn threshold from {} to {}", getTableCountWarnThreshold(), value);
-        Guardrails.instance.setTablesThreshold((int) Converters.TABLE_COUNT_THRESHOLD_TO_GUARDRAIL.convert(value),
-                                               Guardrails.instance.getTablesFailThreshold());
-    }
-
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    public int getKeyspaceCountWarnThreshold()
-    {
-        return (int) Converters.KEYSPACE_COUNT_THRESHOLD_TO_GUARDRAIL.unconvert(Guardrails.instance.getKeyspacesWarnThreshold());
-    }
-
-    /** @deprecated See CASSANDRA-17195 */
-    @Deprecated(since = "4.1")
-    public void setKeyspaceCountWarnThreshold(int value)
-    {
-        if (value < 0)
-            throw new IllegalStateException("Keyspace count warn threshold should be positive, not "+value);
-        logger.info("Changing keyspace count warn threshold from {} to {}", getKeyspaceCountWarnThreshold(), value);
-        Guardrails.instance.setKeyspacesThreshold((int) Converters.KEYSPACE_COUNT_THRESHOLD_TO_GUARDRAIL.convert(value),
-                                                  Guardrails.instance.getKeyspacesFailThreshold());
     }
 
     @Override
@@ -5810,6 +6097,19 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     @Override
+    public boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+    }
+
+    @Override
+    public void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(value);
+        logger.info("SAI non-strict replica filtering is now {}", value ? "enabled" : "disabled");
+    }
+
+    @Override
     public boolean getForceOptimizedIndexStatusFormat()
     {
         return DatabaseDescriptor.getForceOptimizedIndexStatusFormat();
@@ -5819,6 +6119,29 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setForceOptimizedIndexStatusFormat(boolean value)
     {
         DatabaseDescriptor.setForceOptimizedIndexStatusFormat(value);
+    }
+
+    @Override
+    public String getNewFeaturePeerVersionCheck()
+    {
+        return DatabaseDescriptor.getNewFeaturePeerVersionCheck().name();
+    }
+
+    @Override
+    public void setNewFeaturePeerVersionCheck(String value)
+    {
+        Config.NewFeaturePeerVersionCheck check;
+        try
+        {
+            check = Config.NewFeaturePeerVersionCheck.valueOf(value);
+        }
+        catch (IllegalArgumentException | NullPointerException e)
+        {
+            throw new IllegalArgumentException("Invalid new_feature_peer_version_check " + value + ", expected one of " +
+                                               Arrays.toString(Config.NewFeaturePeerVersionCheck.values()));
+        }
+        DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        logger.info("new_feature_peer_version_check set to {}", check);
     }
 
     @Override
@@ -5887,9 +6210,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Set<SSTableReader> result = table.runWithCompactionsDisabled(() -> {
                 Set<SSTableReader> sstables = table.getLiveSSTables().stream().filter(predicate).collect(Collectors.toSet());
                 if (!preview)
-                    table.getCompactionStrategyManager().mutateRepaired(sstables, repairedAt, null, false);
+                    table.mutateRepairedWithLock(sstables, repairedAt, null, false);
                 return sstables;
-            }, predicate, OperationType.ANTICOMPACTION, true, false, true);
+            }, predicate, OperationType.ANTICOMPACTION, true, false, true, TableOperation.StopTrigger.ANTICOMPACTION);
             if (result == null)
                 throw new RuntimeException("Unable to cancel in-progress compactions for " + keyspace + '.' + tableName + ". Usually retrying will work.");
             sstablesTouched.addAll(result.stream().map(sst -> sst.descriptor.baseFile().name()).collect(Collectors.toList()));

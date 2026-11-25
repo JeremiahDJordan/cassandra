@@ -21,6 +21,7 @@ package org.apache.cassandra.test.microbench;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -45,6 +46,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.db.compaction.CompactionStrategyFactory;
+import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
@@ -77,6 +80,9 @@ public class CompactionBench extends CQLTester
     @Param("true")
     protected boolean isCursor = true;
 
+    @Param({"false", "true"})
+    boolean cursors;
+
     @Setup(Level.Trial)
     public void setup() throws Throwable
     {
@@ -90,7 +96,8 @@ public class CompactionBench extends CQLTester
     protected void createSStables()
     {
         keyspace = createKeyspace("CREATE KEYSPACE %s with replication = { 'class' : 'SimpleStrategy', 'replication_factor' : 1 } and durable_writes = false");
-        table = createTable(keyspace, "CREATE TABLE %s ( userid bigint, picid bigint, commentid bigint, PRIMARY KEY(userid, picid))");
+        table = createTable(keyspace, "CREATE TABLE %s ( userid bigint, picid bigint, commentid bigint, PRIMARY KEY(userid, picid))" +
+                                      " WITH compaction = { 'class' : '" + compactionClass() + "' }");
         execute("use "+keyspace+";");
         writeStatement = "INSERT INTO "+table+"(userid,picid,commentid)VALUES(?,?,?)";
 
@@ -174,5 +181,24 @@ public class CompactionBench extends CQLTester
     public void compactTest() throws Throwable
     {
         cfs.forceMajorCompaction();
+    }
+
+    public String compactionClass()
+    {
+        return cursors ? SizeTieredCompactionStrategy.class.getName() : CursorDisabledStrategy.class.getName();
+    }
+
+    public static class CursorDisabledStrategy extends SizeTieredCompactionStrategy
+    {
+        public CursorDisabledStrategy(CompactionStrategyFactory factory, Map<String, String> options)
+        {
+            super(factory, options);
+        }
+
+        @Override
+        public boolean supportsCursorCompaction()
+        {
+            return false;
+        }
     }
 }

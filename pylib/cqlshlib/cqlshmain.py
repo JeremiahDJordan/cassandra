@@ -35,16 +35,14 @@ from uuid import UUID
 
 import cassandra
 from cassandra.auth import PlainTextAuthProvider
-from cassandra.cluster import Cluster
 from cassandra.cqltypes import cql_typename
 from cassandra.marshal import int64_unpack
 from cassandra.metadata import (ColumnMetadata, KeyspaceMetadata, TableMetadata)
-from cassandra.policies import WhiteListRoundRobinPolicy
 from cassandra.query import SimpleStatement, ordered_dict_factory, TraceUnavailable
 from cassandra.util import datetime_from_timestamp
 
 from cqlshlib import cql3handling, pylexotron, sslhandling, cqlshhandling, authproviderhandling
-from cqlshlib.copyutil import ExportTask, ImportTask
+from cqlshlib.copyutil import ExportTask, ImportTask, ImportConversion
 from cqlshlib.displaying import (ANSI_RESET, BLUE, COLUMN_NAME_COLORS, CYAN,
                                  RED, WHITE, FormattedValue, colorme)
 from cqlshlib.formatting import (DEFAULT_DATE_FORMAT, DEFAULT_NANOTIME_FORMAT,
@@ -60,6 +58,12 @@ try:
     from cqlshlib.serverversion import version as build_version
 except ImportError:
     build_version = 'UNKNOWN'
+from cqlshlib.geotypes import patch_geotypes_import_conversion  # nopep8
+from cqlshlib.daterangetype import patch_daterange_import_conversion  # nopep
+from cqlshlib.driver import cluster_factory
+
+patch_geotypes_import_conversion(ImportConversion)
+patch_daterange_import_conversion(ImportConversion)
 
 UTF8 = 'utf-8'
 version = "6.3.0"
@@ -86,6 +90,10 @@ if webbrowser._tryorder and webbrowser._tryorder[0] == 'xdg-open' and os.environ
     # only on Linux (some OS with xdg-open)
     webbrowser._tryorder.remove('xdg-open')
     webbrowser._tryorder.append('xdg-open')
+
+description = "CQL Shell for Apache Cassandra"
+
+DEFAULT_NO_FILE_IO = False
 
 if readline is not None and readline.__doc__ is not None and 'libedit' in readline.__doc__:
     DEFAULT_COMPLETEKEY = '\t'
@@ -134,15 +142,22 @@ if os.path.exists(OLD_HISTORY):
 
 # END history config
 
-CQL_ERRORS = (
-    cassandra.AlreadyExists, cassandra.AuthenticationFailed, cassandra.CoordinationFailure,
-    cassandra.InvalidRequest, cassandra.Timeout, cassandra.Unauthorized, cassandra.OperationTimedOut,
-    cassandra.cluster.NoHostAvailable,
+CQL_TRACED_ERRORS = (
+    cassandra.CoordinationFailure,  # superclass of ReadFailure
+    cassandra.Timeout,              # superclass of ReadTimeout
+    cassandra.OperationTimedOut,
+    cassandra.protocol.InternalError,
+    cassandra.cluster.NoHostAvailable
+)
+CQL_ERRORS = CQL_TRACED_ERRORS + (
+    cassandra.AlreadyExists, cassandra.AuthenticationFailed,
+    cassandra.InvalidRequest, cassandra.Unauthorized,
     cassandra.connection.ConnectionBusy, cassandra.connection.ProtocolError, cassandra.connection.ConnectionException,
-    cassandra.protocol.ErrorMessage, cassandra.protocol.InternalError, cassandra.query.TraceUnavailable
+    cassandra.protocol.ErrorMessage, cassandra.query.TraceUnavailable
 )
 
 debug_completion = bool(os.environ.get('CQLSH_DEBUG_COMPLETION', '') == 'YES')
+trace_all_errors = bool(os.environ.get('CQLSH_TRACE_ALL_ERRORS', '') == 'YES')
 
 
 class NoKeyspaceError(Exception):
@@ -262,14 +277,19 @@ class Shell(cmd.Cmd):
     shunted_query_out = None
     use_paging = True
     config_file = None
+    no_file_io = DEFAULT_NO_FILE_IO
 
     default_page_size = 100
+    consistency_level = None
+    serial_consistency_level = None
 
     def __init__(self, hostname, port, config_file, color=False,
                  username=None, encoding=None, elapsed_enabled=False, stdin=None, tty=True,
                  completekey=DEFAULT_COMPLETEKEY, browser=None, docspath=None, use_conn=None,
                  cqlver=None, keyspace=None,
-                 tracing_enabled=False, expand_enabled=False,
+                 secure_connect_bundle=None,
+                 consistency_level=None, serial_consistency_level=None,
+                 tracing_style='off', expand_enabled=False,
                  display_nanotime_format=DEFAULT_NANOTIME_FORMAT,
                  display_timestamp_format=DEFAULT_TIMESTAMP_FORMAT,
                  display_date_format=DEFAULT_DATE_FORMAT,
@@ -282,10 +302,13 @@ class Shell(cmd.Cmd):
                  request_timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS,
                  protocol_version=None,
                  connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                 no_file_io=DEFAULT_NO_FILE_IO,
                  is_subshell=False,
                  auth_provider=None,
-                 disable_history=False):
+                 disable_history=False,
+                 debug=False):
         cmd.Cmd.__init__(self, completekey=completekey)
+        self.debug = debug
         self.hostname = hostname
         self.port = port
         self.auth_provider = auth_provider
@@ -301,22 +324,37 @@ class Shell(cmd.Cmd):
 
         self.keyspace = keyspace
         self.ssl = ssl
-        self.tracing_enabled = tracing_enabled
+        self.tracing_style = tracing_style
         self.page_size = self.default_page_size
         self.expand_enabled = expand_enabled
+
+        if not consistency_level:
+            raise Exception('Argument consistency_level must not be None')
+        if not serial_consistency_level:
+            raise Exception('Argument serial_consistency_level must not be None')
+        self.consistency_level = consistency_level
+        self.serial_consistency_level = serial_consistency_level
+
+        self.secure_connect_bundle = secure_connect_bundle
+
         if use_conn:
             self.conn = use_conn
         else:
             kwargs = {}
             if protocol_version is not None:
                 kwargs['protocol_version'] = protocol_version
-            self.conn = Cluster(contact_points=(self.hostname,), port=self.port, cql_version=cqlver,
-                                auth_provider=self.auth_provider,
-                                ssl_options=sslhandling.ssl_settings(hostname, self.config_file) if ssl else None,
-                                load_balancing_policy=WhiteListRoundRobinPolicy([self.hostname]),
-                                control_connection_timeout=connect_timeout,
-                                connect_timeout=connect_timeout,
-                                **kwargs)
+            self.conn = cluster_factory(self.hostname,
+                                        port=self.port,
+                                        cql_version=cqlver,
+                                        auth_provider=self.auth_provider,
+                                        ssl_options=sslhandling.ssl_settings(hostname, self.config_file) if ssl else None,
+                                        control_connection_timeout=connect_timeout,
+                                        connect_timeout=connect_timeout,
+                                        secure_connect_bundle=secure_connect_bundle,
+                                        application_name=description,
+                                        application_version=version,
+                                        **kwargs)
+
         self.owns_connection = not use_conn
 
         if keyspace:
@@ -341,7 +379,9 @@ class Shell(cmd.Cmd):
 
         self.session.default_timeout = request_timeout
         self.session.row_factory = ordered_dict_factory
-        self.session.default_consistency_level = cassandra.ConsistencyLevel.ONE
+        self.session.default_consistency_level = self.consistency_level
+        self.session.default_serial_consistency_level = self.serial_consistency_level
+
         self.get_connection_versions()
         self.set_cql_version(self.connection_versions['cql'])
 
@@ -381,12 +421,11 @@ class Shell(cmd.Cmd):
             self.show_line_nums = True
         self.stdin = stdin
         self.query_out = sys.stdout
-        self.consistency_level = cassandra.ConsistencyLevel.ONE
-        self.serial_consistency_level = cassandra.ConsistencyLevel.SERIAL
 
         self.empty_lines = 0
         self.statement_error = False
         self.single_statement = single_statement
+        self.no_file_io = no_file_io
         self.is_subshell = is_subshell
 
         self.cql_version = None
@@ -398,12 +437,43 @@ class Shell(cmd.Cmd):
 
     def check_build_versions(self):
         baseversion = self.connection_versions['build']
-        extra = baseversion.rfind('-')
-        if extra != -1:
-            baseversion = baseversion[0:extra]
-        if baseversion != build_version:
+        buildversion = build_version
+
+        # Remove any pre-release secondary component, e.g. SNAPSHOT, when delimited by either '-' or '.'
+        # ex. 5.0.0-beta2-SNAPSHOT -> 5.0.0-beta2
+        # ex. 5.0.0-beta2.SNAPSHOT -> 5.0.0-beta2
+        # ex. 5.0.2-SNAPSHOT - > 5.0.2
+        if baseversion.count('-') > 0:
+            if baseversion.count('-') > build_version.count('-'):
+                # When the baseversion has more dashes than the build_version
+                # e.g. baseversion=5.0.0-beta2-SNAPSHOT, build_version=5.0.0-beta2
+                extra = baseversion.rfind('-')
+                if extra != -1:
+                    baseversion = baseversion[0:extra]
+            else:
+                # When the pre-release component delimiter is a dot, and beyond the last '-'
+                # e.g. 5.0.0-beta2.SNAPSHOT, build_version=5.0.0-beta2
+                prerelease_start = baseversion.rfind('-')
+                extra = baseversion.rfind('.')
+                if extra > prerelease_start:
+                    baseversion = baseversion[0:extra]
+
+        # CC produces a version string that includes a patch number, e.g. 5.0.0
+        # Remove the patch number if the build version does not include it
+        base_version_parts = baseversion.count('.')
+        build_version_parts = buildversion.count('.')
+        if base_version_parts > 1 and build_version_parts < base_version_parts:
+            base_parts = baseversion.split('-')
+            base_versions = base_parts[0].split('.')
+            if base_versions[-1] == '0':
+                base_versions.pop(-1)
+            baseversion = '.'.join(base_versions)
+            if len(base_parts) > 1:
+                baseversion = baseversion + '-' + base_parts[1]
+
+        if baseversion != buildversion:
             print("WARNING: cqlsh was built against {}, but this server is {}.  All features may not work!"
-                  .format(build_version, baseversion), file=sys.stderr)
+                  .format(buildversion, baseversion), file=sys.stderr)
 
     @property
     def batch_mode(self):
@@ -460,7 +530,7 @@ class Shell(cmd.Cmd):
         print(f"[cqlsh {version} | Cassandra {vers['build']} | CQL spec {self.cql_version_str} | Native protocol v{vers['protocol']}]")
 
     def show_session(self, sessionid, partial_session=False):
-        print_trace_session(self, self.session, sessionid, partial_session)
+        print_trace_session(self, self.tracing_style, self.session, sessionid, partial_session)
 
     def show_replicas(self, token_value, keyspace=None):
         ks = self.current_keyspace if keyspace is None else keyspace
@@ -847,13 +917,13 @@ class Shell(cmd.Cmd):
                 self.current_keyspace = ksname.lower()
 
     def do_select(self, parsed):
-        tracing_was_enabled = self.tracing_enabled
+        tracing_was_enabled = self.tracing_style
         ksname = parsed.get_binding('ksname')
         stop_tracing = ksname == 'system_traces' or (ksname is None and self.current_keyspace == 'system_traces')
-        self.tracing_enabled = self.tracing_enabled and not stop_tracing
+        self.tracing_style = "off" if stop_tracing else self.tracing_style
         statement = parsed.extract_orig()
         self.perform_statement(statement)
-        self.tracing_enabled = tracing_was_enabled
+        self.tracing_style = tracing_was_enabled
 
     def perform_statement(self, statement):
 
@@ -864,10 +934,10 @@ class Shell(cmd.Cmd):
             if future.warnings:
                 self.print_warnings(future.warnings)
 
-            if self.tracing_enabled:
+            if self.tracing_style:
                 try:
                     for trace in future.get_all_query_traces(max_wait_per=self.max_trace_wait, query_cl=self.consistency_level):
-                        print_trace(self, trace)
+                        print_trace(self, self.tracing_style, trace)
                 except TraceUnavailable:
                     msg = "Statement trace did not complete within %d seconds; trace data may be incomplete." % (self.session.max_trace_wait,)
                     self.writeresult(msg, color=RED)
@@ -906,9 +976,14 @@ class Shell(cmd.Cmd):
         if not statement:
             return False, None
 
+        def print_cql_error(err):
+            err_msg = err.message if hasattr(err, 'message') else str(err)
+            self.printerr(str(err.__class__.__name__) + ": " + err_msg)
+
         start_time = time.time()
-        future = self.session.execute_async(statement, trace=self.tracing_enabled)
+        future = self.session.execute_async(statement, trace=self.tracing_style in ["full", "compact"])
         result = None
+        traced_err = None
         try:
             result = future.result()
             # If we just dropped the keyspace we are currently in, clear current_keyspace so the
@@ -930,9 +1005,11 @@ class Shell(cmd.Cmd):
                     dropped_ks = self.cql_unprotect_name(parsed.get_binding('ksname', None))
                     if self.current_keyspace is not None and self.current_keyspace == dropped_ks:
                         self.current_keyspace = None
+        except CQL_TRACED_ERRORS as err:
+            traced_err = err
+            print_cql_error(err)
         except CQL_ERRORS as err:
-            err_msg = err.message if hasattr(err, 'message') else str(err)
-            self.printerr(str(err.__class__.__name__) + ": " + err_msg)
+            print_cql_error(err)
         except Exception:
             import traceback
             self.printerr(traceback.format_exc())
@@ -949,7 +1026,10 @@ class Shell(cmd.Cmd):
         elapsed = int((time.time() - start_time) * 1000)
 
         if result is None:
-            return False, None
+            if traced_err or trace_all_errors:
+                return False, future
+            else:
+                return False, None
 
         lowered_query = statement.query_string.lower()
 
@@ -1033,7 +1113,7 @@ class Shell(cmd.Cmd):
         else:
             self.print_formatted_result(formatted_names, formatted_values, with_header, tty)
 
-    def print_formatted_result(self, formatted_names, formatted_values, with_header, tty):
+    def print_formatted_result(self, formatted_names, formatted_values, with_header, tty, justify_last=True):
         # determine column widths
         widths = [n.displaywidth for n in formatted_names]
         if formatted_values is not None:
@@ -1054,7 +1134,11 @@ class Shell(cmd.Cmd):
 
         # print row data
         for row in formatted_values:
-            line = ' | '.join(col.rjust(w, color=self.color) for (col, w) in zip(row, widths))
+            if justify_last:
+                line = ' | '.join(col.rjust(w, color=self.color) for (col, w) in zip(row, widths))
+            else:
+                line = ' | '.join(col.rjust(w, color=self.color) for (col, w) in zip(row[:-1], widths[:-1])) + ' | ' + \
+                       row[-1].coloredval
             self.writeresult(' ' + line)
 
         if tty:
@@ -1256,7 +1340,7 @@ class Shell(cmd.Cmd):
                     self.describe_element(result)
 
             except CQL_ERRORS as err:
-                err_msg = err.message if hasattr(err, 'message') else str(err)
+                err_msg = maybe_ensure_text(err.message if hasattr(err, 'message') else str(err))
                 self.printerr(err_msg.partition("message=")[2].strip('"'))
             except Exception:
                 import traceback
@@ -1413,6 +1497,10 @@ class Shell(cmd.Cmd):
         on a line by itself to end the data input.
         """
 
+        if self.no_file_io:
+            self.printerr('No file I/O permitted')
+            return
+
         ks = self.cql_unprotect_name(parsed.get_binding('ksname', None))
         if ks is None:
             ks = self.current_keyspace
@@ -1506,6 +1594,11 @@ class Shell(cmd.Cmd):
 
         See also the --file option to cqlsh.
         """
+
+        if self.no_file_io:
+            self.printerr('No file I/O permitted')
+            return
+
         fname = parsed.get_binding('fname')
         fname = os.path.expanduser(self.cql_unprotect_value(fname))
         try:
@@ -1520,7 +1613,9 @@ class Shell(cmd.Cmd):
                          encoding=self.encoding, elapsed_enabled=self.elapsed_enabled,
                          stdin=f, tty=False, use_conn=self.conn,
                          cqlver=self.cql_version, keyspace=self.current_keyspace,
-                         tracing_enabled=self.tracing_enabled,
+                         consistency_level=self.consistency_level,
+                         serial_consistency_level=self.serial_consistency_level,
+                         tracing_style=self.tracing_style,
                          display_nanotime_format=self.display_nanotime_format,
                          display_timestamp_format=self.display_timestamp_format,
                          display_date_format=self.display_date_format,
@@ -1530,6 +1625,7 @@ class Shell(cmd.Cmd):
                          max_trace_wait=self.max_trace_wait, ssl=self.ssl,
                          request_timeout=self.session.default_timeout,
                          connect_timeout=self.conn.connect_timeout,
+                         no_file_io=self.no_file_io,
                          is_subshell=True,
                          auth_provider=self.auth_provider)
         # duplicate coverage related settings in subshell
@@ -1566,6 +1662,11 @@ class Shell(cmd.Cmd):
         To inspect the current capture configuration, use CAPTURE with no
         arguments.
         """
+
+        if self.no_file_io:
+            self.printerr('No file I/O permitted')
+            return
+
         fname = parsed.get_binding('switch')
 
         if fname is None:
@@ -1609,20 +1710,36 @@ class Shell(cmd.Cmd):
 
           Enables or disables request tracing.
 
-        TRACING ON
+        TRACING FULL [synonym: ON]
 
-          Enables tracing for all further requests.
+          Enables full tracing for all further requests.
 
         TRACING OFF
 
           Disables tracing.
 
+        TRACING COMPACT
+
+          Enables compact tracing for all further requests.
+
         TRACING
 
           TRACING with no arguments shows the current tracing status.
         """
-        self.tracing_enabled \
-            = self.on_off_switch("TRACING", self.tracing_enabled, parsed.get_binding('switch'))
+        switch = parsed.get_binding('switch')
+        if switch is None:
+            print(f"Tracing is currently set to {self.tracing_style.upper()}. Use TRACING [OFF|FULL|COMPACT] to change.")
+            return
+
+        switch = switch.upper()
+        if switch in ['ON', 'OFF', 'FULL', 'COMPACT']:
+            self.tracing_style = {'ON': 'full',
+                                  'FULL': 'full',
+                                  'OFF': 'off',
+                                  'COMPACT': 'compact'}[switch]
+            print(f"Tracing set to {self.tracing_style.upper()}.")
+        else:
+            self.printerr(f"Invalid tracing option: {switch}. Use TRACING [OFF|FULL|COMPACT].")
 
     def do_elapsed(self, parsed):
         """
@@ -1722,8 +1839,9 @@ class Shell(cmd.Cmd):
 
         LOGIN <username> (<password>)
 
-           Login using the specified username. If password is specified, it will be used
-           otherwise, you will be prompted to enter.
+           Login using the specified username.
+           If password is specified it should be wrapped with single quotes.
+           If not specified you will be prompted to enter.
         """
         username = parsed.get_binding('username')
         password = parsed.get_binding('password')
@@ -1734,13 +1852,15 @@ class Shell(cmd.Cmd):
 
         auth_provider = PlainTextAuthProvider(username=username, password=password)
 
-        conn = Cluster(contact_points=(self.hostname,), port=self.port, cql_version=self.conn.cql_version,
-                       protocol_version=self.conn.protocol_version,
-                       auth_provider=auth_provider,
-                       ssl_options=self.conn.ssl_options,
-                       load_balancing_policy=WhiteListRoundRobinPolicy([self.hostname]),
-                       control_connection_timeout=self.conn.connect_timeout,
-                       connect_timeout=self.conn.connect_timeout)
+        conn = cluster_factory(self.hostname,
+                               port=self.port,
+                               cql_version=self.conn.cql_version,
+                               protocol_version=self.conn.protocol_version,
+                               auth_provider=auth_provider,
+                               ssl_options=self.conn.ssl_options,
+                               control_connection_timeout=self.conn.connect_timeout,
+                               connect_timeout=self.conn.connect_timeout,
+                               secure_connect_bundle=self.secure_connect_bundle)
 
         if self.current_keyspace:
             session = conn.connect(self.current_keyspace)
@@ -1751,6 +1871,7 @@ class Shell(cmd.Cmd):
         session.default_timeout = self.session.default_timeout
         session.row_factory = self.session.row_factory
         session.default_consistency_level = self.session.default_consistency_level
+        session.default_serial_consistency_level = self.session.default_serial_consistency_level
         session.max_trace_wait = self.session.max_trace_wait
 
         # Update after we've connected in case we fail to authenticate
@@ -1780,6 +1901,11 @@ class Shell(cmd.Cmd):
     do_cls = do_clear
 
     def do_debug(self, parsed):
+
+        if self.no_file_io:
+            self.printerr('No file I/O permitted')
+            return
+
         import pdb
         pdb.set_trace()
 
@@ -2041,6 +2167,7 @@ def read_options(cmdlineargs, parser, config_file, cql_dir, environment=os.envir
     argvalues.credentials = os.path.expanduser(option_with_default(configs.get, 'authentication', 'credentials',
                                                                    os.path.join(cql_dir, 'credentials')))
     argvalues.keyspace = option_with_default(configs.get, 'authentication', 'keyspace')
+    argvalues.secure_connect_bundle = option_with_default(configs.get, 'connection', 'secure_connect_bundle')
     argvalues.browser = option_with_default(configs.get, 'ui', 'browser', None)
     argvalues.completekey = option_with_default(configs.get, 'ui', 'completekey',
                                                 DEFAULT_COMPLETEKEY)
@@ -2069,12 +2196,17 @@ def read_options(cmdlineargs, parser, config_file, cql_dir, environment=os.envir
     argvalues.ssl = option_with_default(configs.getboolean, 'connection', 'ssl', Shell.DEFAULT_SSL)
     argvalues.encoding = option_with_default(configs.get, 'ui', 'encoding', UTF8)
 
+    argvalues.consistency_level = option_with_default(configs.get, 'cql', 'consistency_level', None)
+    argvalues.serial_consistency_level = option_with_default(configs.get, 'cql', 'serial_consistency_level', 'SERIAL')
+
     argvalues.tty = option_with_default(configs.getboolean, 'ui', 'tty', sys.stdin.isatty())
     argvalues.protocol_version = option_with_default(configs.getint, 'protocol', 'version', None)
     argvalues.cqlversion = option_with_default(configs.get, 'cql', 'version', None)
     argvalues.connect_timeout = option_with_default(configs.getint, 'connection', 'timeout', Shell.DEFAULT_CONNECT_TIMEOUT_SECONDS)
     argvalues.request_timeout = option_with_default(configs.getint, 'connection', 'request_timeout', Shell.DEFAULT_REQUEST_TIMEOUT_SECONDS)
     argvalues.execute = None
+    argvalues.no_file_io = option_with_default(configs.getboolean, 'ui', 'no_file_io', DEFAULT_NO_FILE_IO)
+    argvalues.disable_history = option_with_default(configs.getboolean, 'history', 'disabled', False)
     argvalues.insecure_password_without_warning = False
     argvalues.disable_history = option_with_default(configs.getboolean, 'history', 'disabled', False)
     options, arguments = parser.parse_known_args(cmdlineargs, argvalues)
@@ -2124,6 +2256,29 @@ def read_options(cmdlineargs, parser, config_file, cql_dir, environment=os.envir
 
     hostname = environment.get('CQLSH_HOST', hostname)
     port = environment.get('CQLSH_PORT', port)
+
+    serial_levels = [cassandra.ConsistencyLevel.SERIAL, cassandra.ConsistencyLevel.LOCAL_SERIAL]
+
+    # If unspecified, set the proper defaut CL
+    default_cl = 'LOCAL_QUORUM' if options.secure_connect_bundle else 'ONE'
+    if options.consistency_level is None:
+        options.consistency_level = default_cl
+
+    try:
+        cl = cassandra.ConsistencyLevel.name_to_value[options.consistency_level.upper()]
+        if cl in serial_levels:
+            raise KeyError
+        options.consistency_level = cl
+    except KeyError:
+        parser.error('"{}" is not a valid consistency level'.format(options.consistency_level))
+
+    try:
+        cl = cassandra.ConsistencyLevel.name_to_value[options.serial_consistency_level.upper()]
+        if cl not in serial_levels:
+            raise KeyError
+        options.serial_consistency_level = cl
+    except KeyError:
+        parser.error('"{}" is not a valid serial consistency level'.format(options.serial_consistency_level))
 
     try:
         options.connect_timeout = int(options.connect_timeout)
@@ -2303,8 +2458,11 @@ def main(cmdline, pkgpath):
     if options.debug:
         sys.stderr.write("Using CQL driver: %s\n" % (cassandra,))
         sys.stderr.write("Using connect timeout: %s seconds\n" % (options.connect_timeout,))
+        sys.stderr.write("Using consistency level: %s\n" % (cassandra.ConsistencyLevel.value_to_name[options.consistency_level],))
         sys.stderr.write("Using '%s' encoding\n" % (options.encoding,))
         sys.stderr.write("Using ssl: %s\n" % (options.ssl,))
+        if options.secure_connect_bundle:
+            sys.stderr.write("Using secure connect bundle: %s\n" % (options.secure_connect_bundle, ))
 
     # create timezone based on settings, environment or auto-detection
     timezone = None
@@ -2366,9 +2524,13 @@ def main(cmdline, pkgpath):
                       completekey=options.completekey,
                       browser=options.browser,
                       docspath=docspath,
+                      debug=options.debug,
                       protocol_version=options.protocol_version,
                       cqlver=options.cqlversion,
                       keyspace=options.keyspace,
+                      secure_connect_bundle=options.secure_connect_bundle,
+                      consistency_level=options.consistency_level,
+                      serial_consistency_level=options.serial_consistency_level,
                       display_timestamp_format=options.time_format,
                       display_nanotime_format=options.nanotime_format,
                       display_date_format=options.date_format,
@@ -2380,6 +2542,7 @@ def main(cmdline, pkgpath):
                       single_statement=options.execute,
                       request_timeout=options.request_timeout,
                       connect_timeout=options.connect_timeout,
+                      no_file_io=options.no_file_io,
                       encoding=options.encoding,
                       auth_provider=authproviderhandling.load_auth_provider(
                           config_file=config_file,
@@ -2393,8 +2556,6 @@ def main(cmdline, pkgpath):
         sys.exit('Connection error: %s' % (e,))
     except VersionNotSupported as e:
         sys.exit('Unsupported CQL version: %s' % (e,))
-    if options.debug:
-        shell.debug = True
     if options.coverage:
         shell.coverage = True
         import signal

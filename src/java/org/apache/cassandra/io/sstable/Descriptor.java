@@ -17,9 +17,14 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,11 +43,13 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.metadata.IMetadataSerializer;
 import org.apache.cassandra.io.sstable.metadata.MetadataSerializer;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.DseLegacy;
 import org.apache.cassandra.utils.Pair;
 
 import static com.google.common.base.Preconditions.checkNotNull;
-import static org.apache.cassandra.io.sstable.Component.separator;
+import static org.apache.cassandra.io.sstable.Component.SEPARATOR;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 /**
@@ -97,6 +104,16 @@ public class Descriptor
     private final int hashCode;
     private final String prefix;
     private final File baseFile;
+    private final String baseFileURI;
+
+    /**
+     * The files of the resolved components, so that a component keeps its file once resolved (STAR-1487). Copy-on-write:
+     * {@link #fileFor(Component)} is called while holding monitors, so it must stay lock-free (no
+     * {@code ConcurrentHashMap#computeIfAbsent}).
+     */
+    private volatile Map<Component, File> componentFiles = Collections.emptyMap();
+    private static final AtomicReferenceFieldUpdater<Descriptor, Map> componentFilesUpdater =
+        AtomicReferenceFieldUpdater.newUpdater(Descriptor.class, Map.class, "componentFiles");
 
     /**
      * A descriptor that assumes CURRENT_VERSION.
@@ -141,23 +158,24 @@ public class Descriptor
 
         // directory is unnecessary for hashCode, and for simulator consistency we do not include it
         hashCode = Objects.hashCode(version, id, ksname, cfname);
-    }
 
-    private String tmpFilenameFor(Component component)
-    {
-        return fileFor(component) + TMP_EXT;
+        String locationURI = directory.toUri().toString();
+        if (!locationURI.endsWith(java.io.File.separator))
+            locationURI = locationURI + java.io.File.separatorChar;
+        baseFileURI = locationURI + prefix;
     }
 
     public File tmpFileFor(Component component)
     {
-        return new File(directory.toPath().resolve(tmpFilenameFor(component)));
+        File file = StorageProvider.instance.getLocalPath(fileFor(component));
+        return file.resolveSibling(file.name() + TMP_EXT);
     }
 
     private String tmpFilenameForStreaming(Component component)
     {
         // Use UUID to handle concurrent streamings on the same sstable.
         // TMP_EXT allows temp file to be removed by {@link ColumnFamilyStore#scrubDataDirectories}
-        return String.format("%s.%s%s", filenameFor(component), nextTimeUUID(), TMP_EXT);
+        return String.format("%s.%s%s", fileFor(component), nextTimeUUID(), TMP_EXT);
     }
 
     /**
@@ -168,14 +186,49 @@ public class Descriptor
         return new File(directory.toPath().resolve(tmpFilenameForStreaming(component)));
     }
 
-    private String filenameFor(Component component)
+    public String filenameFor(Component component)
     {
-        return prefix + separator + component.name();
+        return prefix + SEPARATOR + component.name();
     }
 
     public File fileFor(Component component)
     {
-        return new File(directory.toPath().resolve(filenameFor(component)));
+        Map<Component, File> files = componentFiles;
+        File file = files.get(component);
+        if (file != null)
+            return file;
+
+        File created = createFileFor(component);
+        while (true)
+        {
+            Map<Component, File> updated = new HashMap<>(files);
+            updated.put(component, created);
+            if (componentFilesUpdater.compareAndSet(this, files, updated))
+                return created;
+
+            files = componentFiles;
+            file = files.get(component);
+            if (file != null)
+                return file;
+        }
+    }
+
+    private File createFileFor(Component component)
+    {
+        // STAR-1892 - CNDB depdends on using Component.getFile here to be able to create a RemotePath if the
+        // URI matches. However, tests that extend CQLTester.InMemory (using the jimfs file system) will fail
+        // with an UnsupportedOperationException. One such test is CQLVectorTest.
+        //
+        // Because Component.getFile uses the file URI to create a new Path object, it will not be wrapped by
+        // ListenablePath. That leads to an UnsupportedOperationException because ListenablePath implements certain
+        // methods that are not implemented by jimfs.
+        //
+        // Using the resolve method on the directory to create a new Path object keeps it wrapped by ListenablePath
+        // and will prevent an UnsupportedOperationException.
+        if (baseFileUri().startsWith("jimfs:"))
+            return new File(directory.toPath().resolve(filenameFor(component)));
+        else
+            return component.getFile(baseFileUri());
     }
 
     public File baseFile()
@@ -185,9 +238,19 @@ public class Descriptor
 
     private void appendFileName(StringBuilder buff)
     {
-        buff.append(version).append(separator);
+        buff.append(version).append(SEPARATOR);
         buff.append(id.toString());
-        buff.append(separator).append(version.format.name());
+        buff.append(SEPARATOR).append(version.format.name());
+    }
+
+    public String baseFileUri()
+    {
+        return baseFileURI;
+    }
+
+    public String filenamePart()
+    {
+        return prefix;
     }
 
     public String relativeFilenameFor(Component component)
@@ -199,7 +262,7 @@ public class Descriptor
         }
 
         appendFileName(buff);
-        buff.append(separator).append(component.name());
+        buff.append(SEPARATOR).append(component.name());
         return buff.toString();
     }
 
@@ -256,7 +319,7 @@ public class Descriptor
      * @param file the {@code File} object for the filename to parse.
      * @return the descriptor for the parsed file.
      *
-     * @throws IllegalArgumentException if the provided {@code file} does point to a valid sstable filename. This could
+     * @throws IllegalArgumentException if the provided {@code file} does not point to a valid sstable filename. This could
      * mean either that the filename doesn't look like a sstable file, or that it is for an old and unsupported
      * versions.
      */
@@ -265,12 +328,43 @@ public class Descriptor
         return fromFileWithComponent(file).left;
     }
 
+    public static Descriptor fromFilename(String filename)
+    {
+        return fromFile(new File(filename));
+    }
+
+    public static Descriptor fromFilename(File file)
+    {
+        return fromFileWithComponent(file).left;
+    }
+
+    public static Pair<Descriptor, Component> fromFilenameWithComponent(File file)
+    {
+        return fromFileWithComponent(file);
+    }
+
     public static Component componentFromFile(File file)
     {
-        String name = file.name();
-        List<String> tokens = filenameTokens(name);
+        return validFilenameWithComponent(file.name());
+    }
+    
+    public static Component validFilenameWithComponent(String name)
+    {
+        try
+        {
+            List<String> tokens = filenameTokens(name);
 
-        return Component.parse(tokens.get(3), formatFromName(name, tokens));
+            return Component.parse(tokens.get(3), formatFromName(name, tokens));
+        }
+        catch (Exception e)
+        {
+            return null;
+        }
+    }
+    
+    public static boolean validFilename(String name)
+    {
+        return validFilenameWithComponent(name) != null;
     }
 
     private static SSTableFormat<?, ?> formatFromName(String fileName, List<String> tokens)
@@ -283,13 +377,13 @@ public class Descriptor
     }
 
     /**
-     * Parse a sstable filename, extracting both the {@code Descriptor} and {@code Component} part.
+     * Parse a sstable file, extracting both the {@code Descriptor} and {@code Component} part.
      * The keyspace/table name will be extracted from the directory path.
      *
      * @param file the {@code File} object for the filename to parse.
      * @return a pair of the descriptor and component corresponding to the provided {@code file}.
      *
-     * @throws IllegalArgumentException if the provided {@code file} does point to a valid sstable filename. This could
+     * @throws IllegalArgumentException if the provided {@code file} does not point to a valid sstable filename. This could
      * mean either that the filename doesn't look like a sstable file, or that it is for an old and unsupported
      * versions.
      */
@@ -305,18 +399,51 @@ public class Descriptor
         if (!file.isAbsolute())
             file = file.toAbsolute();
 
-        SSTableInfo info = validateAndExtractInfo(file);
-        String name = file.name();
+        String filename = file.name();
+        File tableDirectory = parentOf(filename, file);
+        
+        // Delegate to the new method that accepts directory and filename separately
+        return fromFileWithComponent(tableDirectory, filename, validateDirs);
+    }
+
+    /**
+     * Parse a table directory and sstable file name, extracting both the {@code Descriptor} and {@code Component} part.
+     *
+     * @param tableDirectory the {@code File} object for the sstable directory
+     * @param name the name of the sstable file to parse
+     * @param validateDirs whether to validate that the directory structure matches expected patterns
+     * @return a pair of the descriptor and component corresponding to the provided directory and filename.
+     *
+     * @throws IllegalArgumentException if the provided {@code filename} does not point to a valid sstable filename. This could
+     * mean either that the filename doesn't look like a sstable file, or that it is for an old and unsupported
+     * versions.
+     */
+    public static Pair<Descriptor, Component> fromFileWithComponent(File tableDirectory, String name, boolean validateDirs)
+    {
+        checkNotNull(tableDirectory);
+        checkNotNull(name);
+
+        // We need to extract the keyspace and table names from the parent directories, so make sure we deal with the
+        // absolute path.
+        if (!tableDirectory.isAbsolute())
+            tableDirectory = tableDirectory.toAbsolute();
+
+        SSTableInfo info = validateAndExtractInfo(name);
 
         String keyspaceName = "";
         String tableName = "";
 
-        Matcher sstableDirMatcher = SSTABLE_DIR_PATTERN.matcher(file.toString());
+        String fullPath = tableDirectory.toString();
+        if (!fullPath.endsWith(File.pathSeparator()))
+            fullPath = fullPath + File.pathSeparator();
+        fullPath = fullPath + name;
+
+        Matcher sstableDirMatcher = SSTABLE_DIR_PATTERN.matcher(fullPath);
 
         // Use pre-2.1 SSTable format if current one does not match it
         if (!sstableDirMatcher.find(0))
         {
-            sstableDirMatcher = LEGACY_SSTABLE_DIR_PATTERN.matcher(file.toString());
+            sstableDirMatcher = LEGACY_SSTABLE_DIR_PATTERN.matcher(fullPath);
         }
 
         if (sstableDirMatcher.find(0))
@@ -331,11 +458,12 @@ public class Descriptor
         }
         else if (validateDirs)
         {
-            logger.debug("Could not extract keyspace/table info from sstable directory {}", file.toString());
-            throw invalidSSTable(name, String.format("cannot extract keyspace and table name from %s; make sure the sstable is in the proper sub-directories", file));
+            logger.debug("Could not extract keyspace/table info from sstable directory {}", fullPath);
+            throw invalidSSTable(name, String.format("cannot extract keyspace and table name from %s; make sure the sstable is in the proper sub-directories", fullPath));
         }
 
-        return Pair.create(new Descriptor(info.version, parentOf(name, file), keyspaceName, tableName, info.id), info.component);
+        // Use tableDirectory directly, reusing the same File instance across multiple descriptors
+        return Pair.create(new Descriptor(info.version, tableDirectory, keyspaceName, tableName, info.id), info.component);
     }
 
     /**
@@ -358,7 +486,7 @@ public class Descriptor
             return fromFileWithComponent(file);
         }
 
-        SSTableInfo info = validateAndExtractInfo(file);
+        SSTableInfo info = validateAndExtractInfo(file.name());
         return Pair.create(new Descriptor(info.version, parentOf(file.name(), file), keyspace, table, info.id), info.component);
     }
 
@@ -381,9 +509,20 @@ public class Descriptor
         return tokens;
     }
 
-    private static SSTableInfo validateAndExtractInfo(File file)
+    private static SSTableInfo validateAndExtractInfo(String name)
     {
-        String name = file.name();
+        SSTableInfo info = extractInfo(name);
+        if (info.version.isRefusedByStorageCompatibilityMode())
+            throw invalidSSTable(name, "sstable version (%s) is newer than storage_compatibility_mode %s reads; see NEWS.txt",
+                                 info.version, DatabaseDescriptor.getStorageCompatibilityMode());
+        if (!info.version.isCompatible())
+            throw invalidSSTable(name, "incompatible sstable version (%s); you should have run upgradesstables before upgrading", info.version);
+
+        return info;
+    }
+
+    private static SSTableInfo extractInfo(String name)
+    {
         List<String> tokens = filenameTokens(name);
 
         String versionString = tokens.get(0);
@@ -403,11 +542,7 @@ public class Descriptor
         SSTableFormat<?, ?> format = formatFromName(name, tokens);
         Component component = Component.parse(tokens.get(3), format);
 
-        Version version = format.getVersion(versionString);
-        if (!version.isCompatible())
-            throw invalidSSTable(name, "incompatible sstable version (%s); you should have run upgradesstables before upgrading", versionString);
-
-        return new SSTableInfo(version, id, component);
+        return new SSTableInfo(format.getVersion(versionString), id, component);
     }
 
     private static class SSTableInfo
@@ -443,6 +578,22 @@ public class Descriptor
     }
 
     /**
+     * @return true if the file is a component of an sstable of a version that the code reads, but the storage
+     * compatibility mode doesn't
+     */
+    public static boolean isRefusedByStorageCompatibilityMode(File file)
+    {
+        try
+        {
+            return extractInfo(file.name()).version.isRefusedByStorageCompatibilityMode();
+        }
+        catch (IllegalArgumentException e)
+        {
+            return false;
+        }
+    }
+
+    /**
      * @return true if the current Cassandra version can read the given sstable version
      */
     public boolean isCompatible()
@@ -464,7 +615,7 @@ public class Descriptor
     @Override
     public String toString()
     {
-        return baseFile().absolutePath();
+        return baseFileUri();
     }
 
     @Override
@@ -488,5 +639,23 @@ public class Descriptor
     public int hashCode()
     {
         return hashCode;
+    }
+
+    @DseLegacy
+    public Path getDirectory()
+    {
+        return directory.toPath();
+    }
+
+    @DseLegacy
+    public Path pathFor(Component component)
+    {
+        return fileFor(component).toPath();
+    }
+
+    @DseLegacy
+    public String baseFileURI()
+    {
+        return baseFileUri();
     }
 }

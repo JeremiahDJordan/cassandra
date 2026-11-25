@@ -184,6 +184,107 @@ public final class Relation
     }
 
     /**
+     * Checks if the operator of this relation is a <code>CONTAINS</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>CONTAINS</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isContains()
+    {
+        return operator == Operator.CONTAINS;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>CONTAINS_KEY</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>CONTAINS_KEY</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isContainsKey()
+    {
+        return operator == Operator.CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>NOT_CONTAINS</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>NOT_CONTAINS</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isNotContains()
+    {
+        return operator == Operator.NOT_CONTAINS;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>NOT_CONTAINS_KEY</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>NOT_CONTAINS_KEY</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isNotContainsKey()
+    {
+        return operator == Operator.NOT_CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>IN</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>IN</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isIN()
+    {
+        return operator == Operator.IN;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>EQ</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>EQ</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isEQ()
+    {
+        return operator == Operator.EQ;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>NEQ</code>.
+     * @return <code>true</code>  if the operator of this relation is a <code>NEQ</code>, <code>false</code>
+     * otherwise.
+     */
+    public final boolean isNEQ()
+    {
+        return operator == Operator.NEQ;
+    }
+
+    public final boolean isLIKE()
+    {
+        return operator == Operator.LIKE_PREFIX
+                || operator == Operator.LIKE_SUFFIX
+                || operator == Operator.LIKE_CONTAINS
+                || operator == Operator.LIKE_MATCHES
+                || operator == Operator.LIKE;
+    }
+
+    public final boolean isNotLIKE()
+    {
+        return operator == Operator.NOT_LIKE_PREFIX
+               || operator == Operator.NOT_LIKE_SUFFIX
+               || operator == Operator.NOT_LIKE_CONTAINS
+               || operator == Operator.NOT_LIKE_MATCHES
+               || operator == Operator.NOT_LIKE;
+    }
+
+    /**
+     * Checks if the operator of this relation is a <code>Slice</code> (GT, GTE, LTE, LT).
+     *
+     * @return <code>true</code> if the operator of this relation is a <code>Slice</code>, <code>false</code> otherwise.
+     */
+    public final boolean isSlice()
+    {
+        return operator == Operator.GT
+                || operator == Operator.GTE
+                || operator == Operator.LTE
+                || operator == Operator.LT;
+    }
+
+    /**
      * Converts this <code>Relation</code> into a <code>Restriction</code>.
      *
      * @param table the table metadata

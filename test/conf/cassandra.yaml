@@ -13,8 +13,8 @@ commitlog_disk_access_mode: legacy
 # commitlog_compression:
 # - class_name: LZ4Compressor
 cdc_raw_directory: build/test/cassandra/cdc_raw
-cdc_enabled: false
 hints_directory: build/test/cassandra/hints
+metadata_directory: build/test/cassandra/metadata
 partitioner: org.apache.cassandra.dht.ByteOrderedPartitioner
 listen_address: 127.0.0.1
 storage_port: 7012
@@ -82,15 +82,34 @@ accord:
     # tests are near-idle, so nothing else flushes system_accord.commands_for_key; without a short interval here any
     # operation that waits for local durability (e.g. DROP TABLE of an accord table) waits for an incidental flush
     durability_flush_interval: 5s
+read_request_timeout_in_ms: 20000
+range_request_timeout_in_ms: 20000
+write_request_timeout_in_ms: 20000
+counter_write_request_timeout_in_ms: 20000
+cas_contention_timeout_in_ms: 20000
+request_timeout_in_ms: 20000
+aggregation_request_timeout_in_ms: 120000
+default_compaction:
+    class_name: UnifiedCompactionStrategy
+    parameters:
+        base_shard_count: 1
 
 memtable:
     configurations:
         skiplist:
             class_name: SkipListMemtable
+        persistent_memory:
+            class_name: PersistentMemoryMemtable
         trie:
             class_name: TrieMemtable
             parameters:
                 shards: 4
+        trie_stage1:
+            class_name: TrieMemtableStage1
+        trie_stage2:
+            class_name: TrieMemtableStage2
+        trie_stage3:
+            class_name: TrieMemtableStage3
         skiplist_sharded:
             class_name: ShardedSkipListMemtable
             parameters:

@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -36,7 +37,6 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -44,6 +44,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Predicate;
 import com.google.common.base.Verify;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -61,13 +62,22 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.RepairFinalizationOperation;
+import org.apache.cassandra.db.compaction.RepairFinishedCompactionTask;
+import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -345,6 +355,12 @@ public class LocalSessions
         return new PendingStats(cfs.getKeyspaceName(), cfs.name, pending.build(), finalized.build(), failed.build());
     }
 
+    /**
+     * promotes (or demotes) data attached to an incremental repair session that has either completed successfully,
+     * or failed
+     *
+     * @return session ids whose data could not be released
+     */
     public CleanupSummary cleanup(TableId tid, Collection<Range<Token>> ranges, boolean force)
     {
         Iterable<LocalSession> candidates = Iterables.filter(sessions.values(),
@@ -353,10 +369,134 @@ public class LocalSessions
                                                                    && Range.intersects(ls.ranges, ranges));
 
         ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(tid);
+        Preconditions.checkNotNull(cfs);
+
         Set<TimeUUID> sessionIds = Sets.newHashSet(Iterables.transform(candidates, s -> s.sessionID));
+        return releaseRepairData(cfs, sessionIds, force);
+    }
 
+    @VisibleForTesting
+    public CleanupSummary releaseRepairData(ColumnFamilyStore cfs, Collection<TimeUUID> sessions, boolean force)
+    {
+        if (force)
+        {
+            Predicate<SSTableReader> predicate = sst -> {
+                TimeUUID session = sst.getPendingRepair();
+                return session != null && sessions.contains(session);
+            };
+            CleanupSummary summary = cfs.runWithCompactionsDisabled(() -> doReleaseRepairData(cfs, sessions),
+                                                                    predicate, OperationType.STREAM, false, true, true, TableOperation.StopTrigger.CLEANUP);
+            if (summary == null)
+            {
+                logger.warn("Unable to cancel in-progress compactions for {}.{}, could not force release repair data for sessions {}",
+                            cfs.getKeyspaceName(), cfs.name, sessions);
+                return new CleanupSummary(cfs, Collections.emptySet(), new HashSet<>(sessions));
+            }
+            return summary;
+        }
+        else
+        {
+            return doReleaseRepairData(cfs, sessions);
+        }
+    }
 
-        return cfs.releaseRepairData(sessionIds, force);
+    private CleanupSummary doReleaseRepairData(ColumnFamilyStore cfs, Collection<TimeUUID> sessions)
+    {
+        Set<TimeUUID> successful = new HashSet<>();
+        Set<TimeUUID> unsuccessful = new HashSet<>();
+        for (TimeUUID session : sessions)
+        {
+            if (canCleanup(session))
+            {
+                try
+                {
+                    RepairFinalizationOperation op = getRepairFinalizationOperation(cfs, session);
+                    if (op != null)
+                    {
+                        op.execute();
+                        successful.add(session);
+                    }
+                    else
+                        unsuccessful.add(session);
+                }
+                catch (Throwable t)
+                {
+                    logger.error("Failed cleaning up " + session, t);
+                    unsuccessful.add(session);
+                }
+            }
+        }
+
+        return new CleanupSummary(cfs, successful, unsuccessful);
+    }
+
+    private RepairFinalizationOperation getRepairFinalizationOperation(ColumnFamilyStore cfs, TimeUUID session)
+    {
+        Set<SSTableReader> sstables = cfs.getPendingRepairSSTables(session);
+        if (sstables.isEmpty())
+            return null;
+
+        return getRepairFinalizationOperation(cfs, session, sstables);
+    }
+
+    private RepairFinalizationOperation getRepairFinalizationOperation(CompactionRealm realm,
+                                                                       TimeUUID session,
+                                                                       Collection<? extends CompactionSSTable> sstables)
+    {
+        long repairedAt = getFinalSessionRepairedAt(session);
+        boolean isTransient = sstables.iterator().next().isTransient();
+        LifecycleTransaction txn = realm.tryModify(sstables, OperationType.COMPACTION);
+        if (txn == null)
+            return null;
+
+        // the sstables can leave the session between the caller's selection and tryModify
+        if (!Iterables.all(txn.originals(), sstable -> session.equals(sstable.getPendingRepair())))
+        {
+            txn.abort();
+            return null;
+        }
+        return new RepairFinalizationOperation(realm, txn, session, repairedAt, isTransient);
+    }
+
+    /**
+     * Some finalized repairs leave sstables behind that need cleaning. This generates the tasks to clean them up.
+     */
+    public Collection<AbstractCompactionTask> getZombieRepairFinalizationTasks(CompactionRealm realm, Collection<? extends CompactionSSTable> sstables)
+    {
+        Map<TimeUUID, Collection<CompactionSSTable>> finalizations = new HashMap<>();
+        for (CompactionSSTable sstable : sstables)
+        {
+            TableMetadata tableMetadata = Schema.instance.getTableMetadata(sstable.getKeyspaceName(), sstable.getColumnFamilyName());
+            TimeUUID pendingRepair = sstable.getPendingRepair();
+            if (tableMetadata != null && pendingRepair != null && canCleanup(pendingRepair))
+            {
+                logger.debug("Going to cleanup sstable {} for already completed repair {}", sstable, pendingRepair);
+                finalizations.computeIfAbsent(pendingRepair, pr -> new ArrayList<>()).add(sstable);
+            }
+        }
+
+        List<AbstractCompactionTask> list = new ArrayList<>();
+        try
+        {
+            for (Map.Entry<TimeUUID, Collection<CompactionSSTable>> entry : finalizations.entrySet())
+            {
+                RepairFinalizationOperation repairFinalizationOperation = getRepairFinalizationOperation(realm, entry.getKey(), entry.getValue());
+                if (repairFinalizationOperation != null)
+                    list.add(new RepairFinishedCompactionTask(repairFinalizationOperation));
+            }
+        }
+        catch (Throwable t)
+        {
+            for (AbstractCompactionTask task : list)
+                t = task.rejected(t);
+            throw Throwables.unchecked(t);
+        }
+        return list;
+    }
+
+    public boolean canCleanup(TimeUUID sessionID)
+    {
+        return !isSessionInProgress(sessionID);
     }
 
     /**
@@ -493,7 +633,9 @@ public class LocalSessions
                 long now = ctx.clock().nowInSeconds();
                 if (shouldFail(session, now))
                 {
-                    logger.warn("Auto failing timed out repair session {}", session);
+                    long ageSeconds = now - session.getLastUpdate();
+                    logger.warn("Auto failing timed out repair session {} (last activity {}s ago, AUTO_FAIL_TIMEOUT={}s)",
+                                session.sessionID, ageSeconds, AUTO_FAIL_TIMEOUT);
                     failSession(session.sessionID, false);
                 }
                 else if (shouldDelete(session, now))
@@ -512,6 +654,8 @@ public class LocalSessions
                     }
                     else
                     {
+                        // If this happens too often or for a long time check sstables pending repair are not being
+                        // left behind
                         logger.warn("Skipping delete of LocalSession {} because it still contains sstables", session.sessionID);
                     }
                 }
@@ -755,8 +899,8 @@ public class LocalSessions
         synchronized (session)
         {
             Preconditions.checkArgument(session.getState().canTransitionTo(state),
-                                        "Invalid state transition %s -> %s",
-                                        session.getState(), state);
+                                        "Invalid state transition %s -> %s for session %s",
+                                        session.getState(), state, session.sessionID);
             if (expected != null && session.getState() != expected)
                 return false;
             if (logger.isTraceEnabled())
@@ -799,7 +943,7 @@ public class LocalSessions
                 }
                 else if (session.getState() != FAILED)
                 {
-                    logger.debug("Failing local repair session {}", session.sessionID);
+                    logger.info("Failing local repair session {} (coordinator={})", session.sessionID, session.coordinator);
                     setStateAndSave(session, FAILED);
                 }
             }
@@ -887,7 +1031,8 @@ public class LocalSessions
         sendAck(ctx, message);
         if (!putSessionUnsafe(session))
             return;
-        logger.debug("Beginning local incremental repair session {}", session);
+        logger.info("Beginning local incremental repair session {} (coordinator={}, tables={}, ranges={})",
+                    sessionID, coordinator, parentSession.getTableIds(), parentSession.getRanges());
 
         ExecutorService executor = ctx.executorFactory().pooled("Repair-" + sessionID, parentSession.getColumnFamilyStores().size());
 
@@ -1145,7 +1290,7 @@ public class LocalSessions
     {
         Predicate<TableId> predicate = tid -> {
             ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(tid);
-            return cfs != null && cfs.getCompactionStrategyManager().hasDataForPendingRepair(session.sessionID);
+            return cfs != null && cfs.hasPendingRepairSSTables(session.sessionID);
 
         };
         return Iterables.any(session.tableIds, predicate::test);

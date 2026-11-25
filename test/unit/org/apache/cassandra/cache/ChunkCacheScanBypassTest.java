@@ -18,7 +18,6 @@
 
 package org.apache.cassandra.cache;
 
-import java.lang.reflect.Constructor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
@@ -38,8 +37,9 @@ import org.apache.cassandra.io.util.FileSystems;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.metrics.ChunkCacheMetrics;
 import org.apache.cassandra.schema.CompressionParams;
-import org.apache.cassandra.utils.memory.BufferPool;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -183,11 +183,10 @@ public class ChunkCacheScanBypassTest
         }
     }
 
-    private static ChunkCache newChunkCache() throws Exception
+    private static ChunkCache newChunkCache()
     {
-        Constructor<ChunkCache> ctor = ChunkCache.class.getDeclaredConstructor(BufferPool.class);
-        ctor.setAccessible(true);
-        return ctor.newInstance(BufferPools.forChunkCache());
+        // the size must exceed ChunkCache.RESERVED_POOL_SPACE_IN_MiB for the cache to be enabled
+        return new ChunkCache(BufferPools.forChunkCache(), 512, ChunkCacheMetrics::create);
     }
 
     private static CompressionMetadata writeCompressedFile(File f, File offsets, File digest, long longsToWrite) throws Exception
@@ -199,7 +198,7 @@ public class ChunkCacheScanBypassTest
     {
         SequentialWriterOption option = SequentialWriterOption.newBuilder().finishOnClose(false).bufferSize(1 << 10).build();
 
-        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, offsets, digest, option, params, new MetadataCollector(new ClusteringComparator())))
+        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, offsets, digest, ChecksumType.CRC32, option, params, new MetadataCollector(new ClusteringComparator())))
         {
             for (long i = 0; i < longsToWrite; i++)
                 writer.writeLong(i);

@@ -36,11 +36,36 @@ public interface SingleRestriction extends Restriction
      */
     boolean isColumnLevel();
 
+    default boolean isAnalyzerMatches()
+    {
+        return false;
+    }
+
+    default boolean isLIKE()
+    {
+        return false;
+    }
+
+    default boolean isContains()
+    {
+        return false;
+    }
+
     /**
      * Checks if this restriction uses an {@code EQ} operator.
      * @return {@code true} if this restriction uses an {@code EQ} operator, {@code false} otherwise.
      */
     boolean isEQ();
+
+    default boolean isIndexBasedOrdering()
+    {
+        return false;
+    }
+
+    default boolean isBoundedAnn()
+    {
+        return false;
+    }
 
     /**
      * Checks if this restriction uses an {@code IN} operator.
@@ -108,4 +133,16 @@ public interface SingleRestriction extends Restriction
      * @throws UnsupportedOperationException if the operator is not an operator selecting ranges of data.
      */
     void restrict(RangeSet<ClusteringElements> rangeSet, FunctionContext context, IPartitioner partitioner);
+
+    /**
+     * @return true if the other restriction should be merged with this one.
+     * This is NOT for preventing illegal combinations of restrictions, e.g.
+     * a=1 AND a=2; that is handled by mergeWith.  Instead, this is for the case
+     * where we want two completely different semantics against the same column.
+     * Currently the only such case is BM25 with MATCH.
+     */
+    default boolean shouldMerge(SingleRestriction other)
+    {
+        return true;
+    }
 }

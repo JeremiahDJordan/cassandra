@@ -17,10 +17,15 @@
  */
 package org.apache.cassandra.db.virtual;
 
+import java.util.Collection;
+
 import com.google.common.collect.ImmutableList;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.virtual.model.ThreadPoolRow;
 import org.apache.cassandra.db.virtual.walker.ThreadPoolRowWalker;
+import org.apache.cassandra.index.sai.virtual.IndexesSystemView;
+import org.apache.cassandra.index.sai.virtual.SSTablesSystemView;
 import org.apache.cassandra.index.sai.virtual.StorageAttachedIndexTables;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
@@ -32,8 +37,14 @@ public final class SystemViewsKeyspace extends VirtualKeyspace
 
     private SystemViewsKeyspace()
     {
-        super(VIRTUAL_VIEWS, new ImmutableList.Builder<VirtualTable>()
-                    .add(new CachesTable(VIRTUAL_VIEWS))
+        super(VIRTUAL_VIEWS, buildTables());
+    }
+
+    private static Collection<VirtualTable> buildTables()
+    {
+        ImmutableList.Builder<VirtualTable> tables = new ImmutableList.Builder<>();
+        if (CassandraRelevantProperties.SYSTEM_VIEWS_INCLUDE_ALL.getBoolean())
+            tables.add(new CachesTable(VIRTUAL_VIEWS))
                     .add(new ClientsTable(VIRTUAL_VIEWS))
                     .add(new SettingsTable(VIRTUAL_VIEWS))
                     .add(new SystemPropertiesTable(VIRTUAL_VIEWS))
@@ -50,6 +61,7 @@ public final class SystemViewsKeyspace extends VirtualKeyspace
                     .add(new InternodeOutboundTable(VIRTUAL_VIEWS))
                     .add(new InternodeInboundTable(VIRTUAL_VIEWS))
                     .add(new PendingHintsTable(VIRTUAL_VIEWS))
+                    .add(new SSTablesSystemView(VIRTUAL_VIEWS))
                     .addAll(TableMetricTables.getAll(VIRTUAL_VIEWS))
                     .add(new CredentialsCacheKeysTable(VIRTUAL_VIEWS))
                     .add(new JmxPermissionsCacheKeysTable(VIRTUAL_VIEWS))
@@ -73,7 +85,11 @@ public final class SystemViewsKeyspace extends VirtualKeyspace
                     .addAll(CIDRFilteringMetricsTable.getAll(VIRTUAL_VIEWS))
                     .addAll(StorageAttachedIndexTables.getAll(VIRTUAL_VIEWS))
                     .addAll(AccordVirtualTables.getAll(VIRTUAL_VIEWS))
-                    .add(new ExceptionsTable(VIRTUAL_VIEWS))
-                    .build());
+                    .add(new ExceptionsTable(VIRTUAL_VIEWS));
+        if (CassandraRelevantProperties.SYSTEM_VIEWS_INCLUDE_ALL.getBoolean()
+            || CassandraRelevantProperties.SYSTEM_VIEWS_INCLUDE_INDEXES.getBoolean())
+            tables.add(new IndexesSystemView(VIRTUAL_VIEWS));
+
+        return tables.build();
     }
 }

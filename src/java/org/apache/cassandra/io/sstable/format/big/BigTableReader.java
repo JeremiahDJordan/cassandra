@@ -54,6 +54,7 @@ import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.Downsampling;
+import org.apache.cassandra.io.sstable.IKeyFetcher;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.IndexInfo;
@@ -63,6 +64,7 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SelectionReason;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SkippingReason;
+import org.apache.cassandra.io.sstable.format.AbstractKeyFetcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
@@ -72,10 +74,12 @@ import org.apache.cassandra.io.sstable.indexsummary.IndexSummarySupport;
 import org.apache.cassandra.io.sstable.keycache.KeyCache;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheSupport;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
@@ -104,6 +108,7 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         this.indexSummary = builder.getIndexSummary();
         this.rowIndexEntrySerializer = new RowIndexEntry.Serializer(descriptor.version, header, owner != null ? owner.getMetrics() : null);
         this.keyCache = Objects.requireNonNull(builder.getKeyCache());
+        this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
 
     @Override
@@ -191,6 +196,12 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         return keys;
     }
 
+    @Override
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return BigTableKeyReader.createForScan(ifile, rowIndexEntrySerializer);
+    }
+
     /**
      * Finds and returns the first key beyond a given token in this SSTable or null if no such key exists.
      */
@@ -205,10 +216,10 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         if (ifile == null)
             return null;
 
-        String path = null;
+        File path = null;
         try (FileDataInput in = ifile.createReader(sampledPosition))
         {
-            path = in.getPath();
+            path = in.getFile();
             while (!in.isEOF())
             {
                 ByteBuffer indexKey = ByteBufferUtil.readWithShortLength(in);
@@ -291,7 +302,7 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         if (searchOp == Operator.EQ)
         {
             assert key instanceof DecoratedKey; // EQ only make sense if the key is a valid row key
-            if (!isPresentInFilter((IFilter.FilterKey) key))
+            if (!inBloomFilter((DecoratedKey)key))
             {
                 notifySkipped(SkippingReason.BLOOM_FILTER, listener, operator, updateStats);
                 return null;
@@ -322,12 +333,14 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         // next index position because the searched key can be greater the last key of the index interval checked if it
         // is lesser than the first key of next interval (and in that case we must return the position of the first key
         // of the next interval).
+        listener.onSSTablePartitionIndexAccessed(this);
+
         int i = 0;
-        String path = null;
+        File path = null;
         ByteBuffer indexKey = null;
         try (FileDataInput in = ifile.createReader(sampledPosition))
         {
-            path = in.getPath();
+            path = in.getFile();
             while (!in.isEOF())
             {
                 i++;
@@ -378,7 +391,7 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
                             {
                                 DecoratedKey keyInDisk = decorateKey(ByteBufferUtil.readWithShortLength(fdi));
                                 if (!keyInDisk.equals(key))
-                                    throw new AssertionError(String.format("%s != %s in %s", keyInDisk, key, fdi.getPath()));
+                                    throw new AssertionError(String.format("%s != %s in %s", keyInDisk, key, fdi.getFile()));
                             }
                         }
 
@@ -420,23 +433,16 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
     }
 
     @Override
-    public DecoratedKey keyAtPositionFromSecondaryIndex(long keyPositionFromSecondaryIndex) throws IOException
+    public IKeyFetcher openKeyFetcher(boolean isForSASI)
     {
-        DecoratedKey key;
-        try (FileDataInput in = ifile.createReader(keyPositionFromSecondaryIndex))
+        return new AbstractKeyFetcher(isForSASI ? openIndexReader(ReadPattern.RANDOM) : openDataReader(ReadPattern.SEQUENTIAL))
         {
-            if (in.isEOF())
-                return null;
-
-            key = decorateKey(ByteBufferUtil.readWithShortLength(in));
-
-            // hint read path about key location if caching is enabled
-            // this saves index summary lookup and index file iteration which whould be pretty costly
-            // especially in presence of promoted column indexes
-            cacheKey(key, rowIndexEntrySerializer.deserialize(in));
-        }
-
-        return key;
+            @Override
+            public DecoratedKey readKey(RandomAccessReader reader) throws IOException
+            {
+                return decorateKey(ByteBufferUtil.readWithShortLength(reader));
+            }
+        };
     }
 
     @Override
@@ -510,10 +516,10 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
         return Iterables.transform(indexSummary.getKeySamples(range), bytes -> decorateKey(ByteBuffer.wrap(bytes)));
     }
 
-    public RandomAccessReader openIndexReader()
+    public RandomAccessReader openIndexReader(ReadPattern pattern)
     {
         if (ifile != null)
-            return ifile.createReader();
+            return ifile.createReader(pattern);
         return null;
     }
 
@@ -525,7 +531,7 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
     @Override
     public IVerifier getVerifier(ColumnFamilyStore cfs, OutputHandler outputHandler, boolean isOffline, IVerifier.Options options)
     {
-        Preconditions.checkArgument(cfs.metadata().equals(metadata()));
+        Preconditions.checkArgument(cfs == null || cfs.metadata().equals(metadata()));
         return new BigTableVerifier(cfs, this, outputHandler, isOffline, options);
     }
 
@@ -558,7 +564,9 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
     @Override
     public SSTableReaderWithFilter cloneAndReplace(IFilter filter)
     {
-        return unbuildTo(new Builder(descriptor).setFilter(filter), true).build(owner().orElse(null), true, true);
+        BigTableReader replacement = unbuildTo(new Builder(descriptor).setFilter(filter), true).build(owner().orElse(null), true, true);
+        replacement.approximateBloomFilterMemorySize = approximateBloomFilterMemorySize;
+        return replacement;
     }
 
     /**
@@ -571,10 +579,12 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
      */
     private SSTableReader cloneAndReplace(DecoratedKey newFirst, OpenReason reason)
     {
-        return unbuildTo(new Builder(descriptor), true)
+        BigTableReader replacement = unbuildTo(new Builder(descriptor), true)
                .setFirst(newFirst)
                .setOpenReason(reason)
                .build(owner().orElse(null), true, true);
+        replacement.approximateBloomFilterMemorySize = approximateBloomFilterMemorySize;
+        return replacement;
     }
 
     /**
@@ -588,11 +598,13 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
      */
     private BigTableReader cloneAndReplace(DecoratedKey newFirst, OpenReason reason, IndexSummary newSummary)
     {
-        return unbuildTo(new Builder(descriptor).setIndexSummary(newSummary), true)
+        BigTableReader replacement = unbuildTo(new Builder(descriptor).setIndexSummary(newSummary), true)
                     .setIndexSummary(newSummary)
                     .setFirst(newFirst)
                     .setOpenReason(reason)
                     .build(owner().orElse(null), true, true);
+        replacement.approximateBloomFilterMemorySize = approximateBloomFilterMemorySize;
+        return replacement;
     }
 
     public SSTableReader cloneWithRestoredStart(DecoratedKey restoredStart)

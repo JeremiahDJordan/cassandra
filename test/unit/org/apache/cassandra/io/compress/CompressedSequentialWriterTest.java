@@ -50,9 +50,11 @@ import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.io.util.SequentialWriterTest;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ChecksumType;
 
 import static org.apache.cassandra.schema.CompressionParams.DEFAULT_CHUNK_LENGTH;
 import static org.apache.commons.io.FileUtils.readFileToByteArray;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -217,7 +219,7 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
         ObservableCSW(File file, File offsetsFile, File digestFile, SequentialWriterOption option,
                       CompressionParams parameters, MetadataCollector collector)
         {
-            super(file, offsetsFile, digestFile, option, parameters, collector);
+            super(file, offsetsFile, digestFile, ChecksumType.CRC32, option, parameters, collector);
         }
 
         SequentialWriterOption effectiveOption()
@@ -234,7 +236,7 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
         CountingCSW(File file, File offsetsFile, File digestFile, SequentialWriterOption option,
                     CompressionParams parameters, MetadataCollector collector)
         {
-            super(file, offsetsFile, digestFile, option, parameters, collector);
+            super(file, offsetsFile, digestFile, ChecksumType.CRC32, option, parameters, collector);
         }
 
         @Override
@@ -253,9 +255,9 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
         byte[] dataPre = new byte[bytesToTest];
         byte[] rawPost = new byte[bytesToTest];
         try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, new File(filename + ".metadata"),
-                null, SequentialWriterOption.DEFAULT,
-                compressionParameters,
-                sstableMetadataCollector))
+                                                                                null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
+                                                                                compressionParameters,
+                                                                                sstableMetadataCollector))
         {
             Random r = new Random(42);
 
@@ -353,7 +355,7 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
                                                       MockCompressor.paramsFor(ratio, extra),
                                                       DEFAULT_CHUNK_LENGTH, ratio);
         try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, new File(f.path() + ".metadata"),
-                                                                                null, SequentialWriterOption.DEFAULT,
+                                                                                null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
                                                                                 compressionParameters,
                                                                                 sstableMetadataCollector))
         {
@@ -408,11 +410,12 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
     {
         File tempFile = new File(Files.createTempDir().toPath(), "reset.txt");
         File offsetsFile = FileUtils.createDeletableTempFile("compressedsequentialwriter.offset", "test");
+        File digestFile = FileUtils.createDeletableTempFile("digest.db", "test");
         final int bufferSize = 48;
         final int writeSize = 64;
         byte[] toWrite = new byte[writeSize];
         try (SequentialWriter writer = new CompressedSequentialWriter(tempFile, offsetsFile,
-                                                                      null, SequentialWriterOption.DEFAULT,
+                                                                      digestFile, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
                                                                       CompressionParams.lz4(bufferSize),
                                                                       new MetadataCollector(new ClusteringComparator(UTF8Type.instance))))
         {
@@ -438,6 +441,12 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
             // flush off set should not be increase
             assertEquals(flushedOffset, writer.getLastFlushOffset());
             writer.finish();
+
+            // verify digest value is present
+            try (RandomAccessReader digestReader = RandomAccessReader.open(digestFile))
+            {
+                assertThat(Long.parseLong(digestReader.readLine())).isNotNull();
+            }
         }
         catch (IOException e)
         {
@@ -466,7 +475,7 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
         private TestableCSW(File file, File offsetsFile) throws IOException
         {
             this(file, offsetsFile, new CompressedSequentialWriter(file, offsetsFile,
-                                                                   null, SequentialWriterOption.DEFAULT,
+                                                                   null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
                                                                    CompressionParams.lz4(BUFFER_SIZE, MAX_COMPRESSED),
                                                                    new MetadataCollector(new ClusteringComparator(UTF8Type.instance))));
 

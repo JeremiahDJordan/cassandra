@@ -423,7 +423,7 @@ public abstract class Operation
                     ColumnSpecification vr = new ColumnSpecification(receiver.ksName,
                                                                      receiver.cfName,
                                                                      receiver.name,
-                                                                     SetType.getInstance(((MapType<?, ?>) receiver.type).getKeysType(), true));
+                                                                     SetType.getInstance(((MapType<?, ?>) receiver.type).getKeysType().freeze(), true));
                     Term term;
                     try
                     {

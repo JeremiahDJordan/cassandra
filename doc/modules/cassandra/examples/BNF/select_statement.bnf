@@ -4,7 +4,7 @@ select_statement::= SELECT [ JSON | DISTINCT ] ( select_clause | '*' )
 	[ GROUP BY `group_by_clause` ]  
 	[ ORDER BY `ordering_clause` ]  
 	[ PER PARTITION LIMIT (`integer` | `bind_marker`) ]  
-	[ LIMIT (`integer` | `bind_marker`) ]  
+	[ LIMIT (`integer` | `bind_marker`) [ OFFSET (`integer` | `bind_marker`) ] ]
 	[ ALLOW FILTERING ]
 	[ WITH `select_options` ]
 select_clause::= `selector` [ AS `identifier` ] ( ',' `selector` [ AS `identifier` ] ) 
@@ -21,6 +21,7 @@ operator::= '=' | '<' | '>' | '<=' | '>=' | '!=' | IN | NOT IN | CONTAINS | NOT 
 group_by_clause::= column_name ( ',' column_name )*
 ordering_clause::= column_name [ ASC | DESC ] ( ',' column_name [ ASC | DESC ] )*
 select_options::= `select_option` ( AND `select_option` )*
-select_option::= included_indexes  '=' `index_names`
+select_option::= ann_options '=' <map-literal>
+	           | included_indexes  '=' `index_names`
 	           | excluded_indexes  '=' `index_names`
 index_names::= '{' index_name ( ',' index_name )* '}'

@@ -123,7 +123,7 @@ public class Range<T extends RingPosition<T>> extends AbstractBounds<T> implemen
         }
     }
 
-    public boolean contains(Range<T> that)
+    public boolean contains(AbstractBounds<T> that)
     {
         if (this.left.equals(this.right))
         {
@@ -184,7 +184,7 @@ public class Range<T extends RingPosition<T>> extends AbstractBounds<T> implemen
             return intersects((IncludingExcludingBounds<T>) that);
         throw new UnsupportedOperationException("Intersection is not supported for " + that.getClass());
     }
-    
+
     public boolean intersects(IncludingExcludingBounds<T> that)
     {
         return contains(that.left) || intersects(new Range<>(that.left, that.right));

@@ -48,6 +48,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
@@ -71,6 +72,7 @@ import org.apache.cassandra.utils.concurrent.Transactional.AbstractTransactional
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatRuntimeException;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -81,7 +83,7 @@ public class SSTableFlushObserverTest
     private TableMetadata cfm;
     private File directory;
     private SSTableFormat<?, ?> sstableFormat;
-    private static Supplier<SSTableId> idGen;
+    private static Supplier<? extends SSTableId> idGen;
 
     @BeforeClass
     public static void initDD()
@@ -103,7 +105,7 @@ public class SSTableFlushObserverTest
                      .addRegularColumn("age", Int32Type.instance)
                      .addRegularColumn("height", LongType.instance)
                      .build();
-        String sstableDirectory = DatabaseDescriptor.getAllDataFileLocations()[0];
+        String sstableDirectory = DatabaseDescriptor.getAllDataFileLocations()[0].toString();
         directory = new File(sstableDirectory + File.pathSeparator() + KS_NAME + File.pathSeparator() + CF_NAME);
         directory.deleteOnExit();
 
@@ -116,7 +118,7 @@ public class SSTableFlushObserverTest
     @Test
     public void testFlushObserver() throws Exception
     {
-        try (LifecycleTransaction transaction = LifecycleTransaction.offline(OperationType.COMPACTION))
+        try (LifecycleTransaction transaction = LifecycleTransaction.offline(OperationType.COMPACTION, TableMetadataRef.forOfflineTools(cfm)))
         {
             FlushObserver observer = new FlushObserver();
 
@@ -126,7 +128,7 @@ public class SSTableFlushObserverTest
                                                    cfm.name,
                                                    idGen.get());
             Index.Group indexGroup = mock(Index.Group.class);
-            when(indexGroup.getFlushObserver(any(), any(), any())).thenReturn(observer);
+            when(indexGroup.getFlushObserver(any(), any(), any(), anyLong())).thenReturn(observer);
             SSTableWriter.Builder<?, ?> writerBuilder = descriptor.getFormat().getWriterFactory().builder(descriptor)
                                                                   .setKeyCount(10)
                                                                   .setTableMetadataRef(TableMetadataRef.forOfflineTools(cfm))
@@ -170,25 +172,28 @@ public class SSTableFlushObserverTest
 
                 writer.append(new RowIterator(cfm, key, Collections.singletonList(buildRow(expected.get(key)))));
                 writer.onSSTableWriterSwitched();
-                reader = writer.finish(true);
+                reader = writer.finish(true, null);
             }
             finally
             {
                 FileUtils.closeQuietly(writer);
             }
-            
+
             Assert.assertTrue(observer.isWriterSwitched);
             Assert.assertTrue(observer.isComplete);
             Assert.assertEquals(expected.size(), observer.rows.size());
 
-            for (Triple<ByteBuffer, Long, Long> e : observer.rows.keySet())
+            try (IKeyFetcher keyFetcher = reader.openKeyFetcher(true))
             {
-                ByteBuffer key = e.getLeft();
-                long indexPosition = e.getRight();
+                for (Triple<ByteBuffer, Long, Long> e : observer.rows.keySet())
+                {
+                    ByteBuffer key = e.getLeft();
+                    long indexPosition = e.getRight();
 
-                DecoratedKey indexKey = reader.keyAtPositionFromSecondaryIndex(indexPosition);
-                Assert.assertEquals(0, UTF8Type.instance.compare(key, indexKey.getKey()));
-                Assert.assertEquals(expected.get(key), observer.rows.get(e));
+                    DecoratedKey indexKey = keyFetcher.apply(indexPosition);
+                    Assert.assertEquals(0, UTF8Type.instance.compare(key, indexKey.getKey()));
+                    Assert.assertEquals(expected.get(key), observer.rows.get(e));
+                }
             }
         }
     }
@@ -196,14 +201,14 @@ public class SSTableFlushObserverTest
     @Test
     public void testFailedInitialization() throws Exception
     {
-        try (LifecycleTransaction transaction = LifecycleTransaction.offline(OperationType.COMPACTION))
+        try (LifecycleTransaction transaction = LifecycleTransaction.offline(OperationType.COMPACTION, TableMetadataRef.forOfflineTools(cfm)))
         {
             FlushObserver observer1 = new FlushObserver();
             FlushObserver observer2 = new FlushObserver();
             Index.Group indexGroup1 = mock(Index.Group.class);
             Index.Group indexGroup2 = mock(Index.Group.class);
-            when(indexGroup1.getFlushObserver(any(), any(), any())).thenReturn(observer1);
-            when(indexGroup2.getFlushObserver(any(), any(), any())).thenReturn(observer2);
+            when(indexGroup1.getFlushObserver(any(), any(), any(), anyLong())).thenReturn(observer1);
+            when(indexGroup2.getFlushObserver(any(), any(), any(), anyLong())).thenReturn(observer2);
             observer2.failOnBegin = true;
 
             Descriptor descriptor = new Descriptor(sstableFormat.getLatestVersion(),
@@ -298,7 +303,7 @@ public class SSTableFlushObserverTest
         }
 
         @Override
-        public void complete()
+        public void complete(SSTable ssTable)
         {
             isComplete = true;
         }
@@ -316,9 +321,9 @@ public class SSTableFlushObserverTest
         }
     }
 
-    private static Row buildRow(Collection<Cell<?>> cells)
+    private Row buildRow(Collection<Cell<?>> cells)
     {
-        Row.Builder rowBuilder = BTreeRow.sortedBuilder();
+        Row.Builder rowBuilder = PartitionUpdate.rowBuilder(cfm, false, true);
         rowBuilder.newRow(Clustering.EMPTY);
         cells.forEach(rowBuilder::addCell);
         return rowBuilder.build();

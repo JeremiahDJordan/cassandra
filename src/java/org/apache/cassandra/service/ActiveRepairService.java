@@ -81,8 +81,8 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.CommonRange;
 import org.apache.cassandra.repair.NoSuchRepairSessionException;
+import org.apache.cassandra.repair.ParentRepairSessionListener;
 import org.apache.cassandra.repair.RepairJobDesc;
-import org.apache.cassandra.repair.RepairParallelism;
 import org.apache.cassandra.repair.RepairSession;
 import org.apache.cassandra.repair.Scheduler;
 import org.apache.cassandra.repair.SharedContext;
@@ -133,6 +133,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_PAXOS
 import static org.apache.cassandra.config.Config.RepairCommandPoolFullStrategy.reject;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairCommandPoolFullStrategy;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairCommandPoolSize;
+import static org.apache.cassandra.config.DatabaseDescriptor.getRepairPrepareMessageTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairRetrySpec;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairRpcTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getRepairStateExpires;
@@ -142,6 +143,8 @@ import static org.apache.cassandra.config.DatabaseDescriptor.paxosRepairEnabled;
 import static org.apache.cassandra.net.Verb.PREPARE_MSG;
 import static org.apache.cassandra.repair.messages.RepairMessage.notDone;
 import static org.apache.cassandra.utils.Simulate.With.MONITORS;
+import static org.apache.cassandra.net.Verb.SYNC_RSP;
+import static org.apache.cassandra.net.Verb.VALIDATION_RSP;
 
 /**
  * ActiveRepairService is the starting point for manual "active" repairs.
@@ -457,22 +460,14 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                                              CommonRange range,
                                              boolean excludedDeadNodes,
                                              String keyspace,
-                                             RepairParallelism parallelismDegree,
+                                             RepairOption options,
                                              boolean allReplicas,
                                              boolean isIncremental,
-                                             boolean pullRepair,
-                                             PreviewKind previewKind,
-                                             boolean optimiseStreams,
-                                             boolean repairData,
-                                             boolean repairPaxos,
-                                             boolean dontPurgeTombstones,
-                                             boolean repairAccord,
-                                             boolean permitNoQuorum,
                                              ExecutorPlus executor,
                                              Scheduler validationScheduler,
                                              String... cfnames)
     {
-        if (repairPaxos && previewKind != PreviewKind.NONE)
+        if (options.repairPaxos() && options.getPreviewKind() != PreviewKind.NONE)
             throw new IllegalArgumentException("cannot repair paxos in a preview repair");
 
         if (range.endpoints.isEmpty())
@@ -483,9 +478,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
 
         final RepairSession session = new RepairSession(ctx, validationScheduler, parentRepairSession,
                                                         range, excludedDeadNodes, keyspace,
-                                                        parallelismDegree, allReplicas, isIncremental, pullRepair,
-                                                        previewKind, optimiseStreams, repairData, repairPaxos,
-                                                        dontPurgeTombstones, repairAccord, permitNoQuorum, cfnames);
+                                                        options, allReplicas, isIncremental, cfnames);
         repairs.getIfPresent(parentRepairSession).register(session.state);
 
         sessions.put(session.getId(), session);
@@ -542,7 +535,24 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         {
             session.forceShutdown(cause);
         }
+        Collection<Map.Entry<TimeUUID, ParentRepairSession>> sessions = new ArrayList<>(parentRepairSessions.entrySet());
         parentRepairSessions.clear();
+
+        for (Map.Entry<TimeUUID, ParentRepairSession> e : sessions)
+            ParentRepairSessionListener.instance.onRemoved(e.getKey(), e.getValue());
+    }
+
+    /**
+     * Force-shutdown all RepairSessions (Merkle tree, streaming, sync) belonging to
+     * the given parent repair session, then remove the parent session record.
+     */
+    public synchronized void abortSession(TimeUUID parentSessionId)
+    {
+        Throwable cause = new IOException("Repair session aborted: " + parentSessionId);
+        sessions.values().stream()
+                .filter(s -> parentSessionId.equals(s.state.parentRepairSession))
+                .forEach(s -> s.forceShutdown(cause));
+        removeParentRepairSession(parentSessionId);
     }
 
     public void recordRepairStatus(int cmd, ParentRepairStatus parentRepairStatus, List<String> messages)
@@ -746,7 +756,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             }
         }
         // implement timeout to bound the runtime of the future
-        long timeoutMillis = getRepairRetrySpec().isEnabled() ? getRepairRpcTimeout(MILLISECONDS)
+        long timeoutMillis = getRepairRetrySpec().isEnabled() ? getRepairPrepareMessageTimeout(MILLISECONDS)
                                                               : getRpcTimeout(MILLISECONDS);
         ctx.optionalTasks().schedule(() -> {
             if (promise.isDone())
@@ -897,7 +907,9 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
 
         if (!parentRepairSessions.containsKey(parentRepairSession))
         {
-            parentRepairSessions.put(parentRepairSession, new ParentRepairSession(coordinator, columnFamilyStores, ranges, isIncremental, repairedAt, isGlobal, previewKind));
+            ParentRepairSession session = new ParentRepairSession(coordinator, columnFamilyStores, ranges, isIncremental, repairedAt, isGlobal, previewKind);
+            parentRepairSessions.put(parentRepairSession, session);
+            ParentRepairSessionListener.instance.onRegistered(parentRepairSession, session);
         }
     }
 
@@ -935,6 +947,8 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             return null;
 
         String snapshotName = parentSessionId.toString();
+        ParentRepairSessionListener.instance.onRemoved(parentSessionId, session);
+
         if (session.hasSnapshots.get())
         {
             snapshotExecutor.submit(() -> {
@@ -960,12 +974,9 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
 
         if (session == null)
         {
-            switch (message.verb())
+            if (message.verb() == VALIDATION_RSP || message.verb() == SYNC_RSP)
             {
-                case VALIDATION_RSP:
-                case SYNC_RSP:
                     ctx.messaging().send(message.emptyResponse(), message.from());
-                    break;
             }
             if (payload instanceof ValidationResponse)
             {
@@ -981,16 +992,13 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             return;
         }
 
-        switch (message.verb())
+        if (message.verb() == VALIDATION_RSP)
         {
-            case VALIDATION_RSP:
-                session.validationComplete(desc, (Message<ValidationResponse>) message);
-                break;
-            case SYNC_RSP:
-                session.syncComplete(desc, (Message<SyncResponse>) message);
-                break;
-            default:
-                break;
+            session.validationComplete(desc, (Message<ValidationResponse>) message);
+        }
+        else if (message.verb() == SYNC_RSP)
+        {
+            session.syncComplete(desc, (Message<SyncResponse>) message);
         }
     }
 

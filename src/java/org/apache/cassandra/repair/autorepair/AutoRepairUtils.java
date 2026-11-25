@@ -77,6 +77,7 @@ import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.AutoRepairMetricsManager;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig.RepairType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -482,21 +483,31 @@ public class AutoRepairUtils
     public static void setForceRepairNewNode(RepairType repairType)
     {
         // this function will be called when a node bootstrap finished
-        UUID hostId = StorageService.instance.getHostIdForEndpoint(FBUtilities.getBroadcastAddressAndPort());
+        UUID hostId = Nodes.local().get().getHostId();
+        if (hostId == null)
+        {
+            logger.warn("Not setting force repair for this new node for repair type {} because its host ID is not known", repairType);
+            return;
+        }
         // insert the data first
         long timestamp = currentTimeMillis();
-        insertNewRepairHistory(repairType, timestamp, timestamp);
+        insertNewRepairHistory(repairType, hostId, timestamp, timestamp);
         setForceRepair(repairType, hostId);
     }
 
     public static void setForceRepair(RepairType repairType, Set<InetAddressAndPort> hosts)
     {
-        // this function is used by nodetool
+        // this function is used by nodetool; resolve every host before setting any of them
+        List<UUID> hostIds = new ArrayList<>(hosts.size());
         for (InetAddressAndPort host : hosts)
         {
-            UUID hostId = StorageService.instance.getHostIdForEndpoint(host);
-            setForceRepair(repairType, hostId);
+            UUID hostId = Nodes.getHostId(host, null);
+            if (hostId == null)
+                throw new IllegalArgumentException("Unknown host " + host);
+            hostIds.add(hostId);
         }
+        for (UUID hostId : hostIds)
+            setForceRepair(repairType, hostId);
     }
 
     public static void setForceRepair(RepairType repairType, UUID hostId)
@@ -630,8 +641,11 @@ public class AutoRepairUtils
              */
             if (Gossiper.instance.isAlive(node.broadcastAddress))
             {
-                UUID hostId = StorageService.instance.getHostIdForEndpoint(node.broadcastAddress);
-                hostIdsInCurrentRing.add(hostId);
+                UUID hostId = Nodes.getHostId(node.broadcastAddress, null);
+                if (hostId != null)
+                    hostIdsInCurrentRing.add(hostId);
+                else
+                    logger.warn("Ignoring node {} because its host ID is not known", node);
             }
             else
             {
@@ -1073,7 +1087,7 @@ public class AutoRepairUtils
                     for (UUID priorityID : currentRepairStatus.priority)
                     {
                         // remove ids doesn't belong to this ring
-                        if (!hostIdsInCurrentRing.contains(priorityID))
+                        if (priorityID == null || !hostIdsInCurrentRing.contains(priorityID))
                         {
                             logger.info("{} is not part of the current ring, will be removed from priority list.", priorityID);
                             removePriorityStatus(repairType, priorityID);
@@ -1205,7 +1219,12 @@ public class AutoRepairUtils
 
     public static void insertNewRepairHistory(RepairType repairType, long startTime, long finishTime)
     {
-        UUID hostId = StorageService.instance.getHostIdForEndpoint(FBUtilities.getBroadcastAddressAndPort());
+        UUID hostId = Nodes.local().get().getHostId();
+        if (hostId == null)
+        {
+            logger.warn("Not inserting a new auto repair history record for repair type {} because the local host ID is not known", repairType);
+            return;
+        }
         insertNewRepairHistory(repairType, hostId, startTime, finishTime);
     }
 
@@ -1227,15 +1246,15 @@ public class AutoRepairUtils
         for (InetAddressAndPort host : hosts)
         {
             //find hostId from IP address
-            UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadata.current().directory.peerId(host));
+            NodeId nodeId = ClusterMetadata.current().directory.peerId(host);
+            if (nodeId == null)
+                throw new IllegalArgumentException("Unknown host " + host);
+            UUID hostId = ClusterMetadata.current().directory.hostId(nodeId);
             hostIds.add(hostId);
-            if (hostId != null)
-            {
-                logger.info("Add host {} to the priority list", hostId);
-            }
         }
         if (!hostIds.isEmpty())
         {
+            logger.info("Add hosts {} to the priority list", hostIds);
             SetSerializer<UUID> serializer = SetSerializer.getInstance(UUIDSerializer.instance, UTF8Type.instance.comparatorSet);
             addPriorityHost.execute(QueryState.forInternalCalls(),
                                     QueryOptions.forInternalCalls(internalQueryCL,
@@ -1250,7 +1269,7 @@ public class AutoRepairUtils
         logger.info("Remove host {} from priority list", hostId);
         delStatementPriorityStatus.execute(QueryState.forInternalCalls(),
                                            QueryOptions.forInternalCalls(internalQueryCL,
-                                                                         Lists.newArrayList(ByteBufferUtil.bytes(hostId),
+                                                                         Lists.newArrayList(UUIDSerializer.instance.serialize(hostId),
                                                                                             ByteBufferUtil.bytes(repairType.toString()))),
                                            Dispatcher.RequestTime.forImmediateExecution());
     }

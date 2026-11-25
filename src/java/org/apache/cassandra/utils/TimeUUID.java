@@ -210,6 +210,14 @@ public class TimeUUID implements Serializable, Comparable<TimeUUID>
     }
 
     /**
+     * The Cassandra internal millis-resolution timestamp of the TimeUUID, as of unix epoch
+     */
+    public long unixMillis()
+    {
+        return (uuidTimestamp / 10_000L) + UUID_EPOCH_UNIX_MILLIS;
+    }
+
+    /**
      * The UUID-format timestamp, i.e. 10x micros-resolution, as of UUIDGen.UUID_EPOCH_UNIX_MILLIS
      * The tenths of a microsecond are used to store a flag value.
      */
@@ -252,7 +260,7 @@ public class TimeUUID implements Serializable, Comparable<TimeUUID>
     {
         assert (UUID_VERSION_BITS_IN_MSB & msb) == TIMESTAMP_UUID_VERSION_IN_MSB;
         msb &= ~TIMESTAMP_UUID_VERSION_IN_MSB;
-        return   (msb &     0xFFFFL) << 48
+        return (msb & 0xFFFFL) << 48
                | (msb & 0xFFFF0000L) << 16
                | (msb >>> 32);
     }
@@ -274,7 +282,12 @@ public class TimeUUID implements Serializable, Comparable<TimeUUID>
     @Override
     public boolean equals(Object that)
     {
-        return    (that instanceof UUID && equals((UUID) that))
+        if (this == that)
+            return true;
+        if (that == null)
+            return false;
+
+        return (that instanceof UUID && equals((UUID) that))
                || (that instanceof TimeUUID && equals((TimeUUID) that));
     }
 
@@ -464,6 +477,24 @@ public class TimeUUID implements Serializable, Comparable<TimeUUID>
             return toBytes(rawTimestampToMsb(unixMicrosToRawTimestamp(nextUnixMicros())), clockSeqAndNode);
         }
 
+        public static int sequence(TimeUUID timeUUID)
+        {
+            long lsb = timeUUID.asUUID().getLeastSignificantBits();
+            return (int) ((lsb >> 48) & 0x0000000000003FFFL);
+        }
+
+        /**
+         * Returns a new TimeUUID with the same timestamp as this one, but with the provided sequence value.
+         */
+        public static TimeUUID withSequence(TimeUUID timeUUID, long sequence)
+        {
+            long sequenceBits = 0x0000000000003FFFL;
+            long sequenceMask = ~(sequenceBits << 48);
+            final long bits = (sequence & sequenceBits) << 48;
+            UUID uuid = timeUUID.asUUID();
+            return TimeUUID.fromBytes(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits() & sequenceMask | bits);
+        }
+
         // needs to return two different values for the same when.
         // we can generate at most 10k UUIDs per ms.
         public static long nextUnixMicros()
@@ -552,7 +583,7 @@ public class TimeUUID implements Serializable, Comparable<TimeUUID>
             }
 
             // Identify the process on the load: we use both the PID and class loader hash.
-            long pid = NativeLibrary.getProcessID();
+            long pid = INativeLibrary.instance.getProcessID();
             if (pid < 0)
                 pid = new Random(currentTimeMillis()).nextLong();
             updateWithLong(hasher, pid);

@@ -23,9 +23,6 @@ package org.apache.cassandra.index.internal;
 import java.nio.ByteBuffer;
 import java.util.SortedSet;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import org.apache.cassandra.db.BufferClusteringBound;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
@@ -55,7 +52,6 @@ import org.apache.cassandra.utils.btree.BTreeSet;
 
 public abstract class CassandraIndexSearcher implements Index.Searcher
 {
-    private static final Logger logger = LoggerFactory.getLogger(CassandraIndexSearcher.class);
 
     private final RowFilter.Expression expression;
     protected final CassandraIndex index;
@@ -109,6 +105,16 @@ public abstract class CassandraIndexSearcher implements Index.Searcher
             SinglePartitionReadCommand sprc = (SinglePartitionReadCommand)command;
             ByteBuffer pk = sprc.partitionKey().getKey();
             ClusteringIndexFilter filter = sprc.clusteringIndexFilter();
+
+            // An index on a static column has a single entry per partition, whose clustering only holds the
+            // partition key, so it can't be restricted by the clustering filter of the command. That filter is
+            // applied when reading the base partition of the entry instead.
+            if (index.indexedColumn.isStatic())
+            {
+                Slice slice = Slice.make(makeIndexBound(pk, BufferClusteringBound.BOTTOM),
+                                         makeIndexBound(pk, BufferClusteringBound.TOP));
+                return new ClusteringIndexSliceFilter(Slices.with(index.getIndexComparator(), slice), false);
+            }
 
             if (filter instanceof ClusteringIndexNamesFilter)
             {

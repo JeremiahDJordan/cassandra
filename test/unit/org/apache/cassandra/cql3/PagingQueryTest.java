@@ -158,6 +158,9 @@ public class PagingQueryTest extends CQLTester
         };
     }
 
+    /**
+     * Inovke the test and check for the expected number of rows
+     */
     private void assertResults(Supplier<Pair<QueryPager, SelectStatement>> pagerSupplier, int expectedCount)
     {
         Pair<QueryPager, SelectStatement> pagerAndStmt = pagerSupplier.get();
@@ -178,12 +181,20 @@ public class PagingQueryTest extends CQLTester
         assertThat(pager.isExhausted()).isTrue();
     }
 
+    /**
+     * Invoke the tests with the provided page size. Firstly we just request the page size in rows as provided by the parameter.
+     * In the second test we convert (by multiplying) the requested number of rows on page to the number of bytes (assuming certain row size).
+     */
     private void assertResults(Supplier<Pair<QueryPager, SelectStatement>> pagerSupplier, int requestedPageSizeInRows, int expectedCountOnFirstPage, int expectedCount)
     {
         assertResults(pagerSupplier, PageSize.inRows(requestedPageSizeInRows), expectedCountOnFirstPage, expectedCount);
         assertResults(pagerSupplier, PageSize.inBytes(requestedPageSizeInRows * ROW_SIZE), expectedCountOnFirstPage, expectedCount);
     }
 
+    /**
+     * Invoke the tests with the provided page size. Firstly we just request the page size in rows as provided by the parameter.
+     * In the second test we convert (by multiplying) the requested number of rows on page to the number of bytes (assuming certain row size).
+     */
     private void assertResults(Supplier<Pair<QueryPager, SelectStatement>> pagerSupplier, int requestedPageSizeInRows, int expectedCountOnFirstPage, int expectedCount, int expectedValue)
     {
         List<List<byte[]>> rows = assertResults(pagerSupplier, PageSize.inRows(requestedPageSizeInRows), expectedCountOnFirstPage, expectedCount);
@@ -252,7 +263,7 @@ public class PagingQueryTest extends CQLTester
     {
         String table = generateData(genPartitions, genClusterings, genClusterings2);
 
-        flush(KEYSPACE);
+        flush(KEYSPACE, table);
         Supplier<Pair<QueryPager, SelectStatement>> pagerSupplier;
         query = String.format(query, KEYSPACE + '.' + table);
         int selected = selPartitions * selClusterings;
@@ -368,7 +379,7 @@ public class PagingQueryTest extends CQLTester
     {
         String table = generateData(genPartitions, genClusterings, genClusterings2);
 
-        flush(KEYSPACE);
+        flush(KEYSPACE, table);
         Supplier<Pair<QueryPager, SelectStatement>> pagerSupplier;
         query = String.format(query, KEYSPACE + '.' + table);
 
@@ -392,7 +403,7 @@ public class PagingQueryTest extends CQLTester
                 {
                     execute(String.format("INSERT INTO %s.%s (k, c, c2, v) VALUES (?, ?, ?, ?)", KEYSPACE, table), k, c, c2, 1);
                     if ((k * genClusterings + c) % (3 * (genClusterings + genPartitions) / 2) == 0)
-                        flush(KEYSPACE);
+                        flush(KEYSPACE, table);
                 }
             }
         }
@@ -563,7 +574,8 @@ public class PagingQueryTest extends CQLTester
     {
         char[] arr = new char[1024];
         for (int i = 0; i < arr.length; i++)
-            arr[i] = (char)(32 + ThreadLocalRandom.current().nextInt(95));
+            arr[i] = (char) (32 + ThreadLocalRandom.current().nextInt(95));
         return new String(arr);
     }
+
 }

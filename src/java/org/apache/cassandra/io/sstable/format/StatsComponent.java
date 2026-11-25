@@ -20,6 +20,7 @@ package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Map;
 
@@ -32,21 +33,24 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
+import org.apache.cassandra.io.sstable.metadata.IMetadataSerializer;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.SequentialWriter;
-import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableMetadata;
+
+import static com.google.common.base.Preconditions.checkNotNull;
 
 public class StatsComponent
 {
+    public final Descriptor descriptor;
     public final Map<MetadataType, MetadataComponent> metadata;
 
-    public StatsComponent(Map<MetadataType, MetadataComponent> metadata)
+    public StatsComponent(Descriptor descriptor, Map<MetadataType, MetadataComponent> metadata)
     {
+        this.descriptor = descriptor;
         this.metadata = ImmutableMap.copyOf(metadata);
     }
 
@@ -67,7 +71,7 @@ public class StatsComponent
             throw new CorruptSSTableException(e, descriptor.fileFor(Components.STATS));
         }
 
-        return new StatsComponent(metadata);
+        return new StatsComponent(descriptor, metadata);
     }
 
     public SerializationHeader.Component serializationHeader()
@@ -75,14 +79,19 @@ public class StatsComponent
         return (SerializationHeader.Component) metadata.get(MetadataType.HEADER);
     }
 
-    public SerializationHeader serializationHeader(TableMetadata metadata)
+    public SerializationHeader serializationHeader(Descriptor descriptor, TableMetadata metadata)
+    {
+        return serializationHeader(descriptor, metadata, false);
+    }
+
+    public SerializationHeader serializationHeader(Descriptor descriptor, TableMetadata metadata, boolean isOfflineTool)
     {
         SerializationHeader.Component header = serializationHeader();
         if (header != null)
         {
             try
             {
-                return header.toHeader(metadata);
+                return header.toHeader(descriptor.toString(), metadata, descriptor.version, isOfflineTool);
             }
             catch (UnknownColumnException ex)
             {
@@ -108,18 +117,47 @@ public class StatsComponent
         return (StatsMetadata) metadata.get(MetadataType.STATS);
     }
 
+    public StatsComponent with(ValidationMetadata validationMetadata)
+    {
+        Map<MetadataType, MetadataComponent> newMetadata = new EnumMap<>(metadata);
+        newMetadata.put(MetadataType.VALIDATION, validationMetadata);
+        return new StatsComponent(descriptor, newMetadata);
+    }
+
+    /**
+     * Saves the metadata of a complete sstable; if the metadata is encrypted, the encryptor is read from the
+     * sstable's compression info file (see {@link IMetadataSerializer#rewriteSSTableMetadata(Descriptor, Map)}).
+     */
     public void save(Descriptor desc)
     {
-        File file = desc.fileFor(Components.STATS);
-        try (SequentialWriter out = new SequentialWriter(file, SequentialWriterOption.DEFAULT))
+        try
         {
-            desc.getMetadataSerializer().serialize(metadata, out, desc.version);
-            out.finish();
+            desc.getMetadataSerializer().rewriteSSTableMetadata(desc, metadata);
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, file.path());
+            throw new FSWriteError(e);
         }
     }
 
+    /**
+     * Saves the metadata of an sstable whose data file is (being) written with the given compression parameters;
+     * if the metadata is encrypted, the encryptor is taken from them (see
+     * {@link IMetadataSerializer#rewriteSSTableMetadata(Descriptor, Map, CompressionParams)}).
+     *
+     * @param dataCompressionParams the compression parameters of the data file, not null:
+     *                              {@link CompressionParams#noCompression()} if it is not compressed
+     */
+    public void save(Descriptor desc, CompressionParams dataCompressionParams)
+    {
+        checkNotNull(dataCompressionParams, "dataCompressionParams must not be null, use CompressionParams.noCompression() for uncompressed sstables");
+        try
+        {
+            desc.getMetadataSerializer().rewriteSSTableMetadata(desc, metadata, dataCompressionParams);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e);
+        }
+    }
 }

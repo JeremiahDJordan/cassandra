@@ -28,6 +28,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.DataOutputStreamPlus;
 import org.apache.cassandra.net.SharedDefaultFileRegion.SharedFileChannel;
@@ -158,8 +159,8 @@ public class AsyncStreamingOutputPlus extends AsyncChannelOutputPlus implements 
      */
     public long writeFileToChannel(FileChannel file, RateLimiter limiter) throws IOException
     {
-        if (channel.pipeline().get(SslHandler.class) != null)
-            // each batch is loaded into ByteBuffer, 64KiB is more BufferPool friendly.
+        if (channel.pipeline().get(SslHandler.class) != null || !DatabaseDescriptor.nettyZerocopyEnabled())
+            // each batch is loaded into ByteBuffer, 64kb is more BufferPool friendly.
             return writeFileToChannel(file, limiter, 1 << 16);
         else
             // write files in 1MiB chunks, since there may be blocking work performed to fetch it from disk,
@@ -172,17 +173,17 @@ public class AsyncStreamingOutputPlus extends AsyncChannelOutputPlus implements 
     {
         final long length = fc.size();
         long bytesTransferred = 0;
+        assert fc.position() == 0;
 
         try
         {
             while (bytesTransferred < length)
             {
                 int toWrite = (int) min(batchSize, length - bytesTransferred);
-                final long position = bytesTransferred;
 
                 writeToChannel(bufferSupplier -> {
                     ByteBuffer outBuffer = bufferSupplier.get(toWrite);
-                    long read = fc.read(outBuffer, position);
+                    long read = fc.read(outBuffer);
                     if (read != toWrite)
                         throw new IOException(String.format("could not read required number of bytes from " +
                                                             "file to be streamed: read %d bytes, wanted %d bytes",

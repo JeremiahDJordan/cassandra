@@ -83,7 +83,7 @@ public class IndexRebuildDuringEntireSSTableStreamingTest extends TestBaseImpl
             cluster.disableAutoCompaction(KEYSPACE);
             cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TABLE + " (pk int PRIMARY KEY, v text)"));
             cluster.schemaChange(withKeyspace("CREATE INDEX " + INDEX + " ON %s." + TABLE + "(v) USING 'sai'"));
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, INDEX);
+            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE, INDEX);
 
             IInvokableInstance node1 = cluster.get(1); // sender
             IInvokableInstance node2 = cluster.get(2); // receiver
@@ -157,7 +157,7 @@ public class IndexRebuildDuringEntireSSTableStreamingTest extends TestBaseImpl
                 ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
                 cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(INDEX));
             });
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, INDEX);
+            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE, INDEX);
 
             for (int i = 0; i < ROWS; i++)
             {

@@ -25,20 +25,18 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.regex.Pattern;
 
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Objects;
-import com.google.common.collect.Lists;
+import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.cql3.terms.MultiElements;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TupleSerializer;
 import org.apache.cassandra.serializers.TypeSerializer;
@@ -50,14 +48,11 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
-import static com.google.common.collect.Iterables.any;
-import static com.google.common.collect.Iterables.transform;
-
 /**
  * This is essentially like a CompositeType, but it's not primarily meant for comparison, just
  * to pack multiple values together so has a more friendly encoding.
  */
-public class TupleType extends MultiElementType<ByteBuffer>
+public class TupleType extends MultiCellCapableType<ByteBuffer>
 {
     private static final String COLON = ":";
     private static final Pattern COLON_PAT = Pattern.compile(COLON);
@@ -67,26 +62,22 @@ public class TupleType extends MultiElementType<ByteBuffer>
     private static final Pattern AT_PAT = Pattern.compile(AT);
     private static final String ESCAPED_AT = "\\\\@";
     private static final Pattern ESCAPED_AT_PAT = Pattern.compile(ESCAPED_AT);
-    
-    protected final List<AbstractType<?>> types;
-
     private final TupleSerializer serializer;
 
-    public TupleType(List<AbstractType<?>> types)
+    public TupleType(Iterable<AbstractType<?>> subTypes)
     {
-        this(types, true);
+        this(freeze(subTypes), false);
     }
 
-    @VisibleForTesting
-    public TupleType(List<AbstractType<?>> types, boolean freezeInner)
+    public TupleType(Iterable<AbstractType<?>> subTypes, boolean isMultiCell)
     {
-        super(ComparisonType.CUSTOM);
+        this(ImmutableList.copyOf(subTypes), isMultiCell);
+    }
 
-        if (freezeInner)
-            this.types = Lists.newArrayList(transform(types, AbstractType::freeze));
-        else
-            this.types = types;
-        this.serializer = new TupleSerializer(fieldSerializers(types));
+    public TupleType(ImmutableList<AbstractType<?>> subTypes, boolean isMultiCell)
+    {
+        super(ComparisonType.CUSTOM, isMultiCell, subTypes);
+        this.serializer = new TupleSerializer(fieldSerializers(subTypes));
     }
 
     @Override
@@ -107,61 +98,56 @@ public class TupleType extends MultiElementType<ByteBuffer>
     public static TupleType getInstance(TypeParser parser) throws ConfigurationException, SyntaxException
     {
         List<AbstractType<?>> types = parser.getTypeParameters();
-        for (int i = 0; i < types.size(); i++)
-            types.set(i, types.get(i).freeze());
-        return new TupleType(types);
+        return new TupleType(types, true);
     }
 
     @Override
-    public <V> boolean referencesUserType(V name, ValueAccessor<V> accessor)
+    public TupleType with(ImmutableList<AbstractType<?>> subTypes, boolean isMultiCell)
     {
-        return any(types, t -> t.referencesUserType(name, accessor));
+        return new TupleType(subTypes, isMultiCell);
     }
 
     @Override
-    public TupleType withUpdatedUserType(UserType udt)
+    public ShortType nameComparator()
     {
-        return referencesUserType(udt.name)
-             ? new TupleType(Lists.newArrayList(transform(types, t -> t.withUpdatedUserType(udt))))
-             : this;
-    }
-
-    @Override
-    public AbstractType<?> expandUserTypes()
-    {
-        return new TupleType(Lists.newArrayList(transform(types, AbstractType::expandUserTypes)));
-    }
-
-    @Override
-    public boolean referencesDuration()
-    {
-        return allTypes().stream().anyMatch(f -> f.referencesDuration());
+        return ShortType.instance;
     }
 
     public AbstractType<?> type(int i)
     {
-        return types.get(i);
+        return subTypes.get(i);
     }
 
     public int size()
     {
-        return types.size();
-    }
-
-    @Override
-    public List<AbstractType<?>> subTypes()
-    {
-        return types;
-    }
-
-    public List<AbstractType<?>> allTypes()
-    {
-        return types;
+        return subTypes.size();
     }
 
     public boolean isTuple()
     {
         return true;
+    }
+
+    /**
+     * Validates a cell of a column of this type. For a multi-cell type, the cell path holds the field index and the
+     * cell value is that field's value. Besides non-frozen UDTs, a multi-cell tuple is the type of a dropped non-frozen
+     * UDT column, as dropped columns do not keep the field names.
+     */
+    public <V> void validateCell(Cell<V> cell) throws MarshalException
+    {
+        if (isMultiCell)
+        {
+            ByteBuffer path = cell.path().get(0);
+            nameComparator().validate(path);
+            short fieldPosition = nameComparator().getSerializer().deserialize(path);
+            if (fieldPosition < 0 || fieldPosition >= size())
+                throw new MarshalException(String.format("Field position %d is out of range for %s", fieldPosition, asCQL3Type()));
+            type(fieldPosition).validate(cell.value(), cell.accessor());
+        }
+        else
+        {
+            validate(cell.value(), cell.accessor());
+        }
     }
 
     public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
@@ -172,9 +158,9 @@ public class TupleType extends MultiElementType<ByteBuffer>
         int offsetL = 0;
         int offsetR = 0;
 
-        for (int i = 0; !accessorL.isEmptyFromOffset(left, offsetL) && !accessorR.isEmptyFromOffset(right, offsetR) && i < types.size(); i++)
+        for (int i = 0; !accessorL.isEmptyFromOffset(left, offsetL) && !accessorR.isEmptyFromOffset(right, offsetR) && i < subTypes.size(); i++)
         {
-            AbstractType<?> comparator = types.get(i);
+            AbstractType<?> comparator = subTypes.get(i);
 
             int sizeL = accessorL.getInt(left, offsetL);
             offsetL += TypeSizes.INT_SIZE;
@@ -227,23 +213,24 @@ public class TupleType extends MultiElementType<ByteBuffer>
         switch (version)
         {
             case LEGACY:
-                return asComparableBytesLegacy(accessor, data);
+            case OSS41:
+                return asComparableBytesLegacy(accessor, data, version);
             case OSS50:
-                return asComparableBytesNew(accessor, data, version);
+                return asComparableBytes50(accessor, data, version);
             default:
                 throw new AssertionError();
         }
     }
 
-    private <V> ByteSource asComparableBytesLegacy(ValueAccessor<V> accessor, V data)
+    private <V> ByteSource asComparableBytesLegacy(ValueAccessor<V> accessor, V data, ByteComparable.Version version)
     {
         if (accessor.isEmpty(data))
             return null;
 
         List<V> bufs = unpack(data, accessor);  // this may be shorter than types.size -- other srcs remain null in that case
-        ByteSource[] srcs = new ByteSource[types.size()];
+        ByteSource[] srcs = new ByteSource[subTypes.size()];
         for (int i = 0; i < bufs.size(); ++i)
-            srcs[i] = bufs.get(i) != null ? types.get(i).asComparableBytes(accessor, bufs.get(i), ByteComparable.Version.LEGACY) : null;
+            srcs[i] = bufs.get(i) != null ? subTypes.get(i).asComparableBytes(accessor, bufs.get(i), version) : null;
 
         // We always have a fixed number of sources, with the trailing ones possibly being nulls.
         // This can only result in a prefix if the last type in the tuple allows prefixes. Since that type is required
@@ -251,7 +238,7 @@ public class TupleType extends MultiElementType<ByteBuffer>
         return ByteSource.withTerminatorLegacy(ByteSource.END_OF_STREAM, srcs);
     }
 
-    private <V> ByteSource asComparableBytesNew(ValueAccessor<V> accessor, V data, ByteComparable.Version version)
+    private <V> ByteSource asComparableBytes50(ValueAccessor<V> accessor, V data, ByteComparable.Version version)
     {
         if (accessor.isEmpty(data))
             return null;
@@ -264,7 +251,7 @@ public class TupleType extends MultiElementType<ByteBuffer>
 
         ByteSource[] srcs = new ByteSource[lengthWithoutTrailingNulls];
         for (int i = 0; i < lengthWithoutTrailingNulls; ++i)
-            srcs[i] = bufs.get(i) != null ? types.get(i).asComparableBytes(accessor, bufs.get(i), version) : null;
+            srcs[i] = bufs.get(i) != null ? subTypes.get(i).asComparableBytes(accessor, bufs.get(i), version) : null;
 
         // Because we stop early when there are trailing nulls, there needs to be an explicit terminator to make the
         // type prefix-free.
@@ -272,29 +259,68 @@ public class TupleType extends MultiElementType<ByteBuffer>
     }
 
     @Override
+    public boolean decodesComparableBytesExactly()
+    {
+        // A value can have fewer components than the type, any negative length for a null and empty components, and
+        // decodes with all components, nulls of length -1 and empty components as nulls.
+        return false;
+    }
+
+    @Override
+    public <V> boolean decodesComparableBytesExactly(V value, ValueAccessor<V> accessor)
+    {
+        if (accessor.isEmpty(value))
+            return true;
+        int length = accessor.size(value);
+        int position = 0;
+        for (int i = 0; i < size(); i++)
+        {
+            if (position + 4 > length)
+                return false;
+            int componentLength = accessor.getInt(value, position);
+            position += 4;
+            if (componentLength < 0)
+            {
+                if (componentLength != -1)
+                    return false;
+                continue;
+            }
+            if (componentLength == 0 || position + componentLength > length)
+                return false;
+            if (!type(i).decodesComparableBytesExactly(accessor.slice(value, position, componentLength), accessor))
+                return false;
+            position += componentLength;
+        }
+        return true;
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
-        assert version == ByteComparable.Version.OSS50; // Reverse translation is not supported for the legacy version.
+        assert version != ByteComparable.Version.LEGACY; // Reverse translation is not supported for the legacy version.
         if (comparableBytes == null)
             return accessor.empty();
 
-        V[] componentBuffers = accessor.createArray(types.size());
-        for (int i = 0; i < types.size(); ++i)
+        V[] componentBuffers = accessor.createArray(subTypes.size());
+        for (int i = 0; i < subTypes.size(); ++i)
         {
             if (comparableBytes.peek() == ByteSource.TERMINATOR)
                 break;  // the rest of the fields remain null
-            AbstractType<?> componentType = types.get(i);
+            AbstractType<?> componentType = subTypes.get(i);
             ByteSource.Peekable component = ByteSourceInverse.nextComponentSource(comparableBytes);
             if (component != null)
                 componentBuffers[i] = componentType.fromComparableBytes(accessor, component, version);
             else
                 componentBuffers[i] = null;
         }
-        // consume terminator
-        int terminator = comparableBytes.next();
-        assert terminator == ByteSource.TERMINATOR : String.format("Expected TERMINATOR (0x%2x) after %d components",
-                                                                   ByteSource.TERMINATOR,
-                                                                   types.size());
+        if (version == ByteComparable.Version.OSS50)
+        {
+            // consume terminator
+            int terminator = comparableBytes.next();
+            assert terminator == ByteSource.TERMINATOR : String.format("Expected TERMINATOR (0x%2x) after %d components",
+                                                                       ByteSource.TERMINATOR,
+                                                                       subTypes.size());
+        }
         return pack(accessor, Arrays.asList(componentBuffers));
     }
 
@@ -497,13 +523,13 @@ public class TupleType extends MultiElementType<ByteBuffer>
 
         List<?> list = (List<?>) parsed;
 
-        if (list.size() > types.size())
-            throw new MarshalException(String.format("Tuple contains extra items (expected %s): %s", types.size(), parsed));
-        else if (types.size() > list.size())
-            throw new MarshalException(String.format("Tuple is missing items (expected %s): %s", types.size(), parsed));
+        if (list.size() > subTypes.size())
+            throw new MarshalException(String.format("Tuple contains extra items (expected %s): %s", subTypes.size(), parsed));
+        else if (subTypes.size() > list.size())
+            throw new MarshalException(String.format("Tuple is missing items (expected %s): %s", subTypes.size(), parsed));
 
         List<Term> terms = new ArrayList<>(list.size());
-        Iterator<AbstractType<?>> typeIterator = types.iterator();
+        Iterator<AbstractType<?>> typeIterator = subTypes.iterator();
         for (Object element : list)
         {
             if (element == null)
@@ -523,20 +549,19 @@ public class TupleType extends MultiElementType<ByteBuffer>
     @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
-        ByteBuffer duplicated = buffer.duplicate();
-        int offset = 0;
+        ByteBuffer[] buffers = split(ByteBufferAccessor.instance, buffer);
         StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < types.size(); i++)
+        for (int i = 0; i < subTypes.size(); i++)
         {
             if (i > 0)
                 sb.append(", ");
 
-            ByteBuffer value = CollectionSerializer.readValue(duplicated, ByteBufferAccessor.instance, offset);
-            offset += CollectionSerializer.sizeOfValue(value, ByteBufferAccessor.instance);
+            // the value can have fewer components than the type, the missing ones are null
+            ByteBuffer value = (i >= buffers.length) ? null : buffers[i];
             if (value == null)
                 sb.append("null");
             else
-                sb.append(types.get(i).toJSONString(value, protocolVersion));
+                sb.append(subTypes.get(i).toJSONString(value, protocolVersion));
         }
         return sb.append("]").toString();
     }
@@ -547,61 +572,30 @@ public class TupleType extends MultiElementType<ByteBuffer>
     }
 
     @Override
-    public boolean isCompatibleWith(AbstractType<?> previous)
+    protected boolean isCompatibleWithFrozen(MultiCellCapableType<?> previous)
     {
         if (!(previous instanceof TupleType))
             return false;
 
-        // Extending with new components is fine, removing is not
-        TupleType tt = (TupleType)previous;
-        if (size() < tt.size())
-            return false;
-
-        for (int i = 0; i < tt.size(); i++)
-        {
-            AbstractType<?> tprev = tt.type(i);
-            AbstractType<?> tnew = type(i);
-            if (!tnew.isCompatibleWith(tprev))
-                return false;
-        }
-        return true;
+        return isSubTypesCompatibleWith(previous, AbstractType::isCompatibleWith);
     }
 
     @Override
-    public boolean isValueCompatibleWithInternal(AbstractType<?> otherType)
+    protected boolean isCompatibleWithMultiCell(MultiCellCapableType<?> previous)
     {
-        if (!(otherType instanceof TupleType))
+        if (!(previous instanceof TupleType))
             return false;
 
-        // Extending with new components is fine, removing is not
-        TupleType tt = (TupleType) otherType;
-        if (size() < tt.size())
-            return false;
-
-        for (int i = 0; i < tt.size(); i++)
-        {
-            AbstractType<?> tprev = tt.type(i);
-            AbstractType<?> tnew = type(i);
-            if (!tnew.isValueCompatibleWith(tprev))
-                return false;
-        }
-        return true;
+        return isSubTypesCompatibleWith(previous, AbstractType::isSerializationCompatibleWith);
     }
 
     @Override
-    public int hashCode()
+    protected boolean isValueCompatibleWithFrozen(MultiCellCapableType<?> previous)
     {
-        return Objects.hashCode(types);
-    }
-
-    @Override
-    public boolean equals(Object o)
-    {
-        if (o.getClass() != TupleType.class)
+        if (!(previous instanceof TupleType))
             return false;
 
-        TupleType that = (TupleType)o;
-        return types.equals(that.types);
+        return isSubTypesCompatibleWith(previous, AbstractType::isValueCompatibleWith);
     }
 
     @Override
@@ -611,16 +605,33 @@ public class TupleType extends MultiElementType<ByteBuffer>
     }
 
     @Override
-    public String toString()
+    public String toString(boolean ignoreFreezing)
     {
-        return getClass().getName() + TypeParser.stringifyTypeParameters(types, true);
+        boolean includeFrozenType = !ignoreFreezing && !isMultiCell();
+
+        StringBuilder sb = new StringBuilder();
+        if (includeFrozenType)
+            sb.append(FrozenType.class.getName()).append('(');
+        sb.append(getClass().getName());
+        // FrozenType applies to anything nested (it wouldn't make sense otherwise) and so we only put once at the
+        // highest level. So we can ignore freezing in the subtypes if either we're already within a frozen type
+        // (we're a sub-type ourselves and frozenType has been included at the outer level), or we're frozen.
+        sb.append(stringifyTypeParameters(ignoreFreezing || !isMultiCell()));
+        if (includeFrozenType)
+            sb.append(')');
+        return sb.toString();
+    }
+
+    protected String stringifyTypeParameters(boolean ignoreFreezing)
+    {
+        return TypeParser.stringifyTypeParameters(subTypes, ignoreFreezing);
     }
 
     @Override
     public ByteBuffer getMaskedValue()
     {
-        List<ByteBuffer> buffers = new ArrayList<>(types.size());
-        for (AbstractType<?> type : types)
+        List<ByteBuffer> buffers = new ArrayList<>(subTypes.size());
+        for (AbstractType<?> type : subTypes)
             buffers.add(type.getMaskedValue());
 
         return serializer.serialize(pack(buffers));

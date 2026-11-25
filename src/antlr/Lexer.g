@@ -73,6 +73,7 @@ K_INSERT:      I N S E R T;
 K_UPDATE:      U P D A T E;
 K_WITH:        W I T H;
 K_LIMIT:       L I M I T;
+K_OFFSET:      O F F S E T;
 K_PER:         P E R;
 K_PARTITION:   P A R T I T I O N;
 K_USING:       U S I N G;
@@ -195,6 +196,7 @@ K_WRITETIME:   W R I T E T I M E;
 K_MAXWRITETIME:M A X W R I T E T I M E;
 K_DATE:        D A T E;
 K_TIME:        T I M E;
+K_GEO_DISTANCE:G E O '_' D I S T A N C E;
 
 K_NULL:        N U L L;
 K_NOT:         N O T;
@@ -228,18 +230,29 @@ K_INPUT:       I N P U T;
 K_LANGUAGE:    L A N G U A G E;
 K_OR:          O R;
 K_REPLACE:     R E P L A C E;
+K_DETERMINISTIC: D E T E R M I N I S T I C;
+K_MONOTONIC:   M O N O T O N I C;
 
 K_JSON:        J S O N;
 K_DEFAULT:     D E F A U L T;
 K_UNSET:       U N S E T;
 K_LIKE:        L I K E;
+K_ESCAPE:      E S C A P E;
 
 K_MASKED:      M A S K E D;
 K_UNMASK:      U N M A S K;
 K_SELECT_MASKED: S E L E C T '_' M A S K E D;
 
-K_VECTOR:      V E C T O R;
+K_VECTOR:       V E C T O R;
+K_EDGE:        E D G E;
+K_VERTEX:      V E R T E X;
+K_LABEL:       L A B E L;
+
+K_DROPPED:     D R O P P E D;
+K_COLUMN:      C O L U M N;
+K_RECORD:      R E C O R D;
 K_ANN:         A N N;
+K_BM25:        B M '2' '5';
 
 K_COMMENT:     C O M M E N T;
 K_COMMENTS:    C O M M E N T S;

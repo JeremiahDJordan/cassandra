@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import javax.annotation.Nonnull;
@@ -58,11 +59,14 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.Mutator;
+import org.apache.cassandra.service.MutatorProvider;
 import org.apache.cassandra.service.paxos.PaxosPropose.Superseded;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -80,6 +84,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_PAXOS
 import static org.apache.cassandra.exceptions.RequestFailureReason.UNKNOWN;
 import static org.apache.cassandra.net.Verb.PAXOS2_REPAIR_REQ;
 import static org.apache.cassandra.service.paxos.Commit.Accepted;
+import static org.apache.cassandra.service.paxos.Commit.Agreed;
 import static org.apache.cassandra.service.paxos.Commit.Committed;
 import static org.apache.cassandra.service.paxos.Commit.Proposal;
 import static org.apache.cassandra.service.paxos.Commit.isAfter;
@@ -266,10 +271,17 @@ public class PaxosRepair extends AbstractPaxosRepair
 
                 // we have a new enough commit, but it might not have reached enough participants; make sure it has before terminating
                 // note: we could send to only those we know haven't witnessed it, but this is a rare operation so a small amount of redundant work is fine
-                return oldestCommitted.equals(latestCommitted.ballot)
-                        ? DONE
-                        : PaxosCommit.commit(latestCommitted, participants, paxosConsistency, commitConsistency(), true,
-                                             new CommittingRepair());
+                if (oldestCommitted.equals(latestCommitted.ballot))
+                    return DONE;
+                // Here and at the two announce sites below: the announce is paired with a terminal even
+                // on failure. A veto (RequestExecutionException rethrown by notifyCasCommit) or any later
+                // failure ends this attempt via AbstractPaxosRepair.updateState's Failure handling, and
+                // the completion listener installed in the constructor closes the announce as
+                // UNCONFIRMED; the round stays uncommitted and the paxos auto-repair machinery
+                // re-attempts it later, re-firing the notification.
+                announceCommit(latestCommitted, Mutator.CasCommitOrigin.REFRESH_COMMITTED);
+                return PaxosCommit.commit(latestCommitted, participants, paxosConsistency, commitConsistency(), true,
+                                          new CommittingRepair());
             }
             else if (isAcceptedButNotCommitted && !isPromisedButNotAccepted && !reproposalMayBeRejected)
             {
@@ -354,6 +366,7 @@ public class PaxosRepair extends AbstractPaxosRepair
                     // finish the in-progress commit
                     FoundIncompleteCommitted incomplete = input.incompleteCommitted();
                     logger.trace("PaxosRepair of {} found in progress {}", partitionKey(), incomplete.committed);
+                    announceCommit(incomplete.committed, Mutator.CasCommitOrigin.REFRESH_COMMITTED);
                     return PaxosCommit.commit(incomplete.committed, participants, paxosConsistency, commitConsistency(), true,
                                               new CommitAndRestart()); // we don't know if we're done, so we must restart
                 }
@@ -402,7 +415,9 @@ public class PaxosRepair extends AbstractPaxosRepair
                     }
 
                     logger.trace("PaxosRepair of {} committing successful proposal {}", partitionKey(), proposal);
-                    return PaxosCommit.commit(proposal.agreed(), participants, paxosConsistency, commitConsistency(), true,
+                    Agreed agreed = proposal.agreed();
+                    announceCommit(agreed, Mutator.CasCommitOrigin.REPAIR_IN_PROGRESS);
+                    return PaxosCommit.commit(agreed, participants, paxosConsistency, commitConsistency(), true,
                                               new CommittingRepair());
 
                 default:
@@ -417,7 +432,13 @@ public class PaxosRepair extends AbstractPaxosRepair
         public State execute(PaxosCommit.Status input)
         {
             logger.trace("PaxosRepair of {} {}", partitionKey(), input);
-            return input.isSuccess() ? DONE : retry(this);
+            if (!input.isSuccess())
+                // the announce stays open: a retry either re-announces (closing this one as
+                // UNCONFIRMED) or ends the repair with a Failure (same, via the completion listener)
+                return retry(this);
+            // the commit reached a commitConsistency() quorum: the recovered value is now readable
+            completeAnnounced(Mutator.CasCommitOutcome.APPLIED);
+            return DONE;
         }
     }
 
@@ -426,8 +447,54 @@ public class PaxosRepair extends AbstractPaxosRepair
         @Override
         public State execute(PaxosCommit.Status input)
         {
+            if (input.isSuccess())
+                completeAnnounced(Mutator.CasCommitOutcome.APPLIED);
             return restart(this);
         }
+    }
+
+    /**
+     * An announced commit awaiting its terminal: the commit last passed to {@link Mutator#onCasCommit}
+     * whose terminal has not been delivered yet, with its origin.
+     */
+    private static final class AnnouncedCommit
+    {
+        final Commit commit;
+        final Mutator.CasCommitOrigin origin;
+
+        AnnouncedCommit(Commit commit, Mutator.CasCommitOrigin origin)
+        {
+            this.commit = commit;
+            this.origin = origin;
+        }
+    }
+
+    /**
+     * The commit last announced via {@link Mutator#onCasCommit} whose terminal has not been
+     * delivered yet. Set (before notifying, so a veto leaves it set) by {@link #announceCommit}
+     * and consumed atomically by {@link #completeAnnounced}, so that every announce is paired with
+     * exactly one terminal: {@link Mutator.CasCommitOutcome#APPLIED} on an acknowledged commit,
+     * else {@link Mutator.CasCommitOutcome#UNCONFIRMED} — delivered when a retry re-announces, or
+     * by the completion listener installed in the constructor when the repair ends (failure,
+     * cancellation, veto or exhausted retry budget) with the announce still open.
+     */
+    private final AtomicReference<AnnouncedCommit> announced = new AtomicReference<>();
+
+    private void announceCommit(Commit commit, Mutator.CasCommitOrigin origin)
+    {
+        // a previous attempt's announce that was never confirmed (commit unacknowledged, retried):
+        // close it out before opening the new one, keeping announces and terminals 1:1
+        completeAnnounced(Mutator.CasCommitOutcome.UNCONFIRMED);
+        announced.set(new AnnouncedCommit(commit, origin));
+        MutatorProvider.notifyCasCommit(commit, commitConsistency(), origin);
+    }
+
+    private void completeAnnounced(Mutator.CasCommitOutcome outcome)
+    {
+        AnnouncedCommit open = announced.getAndSet(null);
+        if (open == null)
+            return;
+        MutatorProvider.notifyCasCommitCompleted(open.commit, commitConsistency(), open.origin, outcome);
     }
 
     private PaxosRepair(DecoratedKey partitionKey, @Nullable Ballot incompleteBallot, TableMetadata table, ConsistencyLevel paxosConsistency, long retryTimeoutNanos)
@@ -438,6 +505,10 @@ public class PaxosRepair extends AbstractPaxosRepair
         this.table = table;
         this.paxosConsistency = paxosConsistency;
         this.successCriteria = incompleteBallot;
+        // Pair any announce still open when the repair completes: on success paths the APPLIED
+        // terminal has already closed it (no-op here); on failure, cancellation or a veto this
+        // closes it as UNCONFIRMED, so tracking Mutators never leak in-flight state.
+        addListener((repair, result) -> completeAnnounced(Mutator.CasCommitOutcome.UNCONFIRMED));
     }
 
     public static PaxosRepair create(ConsistencyLevel consistency, DecoratedKey partitionKey, Ballot incompleteBallot, TableMetadata table)
@@ -709,6 +780,15 @@ public class PaxosRepair extends AbstractPaxosRepair
     {
         NodeId nodeId = metadata.directory.peerId(peer.endpoint());
         CassandraVersion version = metadata.directory.version(nodeId).cassandraVersion;
+        boolean result = validateVersionCompatibility(version);
+        if (!result)
+            logger.info("PaxosRepair isn't supported by {} on version {}", peer, version);
+        return result;
+    }
+
+    static boolean validatePeerCompatibility(Replica peer)
+    {
+        CassandraVersion version = Nodes.getReleaseVersion(peer.endpoint(), null);
         boolean result = validateVersionCompatibility(version);
         if (!result)
             logger.info("PaxosRepair isn't supported by {} on version {}", peer, version);

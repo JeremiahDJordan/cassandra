@@ -106,7 +106,7 @@ public class ViewUpdateGenerator
         this.viewMetadata = Schema.instance.getTableMetadata(view.getDefinition().metadata.id);
 
         this.currentViewEntryPartitionKey = new ByteBuffer[viewMetadata.partitionKeyColumns().size()];
-        this.currentViewEntryBuilder = BTreeRow.sortedBuilder();
+        this.currentViewEntryBuilder = PartitionUpdate.rowBuilder(viewMetadata, false, true);
     }
 
     private static ByteBuffer[] extractKeyComponents(DecoratedKey partitionKey, AbstractType<?> type)
@@ -575,14 +575,20 @@ public class ViewUpdateGenerator
             return;
 
         DecoratedKey partitionKey = makeCurrentPartitionKey();
+        PartitionUpdate.Builder update = updates.computeIfAbsent(partitionKey,
+                                                                 k -> builderFor(viewMetadata, partitionKey));
+        update.add(row);
+    }
+
+    private static PartitionUpdate.Builder builderFor(TableMetadata viewMetadata,
+                                                      DecoratedKey partitionKey)
+    {
         // We can't really know which columns of the view will be updated nor how many row will be updated for this key
         // so we rely on hopefully sane defaults.
-        PartitionUpdate.Builder update = updates.computeIfAbsent(partitionKey,
-                                                                 k -> new PartitionUpdate.Builder(viewMetadata,
-                                                                                                  partitionKey,
-                                                                                                  viewMetadata.regularAndStaticColumns(),
-                                                                                                  4));
-        update.add(row);
+        return viewMetadata.params.memtable.factory.partitionUpdateFactory().builder(viewMetadata,
+                                                                                     partitionKey,
+                                                                                     viewMetadata.regularAndStaticColumns(),
+                                                                                     4);
     }
 
     private DecoratedKey makeCurrentPartitionKey()

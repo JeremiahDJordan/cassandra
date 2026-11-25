@@ -52,7 +52,6 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
-import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -63,6 +62,7 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.EndpointsForToken;
@@ -75,6 +75,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.reads.DigestResolver;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -86,6 +87,7 @@ import static org.apache.cassandra.locator.ReplicaPlans.forReadRepair;
 import static org.apache.cassandra.net.Verb.INTERNAL_RSP;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
+import static org.mockito.Mockito.mock;
 
 @Ignore
 public abstract  class AbstractReadRepairTest
@@ -167,7 +169,7 @@ public abstract  class AbstractReadRepairTest
         Assert.assertEquals(expected.key(), actual.key());
         PartitionUpdate expectedUpdate = Iterables.getOnlyElement(expected.getPartitionUpdates());
         PartitionUpdate actualUpdate = Iterables.getOnlyElement(actual.getPartitionUpdates());
-        assertRowsEqual(Iterables.getOnlyElement(expectedUpdate), Iterables.getOnlyElement(actualUpdate));
+        assertRowsEqual(Iterables.getOnlyElement(expectedUpdate.rows()), Iterables.getOnlyElement(actualUpdate.rows()));
     }
 
     static DecoratedKey dk(int v)
@@ -182,7 +184,7 @@ public abstract  class AbstractReadRepairTest
 
     static PartitionUpdate update(Cell<?>... cells)
     {
-        Row.Builder builder = BTreeRow.unsortedBuilder();
+        Row.Builder builder = PartitionUpdate.rowBuilder(cfm, false, false);
         builder.newRow(Clustering.EMPTY);
         for (Cell<?> cell: cells)
         {
@@ -376,6 +378,38 @@ public abstract  class AbstractReadRepairTest
     }
 
     /**
+     * A failed read of a read repair that won't speculate fails the repair right away.
+     */
+    @Test
+    public void readFailureWithoutSpeculation()
+    {
+        cfs.sampleReadLatencyMicros = command.getTimeout(TimeUnit.MICROSECONDS) + 1;
+        InstrumentedReadRepair repair = createInstrumentedReadRepair(ReplicaPlan.shared(replicaPlan(replicas, EndpointsForRange.of(replica1, replica2))));
+        repair.startRepair(mock(DigestResolver.class), new ResultConsumer());
+
+        repair.getReadCallback().onFailure(target1, RequestFailureReason.UNKNOWN);
+        Assert.assertTrue(repair.getReadCallback().await(0, TimeUnit.MILLISECONDS));
+    }
+
+    /**
+     * A failed read of a read repair that may speculate waits for the speculative read, which is sent after the delay
+     * the read repair started with.
+     */
+    @Test
+    public void readFailureWithSpeculation()
+    {
+        InstrumentedReadRepair repair = createInstrumentedReadRepair(ReplicaPlan.shared(replicaPlan(replicas, EndpointsForRange.of(replica1, replica2))));
+        repair.startRepair(mock(DigestResolver.class), new ResultConsumer());
+
+        repair.getReadCallback().onFailure(target1, RequestFailureReason.UNKNOWN);
+        Assert.assertFalse(repair.getReadCallback().await(0, TimeUnit.MILLISECONDS));
+        // the speculation threshold of the table changes after the read repair started
+        cfs.sampleReadLatencyMicros = TimeUnit.DAYS.toMicros(1);
+        repair.maybeSendAdditionalReads();
+        Assert.assertEquals(epSet(target1, target2, target3), repair.getReadRecipients());
+    }
+
+    /**
      * If we haven't received enough full data responses by the time the speculation
      * timeout occurs, we should send read requests to additional replicas
      */
@@ -386,7 +420,7 @@ public abstract  class AbstractReadRepairTest
         ResultConsumer consumer = new ResultConsumer();
 
         Assert.assertEquals(epSet(), repair.getReadRecipients());
-        repair.startRepair(null, consumer);
+        repair.startRepair(mock(DigestResolver.class), consumer);
 
         Assert.assertEquals(epSet(target1, target2), repair.getReadRecipients());
         repair.maybeSendAdditionalReads();
@@ -405,7 +439,7 @@ public abstract  class AbstractReadRepairTest
         ResultConsumer consumer = new ResultConsumer();
 
         Assert.assertEquals(epSet(), repair.getReadRecipients());
-        repair.startRepair(null, consumer);
+        repair.startRepair(mock(DigestResolver.class), consumer);
 
         Assert.assertEquals(epSet(target1, target2), repair.getReadRecipients());
         repair.getReadCallback().onResponse(msg(target1, cell1));

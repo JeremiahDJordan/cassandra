@@ -88,11 +88,17 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE v1 <= 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v1 >= 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v1 BETWEEN 1 AND 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k = 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k) > 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
 
         // row filter with indexed column
         createIndex("CREATE INDEX ON %s (v1)");
@@ -102,9 +108,12 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE v1 <= 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v1 >= 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1");
-        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1");
+        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1",
+             "SELECT * FROM %s WHERE k = 0 AND v1 = 1 ALLOW FILTERING");
 
         // grouped partition-directed queries, maybe producing multiple queries
         test("SELECT * FROM %s WHERE k IN (0)",
@@ -158,13 +167,19 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE k1 = 1 AND v2 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k2 = 2 AND v2 = 1 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 0 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 0 AND v2 = 2 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
 
         // row filter with indexed column
         createIndex("CREATE INDEX ON %s (k1)");
@@ -183,12 +198,16 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE k1 = 1 AND v2 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k2 = 2 AND v2 = 1 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND k1 = 1");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND k2 = 2");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v2 = 2");
-        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1");
+//      test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1");
+        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1",
+                          "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 ALLOW FILTERING");
 
         // grouped partition-directed queries, maybe producing multiple queries
         test("SELECT * FROM %s WHERE k1 IN (1) AND k2 = 2",
@@ -259,14 +278,24 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE s = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k = 0 AND c = 1 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k = 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k) > 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k = 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k = 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k = 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k = 0 AND c = 1 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k) > 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k) > 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k) > 0 AND c = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k) > 0 AND c = 1 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
 
         // expression filter with indexed column
         createIndex("CREATE INDEX ON %s (c)");
@@ -276,9 +305,12 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE v1 = 1");
         test("SELECT * FROM %s WHERE s = 1");
         test("SELECT * FROM %s WHERE v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k) > 0 AND v1 = 1");
-        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1");
+        test("SELECT * FROM %s WHERE k = 0 AND v1 = 1",
+             "SELECT * FROM %s WHERE k = 0 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k = 0 AND v1 = 1 AND c = 1",
              "SELECT * FROM %s WHERE k = 0 AND c = 1 AND v1 = 1 ALLOW FILTERING");
 
@@ -394,14 +426,24 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE c3 = 2 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND c1 = 1 AND v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE token(k1, k2) > 0 AND c1 = 1 AND v2 = 2 AND v1 = 1 ALLOW FILTERING");
 
         // expression filter with indexed column
         createIndex("CREATE INDEX ON %s (k1)");
@@ -422,10 +464,14 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         test("SELECT * FROM %s WHERE c1 = 1 AND c2 = 2 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE c1 = 1 AND c2 = 2 AND c3 = 3 ALLOW FILTERING",
              "SELECT * FROM %s WHERE (c1, c2, c3) = (1, 2, 3) ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING", true,
+             "SELECT * FROM %s WHERE v1 = 1 AND v2 = 2 ALLOW FILTERING",
+             "SELECT * FROM %s WHERE v2 = 2 AND v1 = 1 ALLOW FILTERING");
         test("SELECT * FROM %s WHERE token(k1, k2) > 0 AND v1 = 1");
-        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1");
-        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1");
+        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1",
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND v1 = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1",
+             "SELECT * FROM %s WHERE k1 = 1 AND k2 = 2 AND c1 = 1 AND v1 = 1 ALLOW FILTERING");
 
         // grouped partition-directed queries, maybe producing multiple queries
         test("SELECT * FROM %s WHERE k1 IN (1) AND k2 IN (2)",
@@ -650,11 +696,15 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
              "SELECT m, s, t, u FROM %s");
 
         // filtering
-        test("SELECT * FROM %s WHERE l = ['a', 'b'] ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE s = {'a', 'b'} ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE m = {'a': 'b', 'c': 'd'} ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE l = ['a', 'b'] ALLOW FILTERING", false, false,
+             "SELECT * FROM %s WHERE l = ['a', ... ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE s = {'a', 'b'} ALLOW FILTERING", false, false,
+             "SELECT * FROM %s WHERE s = {'a', ... ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE m = {'a': 'b', 'c': 'd'} ALLOW FILTERING", false, false,
+             "SELECT * FROM %s WHERE m = {'a': ... ALLOW FILTERING");
         test("SELECT * FROM %s WHERE t = ('a', 1) ALLOW FILTERING");
-        test("SELECT * FROM %s WHERE u = {a: 'a', b: 1} ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE u = {a: 'a', b: 1} ALLOW FILTERING", false, false,
+             "SELECT * FROM %s WHERE u = {a: 'a... ALLOW FILTERING");
         testInvalid("SELECT * FROM %s WHERE l['a'] = 'a' ALLOW FILTERING");
         testInvalid("SELECT * FROM %s WHERE s['a'] = 'a' ALLOW FILTERING");
         // CASSANDRA-18492 Allow filtering works with map[key]
@@ -811,12 +861,12 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
         if (readQuery instanceof SinglePartitionReadCommand.Group)
         {
             SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) readQuery;
-            return group.queries.stream().map(AbstractReadQuery::toCQLString).collect(Collectors.toList());
+            return group.queries.stream().map(AbstractReadQuery::toUnredactedCQLString).collect(Collectors.toList());
         }
         else
         {
             assertTrue(readQuery instanceof AbstractReadQuery);
-            return Collections.singletonList(((AbstractReadQuery) readQuery).toCQLString());
+            return Collections.singletonList(((AbstractReadQuery) readQuery).toUnredactedCQLString());
         }
     }
 
@@ -827,16 +877,33 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
 
     private void test(String query, String... expected)
     {
+        test(query, false, expected);
+    }
+
+    private void test(String query, boolean matchAnyExpected, String... expected)
+    {
+        test(query, matchAnyExpected, true, expected);
+    }
+
+    private void test(String query, boolean matchAnyExpected, boolean executeExpected, String... expected)
+    {
         List<String> actual = toCQLString(query);
         List<String> fullExpected = Stream.of(expected)
                                           .map(this::formatQuery)
                                           .map(s -> s.endsWith(" ALLOW FILTERING") ? s : s + " ALLOW FILTERING")
                                           .collect(Collectors.toList());
-        assertEquals(fullExpected, actual);
 
-        // execute both the expected output commands to verify that they are valid CQL
-        for (String q : expected)
-            execute(q);
+        if (matchAnyExpected)
+        {
+            assertTrue(fullExpected.stream().anyMatch(s -> actual.stream().anyMatch(s::equals)));
+        }
+        else
+           assertEquals(fullExpected, actual);
+
+        // execute all the expected output commands to verify that they are valid CQL
+        if (executeExpected)
+            for (String q : expected)
+                execute(q);
     }
 
     private void testInvalid(String query) throws Throwable

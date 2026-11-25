@@ -66,7 +66,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.MonotonicClock;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_QUERY_HANDLER_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.*;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
 /**
@@ -219,6 +219,13 @@ public class ClientState
         this.clientOptions = source.clientOptions;
     }
 
+    private ClientState(AuthenticatedUser user)
+    {
+        this.isInternal = false;
+        this.remoteAddress = null;
+        this.user = user;
+    }
+
     /**
      * @return a ClientState object for internal C* calls (not limited by any kind of auth).
      */
@@ -240,6 +247,14 @@ public class ClientState
     public static ClientState forExternalCalls(SocketAddress remoteAddress)
     {
         return new ClientState((InetSocketAddress)remoteAddress);
+    }
+
+    /**
+     * @return a ClientState object for internal calls with the given user logged in (not limited by any kind of auth).
+     */
+    public static ClientState forExternalCalls(AuthenticatedUser user)
+    {
+        return new ClientState(user);
     }
 
     /**
@@ -628,11 +643,15 @@ public class ClientState
      */
     public boolean isOrdinaryUser()
     {
+        // check isSystem() before super user, system users should bypass all guardrails and permissions
+        if (ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER.getBoolean())
+            return !isSystem() && !isSuperIgnoreAnonymousUser();
         return !isSystem() && !isSuper();
     }
 
     /**
-     * Checks if this user is a super user.
+     * Checks if this user is a super user. When authentication is disabled the anonymous user is considered
+     * a super user.
      */
     public boolean isSuper()
     {
@@ -694,13 +713,24 @@ public class ClientState
     }
 
     /**
+     * Checks if this user is a super user. An anonymous user is never considered a super user.
+     */
+    public boolean isSuperIgnoreAnonymousUser()
+    {
+        return user != null && user.isSuper();
+    }
+
+    /**
      * Checks if the user is the system user.
+     *
+     * Returns true for both internal calls (isInternal) and external calls
+     * made by system users.
      *
      * @return {@code true} if this user is the system user, {@code false} otherwise.
      */
     public boolean isSystem()
     {
-        return isInternal;
+        return isInternal || (user != null && user.isSystem());
     }
 
     public void ensureIsSuperuser(String message)

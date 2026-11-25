@@ -23,7 +23,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.StringJoiner;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.Clustering;
@@ -55,17 +60,22 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
  * Object in charge of tracking if we have fetched enough data for a given query.
- * <p/>
+ * <p>
  * This is more complicated than a single count because we support {@code PER PARTITION}
  * limits, but also due to {@code GROUP BY} and paging.
- * <p/>
- * Tracks row or group counts ({@link #count()}) and bytes ({@link #bytes()}), stopping at an applicable limit.
- * <p/>
- * Paging reduces the limit in the requested unit while preserving the other query limits.
- * The final row and associated static data can exceed the byte limit.
+ * </p>
+ * <p>
+ * Tracking happens by row count ({@see count()}) and bytes ({@see bytes()}), with the first exhausted limit
+ * taking precedence.
+ * </p>
+ * <p>
+ * When paging is used (see {@code forPaging} methods), the minimum number between the page size and the rows/bytes
+ * limit is enforced, meaning that we'll never return more rows than requested.
+ * </p>
  */
 public abstract class DataLimits
 {
+    private static final Logger logger = LoggerFactory.getLogger(DataLimits.class);
     public static final Serializer serializer = new Serializer();
 
     public static final int NO_LIMIT = Integer.MAX_VALUE;
@@ -121,20 +131,66 @@ public abstract class DataLimits
 
     public enum Kind
     {
-        CQL_LIMIT,
-        CQL_PAGING_LIMIT,
+        CQL_LIMIT(0),
+        CQL_PAGING_LIMIT(1),
         /** @deprecated See CASSANDRA-16582 */
-        @Deprecated(since = "4.0") THRIFT_LIMIT, //Deprecated and unused in 4.0, stop publishing in 5.0, reclaim in 6.0
+        @Deprecated(since = "4.0") THRIFT_LIMIT(), //Deprecated and unused in 4.0, stop publishing in 5.0, reclaim in 6.0
         /** @deprecated See CASSANDRA-16582 */
-        @Deprecated(since = "4.0") SUPER_COLUMN_COUNTING_LIMIT, //Deprecated and unused in 4.0, stop publishing in 5.0, reclaim in 6.0
-        CQL_GROUP_BY_LIMIT,
-        CQL_GROUP_BY_PAGING_LIMIT;
+        @Deprecated(since = "4.0") SUPER_COLUMN_COUNTING_LIMIT(), //Deprecated and unused in 4.0, stop publishing in 5.0, reclaim in 6.0
+        CQL_GROUP_BY_LIMIT(2),
+        CQL_GROUP_BY_PAGING_LIMIT(3);
 
         private static final Kind[] VALUES = values();
+
+        /**
+         * DSE compatibility ordinal for Kind values unknown to DSE.
+         */
+        private static final int UNDEFINED = -1;
+        /**
+         * DSE compatibility values for Kind values. Some of the ordinals may be undefined, in which case the value is null.
+         */
+        private static final Kind[] DSE_COMPATIBILITY_VALUES;
+
+        static
+        {
+            Kind[] values = values();
+            DSE_COMPATIBILITY_VALUES = new Kind[values.length];
+            for (Kind kind : values)
+            {
+                if (kind.dseCompatibilityOrdinal != UNDEFINED)
+                {
+                    assert DSE_COMPATIBILITY_VALUES[kind.dseCompatibilityOrdinal] == null : "Duplicate DSE compatibility ordinal " + kind.dseCompatibilityOrdinal;
+                    DSE_COMPATIBILITY_VALUES[kind.dseCompatibilityOrdinal] = kind;
+                }
+            }
+        }
+
+        /**
+         * Used with DSE compatibility protocol {@link org.apache.cassandra.net.MessagingService.Version#VERSION_30}.
+         * DSE doesn't know {@link #THRIFT_LIMIT} and {@link #SUPER_COLUMN_COUNTING_LIMIT}, so the compatibility
+         * ordinals are shifted by 2.
+         */
+        private final int dseCompatibilityOrdinal;
+
+        Kind(int dseCompatibilityOrdinal)
+        {
+            this.dseCompatibilityOrdinal = dseCompatibilityOrdinal;
+        }
+
+        Kind()
+        {
+            this(UNDEFINED);
+        }
 
         public static Kind fromOrdinal(int ordinal)
         {
             return VALUES[ordinal];
+        }
+
+        public int dseCompatibilityOrdinal()
+        {
+            assert dseCompatibilityOrdinal != UNDEFINED : "DSE compatibility ordinal not defined for kind " + this;
+            return dseCompatibilityOrdinal;
         }
     }
 
@@ -190,6 +246,48 @@ public abstract class DataLimits
         return counter.counted() < count() && counter.bytesCounted() < bytes();
     }
 
+    /**
+     * Returns whether the replica response counted by the given counter, which is still open, stopped before reaching
+     * these limits, which means that the replica has no more data to return.
+     * <p>
+     * This is {@link #isExhausted(Counter)} for everything but GROUP BY limits. A GROUP BY counter only counts
+     * a group once the next one starts, or when it is closed, while a replica stops as soon as it has returned as many
+     * groups as the limit. So a counter over the response of a replica that returned exactly that many groups has
+     * counted one group less, unless the group that is still open is taken into account.
+     */
+    public boolean isReplicaExhausted(Counter counter)
+    {
+        return isExhausted(counter);
+    }
+
+    /**
+     * Returns whether the merged result counted by {@code mergedCounter} needs no more rows from a replica whose last
+     * row so far is the row at {@code lastClustering} of {@code partitionKey}.
+     * <p>
+     * Only GROUP BY limits can tell, as their counters only count a group once the next one starts, and don't stop at
+     * the row or byte limit when they only count. The merged result needs no more rows from the replica when it has as
+     * many rows or bytes as the row or byte limit, or as many groups as the limit with its open group and the open
+     * group has all the rows of the replica: when the replica's last row is in a later group, or is the last row of the
+     * open group and the replica stopped at the end of a group or of its data, which the counter of the replica's
+     * response to the command tells, if the replica returned nothing else. When the open group is the last group of the
+     * previous page, of which the merged result has no row, it has all the rows of a replica whose response to the
+     * command has no row: the next row of that replica starts a new group.
+     *
+     * @param firstResponseCounter the counter of the replica's response to the command, if the replica returned nothing
+     * else, or {@code null}
+     * @param partitionKey the partition of the replica's last row, or {@code null} if the replica returned no row
+     * @param lastClustering the clustering of the replica's last row, or {@code null} if the replica returned no row
+     */
+    public boolean isCompleteWithLastRowOf(Counter mergedCounter,
+                                           @Nullable Counter firstResponseCounter,
+                                           @Nullable DecoratedKey partitionKey,
+                                           @Nullable Clustering<?> lastClustering,
+                                           ClusteringComparator comparator,
+                                           boolean reversed)
+    {
+        return false;
+    }
+
     public abstract DataLimits forPaging(PageSize pageSize);
     public abstract DataLimits forPaging(PageSize pageSize, ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining);
 
@@ -204,6 +302,17 @@ public abstract class DataLimits
     public DataLimits forGroupByInternalPaging(GroupingState state)
     {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Whether this is for the continuation of a paged query, that is, whether it comes from
+     * {@link #forPaging(PageSize, ByteBuffer, int)} or {@link #forGroupByInternalPaging}.
+     *
+     * @return whether this is for the continuation of a paged query
+     */
+    public boolean isPagingContinuation()
+    {
+        return false;
     }
 
     public abstract boolean hasEnoughLiveData(CachedPartition cached,
@@ -230,9 +339,11 @@ public abstract class DataLimits
                                        boolean enforceStrictLiveness);
 
     /**
-     * The byte threshold for stopping iteration. The final row and associated static data can exceed this threshold.
+     * The max number of bytes this limits enforces.
+     * <p>
+     * Note that if this value is set, less rows might be returned if the size of the current rows exceeds the bytes limit.
      *
-     * @return the byte threshold
+     * @return the maximum number of bytes this limits enforces.
      */
     public abstract int bytes();
 
@@ -311,6 +422,8 @@ public abstract class DataLimits
      */
     public abstract float estimateTotalResults(ColumnFamilyStore cfs);
 
+    public abstract String toCQLString();
+
     public static abstract class Counter extends StoppingTransformation<BaseRowIterator<?>>
     {
         protected final long nowInSec;
@@ -319,6 +432,9 @@ public abstract class DataLimits
 
         // false means we do not propagate our stop signals onto the iterator, we only count
         protected boolean enforceLimits = true;
+
+        // the partition started by countPartitionStart()
+        private DecoratedKey countedPartitionKey;
 
         protected Counter(long nowInSec, boolean assumeLiveData, boolean enforceStrictLiveness)
         {
@@ -357,6 +473,26 @@ public abstract class DataLimits
         public Row applyToRow(Row row)
         {
             return super.applyToRow(row);
+        }
+
+        /**
+         * Starts counting the rows of the given partition outside of an iteration, closing the previous partition, as
+         * when the counter is applied to the partitions of an iterator. Partitions must come in order, each one once.
+         */
+        public void countPartitionStart(DecoratedKey partitionKey)
+        {
+            if (countedPartitionKey != null)
+                onPartitionClose();
+            countedPartitionKey = partitionKey;
+            applyToPartition(partitionKey, Rows.EMPTY_STATIC_ROW);
+        }
+
+        /**
+         * Counts a row of the partition started by {@link #countPartitionStart(DecoratedKey)}.
+         */
+        public void countRow(Row row)
+        {
+            applyToRow(row);
         }
 
         /**
@@ -445,8 +581,11 @@ public abstract class DataLimits
     }
 
     /**
-     * CQL row and byte limits. Row paging reduces the row limit to the page size.
-     * Byte paging preserves the row limit and stops when either limit is reached.
+     * Limits used by CQL; this counts rows or bytes read. Please note:
+     * <ul>
+     * <li>When paging on rows, the minimum number of rows between the current limit and the page size is used as actual limit.</li>
+     * <li>When paging on bytes, the number of bytes takes precedence over the rows limit.</li>
+     * </ul>
      */
     private static class CQLLimits extends DataLimits
     {
@@ -661,18 +800,13 @@ public abstract class DataLimits
                 // rows in the partition. However, if we only have the static row, it will be returned as one row
                 // so count it.
                 if (countPartitionsWithOnlyStaticData && hasLiveStaticRow && rowsInCurrentPartition == 0)
-                    incrementRowCount(0);
+                    incrementRowCount(staticRowBytes);
                 super.onPartitionClose();
             }
 
-            /**
-             * Increments the number of counted rows and adds the given number of bytes to the total counted size
-             */
-            protected void incrementRowCount(int rowSizeInBytes)
+            protected void incrementRowCount(int liveRowSize)
             {
-                // Charge static bytes with the first result so a large static row cannot prevent progress.
-                bytesCounted += rowSizeInBytes + staticRowBytes;
-                staticRowBytes = 0;
+                bytesCounted += liveRowSize;
                 rowsCounted++;
                 rowsInCurrentPartition++;
                 if (bytesCounted >= bytesLimit || rowsCounted >= rowLimit)
@@ -734,12 +868,18 @@ public abstract class DataLimits
         @Override
         public String toString()
         {
+            return toCQLString();
+        }
+
+        @Override
+        public String toCQLString()
+        {
             List<String> limits = new ArrayList<>(3);
 
             if (bytesLimit != NO_LIMIT)
                 limits.add("BYTES LIMIT " + bytesLimit);
             if (rowLimit != NO_LIMIT)
-                limits.add("ROWS LIMIT " + rowLimit);
+                limits.add("LIMIT " + rowLimit);
             if (perPartitionLimit != NO_LIMIT)
                 limits.add("PER PARTITION LIMIT " + perPartitionLimit);
 
@@ -775,6 +915,12 @@ public abstract class DataLimits
         public DataLimits forPaging(PageSize pageSize, ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining)
         {
             throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isPagingContinuation()
+        {
+            return true;
         }
 
         @Override
@@ -826,6 +972,7 @@ public abstract class DataLimits
                     rowsInCurrentPartition = perPartitionLimit - lastReturnedKeyRemaining;
                     // Count static bytes on each page, but do not count a resumed static-only fragment as a result.
                     hasLiveStaticRow = false;
+                    staticRowBytes = 0;
                 }
             }
         }
@@ -868,6 +1015,15 @@ public abstract class DataLimits
          * The limit on the number of groups per partition
          */
         protected final int groupPerPartitionLimit;
+
+        public CQLGroupByLimits(int groupLimit,
+                                int groupPerPartitionLimit,
+                                int bytesLimit,
+                                int rowLimit,
+                                AggregationSpecification groupBySpec)
+        {
+            this(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE);
+        }
 
         private CQLGroupByLimits(int groupLimit,
                                  int groupPerPartitionLimit,
@@ -919,6 +1075,9 @@ public abstract class DataLimits
         @Override
         public DataLimits forPaging(PageSize pageSize)
         {
+            if (logger.isTraceEnabled())
+                logger.trace("{} forPaging({})", hashCode(), pageSize);
+
             return new CQLGroupByLimits(groupLimit,
                                         groupPerPartitionLimit,
                                         pageSize.minBytesCount(bytesLimit),
@@ -930,6 +1089,15 @@ public abstract class DataLimits
         @Override
         public DataLimits forPaging(PageSize pageSize, ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining)
         {
+            if (logger.isTraceEnabled())
+                logger.trace("{} forPaging({}, {}, {}) vs state {}/{}",
+                             hashCode(),
+                             pageSize,
+                             lastReturnedKey == null ? "null" : ByteBufferUtil.bytesToHex(lastReturnedKey),
+                             lastReturnedKeyRemaining,
+                             state.partitionKey() == null ? "null" : ByteBufferUtil.bytesToHex(state.partitionKey()),
+                             state.clustering() == null ? "null" : state.clustering().toString());
+
             return new CQLGroupByPagingLimits(groupLimit,
                                               groupPerPartitionLimit,
                                               pageSize.minBytesCount(bytesLimit),
@@ -1023,6 +1191,60 @@ public abstract class DataLimits
             return counter.rowsCounted() < rowLimit && counter.bytesCounted() < bytesLimit && counter.counted() < groupLimit;
         }
 
+        @Override
+        public boolean isReplicaExhausted(Counter counter)
+        {
+            GroupByAwareCounter groupByCounter = (GroupByAwareCounter) counter;
+            int groups = groupByCounter.groupCounted + (groupByCounter.hasUnfinishedGroup ? 1 : 0);
+            return groupByCounter.rowsCounted < rowLimit && groupByCounter.bytesCounted < bytesLimit && groups < groupLimit;
+        }
+
+        @Override
+        public boolean isCompleteWithLastRowOf(Counter mergedCounter,
+                                               @Nullable Counter firstResponseCounter,
+                                               @Nullable DecoratedKey partitionKey,
+                                               @Nullable Clustering<?> lastClustering,
+                                               ClusteringComparator comparator,
+                                               boolean reversed)
+        {
+            GroupByAwareCounter merged = (GroupByAwareCounter) mergedCounter;
+            GroupByAwareCounter replica = (GroupByAwareCounter) firstResponseCounter;
+
+            // the merged result has as many rows, or bytes, as the row or byte limit
+            if (merged.rowsCounted >= rowLimit || merged.bytesCounted >= bytesLimit)
+                return true;
+
+            if (groupPerPartitionLimit != NO_LIMIT
+                || !merged.hasUnfinishedGroup
+                || merged.groupCounted + 1 < groupLimit)
+                return false;
+
+            // the open group is the last group of the previous page (see GroupingState)
+            if (merged.lastRowPartitionKey == null)
+                return replica != null && replica.rowsCounted == 0;
+
+            if (partitionKey == null || lastClustering == null)
+                return false;
+
+            int cmp = partitionKey.compareTo(merged.lastRowPartitionKey);
+            if (cmp == 0)
+                cmp = reversed ? comparator.compare(merged.lastRowClustering, lastClustering)
+                               : comparator.compare(lastClustering, merged.lastRowClustering);
+
+            if (cmp == 0)
+            {
+                // the replica stopped at the end of a group, or of its data, not at a row or byte limit
+                return replica != null && replica.rowsCounted < rowLimit && replica.bytesCounted < bytesLimit;
+            }
+
+            if (cmp < 0)
+                return false;
+
+            GroupMaker groupMaker = groupBySpec.newGroupMaker();
+            groupMaker.isNewGroup(merged.lastRowPartitionKey, merged.lastRowClustering);
+            return groupMaker.isNewGroup(partitionKey, lastClustering);
+        }
+
         protected class GroupByAwareCounter extends Counter
         {
             private final GroupMaker groupMaker;
@@ -1068,6 +1290,12 @@ public abstract class DataLimits
 
             protected boolean hasReturnedRowsFromCurrentPartition;
 
+            /**
+             * The partition key and clustering of the last row counted.
+             */
+            protected DecoratedKey lastRowPartitionKey;
+            protected Clustering<?> lastRowClustering;
+
             private GroupByAwareCounter(long nowInSec,
                                         boolean assumeLiveData,
                                         boolean countPartitionsWithOnlyStaticData,
@@ -1086,6 +1314,10 @@ public abstract class DataLimits
             @Override
             public void applyToPartition(DecoratedKey partitionKey, Row staticRow)
             {
+                if (logger.isTraceEnabled())
+                    logger.trace("{} - GroupByAwareCounter.newPartition {} with state {}", hashCode(),
+                                 ByteBufferUtil.bytesToHex(partitionKey.getKey()), state.partitionKey() != null ? ByteBufferUtil.bytesToHex(state.partitionKey()) : "null");
+
                 if (partitionKey.getKey().equals(state.partitionKey()))
                 {
                     // The only case were we could have state.partitionKey() equals to the partition key
@@ -1093,6 +1325,7 @@ public abstract class DataLimits
                     // partition was not exhausted (as the state partition key has not been updated yet).
                     // Do not count the static row as another result when continuing a partition.
                     hasLiveStaticRow = false;
+                    staticRowBytes = 0;
                     hasReturnedRowsFromCurrentPartition = true;
                     hasUnfinishedGroup = true;
                 }
@@ -1116,6 +1349,7 @@ public abstract class DataLimits
                     }
                     hasReturnedRowsFromCurrentPartition = false;
                     hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
+                    staticRowBytes = hasLiveStaticRow ? staticRow.liveDataSize(nowInSec) : 0;
                 }
                 staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
                                  ? staticRow.liveDataSize(nowInSec) : 0;
@@ -1133,6 +1367,12 @@ public abstract class DataLimits
             @Override
             protected Row applyToStatic(Row row)
             {
+                if (logger.isTraceEnabled())
+                    logger.trace("{} - GroupByAwareCounter.applyToStatic {}/{}",
+                                 hashCode(),
+                                 currentPartitionKey != null ? ByteBufferUtil.bytesToHex(currentPartitionKey.getKey()) : "null",
+                                 row == null ? "null" : row.clustering().toString());
+
                 // It's possible that we're "done" if the partition we just started bumped the number of groups (in
                 // applyToPartition() above), in which case Transformation will still call this method. In that case, we
                 // want to ignore the static row, it should (and will) be returned with the next page/group if needs be.
@@ -1148,6 +1388,12 @@ public abstract class DataLimits
             @Override
             public Row applyToRow(Row row)
             {
+                if (logger.isTraceEnabled())
+                    logger.trace("{} - GroupByAwareCounter.applyToRow {}/{}",
+                                 hashCode(),
+                                 ByteBufferUtil.bytesToHex(currentPartitionKey.getKey()),
+                                 row.clustering().toString());
+
                 // We want to check if the row belongs to a new group even if it has been deleted. The goal being
                 // to minimize the chances of having to go through the same data twice if we detect on the next
                 // non deleted row that we have reached the limit.
@@ -1174,6 +1420,8 @@ public abstract class DataLimits
                     hasUnfinishedGroup = true;
                     incrementRowCount(bytesLimit != NO_LIMIT ? row.liveDataSize(nowInSec) : 0);
                     hasReturnedRowsFromCurrentPartition = true;
+                    lastRowPartitionKey = currentPartitionKey;
+                    lastRowClustering = row.clustering();
                 }
 
                 return row;
@@ -1209,16 +1457,11 @@ public abstract class DataLimits
                 return rowsCountedInCurrentPartition;
             }
 
-            /**
-             * Increments the number of counted rows and adds the given number of bytes to the total counted size
-             */
-            protected void incrementRowCount(int rowSizeInBytes)
+            protected void incrementRowCount(int rowLiveSize)
             {
                 rowsCountedInCurrentPartition++;
                 rowsCounted++;
-                // Static data is returned once per partition in each subpage.
-                bytesCounted += rowSizeInBytes + staticRowBytes;
-                staticRowBytes = 0;
+                bytesCounted += rowLiveSize;
                 if (rowsCounted >= rowLimit || bytesCounted >= bytesLimit)
                     stop();
             }
@@ -1257,7 +1500,7 @@ public abstract class DataLimits
                 // so count it.
                 if (countPartitionsWithOnlyStaticData && hasLiveStaticRow && !hasReturnedRowsFromCurrentPartition)
                 {
-                    incrementRowCount(0);
+                    incrementRowCount(staticRowBytes);
                     incrementGroupCount();
                     incrementGroupInCurrentPartitionCount();
                     hasUnfinishedGroup = false;
@@ -1354,6 +1597,12 @@ public abstract class DataLimits
         }
 
         @Override
+        public boolean isPagingContinuation()
+        {
+            return true;
+        }
+
+        @Override
         public Counter newCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
         {
             assert state == GroupingState.EMPTY_STATE || lastReturnedKey.equals(state.partitionKey());
@@ -1396,14 +1645,17 @@ public abstract class DataLimits
             @Override
             public void applyToPartition(DecoratedKey partitionKey, Row staticRow)
             {
+                if (logger.isTraceEnabled())
+                    logger.trace("{} - CQLGroupByPagingLimits.applyToPartition {}",
+                                 hashCode(), ByteBufferUtil.bytesToHex(partitionKey.getKey()));
+
                 if (partitionKey.getKey().equals(lastReturnedKey))
                 {
                     currentPartitionKey = partitionKey;
                     groupInCurrentPartition = groupPerPartitionLimit - lastReturnedKeyRemaining;
                     hasReturnedRowsFromCurrentPartition = true;
                     hasLiveStaticRow = false;
-                    staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
-                                     ? staticRow.liveDataSize(nowInSec) : 0;
+                    staticRowBytes = 0;
                     hasUnfinishedGroup = state.hasClustering();
                 }
                 else
@@ -1428,7 +1680,13 @@ public abstract class DataLimits
     {
         public void serialize(DataLimits limits, DataOutputPlus out, int version, ClusteringComparator comparator) throws IOException
         {
-            out.writeByte(limits.kind().ordinal());
+            // VERSION_30 is used for migration only (DSE <-> CC compatibility is required).
+            // DSE doesn't know THRIFT_LIMIT(2) and SUPER_COLUMN_COUNTING_LIMIT(3), so DSE ordinals must be used here.
+            if (version == MessagingService.VERSION_30)
+                out.writeByte(limits.kind().dseCompatibilityOrdinal());
+            else
+                out.writeByte(limits.kind().ordinal());
+
             switch (limits.kind())
             {
                 case CQL_LIMIT:
@@ -1472,7 +1730,13 @@ public abstract class DataLimits
 
         public DataLimits deserialize(DataInputPlus in, int version, TableMetadata metadata) throws IOException
         {
-            Kind kind = Kind.fromOrdinal(in.readUnsignedByte());
+            int ordinal = in.readUnsignedByte();
+            Kind kind = version == MessagingService.VERSION_30 ?
+                        Kind.DSE_COMPATIBILITY_VALUES[ordinal] :
+                        Kind.fromOrdinal(ordinal);
+
+            assert kind != null : "Unknown DataLimits.Kind with ordinal " + ordinal + " and version " + version;
+
             switch (kind)
             {
                 case CQL_LIMIT:

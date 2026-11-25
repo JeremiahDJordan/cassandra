@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -43,24 +45,30 @@ import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.CQLFragmentParser;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CqlParser;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.UTName;
 import org.apache.cassandra.cql3.constraints.ColumnConstraint;
 import org.apache.cassandra.cql3.constraints.ColumnConstraints;
 import org.apache.cassandra.cql3.constraints.NotNullConstraint;
 import org.apache.cassandra.cql3.constraints.UnaryFunctionColumnConstraint;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
+import org.apache.cassandra.cql3.terms.Constants;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.guardrails.UserKeyspaceFilter;
+import org.apache.cassandra.db.guardrails.UserKeyspaceFilterProvider;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
+import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -102,7 +110,8 @@ public final class CreateTableStatement extends AlterSchemaStatement
 
     private String expandedCql;
 
-    public CreateTableStatement(String keyspaceName,
+    public CreateTableStatement(String queryString,
+                                String keyspaceName,
                                 String tableName,
                                 Map<ColumnIdentifier, ColumnProperties.Raw> rawColumns,
                                 Set<ColumnIdentifier> staticColumns,
@@ -114,7 +123,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
                                 boolean ifNotExists,
                                 boolean useCompactStorage)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.tableName = tableName;
 
         this.rawColumns = rawColumns;
@@ -128,6 +137,23 @@ public final class CreateTableStatement extends AlterSchemaStatement
 
         this.ifNotExists = ifNotExists;
         this.useCompactStorage = useCompactStorage;
+    }
+
+    public boolean isCompactStorage()
+    {
+        return useCompactStorage;
+    }
+
+    // CNDB-14199: the method is needed for CNDB
+    public boolean containsDateRangeTypeColumn()
+    {
+        for (ColumnProperties.Raw columnType : rawColumns.values())
+        {
+            if (columnType.rawType.isDateRange())
+                return true;
+        }
+
+        return false;
     }
 
     @Override
@@ -206,9 +232,16 @@ public final class CreateTableStatement extends AlterSchemaStatement
         // If a memtable configuration is specified, validate it against config
         if (attrs.hasOption(TableParams.Option.MEMTABLE))
             MemtableParams.get(attrs.getString(TableParams.Option.MEMTABLE.toString()));
+        if (!state.isInternal && tableName.length() > SchemaConstants.NAME_LENGTH - keyspaceName.length())
+            throw ire("Table name is too long, it needs to fit %s characters (got table name of %s chars for %s.%s)",
+                      SchemaConstants.NAME_LENGTH - keyspaceName.length(), tableName.length(), keyspaceName, tableName);
 
         // Guardrail on table properties
         Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
+
+        // Guardrail on counter
+        if (rawColumns.values().stream().anyMatch(t -> t.rawType.isCounter()))
+            Guardrails.counterEnabled.ensureEnabled(state);
 
         // Guardrail on columns per table
         Guardrails.columnsPerTable.guard(rawColumns.size(), tableName, false, state);
@@ -216,9 +249,12 @@ public final class CreateTableStatement extends AlterSchemaStatement
         // Guardrail on number of tables
         if (Guardrails.tables.enabled(state))
         {
+            UserKeyspaceFilter userKeyspaceFilter = UserKeyspaceFilterProvider.instance.get(state);
             int totalUserTables = Schema.instance.getUserKeyspaces()
                                                  .stream()
-                                                 .mapToInt(ksm -> ksm.tables.size())
+                                                 .map(Keyspace::open)
+                                                 .filter(userKeyspaceFilter::filter)
+                                                 .mapToInt(keyspace -> keyspace.getColumnFamilyStores().size())
                                                  .sum();
             Guardrails.tables.guard(totalUserTables + 1, tableName, false, state);
         }
@@ -264,26 +300,12 @@ public final class CreateTableStatement extends AlterSchemaStatement
 
     public TableMetadata.Builder builder(Types types, UserFunctions functions)
     {
-        attrs.validate();
+        attrs.validate(keyspaceName);
         TableParams params = attrs.asNewTableParams(keyspaceName);
 
         // use a TreeMap to preserve ordering across JDK versions (see CASSANDRA-9492) - important for stable unit tests
         Map<ColumnIdentifier, ColumnProperties> columns = new TreeMap<>(comparing(o -> o.bytes));
         rawColumns.forEach((column, properties) -> columns.put(column, properties.prepare(keyspaceName, tableName, column, types, functions)));
-
-        // check for nested non-frozen UDTs or collections in a non-frozen UDT
-        columns.forEach((column, properties) ->
-        {
-            AbstractType<?> type = properties.type;
-            if (type.isUDT() && type.isMultiCell())
-            {
-                ((UserType) type).fieldTypes().forEach(field ->
-                {
-                    if (field.isMultiCell())
-                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported");
-                });
-            }
-        });
 
         /*
          * Deal with PRIMARY KEY columns
@@ -298,22 +320,6 @@ public final class CreateTableStatement extends AlterSchemaStatement
 
             if (!primaryKeyColumns.add(column))
                 throw ire("Duplicate column '%s' in PRIMARY KEY clause for table '%s'", column, tableName);
-
-            AbstractType<?> type = properties.type;
-            if (type.isMultiCell())
-            {
-                CQL3Type cqlType = properties.cqlType;
-                if (type.isCollection())
-                    throw ire("Invalid non-frozen collection type %s for PRIMARY KEY column '%s'", cqlType, column);
-                else
-                    throw ire("Invalid non-frozen user-defined type %s for PRIMARY KEY column '%s'", cqlType, column);
-            }
-
-            if (type.isCounter())
-                throw ire("counter type is not supported for PRIMARY KEY column '%s'", column);
-
-            if (type.referencesDuration())
-                throw ire("duration type is not supported for PRIMARY KEY column '%s'", column);
 
             if (staticColumns.contains(column))
                 throw ire("Static column '%s' cannot be part of the PRIMARY KEY", column);
@@ -376,11 +382,6 @@ public final class CreateTableStatement extends AlterSchemaStatement
         boolean hasCounters = rawColumns.values().stream().anyMatch(c -> c.rawType.isCounter());
         if (hasCounters)
         {
-            // We've handled anything that is not a PRIMARY KEY so columns only contains NON-PK columns. So
-            // if it's a counter table, make sure we don't have non-counter types
-            if (columns.values().stream().anyMatch(t -> !t.type.isCounter()))
-                throw ire("Cannot mix counter and non counter columns in the same table");
-
             if (params.defaultTimeToLive > 0)
                 throw ire("Cannot set %s on a table with counters", TableParams.Option.DEFAULT_TIME_TO_LIVE);
         }
@@ -424,7 +425,8 @@ public final class CreateTableStatement extends AlterSchemaStatement
                     builder.addRegularColumn(column, properties.type, properties.mask, columnConstraints.get(column));
             });
         }
-
+        for (DroppedColumn.Raw record : attrs.droppedColumnRecords())
+            builder.recordColumnDrop(record.prepare(keyspaceName, tableName, types));
         return builder;
     }
 
@@ -503,6 +505,39 @@ public final class CreateTableStatement extends AlterSchemaStatement
         }
     }
 
+    @Override
+    public Set<String> clientWarnings(KeyspacesDiff diff)
+    {
+        ImmutableSet.Builder<String> warnings = ImmutableSet.builder();
+
+        if (attrs.hasUnsupportedDseCompaction())
+        {
+            Map<String, String> compactionOptions = attrs.getMap(TableParams.Option.COMPACTION.toString());
+            String strategy = compactionOptions.get(CompactionParams.Option.CLASS.toString());
+            warnings.add(String.format("The given compaction strategy (%s) is not supported. ", strategy) +
+                         "The compaction strategy parameter was overridden with the default " +
+                         String.format("(%s). ", CompactionParams.DEFAULT.klass().getCanonicalName()) +
+                         "Inspect your schema and adjust other table properties if needed.");
+        }
+
+        if (attrs.hasProperty("nodesync"))
+        {
+            warnings.add("The unsupported 'nodesync' table option was ignored.");
+        }
+
+        if (attrs.hasProperty("dse_vertex_label_property"))
+        {
+            warnings.add("The unsupported graph table property was ignored (VERTEX LABEL).");
+        }
+
+        if (attrs.hasProperty("dse_edge_label_property"))
+        {
+            warnings.add("The unsupported graph table property was ignored (EDGE LABEL).");
+        }
+
+        return warnings.build();
+    }
+
     private static class DefaultNames
     {
         private static final String DEFAULT_CLUSTERING_NAME = "column";
@@ -557,7 +592,15 @@ public final class CreateTableStatement extends AlterSchemaStatement
         return parse(cql, keyspace, null, Types.none(), UserFunctions.none());
     }
 
-    public final static class Raw extends CQLStatement.Raw
+    public static TableMetadata.Builder parse(String cql, String keyspace, Types types)
+    {
+        return CQLFragmentParser.parseAny(CqlParser::createTableStatement, cql, "CREATE TABLE")
+                         .keyspace(keyspace)
+                         .prepare(null) // works around a messy ClientState/QueryProcessor class init deadlock
+                         .builder(types);
+    }
+
+    public static final class Raw extends RawKeyspaceAwareStatement<CreateTableStatement>
     {
         private final QualifiedName name;
         private final boolean ifNotExists;
@@ -579,14 +622,19 @@ public final class CreateTableStatement extends AlterSchemaStatement
             this.ifNotExists = ifNotExists;
         }
 
-        public CreateTableStatement prepare(ClientState state)
+        @Override
+        public CreateTableStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            String keyspaceName = name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace();
+            String keyspaceName = keyspaceMapper.apply(name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace());
+
+            if (keyspaceMapper != Constants.IDENTITY_STRING_MAPPER)
+                rawColumns.values().forEach(t -> t.forEachUserType(utName -> utName.updateKeyspaceIfDefined(keyspaceMapper)));
 
             if (null == partitionKeyColumns)
                 throw ire("No PRIMARY KEY specifed for table '%s' (exactly one required)", name);
 
-            return new CreateTableStatement(keyspaceName,
+            return new CreateTableStatement(rawCQLStatement,
+                                            keyspaceName,
                                             name.getName(),
                                             rawColumns,
                                             staticColumns,
@@ -732,6 +780,11 @@ public final class CreateTableStatement extends AlterSchemaStatement
                 AbstractType<?> type = cqlType.getType();
                 ColumnMask mask = rawMask == null ? null : rawMask.prepare(keyspace, table, column, type, functions);
                 return new ColumnProperties(type, cqlType, mask);
+            }
+
+            public void forEachUserType(Consumer<UTName> keyspaceMapper)
+            {
+                rawType.forEachUserType(keyspaceMapper);
             }
         }
     }

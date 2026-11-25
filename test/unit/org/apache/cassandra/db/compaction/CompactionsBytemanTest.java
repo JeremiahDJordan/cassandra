@@ -20,13 +20,19 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
+
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -34,9 +40,13 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 
@@ -44,9 +54,32 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+// TODO this test is broken since UCS as some of the BM rules became irrelevant and target not existing locations
 @RunWith(BMUnitRunner.class)
 public class CompactionsBytemanTest extends CQLTester
 {
+    @Before
+    public void setUp()
+    {
+        for (String ksname : Schema.instance.getKeyspaces())
+        {
+            for (ColumnFamilyStore cfs : Keyspace.open(ksname).getColumnFamilyStores())
+                cfs.disableAutoCompaction();
+        }
+    }
+
+    @After
+    public void tearDown()
+    {
+        while (STARTED != null && STARTED.getQueueLength() > 0)
+            STARTED.release();
+        STARTED = null;
+
+        while (PROCEED != null && PROCEED.getQueueLength() > 0)
+            PROCEED.release();
+        PROCEED = null;
+    }
+
     /*
     Return false for the first time hasAvailableDiskSpace is called. i.e first SSTable is too big
     Create 5 SSTables. After compaction, there should be 2 left - 1 as the 9 SStables which were merged,
@@ -115,6 +148,44 @@ public class CompactionsBytemanTest extends CQLTester
         dropTable("DROP TABLE %s");
     }
 
+    /*
+    Always return false for hasDiskSpaceForCompactionsAndStreams. A garbage collection task has no compaction strategy,
+    so it must still fail with the "Not enough space" error rather than a NullPointerException.
+     */
+    @Test
+    @BMRules(rules = { @BMRule(name = "No disk space for garbage collection test",
+    targetClass = "Directories",
+    targetMethod = "hasDiskSpaceForCompactionsAndStreams",
+    action = "return false;") } )
+    public void testNotEnoughSpaceErrorWithoutCompactionStrategy() throws Throwable
+    {
+        createLowGCGraceTable();
+        final ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createPossiblyExpiredSSTable(cfs, false);
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        long abortedBefore = CompactionManager.instance.getMetrics().compactionsAborted.getCount();
+
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.GARBAGE_COLLECT))
+        {
+            AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfs,
+                                                                              txn,
+                                                                              FBUtilities.nowInSeconds(),
+                                                                              CompactionParams.TombstoneOption.ROW);
+            task.execute(CompactionManager.instance.active);
+            fail("Expected the garbage collection to fail for lack of disk space");
+        }
+        catch (RuntimeException e)
+        {
+            assertEquals(RuntimeException.class, e.getClass());
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Not enough space for compaction"));
+            assertTrue(e.getMessage(), e.getMessage().contains("estimated sstables = 1,"));
+        }
+
+        assertEquals(abortedBefore + 1, CompactionManager.instance.getMetrics().compactionsAborted.getCount());
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        dropTable("DROP TABLE %s");
+    }
+
     @Test
     @BMRule(name = "Delay background compaction task future check",
             targetClass = "CompactionManager",
@@ -126,15 +197,15 @@ public class CompactionsBytemanTest extends CQLTester
     {
         createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c))");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        cfs.enableAutoCompaction();
+        cfs.enableAutoCompaction(true);
 
         execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 1, 1);
-        Util.spinAssertEquals(true, () -> CompactionManager.instance.compactingCF.count(cfs) == 0, 5);
+        Util.spinAssertEquals(true, () -> CompactionManager.instance.getOngoingBackgroundCompactionsCount() == 0, 5);
         Util.flush(cfs);
 
-        Util.spinAssertEquals(true, () -> CompactionManager.instance.compactingCF.count(cfs) == 0, 5);
-        FBUtilities.waitOnFutures(CompactionManager.instance.submitBackground(cfs));
-        assertEquals(0, CompactionManager.instance.compactingCF.count(cfs));
+        Util.spinAssertEquals(true, () -> cfs.getCompactingSSTables().size() == 0, 5);
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(cfs));
+        assertEquals(0, CompactionManager.instance.getOngoingBackgroundCompactionsCount());
     }
 
     private void createPossiblyExpiredSSTable(final ColumnFamilyStore cfs, final boolean expired) throws Throwable
@@ -157,10 +228,10 @@ public class CompactionsBytemanTest extends CQLTester
 
     @Test
     @BMRule(name = "Stop all compactions",
-    targetClass = "CompactionTask",
-    targetMethod = "runMayThrow",
+    targetClass = "CompactionTask$CompactionOperation",
+    targetMethod = "<init>",
     targetLocation = "AT INVOKE getCompactionAwareWriter",
-    action = "$ci.stop()")
+    action = "$this.op.stop(org.apache.cassandra.db.compaction.TableOperation$StopTrigger.UNIT_TESTS)")
     public void testStopUserDefinedCompactionRepaired() throws Throwable
     {
         testStopCompactionRepaired((cfs) -> {
@@ -171,10 +242,10 @@ public class CompactionsBytemanTest extends CQLTester
 
     @Test
     @BMRule(name = "Stop all compactions",
-    targetClass = "CompactionTask",
-    targetMethod = "runMayThrow",
+    targetClass = "CompactionTask$CompactionOperation",
+    targetMethod = "<init>",
     targetLocation = "AT INVOKE getCompactionAwareWriter",
-    action = "$ci.stop()")
+    action = "$this.op.stop(org.apache.cassandra.db.compaction.TableOperation$StopTrigger.UNIT_TESTS)")
     public void testStopSubRangeCompactionRepaired() throws Throwable
     {
         testStopCompactionRepaired((cfs) -> {
@@ -186,7 +257,8 @@ public class CompactionsBytemanTest extends CQLTester
 
     public void testStopCompactionRepaired(Consumer<ColumnFamilyStore> compactionRunner) throws Throwable
     {
-        String table = createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c))");
+        String table = createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c)) WITH COMPACTION={'class':'SizeTieredCompactionStrategy'}");
+//        String table = createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c))");
         ColumnFamilyStore cfs = Keyspace.open(CQLTester.KEYSPACE).getColumnFamilyStore(table);
         cfs.disableAutoCompaction();
         for (int i = 0; i < 5; i++)
@@ -197,7 +269,7 @@ public class CompactionsBytemanTest extends CQLTester
             }
             Util.flush(cfs);
         }
-        cfs.getCompactionStrategyManager().mutateRepaired(cfs.getLiveSSTables(), System.currentTimeMillis(), null, false);
+        cfs.mutateRepaired(cfs.getLiveSSTables(), System.currentTimeMillis(), null, false);
         for (int i = 0; i < 5; i++)
         {
             for (int j = 0; j < 10; j++)
@@ -208,7 +280,7 @@ public class CompactionsBytemanTest extends CQLTester
         }
 
         assertTrue(cfs.getTracker().getCompacting().isEmpty());
-        assertTrue(CompactionManager.instance.active.getCompactions().stream().noneMatch(h -> h.getCompactionInfo().getTableMetadata().equals(cfs.metadata)));
+        assertTrue(CompactionManager.instance.active.getTableOperations().stream().noneMatch(h -> h.getProgress().metadata().equals(cfs.metadata)));
 
         try
         {
@@ -223,7 +295,118 @@ public class CompactionsBytemanTest extends CQLTester
         }
 
         assertTrue(cfs.getTracker().getCompacting().isEmpty());
-        assertTrue(CompactionManager.instance.active.getCompactions().stream().noneMatch(h -> h.getCompactionInfo().getTableMetadata().equals(cfs.metadata)));
+        assertTrue(CompactionManager.instance.active.getTableOperations().stream().noneMatch(h -> h.getProgress().metadata().equals(cfs.metadata)));
 
+    }
+
+    static Semaphore STARTED;
+    static Semaphore PROCEED;
+
+    @Test
+    @BMRule(name = "Delay compaction task execution",
+            targetClass = "AbstractCompactionTask",
+            targetMethod = "execute()",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testCompactionReloadDoesNotLoseHistory() throws Throwable
+    {
+        STARTED = new Semaphore(0);
+        PROCEED = new Semaphore(0);
+
+        try
+        {
+            createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c)) WITH COMPACTION={'class': 'UnifiedCompactionStrategy'}");
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+            for (int i = 0; i < 4; ++i)
+            {
+                execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 1, 1);
+                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            }
+
+            // This is probably already started when we flushed the 4th sstable, but let's make sure.
+            CompactionManager.instance.submitBackground(cfs);
+            STARTED.acquireUninterruptibly();
+            List<CompactionStrategyStatistics> statistics = cfs.getCompactionStrategy().getStatistics();
+            assertEquals(1, statistics.size());
+            assertEquals(1, statistics.get(0).aggregates().size());
+
+            execute("ALTER TABLE %s WITH COMPACTION={'class': 'UnifiedCompactionStrategy', 'scaling_parameters': '4'}");
+            statistics = cfs.getCompactionStrategy().getStatistics();
+            assertEquals(1, statistics.size());
+            assertEquals(1, statistics.get(0).aggregates().size());
+        }
+        finally
+        {
+            // allow the task to continue
+            PROCEED.release();
+            dropTable("DROP TABLE %s");
+        }
+    }
+
+    @Test
+    @BMRule(name = "Delay compaction task execution",
+            targetClass = "AbstractCompactionTask",
+            targetMethod = "execute()",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testTotalCompactionsLCS() throws Throwable
+    {
+        testTotalCompactions("{'class': 'LeveledCompactionStrategy'}");
+    }
+
+    @BMRule(name = "Delay compaction task execution",
+            targetClass = "AbstractCompactionTask",
+            targetMethod = "execute()",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    @Test
+    public void testTotalCompactionsSTCS() throws Throwable
+    {
+        testTotalCompactions("{'class': 'SizeTieredCompactionStrategy'}");
+    }
+
+    @Test
+    @BMRule(name = "Delay compaction task execution",
+            targetClass = "AbstractCompactionTask",
+            targetMethod = "execute()",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testTotalCompactionsUCS() throws Throwable
+    {
+        testTotalCompactions("{'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 1, 'base_shard_count': 1}");
+    }
+
+    private void testTotalCompactions(String compactionOption) throws Throwable
+    {
+        STARTED = new Semaphore(0);
+        PROCEED = new Semaphore(0);
+
+        try
+        {
+            createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c)) WITH COMPACTION=" + compactionOption);
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            cfs.disableAutoCompaction();
+            int numSSTables = 10;
+            for (int i = 0; i < numSSTables; i++)
+            {
+                // Write more than one key to ensure overlap.
+                execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", i, 1, 1);
+                execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", i + 1, 1, 1);
+                execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", i + 2, 1, 1);
+                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            }
+            assertEquals(numSSTables, cfs.getLiveSSTables().size());
+
+            cfs.enableAutoCompaction(false);
+            STARTED.acquireUninterruptibly();
+            assertEquals(1, cfs.getCompactionStrategy().getTotalCompactions());
+        }
+        finally
+        {
+            // allow the task to continue
+            PROCEED.release();
+            dropTable("DROP TABLE %s");
+        }
     }
 }

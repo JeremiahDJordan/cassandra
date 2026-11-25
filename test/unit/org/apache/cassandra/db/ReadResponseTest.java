@@ -84,6 +84,7 @@ public class ReadResponseTest
         DatabaseDescriptor.daemonInitialization();
         ClusterMetadataTestHelper.setInstanceForTest();
     }
+
     @Before
     public void setup()
     {
@@ -1456,7 +1457,7 @@ public class ReadResponseTest
         return new StubReadCommand(key, metadata, false, reversed);
     }
 
-    private static class StubRepairedDataInfo extends RepairedDataInfo
+    public static class StubRepairedDataInfo extends RepairedDataInfo
     {
         private final ByteBuffer repairedDigest;
         private final boolean conclusive;

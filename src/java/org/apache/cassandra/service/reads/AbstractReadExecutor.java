@@ -16,7 +16,6 @@
  * limitations under the License.
  */
 package org.apache.cassandra.service.reads;
-
 import com.google.common.base.Preconditions;
 
 import org.slf4j.Logger;
@@ -40,8 +39,10 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
+import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy.LocalReadRunnable;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -79,8 +80,20 @@ public abstract class AbstractReadExecutor
 
     private   final int initialDataRequestCount;
     protected volatile PartitionIterator result = null;
+    protected final QueryInfoTracker.ReadTracker readTracker;
+    static
+    {
+        MessagingService.instance().latencySubscribers.subscribe(ReadCoordinationMetrics::updateReplicaLatency);
+    }
 
-    AbstractReadExecutor(ReadCoordinator coordinator, ColumnFamilyStore cfs, ReadCommand command, ReplicaPlan.ForTokenRead replicaPlan, int initialDataRequestCount, Dispatcher.RequestTime requestTime)
+    AbstractReadExecutor(ReadCoordinator coordinator,
+                         ColumnFamilyStore cfs,
+                         ReadCommand command,
+                         ReplicaPlan.ForTokenRead replicaPlan,
+                         int initialDataRequestCount,
+                         boolean couldSpeculate,
+                         Dispatcher.RequestTime requestTime,
+                         QueryInfoTracker.ReadTracker readTracker)
     {
         this.coordinator = coordinator;
         this.command = command;
@@ -88,12 +101,12 @@ public abstract class AbstractReadExecutor
         this.initialDataRequestCount = initialDataRequestCount;
         // the ReadRepair and DigestResolver both need to see our updated
         this.readRepair = ReadRepair.create(coordinator, command, this.replicaPlan, requestTime);
-        this.digestResolver = new DigestResolver<>(coordinator, command, this.replicaPlan, requestTime);
-        this.handler = new ReadCallback<>(digestResolver, command, this.replicaPlan, requestTime);
+        this.digestResolver = new DigestResolver<>(coordinator, command, this.replicaPlan, requestTime, readTracker);
+        this.handler = new ReadCallback<>(digestResolver, command, this.replicaPlan, requestTime, couldSpeculate);
         this.cfs = cfs;
         this.traceState = Tracing.instance.get();
         this.requestTime = requestTime;
-
+        this.readTracker = readTracker;
 
         // Set the digest version (if we request some digests). This is the smallest version amongst all our target replicas since new nodes
         // knows how to produce older digest but the reverse is not true.
@@ -103,6 +116,8 @@ public abstract class AbstractReadExecutor
         for (Replica replica : replicaPlan.contacts())
             digestVersion = Math.min(digestVersion, MessagingService.instance().versions.get(replica.endpoint()));
         command.setDigestVersion(digestVersion);
+
+        readTracker.onReplicaPlan(replicaPlan);
     }
 
     public DecoratedKey getKey()
@@ -170,8 +185,9 @@ public abstract class AbstractReadExecutor
     }
 
     /**
-     * Perform additional requests if it looks like the original will time out.  May block while it waits
-     * to see if the original requests are answered first.
+     * Perform additional requests if it looks like the original takes "too much time", as defined
+     * by the subclass.
+     * May block while it waits to see if the original requests are answered first.
      */
     public abstract void maybeTryAdditionalReplicas();
 
@@ -181,7 +197,10 @@ public abstract class AbstractReadExecutor
     public void executeAsync()
     {
         EndpointsForToken selected = replicaPlan().contacts();
-        EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, initialDataRequestCount);
+        // The coordinator reconciles and filters the rows of all the replicas of reads whose replicas may return rows
+        // that don't match the row filter, so they get no digest requests (see DigestResolver#getData).
+        int dataRequestCount = command.returnsCandidateRows() ? selected.size() : initialDataRequestCount;
+        EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, dataRequestCount);
         makeFullDataRequests(fullDataRequests);
         EndpointsForToken transientRequests = selected.filter(Replica::isTransient);
         makeTransientDataRequests(transientRequests);
@@ -197,7 +216,8 @@ public abstract class AbstractReadExecutor
                                                        SinglePartitionReadCommand command,
                                                        ConsistencyLevel consistencyLevel,
                                                        ReadCoordinator coordinator,
-                                                       Dispatcher.RequestTime requestTime) throws UnavailableException
+                                                       Dispatcher.RequestTime requestTime,
+                                                       QueryInfoTracker.ReadTracker readTracker) throws UnavailableException
     {
         Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(command.metadata().id);
@@ -212,23 +232,32 @@ public abstract class AbstractReadExecutor
                                                                     retry,
                                                                     coordinator);
 
+        if (replicaPlan.readCandidates().stream().noneMatch(replica -> replica.endpoint().equals(FBUtilities.getBroadcastAddressAndPort())))
+        {
+            ReadCoordinationMetrics.nonreplicaRequests.inc();
+        }
+        else if (replicaPlan.contacts().stream().noneMatch(replica -> replica.endpoint().equals(FBUtilities.getBroadcastAddressAndPort())))
+        {
+            ReadCoordinationMetrics.preferredOtherReplicas.inc();
+        }
+
         // Speculative retry is disabled *OR*
         // 11980: Disable speculative retry if using EACH_QUORUM in order to prevent miscounting DC responses
         if (retry.equals(NeverSpeculativeRetryPolicy.INSTANCE) || consistencyLevel == ConsistencyLevel.EACH_QUORUM)
-            return new NeverSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, false);
+            return new NeverSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, false, readTracker);
 
         if (retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE))
-            return new AlwaysSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime);
+            return new AlwaysSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, readTracker);
 
         // There are simply no extra replicas to speculate.
         // Handle this separately so it can record failed attempts to speculate due to lack of replicas
         if (replicaPlan.contacts().size() == replicaPlan.readCandidates().size())
         {
             boolean recordFailedSpeculation = consistencyLevel != ConsistencyLevel.ALL;
-            return new NeverSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, recordFailedSpeculation);
+            return new NeverSpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, recordFailedSpeculation, readTracker);
         }
         else // PERCENTILE or CUSTOM.
-            return new SpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime);
+            return new SpeculatingReadExecutor(coordinator, cfs, command, replicaPlan, requestTime, readTracker);
     }
 
     public boolean hasLocalRead()
@@ -287,9 +316,10 @@ public abstract class AbstractReadExecutor
                                             ReadCommand command,
                                             ReplicaPlan.ForTokenRead replicaPlan,
                                             Dispatcher.RequestTime requestTime,
-                                            boolean logFailedSpeculation)
+                                            boolean logFailedSpeculation,
+                                            QueryInfoTracker.ReadTracker readTracker)
         {
-            super(coordinator, cfs, command, replicaPlan, 1, requestTime);
+            super(coordinator, cfs, command, replicaPlan, 1, false, requestTime, readTracker);
             this.logFailedSpeculation = logFailedSpeculation;
         }
 
@@ -310,12 +340,13 @@ public abstract class AbstractReadExecutor
                                        ColumnFamilyStore cfs,
                                        ReadCommand command,
                                        ReplicaPlan.ForTokenRead replicaPlan,
-                                       Dispatcher.RequestTime requestTime)
+                                       Dispatcher.RequestTime requestTime,
+                                       QueryInfoTracker.ReadTracker readTracker)
         {
             // We're hitting additional targets for read repair (??).  Since our "extra" replica is the least-
             // preferred by the snitch, we do an extra data read to start with against a replica more
             // likely to respond; better to let RR fail than the entire query.
-            super(coordinator, cfs, command, replicaPlan, replicaPlan.readQuorum() < replicaPlan.contacts().size() ? 2 : 1, requestTime);
+            super(coordinator, cfs, command, replicaPlan, replicaPlan.readQuorum() < replicaPlan.contacts().size() ? 2 : 1, true, requestTime, readTracker);
         }
 
         public void maybeTryAdditionalReplicas()
@@ -336,9 +367,14 @@ public abstract class AbstractReadExecutor
                     // we should only use a SpeculatingReadExecutor if we have an extra replica to speculate against
                     assert extraReplica != null;
 
-                    retryCommand = extraReplica.isTransient()
-                            ? command.copyAsTransientQuery(extraReplica)
-                            : command.copyAsDigestQuery(extraReplica);
+                    // reads whose replicas may return rows that don't match the row filter get no digest requests
+                    // (see DigestResolver#getData)
+                    if (extraReplica.isTransient())
+                        retryCommand = command.copyAsTransientQuery(extraReplica);
+                    else if (command.returnsCandidateRows())
+                        retryCommand = command;
+                    else
+                        retryCommand = command.copyAsDigestQuery(extraReplica);
                 }
                 else
                 {
@@ -349,6 +385,7 @@ public abstract class AbstractReadExecutor
                         cfs.metric.speculativeInsufficientReplicas.inc();
                         // cannot safely speculate a new data request, without more work - requests assumed to be
                         // unique per endpoint, and we have no full nodes left to speculate against
+                        handler.onNoSpeculativeRetry();
                         return;
                     }
                 }
@@ -362,6 +399,10 @@ public abstract class AbstractReadExecutor
                     traceState.trace("speculating read retry on {}", extraReplica);
                 logger.trace("speculating read retry on {}", extraReplica);
                 MessagingService.instance().sendWithCallback(retryCommand.createMessage(false, requestTime), extraReplica.endpoint(), handler);
+            }
+            else
+            {
+                handler.onNoSpeculativeRetry();
             }
         }
 
@@ -381,11 +422,12 @@ public abstract class AbstractReadExecutor
                                              ColumnFamilyStore cfs,
                                              ReadCommand command,
                                              ReplicaPlan.ForTokenRead replicaPlan,
-                                             Dispatcher.RequestTime requestTime)
+                                             Dispatcher.RequestTime requestTime,
+                                             QueryInfoTracker.ReadTracker readTracker)
         {
             // presumably, we speculate an extra data request here in case it is our data request that fails to respond,
             // and there are no more nodes to consult
-            super(coordinator, cfs, command, replicaPlan, replicaPlan.contacts().size() > 1 ? 2 : 1, requestTime);
+            super(coordinator, cfs, command, replicaPlan, replicaPlan.contacts().size() > 1 ? 2 : 1, false, requestTime, readTracker);
         }
 
         public void maybeTryAdditionalReplicas()
@@ -452,7 +494,7 @@ public abstract class AbstractReadExecutor
             if (logBlockingReadRepairAttempt)
             {
                 logger.info("Blocking Read Repair triggered for query [{}] at CL.{} with endpoints {}",
-                            command.toCQLString(),
+                            command.toRedactedCQLString(),
                             replicaPlan().consistencyLevel(),
                             replicaPlan().contacts());
             }

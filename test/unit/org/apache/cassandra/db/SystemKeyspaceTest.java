@@ -27,6 +27,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
+
+import com.google.common.collect.Sets;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -40,18 +43,23 @@ import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.ILocalInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.SystemKeyspace.LOCAL;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -92,7 +100,7 @@ public class SystemKeyspaceTest
     {
         BytesToken token = new BytesToken(ByteBufferUtil.bytes("token3"));
         InetAddressAndPort address = InetAddressAndPort.getByName("127.0.0.2");
-        SystemKeyspace.updateTokens(address, Collections.<Token>singletonList(token));
+        SystemKeyspace.updateTokens(address, Sets.newHashSet(token));
         assert SystemKeyspace.loadTokens().get(address).contains(token);
         SystemKeyspace.removeEndpoint(address);
         assert !SystemKeyspace.loadTokens().containsValue(token);
@@ -198,6 +206,31 @@ public class SystemKeyspaceTest
         assertEquals(compactionType, resProps.get("compaction_type"));
     }
 
+    @Test
+    public void testIncrementAndGetGenerationAfterUpgrade()
+    {
+        // a gossip generation stored by an earlier version, which wrote system.local directly
+        int ahead = (int) (System.currentTimeMillis() / 1000) + 3600;
+        Nodes.getInstance().awaitInflightUpdateCompletion();
+        executeInternal(format("INSERT INTO system.%s (key, gossip_generation) VALUES ('%s', ?)", LOCAL, LOCAL), ahead);
+        Nodes.getInstance().reload();
+
+        assertEquals(ahead + 1, SystemKeyspace.incrementAndGetGeneration());
+        assertEquals(ahead + 2, SystemKeyspace.incrementAndGetGeneration());
+        // stored where earlier versions read it
+        assertEquals(ahead + 2, readGossipGeneration());
+
+        // one behind the clock gives way to the current time
+        Nodes.getInstance().awaitInflightUpdateCompletion();
+        executeInternal(format("INSERT INTO system.%s (key, gossip_generation) VALUES ('%s', ?)", LOCAL, LOCAL), 1000);
+        Nodes.getInstance().reload();
+
+        int now = (int) (System.currentTimeMillis() / 1000);
+        int generation = SystemKeyspace.incrementAndGetGeneration();
+        assertThat(generation).isBetween(now, now + 1);
+        assertEquals(generation, readGossipGeneration());
+    }
+
     private String getOlderVersionString()
     {
         String version = FBUtilities.getReleaseVersionString();
@@ -221,17 +254,93 @@ public class SystemKeyspaceTest
     {
         // besides the release_version, we also need to insert the cluster_name or the check
         // in SystemKeyspace.checkHealth were we verify it matches DatabaseDescriptor will fail
-        QueryProcessor.executeInternal(String.format("INSERT INTO system.local(key, release_version, cluster_name) " +
-                                                     "VALUES ('local', '%s', '%s')",
-                                                     version,
-                                                     DatabaseDescriptor.getClusterName()));
+        Nodes.local().update(current -> current.setReleaseVersion(new CassandraVersion(version)).setClusterName(DatabaseDescriptor.getClusterName()), true);
         String r = readLocalVersion();
         assertEquals(String.format("Expected %s, got %s", version, r), version, r);
     }
 
     private String readLocalVersion()
     {
-        UntypedResultSet rs = QueryProcessor.executeInternal("SELECT release_version FROM system.local WHERE key='local'");
-        return rs.isEmpty() || !rs.one().has("release_version") ? null : rs.one().getString("release_version");
+        ILocalInfo info = Nodes.local().get();
+        return info != null && info.getReleaseVersion() != null ? info.getReleaseVersion().toString() : null;
+    }
+
+    @Test
+    public void testCompactionHistoryTableSelectionByCompatMode()
+    {
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            TableMetadata v1Table = SystemKeyspace.metadata().tables.getNullable(SystemKeyspace.COMPACTION_HISTORY);
+            assertNotNull(v1Table);
+            Set<String> v1Columns = v1Table.columns().stream().map(c -> c.name.toString()).collect(Collectors.toSet());
+            assertThat(v1Columns).doesNotContain("compaction_properties");
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            TableMetadata cc4Table = SystemKeyspace.metadata().tables.getNullable(SystemKeyspace.COMPACTION_HISTORY);
+            assertNotNull(cc4Table);
+            Set<String> cc4Columns = cc4Table.columns().stream().map(c -> c.name.toString()).collect(Collectors.toSet());
+            assertThat(cc4Columns).doesNotContain("compaction_properties");
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            TableMetadata v2Table = SystemKeyspace.metadata().tables.getNullable(SystemKeyspace.COMPACTION_HISTORY);
+            assertNotNull(v2Table);
+            Set<String> v2Columns = v2Table.columns().stream().map(c -> c.name.toString()).collect(Collectors.toSet());
+            assertThat(v2Columns).contains("compaction_properties");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+        }
+    }
+
+    @Test
+    public void testUpdateCompactionHistoryBefore5()
+    {
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            TimeUUID taskId1 = TimeUUID.Generator.nextTimeUUID();
+            Map<Integer, Long> partitionsMerged = Collections.singletonMap(2, 10L);
+            Map<String, String> compactionProperties = Collections.singletonMap("type", "COMPACTION");
+
+            SystemKeyspace.updateCompactionHistory(taskId1, "ks1", "cf1", System.currentTimeMillis(), 100L, 50L, partitionsMerged, compactionProperties);
+
+            UntypedResultSet result = executeInternal(format("SELECT * FROM system.%s WHERE id = ?", SystemKeyspace.COMPACTION_HISTORY), taskId1);
+            assertThat(result).isNotNull();
+            assertThat(result.isEmpty()).isFalse();
+            UntypedResultSet.Row row = result.one();
+            assertEquals("ks1", row.getString("keyspace_name"));
+            assertEquals("cf1", row.getString("columnfamily_name"));
+            assertEquals(100L, row.getLong("bytes_in"));
+            assertEquals(50L, row.getLong("bytes_out"));
+            assertThat(row.has("compaction_properties")).isFalse();
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            TimeUUID taskId2 = TimeUUID.Generator.nextTimeUUID();
+
+            SystemKeyspace.updateCompactionHistory(taskId2, "ks2", "cf2", System.currentTimeMillis(), 200L, 100L, partitionsMerged, compactionProperties);
+
+            result = executeInternal(format("SELECT * FROM system.%s WHERE id = ?", SystemKeyspace.COMPACTION_HISTORY), taskId2);
+            assertThat(result).isNotNull();
+            assertThat(result.isEmpty()).isFalse();
+            row = result.one();
+            assertEquals("ks2", row.getString("keyspace_name"));
+            assertEquals("cf2", row.getString("columnfamily_name"));
+            assertEquals(200L, row.getLong("bytes_in"));
+            assertEquals(100L, row.getLong("bytes_out"));
+            assertThat(row.has("compaction_properties")).isFalse();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+        }
+    }
+
+    private int readGossipGeneration()
+    {
+        return executeInternal(format("SELECT gossip_generation FROM system.%s WHERE key='%s'", LOCAL, LOCAL)).one().getInt("gossip_generation");
     }
 }

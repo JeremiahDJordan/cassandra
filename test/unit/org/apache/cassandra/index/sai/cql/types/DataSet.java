@@ -26,22 +26,24 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.InetAddressType;
-import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.index.sai.cql.types.IndexingTypeSupport.NUMBER_OF_VALUES;
 
-public abstract class DataSet<T> extends SAITester
+public abstract class DataSet<T> extends CQLTester
 {
     public T[] values;
 
@@ -54,7 +56,7 @@ public abstract class DataSet<T> extends SAITester
 
     public Collection<String> decorateIndexColumn(String column)
     {
-        return Collections.singletonList(column);
+        return Arrays.asList(column);
     }
 
     public static abstract class NumericDataSet<T extends Number> extends DataSet<T>
@@ -66,13 +68,14 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index += 2)
             {
                 T value1, value2;
-                do
+                while (true)
                 {
                     value1 = nextValue();
                     value1 = getRandom().nextBoolean() ? negate(value1) : abs(value1);
                     value2 = increment(value1);
+                    if (!list.contains(value1) && !list.contains(value2))
+                        break;
                 }
-                while (list.contains(value1) || list.contains(value2));
                 values[index] = value1;
                 values[index + 1] = value2;
             }
@@ -91,7 +94,7 @@ public abstract class DataSet<T> extends SAITester
 
         public QuerySet querySet()
         {
-            return new QuerySet.NumericQuerySet();
+            return new QuerySet.NumericQuerySet(this);
         }
     }
 
@@ -279,6 +282,16 @@ public abstract class DataSet<T> extends SAITester
             return value.add(BigInteger.ONE);
         }
 
+        // varint are truncated in SAI to 20 byte precision. That means
+        // we cannot guarantee ordering based on the current design, so
+        // they are not supported in the first iteration, but could be
+        // with modification.
+        @Override
+        public QuerySet querySet()
+        {
+            return new QuerySet.NumericQuerySet(this, false);
+        }
+
         public String toString()
         {
             return "varint";
@@ -315,6 +328,16 @@ public abstract class DataSet<T> extends SAITester
         BigDecimal increment(BigDecimal value)
         {
             return value.add(BigDecimal.ONE);
+        }
+
+        // Decimals are truncated in SAI to 24 byte precision. That means
+        // we cannot guarantee ordering based on the current design, so
+        // they are not supported in the first iteration, but could be
+        // with modification.
+        @Override
+        public QuerySet querySet()
+        {
+            return new QuerySet.NumericQuerySet(this, false);
         }
 
         public String toString()
@@ -409,11 +432,12 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 String value;
-                do
+                while (true)
                 {
                     value = getRandom().nextAsciiString(8, 256);
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
         }
@@ -421,7 +445,7 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            return new QuerySet.LiteralQuerySet(this);
         }
 
         public String toString()
@@ -444,7 +468,7 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.BooleanQuerySet();
+            return new QuerySet.BooleanQuerySet(this);
         }
 
         public String toString()
@@ -462,11 +486,12 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 String value;
-                do
+                while (true)
                 {
                     value = getRandom().nextTextString(8, 256);
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
         }
@@ -474,7 +499,9 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            var type = UTF8Type.instance;
+            Comparator<Object[]> comparator = Comparator.comparing(objects -> type.decompose((String) objects[2]), type);
+            return new QuerySet.LiteralQuerySet(this, comparator);
         }
 
         public String toString()
@@ -495,12 +522,13 @@ public abstract class DataSet<T> extends SAITester
 
             for (int index = 0; index < values.length; index++)
             {
-                int value;
-                do
+                Integer value;
+                while (true)
                 {
                     value = SimpleDateSerializer.timeInMillisToDay(min + Math.round(getRandom().nextDouble() * range));
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
         }
@@ -508,7 +536,19 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            Comparator<Object[]> comp = Comparator.comparing(o -> o[2], this::compareDateInts);
+            return new QuerySet.LiteralQuerySet(this, comp);
+        }
+
+        private int compareDateInts(Object left, Object right)
+        {
+            int leftInt = (int) left;
+            int rightInt = (int) right;
+            // Dates are stored as unsigned ints, so we need to shift before comparing.
+            // Note that when inserting the values above as integers, they are interpreted as
+            // the already shifted values, not as a date, which is why shifting is required.
+            // We add Integer.MIN_VALUE to shift the values back to their original form.
+            return Integer.compare((leftInt + Integer.MIN_VALUE), (rightInt + Integer.MIN_VALUE));
         }
 
         public String toString()
@@ -526,15 +566,16 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 Long value;
-                do
+                while (true)
                 {
                     int hours = getRandom().nextIntBetween(0, 23);
                     int minutes = getRandom().nextIntBetween(0, 59);
                     int seconds = getRandom().nextIntBetween(0, 59);
                     long nanos = getRandom().nextIntBetween(0, 1000000000);
                     value = TimeSerializer.timeStringToLong(String.format("%s:%s:%s.%s", hours, minutes, seconds, nanos));
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
             Arrays.sort(values);
@@ -543,7 +584,7 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.NumericQuerySet();
+            return new QuerySet.NumericQuerySet(this);
         }
 
         public String toString()
@@ -565,11 +606,12 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 Date value;
-                do
+                while (true)
                 {
                     value = Date.from(Instant.ofEpochSecond(min + Math.round(getRandom().nextDouble() * range)));
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
         }
@@ -577,7 +619,7 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            return new QuerySet.LiteralQuerySet(this);
         }
 
         public String toString()
@@ -596,11 +638,12 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 UUID value;
-                do
+                while (true)
                 {
                     value = UUID.randomUUID();
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
         }
@@ -608,7 +651,9 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            Comparator<Object[]> comparator = Comparator.comparing(o -> UUIDType.instance.decompose((UUID) o[2]),
+                                                                   UUIDType.instance);
+            return new QuerySet.LiteralQuerySet(this, comparator);
         }
 
         public String toString()
@@ -639,7 +684,7 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            return new QuerySet.LiteralQuerySet(this);
         }
 
         public String toString()
@@ -658,7 +703,7 @@ public abstract class DataSet<T> extends SAITester
             for (int index = 0; index < values.length; index++)
             {
                 InetAddress value;
-                do
+                while (true)
                 {
                     byte[] bytes;
                     if (getRandom().nextBoolean())
@@ -674,19 +719,18 @@ public abstract class DataSet<T> extends SAITester
                     {
                         throw new RuntimeException(e);
                     }
+                    if (!list.contains(value))
+                        break;
                 }
-                while (list.contains(value));
                 values[index] = value;
             }
-            IndexTermType indexTermType = createIndexTermType(InetAddressType.instance);
-            Arrays.sort(values, (o1, o2) -> indexTermType.compare(indexTermType.asIndexBytes(ByteBuffer.wrap(o1.getAddress())),
-                                                                  indexTermType.asIndexBytes(ByteBuffer.wrap(o2.getAddress()))));
+            Arrays.sort(values, Comparator.comparing(InetAddressType.instance.getSerializer()::serialize, InetAddressType.instance));
         }
 
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.NumericQuerySet();
+            return new QuerySet.NumericQuerySet(this, false);
         }
 
         public String toString()
@@ -719,7 +763,10 @@ public abstract class DataSet<T> extends SAITester
         @Override
         public QuerySet querySet()
         {
-            return new QuerySet.LiteralQuerySet();
+            // blobs are ordered as unsigned bytes, unlike ByteBuffer#compareTo
+            var type = BytesType.instance;
+            Comparator<Object[]> comparator = Comparator.comparing(objects -> (ByteBuffer) objects[2], type);
+            return new QuerySet.LiteralQuerySet(this, comparator);
         }
 
         public String toString()

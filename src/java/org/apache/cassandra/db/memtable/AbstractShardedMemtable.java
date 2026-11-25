@@ -25,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -37,13 +38,34 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
 
     public static final String SHARDS_OPTION = "shards";
     public static final String SHARDED_MEMTABLE_CONFIG_OBJECT_NAME = "org.apache.cassandra.db:type=ShardedMemtableConfig";
+    public static final ShardedMemtableConfigMXBean SHARDED_MEMTABLE_CONFIG = new ShardedMemtableConfig();
     static
     {
-        MBeanWrapper.instance.registerMBean(new ShardedMemtableConfig(), SHARDED_MEMTABLE_CONFIG_OBJECT_NAME, MBeanWrapper.OnException.LOG);
+        MBeanWrapper.instance.registerMBean(SHARDED_MEMTABLE_CONFIG, SHARDED_MEMTABLE_CONFIG_OBJECT_NAME, MBeanWrapper.OnException.LOG);
     }
 
     // default shard count, used when a specific number of shards is not specified in the options
-    private static volatile int defaultShardCount = MEMTABLE_SHARD_COUNT.getInt(FBUtilities.getAvailableProcessors());
+    private static volatile int defaultShardCount = MEMTABLE_SHARD_COUNT.getInt(autoShardCount());
+
+    private static int autoShardCount()
+    {
+        return 4 * FBUtilities.getAvailableProcessors();
+    }
+
+    /// Aborts the index transaction of an update that failed with `cause`, which the caller is about to rethrow. A
+    /// failure of the abort is added to `cause` as suppressed, so that it does not replace it.
+    static void abortIndexTransaction(UpdateTransaction indexer, Throwable cause)
+    {
+        try
+        {
+            indexer.abort();
+        }
+        catch (Throwable t)
+        {
+            if (t != cause)
+                cause.addSuppressed(t);
+        }
+    }
 
     // The boundaries for the keyspace as they were calculated when the memtable is created.
     // The boundaries will be NONE for system keyspaces or if StorageService is not yet initialized.
@@ -69,7 +91,7 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
         {
             if ("auto".equalsIgnoreCase(shardCount))
             {
-                defaultShardCount = FBUtilities.getAvailableProcessors();
+                defaultShardCount = autoShardCount();
             }
             else
             {

@@ -68,9 +68,9 @@ public class TimeType extends TemporalType<Long>
     }
 
     @Override
-    public boolean isValueCompatibleWithInternal(AbstractType<?> otherType)
+    protected boolean isValueCompatibleWithInternal(AbstractType<?> previous)
     {
-        return this == otherType || otherType == LongType.instance;
+        return this == previous || previous == LongType.instance;
     }
 
     public Term fromJSONObject(Object parsed) throws MarshalException

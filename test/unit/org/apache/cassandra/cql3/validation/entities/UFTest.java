@@ -20,23 +20,31 @@ package org.apache.cassandra.cql3.validation.entities;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.functions.FunctionName;
+import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
@@ -44,6 +52,7 @@ import org.apache.cassandra.transport.Event.SchemaChange.Target;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -546,6 +555,90 @@ public class UFTest extends CQLTester
     }
 
     @Test
+    public void testFunctionOverloadingWithListLiteral() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int, t text)");
+        execute("INSERT INTO %s (k, i, j) VALUES (0, 1, 2)");
+
+        String fOverload = createFunction(KEYSPACE, "list<bigint>",
+                                          "CREATE FUNCTION %s (l list<bigint>) " +
+                                          "CALLED ON NULL INPUT " +
+                                          "RETURNS text " +
+                                          "LANGUAGE java " +
+                                          "AS 'return \"list\";'");
+        createFunctionOverload(fOverload,
+                               "blob",
+                               "CREATE FUNCTION %s (b blob) " +
+                               "CALLED ON NULL INPUT " +
+                               "RETURNS text " +
+                               "LANGUAGE java " +
+                               "AS 'return \"blob\";'");
+
+        // a list literal is not assignable to blob, so the list overload is picked
+        assertRowsNet(executeNet("SELECT " + fOverload + "([1]) FROM %s WHERE k = 0"), row("list"));
+        executeNet("UPDATE %s SET t = " + fOverload + "([1]) WHERE k = 0");
+        executeNet("INSERT INTO %s (k, t) VALUES (1, " + fOverload + "([1, 2]))");
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 0"), row("list"));
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 1"), row("list"));
+        assertRowsNet(executeNet("SELECT k FROM %s WHERE k = 0 AND t = " + fOverload + "([1]) ALLOW FILTERING"), row(0));
+
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Type error: [1] cannot be passed as argument 0 of function system.blob_as_text of type blob",
+                                  InvalidQueryException.class,
+                                  "UPDATE %s SET t = blob_as_text([1]) WHERE k = 0");
+
+        // a slice of a list literal passed to a blob parameter is rejected as a slice of a list
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Slice selection is only allowed on sets and maps, but [i, j] is a list",
+                                  InvalidQueryException.class,
+                                  "SELECT " + fOverload + "([i, j][0..1]) FROM %s");
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT),
+                                  "Slice selection is only allowed on sets and maps, but [i, j] is a list",
+                                  InvalidQueryException.class,
+                                  "SELECT blob_as_text([i, j][0..1]) FROM %s");
+    }
+
+    @Test
+    public void testFunctionOverloadingWithMapLiteral() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int, t text)");
+        execute("INSERT INTO %s (k, i, j) VALUES (0, 1, 2)");
+
+        String fOverload = createFunction(KEYSPACE, "map<bigint, bigint>",
+                                          "CREATE FUNCTION %s (m map<bigint, bigint>) " +
+                                          "CALLED ON NULL INPUT " +
+                                          "RETURNS text " +
+                                          "LANGUAGE java " +
+                                          "AS 'return \"map\";'");
+        createFunctionOverload(fOverload,
+                               "blob",
+                               "CREATE FUNCTION %s (b blob) " +
+                               "CALLED ON NULL INPUT " +
+                               "RETURNS text " +
+                               "LANGUAGE java " +
+                               "AS 'return \"blob\";'");
+
+        // a map literal is not assignable to blob, so the map overload is picked
+        assertRowsNet(executeNet("SELECT " + fOverload + "({1: 2}) FROM %s WHERE k = 0"), row("map"));
+        executeNet("UPDATE %s SET t = " + fOverload + "({1: 2}) WHERE k = 0");
+        executeNet("INSERT INTO %s (k, t) VALUES (1, " + fOverload + "({1: 2}))");
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 0"), row("map"));
+        assertRowsNet(executeNet("SELECT t FROM %s WHERE k = 1"), row("map"));
+        assertRowsNet(executeNet("SELECT k FROM %s WHERE k = 0 AND t = " + fOverload + "({1: 2}) ALLOW FILTERING"), row(0));
+
+        String error = "Type error: {1: 2} cannot be passed as argument 0 of function system.%s of type blob";
+        String[][] rejected = { { "blob_as_int", "SELECT k FROM %s WHERE k = blob_as_int({1: 2})" },
+                                { "blob_as_int", "SELECT k FROM %s WHERE k IN (blob_as_int({1: 2}))" },
+                                { "blob_as_text", "UPDATE %s SET t = blob_as_text({1: 2}) WHERE k = 0" },
+                                { "blob_as_text", "INSERT INTO %s (k, t) VALUES (2, blob_as_text({1: 2}))" },
+                                { "blob_as_text", "UPDATE %s SET t = 'a' WHERE k = 0 IF t = blob_as_text({1: 2})" },
+                                { "blob_as_int", "DELETE FROM %s WHERE k = blob_as_int({1: 2})" } };
+        for (String[] r : rejected)
+            assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), String.format(error, r[0]),
+                                      InvalidQueryException.class, r[1]);
+    }
+
+    @Test
     public void testCreateOrReplaceJavaFunction() throws Throwable
     {
         createTable("CREATE TABLE %s (key int primary key, val double)");
@@ -829,6 +922,88 @@ public class UFTest extends CQLTester
     }
 
     @Test
+    public void testReplaceChangingOnlyDeterminism() throws Throwable
+    {
+        String body = "(state double, input double) CALLED ON NULL INPUT RETURNS double %s LANGUAGE java AS 'return input;'";
+        String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s " + String.format(body, "MONOTONIC ON state"));
+        execute("CREATE OR REPLACE FUNCTION " + function + ' ' + String.format(body, "MONOTONIC ON input"));
+        UDFunction f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertEquals("input", f.monotonicOn().get(0).toString());
+
+        execute("CREATE OR REPLACE FUNCTION " + function + ' ' + String.format(body, "DETERMINISTIC MONOTONIC ON input"));
+        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertTrue(f.isDeterministic());
+
+        execute("CREATE OR REPLACE FUNCTION " + function + ' ' + String.format(body, "DETERMINISTIC MONOTONIC"));
+        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertTrue(f.isMonotonic());
+
+        // monotonic_on is empty with or without MONOTONIC for a function without arguments
+        String noArguments = "() CALLED ON NULL INPUT RETURNS double %s LANGUAGE java AS 'return 1.0;'";
+        String constant = createFunction(KEYSPACE, "", "CREATE FUNCTION %s " + String.format(noArguments, ""));
+        execute("CREATE OR REPLACE FUNCTION " + constant + ' ' + String.format(noArguments, "MONOTONIC"));
+        Assert.assertTrue(((UDFunction) Schema.instance.getUserFunctions(parseFunctionName(constant)).iterator().next()).isMonotonic());
+
+        String aggregate = createAggregate(KEYSPACE, "double", "CREATE AGGREGATE %s (double) SFUNC " + shortFunctionName(function) + " STYPE double");
+        execute("CREATE OR REPLACE AGGREGATE " + aggregate + " (double) SFUNC " + shortFunctionName(function) + " STYPE double DETERMINISTIC");
+        UDAggregate a = (UDAggregate) Schema.instance.getUserFunctions(parseFunctionName(aggregate)).iterator().next();
+        Assert.assertTrue(a.isDeterministic());
+    }
+
+    @Test
+    public void testReloadChangingOnlyDeterminism() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s (state double, input double) CALLED ON NULL INPUT " +
+                                                                     "RETURNS double MONOTONIC ON state LANGUAGE java AS 'return input;'");
+        // rows as a schema mutation from another node writes them
+        String update = String.format("UPDATE %s.%s SET %%s WHERE keyspace_name = ? AND function_name = ? AND argument_types = ['double', 'double']",
+                                      SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.FUNCTIONS);
+        QueryProcessor.executeInternal(String.format(update, "monotonic_on = ['input']"), KEYSPACE, shortFunctionName(function));
+        Schema.instance.reloadSchemaAndAnnounceVersion();
+        UDFunction f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertEquals("input", f.monotonicOn().get(0).toString());
+
+        QueryProcessor.executeInternal(String.format(update, "deterministic = true"), KEYSPACE, shortFunctionName(function));
+        Schema.instance.reloadSchemaAndAnnounceVersion();
+        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertTrue(f.isDeterministic());
+
+        QueryProcessor.executeInternal(String.format(update, "monotonic = true"), KEYSPACE, shortFunctionName(function));
+        Schema.instance.reloadSchemaAndAnnounceVersion();
+        f = (UDFunction) Schema.instance.getUserFunctions(parseFunctionName(function)).iterator().next();
+        Assert.assertTrue(f.isMonotonic());
+    }
+
+    @Test
+    public void testReplaceWithoutDeterminismInCassandra4() throws Throwable
+    {
+        String body = "(state double, input double) CALLED ON NULL INPUT RETURNS double %s LANGUAGE java AS 'return input;'";
+        String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s " + String.format(body, "DETERMINISTIC MONOTONIC"));
+        String aggregate = createAggregate(KEYSPACE, "double", "CREATE AGGREGATE %s (double) SFUNC " + shortFunctionName(function) + " STYPE double DETERMINISTIC");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            execute("CREATE OR REPLACE FUNCTION " + function + ' ' + String.format(body, ""));
+            execute("CREATE OR REPLACE AGGREGATE " + aggregate + " (double) SFUNC " + shortFunctionName(function) + " STYPE double");
+            UDFunction f = (UDFunction) Schema.instance.getKeyspaceMetadata(KEYSPACE).userFunctions.get(parseFunctionName(function)).iterator().next();
+            UDAggregate a = (UDAggregate) Schema.instance.getKeyspaceMetadata(KEYSPACE).userFunctions.get(parseFunctionName(aggregate)).iterator().next();
+            Assert.assertFalse(f.isDeterministic());
+            Assert.assertFalse(f.isMonotonic());
+            Assert.assertTrue(f.monotonicOn().isEmpty());
+            Assert.assertFalse(a.isDeterministic());
+            KeyspaceMetadata stored = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE);
+            Assert.assertEquals(Schema.instance.getKeyspaceMetadata(KEYSPACE).userFunctions, stored.userFunctions);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+        KeyspaceMetadata stored = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE);
+        Assert.assertEquals(Schema.instance.getKeyspaceMetadata(KEYSPACE).userFunctions, stored.userFunctions);
+    }
+
+    @Test
     public void testBrokenFunction() throws Throwable
     {
         createTable("CREATE TABLE %s (key int primary key, dval double)");
@@ -851,6 +1026,9 @@ public class UFTest extends CQLTester
                                                             true,
                                                             "java",
                                                             f.body(),
+                                                            false,
+                                                            false,
+                                                            Collections.emptyList(),
                                                             new InvalidRequestException("foo bar is broken"));
         SchemaTestUtil.addOrUpdateKeyspace(ksm.withSwapped(ksm.userFunctions.without(f.name(), f.argTypes()).with(broken)), false);
 
@@ -1011,8 +1189,264 @@ public class UFTest extends CQLTester
                                        "RETURNS int " +
                                        "LANGUAGE JAVA\n" +
                                        "AS 'return val;'");
-            }).hasRootCauseInstanceOf(InvalidRequestException.class)
-              .hasRootCauseMessage("Function name '%s' is invalid", funcName);
+            }).isInstanceOf(InvalidRequestException.class)
+              .hasMessageContaining("Function name '%s' is invalid", funcName);
         }
+    }
+
+    @Test
+    public void testRejectInvalidLanguageOnCreation()
+    {
+        for (String funcName : Arrays.asList("my/fancy/func", "my_other[fancy]func"))
+        {
+            assertThatThrownBy(() -> createFunctionOverload(String.format("%s.\"%s\"", KEYSPACE_PER_TEST, funcName),
+                                                            "int",
+                                                            "CREATE OR REPLACE FUNCTION %s(val int) " +
+                                                            "RETURNS NULL ON NULL INPUT " +
+                                                            "RETURNS int " +
+                                                            "LANGUAGE javascript\n" +
+                                                            "AS 'return val;'"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Currently only Java UDFs are available in Cassandra. " +
+                                  "For more information - CASSANDRA-18252");
+
+            assertThatThrownBy(() -> createFunctionOverload(String.format("%s.\"%s\"", KEYSPACE_PER_TEST, funcName),
+                                                            "int",
+                                                            "CREATE OR REPLACE FUNCTION %s(val int) " +
+                                                            "RETURNS NULL ON NULL INPUT " +
+                                                            "RETURNS int " +
+                                                            "LANGUAGE JAVASCRIPT\n" +
+                                                            "AS 'return val;'"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Currently only Java UDFs are available in Cassandra. " +
+                                  "For more information - CASSANDRA-18252");
+
+            // test with weird made up word for language
+            assertThatThrownBy(() -> createFunctionOverload(String.format("%s.\"%s\"", KEYSPACE_PER_TEST, funcName),
+                                                            "int",
+                                                            "CREATE OR REPLACE FUNCTION %s(val int) " +
+                                                            "RETURNS NULL ON NULL INPUT " +
+                                                            "RETURNS int " +
+                                                            "LANGUAGE JAVASCRI\n" +
+                                                            "AS 'return val;'"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Currently only Java UDFs are available in Cassandra. " +
+                                  "For more information - CASSANDRA-18252");
+        }
+    }
+
+    @Test
+    public void testDeterministicInCassandra4CompatibilityMode() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "double, double", "CREATE FUNCTION %s (state double, input double) " +
+                                                                     "CALLED ON NULL INPUT " +
+                                                                     "RETURNS double " +
+                                                                     "LANGUAGE java " +
+                                                                     "AS 'return input;'");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
+                                 "CREATE FUNCTION " + KEYSPACE + ".f_deterministic (input double) " +
+                                 "CALLED ON NULL INPUT " +
+                                 "RETURNS double " +
+                                 "DETERMINISTIC " +
+                                 "LANGUAGE java " +
+                                 "AS 'return input;'");
+            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
+                                 "CREATE FUNCTION " + KEYSPACE + ".f_monotonic (input double) " +
+                                 "CALLED ON NULL INPUT " +
+                                 "RETURNS double " +
+                                 "MONOTONIC " +
+                                 "LANGUAGE java " +
+                                 "AS 'return input;'");
+            assertInvalidMessage("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is CASSANDRA_4",
+                                 "CREATE FUNCTION " + KEYSPACE + ".f_monotonic_on (state double, input double) " +
+                                 "CALLED ON NULL INPUT " +
+                                 "RETURNS double " +
+                                 "MONOTONIC ON input " +
+                                 "LANGUAGE java " +
+                                 "AS 'return input;'");
+            assertInvalidMessage("DETERMINISTIC aggregates are not supported while storage_compatibility_mode is CASSANDRA_4",
+                                 "CREATE AGGREGATE " + KEYSPACE + ".a_deterministic (double) " +
+                                 "SFUNC " + shortFunctionName(function) + " " +
+                                 "STYPE double " +
+                                 "DETERMINISTIC");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void testParseDeterministic() throws Throwable
+    {
+        testParseDeterministic("", false);
+        testParseDeterministic("DETERMINISTIC", true);
+    }
+
+    private void testParseMonotonic(String arguments,
+                                    String monotonicModifier,
+                                    boolean expectedMonotonic,
+                                    String... expectedMonotonicOn) throws Throwable
+    {
+        String fName = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (" +
+                                                       arguments +
+                                                       ") CALLED ON NULL INPUT " +
+                                                       "RETURNS int " +
+                                                       monotonicModifier +
+                                                       " LANGUAGE java " +
+                                                       "AS 'return 1;'");
+
+        KeyspaceMetadata ksm = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+        Assert.assertNotNull(ksm);
+        UDFunction f = (UDFunction) ksm.userFunctions.get(parseFunctionName(fName)).iterator().next();
+        Assert.assertEquals(expectedMonotonic, f.isMonotonic());
+        Assert.assertArrayEquals(expectedMonotonicOn, f.monotonicOn().stream().map(Object::toString).toArray());
+    }
+
+    private void testParseDeterministic(String deterministicModifier, boolean expectedDeterministic) throws Throwable
+    {
+        String fName = createFunction(KEYSPACE, "double", "CREATE FUNCTION %s (input double) " +
+                                                          "CALLED ON NULL INPUT " +
+                                                          "RETURNS double " +
+                                                          deterministicModifier +
+                                                          " LANGUAGE java " +
+                                                          "AS 'return Math.sin(input);'");
+
+        KeyspaceMetadata ksm = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+        Assert.assertNotNull(ksm);
+        UDFunction f = (UDFunction) ksm.userFunctions.get(parseFunctionName(fName)).iterator().next();
+        Assert.assertEquals(expectedDeterministic, f.isDeterministic());
+    }
+
+    @Test
+    public void testParseMonotonic() throws Throwable
+    {
+        testParseMonotonic("a int", "", false);
+        testParseMonotonic("a int", "MONOTONIC", true, "a");
+        testParseMonotonic("a int", "MONOTONIC ON a", true, "a");
+        testParseMonotonic("a int",
+                           "MONOTONIC ON b",
+                           "Monotony should be declared on one of the arguments, 'b' is not an argument");
+
+        testParseMonotonic("a int, b int", "", false);
+        testParseMonotonic("a int, b int", "MONOTONIC", true, "a", "b");
+        testParseMonotonic("a int, b int", "MONOTONIC ON a", false, "a");
+        testParseMonotonic("a int, b int", "MONOTONIC ON b", false, "b");
+        testParseMonotonic("a int, b int",
+                           "MONOTONIC ON c",
+                           "Monotony should be declared on one of the arguments, 'c' is not an argument");
+    }
+
+    private void testParseMonotonic(String parameters, String monotonicModifier, String expectedMessage)
+    {
+        assertThatThrownBy(() -> createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (" +
+                                                                 parameters +
+                                                                 ") CALLED ON NULL INPUT " +
+                                                                 "RETURNS int " +
+                                                                 monotonicModifier +
+                                                                 " LANGUAGE java " +
+                                                                 "AS 'return 1;'"))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(expectedMessage);
+    }
+
+    @Test
+    public void testUDFOnGroupByClause() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, PRIMARY KEY (pk, ck))");
+        execute("INSERT into %s (pk, ck) values (0, 0)");
+        execute("INSERT into %s (pk, ck) values (0, 1)");
+        execute("INSERT into %s (pk, ck) values (0, 2)");
+        execute("INSERT into %s (pk, ck) values (0, 3)");
+        execute("INSERT into %s (pk, ck) values (0, 4)");
+        execute("INSERT into %s (pk, ck) values (0, 5)");
+
+        // Verify that asynchronous UDF execution is enabled by default
+        Assert.assertTrue(DatabaseDescriptor.enableUserDefinedFunctionsThreads());
+
+        // Test that UDFs in GROUP BY clause are rejected due to the asynchronous UDF execution
+        String f = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (x int) " +
+                                                   "CALLED ON NULL INPUT " +
+                                                   "RETURNS int " +
+                                                   "MONOTONIC " +
+                                                   "LANGUAGE java " +
+                                                   "AS 'return x / 2;'");
+        assertInvalidMessage("User defined functions are not supported in the GROUP BY clause when asynchronous",
+                             String.format("SELECT pk, ck, %s(ck) FROM %%s GROUP BY pk, %<s(ck)", f));
+
+        // Test that native functions in GROUP BY clause are not rejected
+        assertRows(execute(String.format("SELECT pk, ck FROM %%s GROUP BY pk, %s(ck)", "tounixtimestamp")),
+                   row(0, 0), row(0, 1), row(0, 2), row(0, 3), row(0, 4), row(0, 5));
+
+        // Test with asynchronous UDF execution disabled
+        try
+        {
+            DatabaseDescriptor.enableUserDefinedFunctionsThreads(false);
+
+            // Test non-monotonic function
+            String f1 = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (x int) " +
+                                                        "CALLED ON NULL INPUT " +
+                                                        "RETURNS int " +
+                                                        "LANGUAGE java " +
+                                                        "AS 'return -1 * x;'");
+            assertInvalidMessage("Only monotonic functions are supported in the GROUP BY clause.",
+                                 String.format("SELECT pk, ck, %s(ck) FROM %%s GROUP BY pk, %<s(ck)", f1));
+
+            // Test fully monotonic function
+            String f2 = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (x int) " +
+                                                        "CALLED ON NULL INPUT " +
+                                                        "RETURNS int " +
+                                                        "MONOTONIC " +
+                                                        "LANGUAGE java " +
+                                                        "AS 'return x / 2;'");
+            assertRows(execute(String.format("SELECT pk, ck, %s(ck) FROM %%s GROUP BY pk, %<s(ck)", f2)),
+                       row(0, 0, 0),
+                       row(0, 2, 1),
+                       row(0, 4, 2));
+
+            // Test partially monotonic function
+            String f3 = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (dividend int, divisor int) " +
+                                                        "CALLED ON NULL INPUT " +
+                                                        "RETURNS int " +
+                                                        "MONOTONIC ON dividend " +
+                                                        "LANGUAGE java " +
+                                                        "AS 'return dividend / divisor;'");
+            assertRows(execute(String.format("SELECT pk, ck, %s(ck, 2) FROM %%s GROUP BY pk, %<s(ck, 2)", f3)),
+                       row(0, 0, 0),
+                       row(0, 2, 1),
+                       row(0, 4, 2));
+            assertRows(execute(String.format("SELECT pk, ck, %s(ck, 3) FROM %%s GROUP BY pk, %<s(ck, 3)", f3)),
+                       row(0, 0, 0),
+                       row(0, 3, 1));
+            assertInvalidMessage("Only monotonic functions are supported in the GROUP BY clause.",
+                                 String.format("SELECT pk, ck, %s(2, ck) FROM %%s GROUP BY pk, %<s(2, ck)", f3));
+        }
+        finally
+        {
+            DatabaseDescriptor.enableUserDefinedFunctionsThreads(true);
+        }
+    }
+
+    @Test
+    public void testFunctionsAreNonMonotonicAndNonDeterministicByDefault() throws Throwable
+    {
+        String name = createFunction(KEYSPACE, "int", "CREATE FUNCTION %s (x int) " +
+                                                      "CALLED ON NULL INPUT " +
+                                                      "RETURNS int " +
+                                                      "LANGUAGE java " +
+                                                      "AS 'return x / 2;'");
+
+        UntypedResultSet functions = execute("SELECT * FROM system_schema.functions " +
+                                             "WHERE keyspace_name=? AND function_name=?",
+                                             KEYSPACE, shortFunctionName(name));
+
+        Assert.assertEquals(1, functions.size());
+        Assert.assertFalse(functions.one().getBoolean("monotonic"));
+        Assert.assertFalse(functions.one().getBoolean("deterministic"));
+        Assert.assertEquals(Collections.emptyList(), functions.one().getList("monotonic_on", UTF8Type.instance));
     }
 }

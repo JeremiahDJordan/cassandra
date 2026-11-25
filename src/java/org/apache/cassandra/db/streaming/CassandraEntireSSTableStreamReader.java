@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,6 +54,7 @@ import org.apache.cassandra.streaming.ProgressInfo;
 import org.apache.cassandra.streaming.StreamReceiver;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.messages.StreamMessageHeader;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 import static java.lang.String.format;
@@ -63,6 +66,8 @@ import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 public class CassandraEntireSSTableStreamReader implements IStreamReader
 {
     private static final Logger logger = LoggerFactory.getLogger(CassandraEntireSSTableStreamReader.class);
+
+    private static final boolean SKIP_MUTATING_STATS_AFTER_ZCS = CassandraRelevantProperties.SKIP_MUTATING_STATS_AFTER_ZCS.getBoolean();
 
     private final TableId tableId;
     private final StreamSession session;
@@ -144,11 +149,22 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
 
             validateDataDigest(writer.descriptor(), manifest);
 
-            UnaryOperator<StatsMetadata> transform = stats -> stats.mutateLevel(header.sstableLevel)
-                                                                   .mutateRepairedMetadata(messageHeader.repairedAt, messageHeader.pendingRepair, false);
-            String description = String.format("level %s and repairedAt time %s and pendingRepair %s",
-                                               header.sstableLevel, messageHeader.repairedAt, messageHeader.pendingRepair);
-            writer.descriptor().getMetadataSerializer().mutate(writer.descriptor(), description, transform);
+            if (!SKIP_MUTATING_STATS_AFTER_ZCS)
+            {
+                UnaryOperator<StatsMetadata> transform = stats -> stats.mutateLevel(header.sstableLevel)
+                                                                       .mutateRepairedMetadata(messageHeader.repairedAt, messageHeader.pendingRepair, false);
+                String description = String.format("level %s and repairedAt time %s and pendingRepair %s",
+                                                   header.sstableLevel, messageHeader.repairedAt, messageHeader.pendingRepair);
+                writer.descriptor().getMetadataSerializer().mutate(writer.descriptor(), description, transform);
+            }
+            else
+            {
+                logger.debug("[Stream #{}] Skipped mutating {} component from {} for sstable {} by config -Dcassandra.skip_mutating_stats_after_zcs",
+                             session.planId(),
+                             SSTableFormat.Components.STATS,
+                             session.peer,
+                             writer.descriptor());
+            }
             return writer;
         }
         catch (Throwable e)
@@ -165,7 +181,8 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
     }
 
     /**
-     * Validates the received {@code Data.db} against {@code Digest.crc32}.
+     * Validates the received {@code Data.db} against the streamed digest component ({@code Digest.crc32},
+     * {@code Digest.crc32c} or {@code Digest.crc64nvme}).
      * @throws IOException if a digest was streamed and the received data file does not match it
      */
     private void validateDataDigest(Descriptor descriptor, ComponentManifest manifest) throws IOException
@@ -174,19 +191,40 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             return;
 
         List<Component> components = manifest.components();
-        if (!components.contains(Components.DATA) || !components.contains(Components.DIGEST))
+        // The digest may be written with any of the supported checksum types (CNDB-17829); validate against
+        // whichever one was streamed, in the same preference order as SSTableReader#maybeGetDigestValidator.
+        Component digest = null;
+        ChecksumType checksumType = null;
+        if (components.contains(Components.DIGEST))
+        {
+            digest = Components.DIGEST;
+            checksumType = ChecksumType.CRC32;
+        }
+        else if (components.contains(Components.DIGEST_CRC32C))
+        {
+            digest = Components.DIGEST_CRC32C;
+            checksumType = ChecksumType.CRC32C;
+        }
+        else if (components.contains(Components.DIGEST_CRC64NVME))
+        {
+            digest = Components.DIGEST_CRC64NVME;
+            checksumType = ChecksumType.CRC64NVME;
+        }
+
+        if (!components.contains(Components.DATA) || digest == null)
         {
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
                              "Accepting zero-copy sstable stream from {} without validating CRC due to " +
-                             "missing {} or {} from streamed components: {}",
-                             session.peer, Components.DATA, Components.DIGEST, components);
+                             "missing {} or digest component from streamed components: {}",
+                             session.peer, Components.DATA, components);
             return;
         }
 
         try
         {
             new DataIntegrityMetadata.FileDigestValidator(descriptor.fileFor(Components.DATA),
-                                                          descriptor.fileFor(Components.DIGEST)).validate();
+                                                          descriptor.fileFor(digest),
+                                                          checksumType).validate();
         }
         catch (IOException e)
         {
