@@ -589,7 +589,19 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         {
             InetAddressAndPort ep = initial.directory.addresses.get(entry.getKey()).broadcastAddress;
             if (entry.getValue() != LEFT)
+            {
                 Gossiper.instance.mergeNodeToGossip(entry.getKey(), initial, Gossiper.isHibernate(epStates.get(ep)));
+                // a peer's version in gossip mode comes from the messaging version it gossips, which the cluster
+                // metadata the state is merged from doesn't hold; it is merged at version 0 like the peer's other states
+                EndpointState shadowState = epStates.get(ep);
+                VersionedValue netVersion = shadowState == null ? null : shadowState.getApplicationState(ApplicationState.NET_VERSION);
+                if (netVersion != null && !ep.equals(getBroadcastAddressAndPort()))
+                {
+                    VersionedValue merged = VersionedValue.unsafeMakeVersionedValue(netVersion.value, 0);
+                    Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.get(ep)
+                                                                              .addApplicationState(ApplicationState.NET_VERSION, merged));
+                }
+            }
             else
                 Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.put(ep, epStates.get(ep)));
         }
