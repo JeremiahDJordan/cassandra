@@ -529,11 +529,16 @@ Upgrading
       restrictions), NOT CONTAINS and NOT CONTAINS KEY, map entry comparisons other than = (e.g. m['a'] > 1),
       GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns, and the : operator, which is what = means on an
       analyzed index by default (equals_behaviour_when_analyzed), unless every index of the column that supports it
-      is only case_sensitive, normalize or ascii and also supports =. NOT IN, != and ANN queries are accepted. A query
-      can contact the nodes of the local datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, and every node of
+      is only case_sensitive, normalize or ascii and also supports =. ANN queries are accepted, and so are NOT IN and
+      != unless they compare analyzed values (see the next entry). A query can contact the nodes of the local
+      datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, and every node of
       the keyspace at the other consistency levels. Nodes known to be below DS 10 count, and so do live nodes whose
       version isn't known yet. A read that still reaches such a node fails for that node. Queries that only run
       locally, such as internal queries on non-system keyspaces, are rejected too.
+    - != and NOT IN on a non-primary-key column whose analyzed index serves = as a match (equals_behaviour_when_analyzed
+      MATCH, the default) compare analyzed values, as =. DataStax 5.0 nodes before 5.0.10 compare the raw values, so
+      during a rolling upgrade from them a query with these restrictions can return different rows depending on the
+      nodes that serve it. Such queries aren't rejected while those nodes can be contacted.
     - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
       messaging version below DS 21 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
       features above, including nodes of this release started with -Dds.current_messaging_version=110. Apache
