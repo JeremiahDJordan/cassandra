@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.Shared;
@@ -69,6 +70,9 @@ public abstract class MultiNodeTableWalkBase extends SingleNodeTableWalkTest
     protected void clusterConfig(IInstanceConfig c)
     {
         super.clusterConfig(c);
+        // nodes written NODE_LOCAL diverge, so multi-column SAI queries need CASSANDRA-19018's non-strict replica
+        // filtering, which is off by default
+        SAIUtil.withNonStrictReplicaFiltering(c, true);
         c.set("range_request_timeout", "180s")
          .set("read_request_timeout", "180s")
          .set("write_request_timeout", "180s")
