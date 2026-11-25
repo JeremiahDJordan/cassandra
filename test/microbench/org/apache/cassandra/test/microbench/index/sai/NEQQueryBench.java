@@ -59,7 +59,6 @@ public class NEQQueryBench extends SAITester
     public void setup() throws Throwable
     {
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         beforeTest();
 
         // create the schema

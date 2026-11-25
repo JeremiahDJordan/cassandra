@@ -97,7 +97,6 @@ public class QuerySelectivityBench extends CQLTester
             CassandraRelevantProperties.SAI_CURRENT_VERSION.setString(version);
 
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         beforeTest();
         DatabaseDescriptor.setAutoSnapshot(false);
         // test/conf/cassandra.yaml enables read size thresholds (a 4MiB coordinator failure threshold), which rangeQuery's
