@@ -45,6 +45,7 @@ import accord.utils.Gens;
 import accord.utils.Property;
 import accord.utils.RandomSource;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ast.Conditional.Where.Inequality;
 import org.apache.cassandra.cql3.ast.FunctionCall;
@@ -77,6 +78,11 @@ import static org.apache.cassandra.utils.Generators.toGen;
 public class SingleNodeTokenConflictTest extends StatefulASTBase
 {
     private static final Logger logger = LoggerFactory.getLogger(SingleNodeTokenConflictTest.class);
+
+    static
+    {
+        CassandraRelevantProperties.VECTOR_FLOAT_ONLY.setBoolean(false);
+    }
 
     private static final Gen.IntGen NUM_TOKENS_GEN = Gens.pickInt(1, 10, 100);
     /**

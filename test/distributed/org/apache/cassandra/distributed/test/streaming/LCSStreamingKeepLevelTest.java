@@ -19,10 +19,16 @@
 package org.apache.cassandra.distributed.test.streaming;
 
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
@@ -34,6 +40,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class LCSStreamingKeepLevelTest extends TestBaseImpl
@@ -51,7 +58,8 @@ public class LCSStreamingKeepLevelTest extends TestBaseImpl
 
             cluster.get(4).nodetoolResult("decommission").asserts().success();
 
-            assertEmptyL0(cluster);
+            // node 4 streams to nodes 1 and 2
+            assertLevels(cluster, ImmutableMap.of(1, ImmutableSet.of(1, 4), 2, ImmutableSet.of(2, 4), 3, ImmutableSet.of(3)));
         }
     }
 
@@ -72,7 +80,8 @@ public class LCSStreamingKeepLevelTest extends TestBaseImpl
             long newToken = (tokenVal + prevTokenVal) / 2;
             cluster.get(4).nodetoolResult("move", String.valueOf(newToken)).asserts().success();
 
-            assertEmptyL0(cluster);
+            // node 4 streams to node 1, nodes 2 and 3 stream to node 4
+            assertLevels(cluster, ImmutableMap.of(1, ImmutableSet.of(1, 4), 2, ImmutableSet.of(2), 3, ImmutableSet.of(3), 4, ImmutableSet.of(2, 3, 4)));
         }
     }
 
@@ -91,18 +100,23 @@ public class LCSStreamingKeepLevelTest extends TestBaseImpl
         relevel(cluster);
     }
 
+    /**
+     * Compacts the sstables of each node to one, and puts it at the level of the node's number: the levels that nodes
+     * receive with streamed sstables hold no other sstable, whose token range could overlap them.
+     */
     private static void relevel(Cluster cluster)
     {
         for (IInvokableInstance i : cluster)
         {
+            int level = i.config().num();
             i.runOnInstance(() -> {
-                Set<SSTableReader> sstables = Keyspace.open(KEYSPACE).getColumnFamilyStore("decom_test").getLiveSSTables();
-                int lvl = 1;
-                for (SSTableReader sstable : sstables)
+                ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("decom_test");
+                cfs.forceMajorCompaction();
+                for (SSTableReader sstable : cfs.getLiveSSTables())
                 {
                     try
                     {
-                        sstable.mutateLevelAndReload(lvl++);
+                        sstable.mutateLevelAndReload(level);
                     }
                     catch (IOException e)
                     {
@@ -113,6 +127,23 @@ public class LCSStreamingKeepLevelTest extends TestBaseImpl
         }
 
         assertEmptyL0(cluster);
+    }
+
+    /**
+     * The sstables of each given node are at the level of the node or at those of the nodes that streamed them.
+     */
+    private static void assertLevels(Cluster cluster, Map<Integer, Set<Integer>> levelsByNode)
+    {
+        assertEmptyL0(cluster);
+        levelsByNode.forEach((node, levels) -> {
+            Set<Integer> found = cluster.get(node).callOnInstance(() -> {
+                Set<Integer> sstableLevels = new HashSet<>();
+                for (SSTableReader sstable : Keyspace.open(KEYSPACE).getColumnFamilyStore("decom_test").getLiveSSTables())
+                    sstableLevels.add(sstable.getSSTableLevel());
+                return sstableLevels;
+            });
+            assertEquals("levels of node " + node, levels, found);
+        });
     }
 
     private static void assertEmptyL0(Cluster cluster)
