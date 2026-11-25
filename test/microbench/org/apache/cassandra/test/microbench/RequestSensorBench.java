@@ -38,7 +38,10 @@ import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.options.Options;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.ActiveRequestSensors;
@@ -81,10 +84,13 @@ public class RequestSensorBench
     @Setup
     public void generateFixtures()
     {
+        // SensorsRegistry reads the schema when it's initialized
+        DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
         for (int i = 0; i < NUM_SENSORS; i++)
         {
             Context context = new Context("keyspace" + i, "table" + i, UUID.randomUUID().toString());
-            SensorsRegistry.instance.onCreateKeyspace(KeyspaceMetadata.create(context.getKeyspace().get(), null));
+            SensorsRegistry.instance.onCreateKeyspace(KeyspaceMetadata.create(context.getKeyspace().get(), KeyspaceParams.simple(1)));
             SensorsRegistry.instance.onCreateTable(TableMetadata.builder(context.getKeyspace().get(), context.getTable().get()).id(TableId.fromString(context.getTableId().get())).build());
             contextFixtures.put(i, Pair.create(context, Type.values()[randomGen.nextInt(Type.values().length)]));
         }
