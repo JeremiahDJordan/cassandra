@@ -139,9 +139,9 @@ public class ANNOptionsDistributedTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static int currentVersion()
+        public static MessagingService.Version currentVersion()
         {
-            return MessagingService.VERSION_DS_10;
+            return MessagingService.Version.VERSION_DS_10;
         }
     }
 }

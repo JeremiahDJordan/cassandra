@@ -382,13 +382,12 @@ public class InstanceConfig implements IInstanceConfig
 
     public InstanceConfig forVersion(Semver version)
     {
-        ParameterizedClass seedProviderConfig = (ParameterizedClass) params.get("seed_provider");
-
         // Versions before 4.0 need to set 'seed_provider' without specifying the port
         // Versions before 5.0 need to set 'endpoint_snitch', not initial_location_provider + node_proximity
         if (version.compareTo(UpgradeTestBase.v60) >= 0)
             return this;
 
+        ParameterizedClass seedProviderConfig = (ParameterizedClass) params.get("seed_provider");
         InstanceConfig config = new InstanceConfig(this);
         config.remove("initial_location_provider");
         config.remove("node_proximity");

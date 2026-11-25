@@ -102,7 +102,7 @@ public class IndexHintsDistributedTest extends TestBaseImpl
     {
         // create a schema with various indexes in the same column, so we can provide hints to select between them
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v text)"));
-        cluster.schemaChange(withKeyspace("CREATE INDEX legacy_idx ON %s.t(v)"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX legacy_idx ON %s.t(v) USING 'legacy_local_table'"));
         cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX non_analyzed_sai_idx ON %s.t(v) USING 'StorageAttachedIndex'"));
         cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX analyzed_sai_idx ON %s.t(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }"));
         // Wait for index to be queryable on all nodes since test queries from all coordinators
@@ -161,9 +161,9 @@ public class IndexHintsDistributedTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static int currentVersion()
+        public static MessagingService.Version currentVersion()
         {
-            return MessagingService.VERSION_DS_11;
+            return MessagingService.Version.VERSION_DS_11;
         }
     }
 }
