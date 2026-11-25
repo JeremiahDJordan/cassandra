@@ -18,8 +18,11 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -36,25 +39,26 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
+import org.apache.cassandra.service.AutoRepairService;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
  * Upgrade test for auto-repair verifying that it runs successfully before and after
  * upgrading from 5.0 to current. The first repair round executes on 5.0 nodes
- * (automatically during startup) and the second round after all nodes are upgraded.
+ * (automatically during startup) and the next rounds after all nodes are upgraded.
  *
- * Host IDs change across the upgrade (from random UUIDs to NodeId-derived UUIDs).
- * The migration in {@code AutoRepairUtils.migrateAutoRepairHistoryForUpgrade()} re-keys
- * entries under the new host IDs, preserving repair timestamps. The test verifies that:
+ * Upgraded nodes keep their pre-upgrade host IDs until {@code nodetool cms initialize}, which gives them
+ * NodeId-derived host IDs. The test verifies that:
  * <ol>
  *   <li>3 repair history entries exist before the upgrade (on 5.0)</li>
- *   <li>3 entries exist after upgrade, keyed by new host IDs, retaining per-node pre-upgrade timestamps</li>
- *   <li>After repair runs, each entry's timestamp exceeds its own pre-upgrade value</li>
+ *   <li>Before cms initialize, repair runs under the pre-upgrade host IDs</li>
+ *   <li>cms initialize moves each node's history (timestamps and force repair flag) and priority to its new host ID</li>
+ *   <li>After that, repair runs under the new host IDs and clears the priority and the force repair flag</li>
  * </ol>
  *
  * Auto-repair is started automatically during node startup via
@@ -74,6 +78,8 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
 
         // Maps pre-upgrade host ID -> finish timestamp, captured right before upgrade
         Map<String, Long> preUpgradeTimestamps = new ConcurrentHashMap<>();
+        // Maps node number -> pre-upgrade host ID
+        Map<Integer, String> preUpgradeHostIds = new ConcurrentHashMap<>();
 
         new TestCase()
         .nodes(3)
@@ -111,65 +117,93 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
             waitForNoInFlightRepairs(cluster);
             preUpgradeTimestamps.putAll(captureFinishTimestamps(cluster));
             logger.info("Pre-upgrade timestamps: {}", preUpgradeTimestamps);
+            preUpgradeHostIds.putAll(captureLocalHostIds(cluster));
 
-            // Seed auto_repair_priority with pre-upgrade host IDs to test priority migration.
-            String hostIdSet = preUpgradeTimestamps.keySet().stream()
-                                                   .map(id -> id.toString())
-                                                   .collect(Collectors.joining(", "));
-            cluster.coordinator(1).execute(
-                String.format("INSERT INTO system_distributed.auto_repair_priority (repair_type, repair_priority) VALUES ('%s', {%s})",
-                              AutoRepairConfig.RepairType.FULL.toString(), hostIdSet),
-                ConsistencyLevel.QUORUM);
+            // Seed auto_repair_priority with pre-upgrade host IDs, which repair uses before the upgrade to TCM completes.
+            seedPriority(cluster, preUpgradeTimestamps.keySet());
             logger.info("Seeded auto_repair_priority with pre-upgrade host IDs: {}", preUpgradeTimestamps.keySet());
         })
         .runAfterClusterUpgrade(cluster -> {
-            // Phase 1: Verify migration — old entries replaced by new entries with
-            // different host IDs but preserved per-node timestamps
+            // Phase 1: until the upgrade to TCM completes the nodes keep their pre-upgrade host IDs, so the
+            // history isn't migrated yet and auto-repair keeps running under those IDs
+            assertEquals("Expected the pre-upgrade host IDs before the upgrade to TCM completes",
+                         preUpgradeTimestamps.keySet(), captureFinishTimestamps(cluster).keySet());
+            waitForAllTimestampsExceeded(cluster, preUpgradeTimestamps);
+
+            // Phase 2: with auto-repair paused, completing the upgrade to TCM moves each node's history and
+            // priority to its new host ID
+            setAutoRepairEnabled(cluster, false);
+            waitForNoInFlightRepairs(cluster);
+            ((IInvokableInstance) cluster.get(1)).runOnInstance(() -> AutoRepairService.instance.setForceRepairForHosts("full", "127.0.0.2"));
+            seedPriority(cluster, Set.of(preUpgradeHostIds.get(1), preUpgradeHostIds.get(3)));
+            Map<String, List<Object>> preMigrationHistory = captureHistory(cluster);
+            assertEquals(preUpgradeTimestamps.keySet(), preMigrationHistory.keySet());
+            assertEquals(true, preMigrationHistory.get(preUpgradeHostIds.get(2)).get(2));
+
+            cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
+            await().atMost(1, TimeUnit.MINUTES)
+                   .pollInterval(1, TimeUnit.SECONDS)
+                   .until(() -> Collections.disjoint(captureLocalHostIds(cluster).values(), preUpgradeHostIds.values())
+                                && Collections.disjoint(captureFinishTimestamps(cluster).keySet(), preUpgradeTimestamps.keySet())
+                                && Collections.disjoint(capturePriorityHostIds(cluster), preUpgradeTimestamps.keySet()));
+            Map<Integer, String> newHostIds = captureLocalHostIds(cluster);
+            Map<String, List<Object>> migratedHistory = captureHistory(cluster);
+            logger.info("Pre-migration entries: {}, post-migration entries: {}", preMigrationHistory, migratedHistory);
+            assertEquals(Set.copyOf(newHostIds.values()), migratedHistory.keySet());
+            for (int node = 1; node <= 3; node++)
+                assertEquals("History of node " + node,
+                             preMigrationHistory.get(preUpgradeHostIds.get(node)), migratedHistory.get(newHostIds.get(node)));
+            assertEquals(Set.of(newHostIds.get(1), newHostIds.get(3)), capturePriorityHostIds(cluster));
+
+            // Phase 3: repair runs under the new host IDs and clears the priority and the force repair flag
             Map<String, Long> migratedTimestamps = captureFinishTimestamps(cluster);
-            logger.info("Pre-upgrade entries: {}, post-migration entries: {}", preUpgradeTimestamps, migratedTimestamps);
-            assertEquals("Expected exactly 3 migrated entries", 3, migratedTimestamps.size());
-
-            // Host IDs must have changed — new entries should not use pre-upgrade IDs
-            for (String id : migratedTimestamps.keySet())
-                assertFalse("Migrated entry should use new host ID, not pre-upgrade ID " + id,
-                            preUpgradeTimestamps.containsKey(id));
-
-            // Each migrated entry should retain its exact original per-node timestamp.
-            // Since host IDs changed, we compare by value: every migrated timestamp must
-            // exist in the pre-upgrade set (values preserved exactly during migration).
-            for (Long ts : migratedTimestamps.values())
-                assertTrue("Migrated timestamp " + ts + " should match a pre-upgrade timestamp",
-                           preUpgradeTimestamps.containsValue(ts));
-
-            // Verify auto_repair_priority migration: old host IDs should be replaced by new ones,
-            // and the total count should remain the same (3 entries seeded before upgrade).
-            Set<String> priorityIds = capturePriorityHostIds(cluster);
-            logger.info("Post-migration priority IDs: {}", priorityIds);
-            assertEquals("Priority set should have same number of entries after migration",
-                         preUpgradeTimestamps.size(), priorityIds.size());
-            for (String id : priorityIds)
-                assertFalse("Priority should not contain pre-upgrade host ID " + id,
-                            preUpgradeTimestamps.containsKey(id));
-
-            // Phase 2: Wait for repair to run (after initial_scheduler_delay expires),
-            // then verify each entry's timestamp exceeds its own migrated value.
-            Map<String, Long> migratedSnapshot = new HashMap<>(migratedTimestamps);
-            waitForAllTimestampsExceeded(cluster, migratedSnapshot);
-
-            Map<String, Long> postRepairTimestamps = captureFinishTimestamps(cluster);
-            assertEquals("Expected 3 entries after repair", 3, postRepairTimestamps.size());
+            setAutoRepairEnabled(cluster, true);
+            waitForAllTimestampsExceeded(cluster, migratedTimestamps);
+            Map<String, List<Object>> postRepairHistory = captureHistory(cluster);
             assertEquals("Post-repair entries should use same host IDs as migrated",
-                         migratedSnapshot.keySet(), postRepairTimestamps.keySet());
-            for (Map.Entry<String, Long> entry : postRepairTimestamps.entrySet())
-                assertTrue("Post-repair timestamp for " + entry.getKey() + " should exceed migrated timestamp",
-                           entry.getValue() > migratedSnapshot.get(entry.getKey()));
-
-            // Priority table should be cleared after repair completes
+                         migratedTimestamps.keySet(), postRepairHistory.keySet());
+            for (List<Object> entry : postRepairHistory.values())
+                assertEquals("Force repair flag should be cleared after repair: " + postRepairHistory, false, entry.get(2));
             Set<String> postRepairPriorityIds = capturePriorityHostIds(cluster);
             assertTrue("Priority set should be empty after post-upgrade repair completes, but was: " + postRepairPriorityIds,
                        postRepairPriorityIds.isEmpty());
         })
         .run();
+    }
+
+    private void setAutoRepairEnabled(UpgradeableCluster cluster, boolean enabled)
+    {
+        for (int node = 1; node <= cluster.size(); node++)
+            ((IInvokableInstance) cluster.get(node)).runOnInstance(() -> AutoRepairService.instance.setAutoRepairEnabled("full", enabled));
+    }
+
+    private void seedPriority(UpgradeableCluster cluster, Set<String> hostIds)
+    {
+        cluster.coordinator(1).execute(
+            String.format("INSERT INTO system_distributed.auto_repair_priority (repair_type, repair_priority) VALUES ('%s', {%s})",
+                          AutoRepairConfig.RepairType.FULL.toString(), String.join(", ", hostIds)),
+            ConsistencyLevel.QUORUM);
+    }
+
+    private Map<Integer, String> captureLocalHostIds(UpgradeableCluster cluster)
+    {
+        Map<Integer, String> hostIds = new HashMap<>();
+        for (int node = 1; node <= cluster.size(); node++)
+            hostIds.put(node, cluster.get(node).executeInternal("SELECT host_id FROM system.local")[0][0].toString());
+        return hostIds;
+    }
+
+    // host ID -> [repair_start_ts, repair_finish_ts, force_repair]
+    private Map<String, List<Object>> captureHistory(UpgradeableCluster cluster)
+    {
+        Object[][] rows = cluster.coordinator(1).execute(
+            String.format("SELECT host_id, repair_start_ts, repair_finish_ts, force_repair FROM system_distributed.auto_repair_history WHERE repair_type='%s'",
+                          AutoRepairConfig.RepairType.FULL.toString()),
+            ConsistencyLevel.QUORUM);
+        Map<String, List<Object>> history = new HashMap<>();
+        for (Object[] row : rows)
+            history.put(row[0].toString(), Arrays.asList(row[1], row[2], Boolean.TRUE.equals(row[3])));
+        return history;
     }
 
     private void waitForNEntries(UpgradeableCluster cluster, int expected)
