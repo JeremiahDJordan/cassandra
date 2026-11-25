@@ -35,9 +35,12 @@ import com.datastax.driver.core.TupleValue;
 import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -53,12 +56,25 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class TermSelectionTest extends CQLTester
 {
+    @BeforeClass
+    public static void setUp()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
+    }
+
+    @AfterClass
+    public static void tearDown()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(true);
+    }
+
     // Helper method for testSelectLiteral()
     private void assertConstantResult(UntypedResultSet result, Object constant)
     {
@@ -896,6 +912,31 @@ public class TermSelectionTest extends CQLTester
     {
         UntypedResultSet result = execute(query);
         return result.one().getBytes(result.metadata().get(0).name.toString());
+    }
+
+    @Test
+    public void testSelectLiteralWithReversedTypeHint() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s(a int, b text)");
+        createTable("CREATE TABLE %s (pk int, s frozen<set<int>>, l frozen<list<int>>, m frozen<map<int, text>>, t frozen<tuple<int, text>>, u frozen<" + type + ">, v vector<int, 2>, " +
+                    "PRIMARY KEY (pk, s, l, m, t, u, v)) WITH CLUSTERING ORDER BY (s DESC, l DESC, m DESC, t DESC, u DESC, v DESC)");
+        execute("INSERT INTO %s (pk, s, l, m, t, u, v) VALUES (0, {}, [], {}, (0, ''), {a: 0}, [0, 0])");
+
+        assertRows(execute("SELECT (" + typeHintOf("s") + "){1, 2} FROM %s"), row(set(1, 2)));
+        assertRows(execute("SELECT (" + typeHintOf("s") + "){} FROM %s"), row(set()));
+        assertRows(execute("SELECT (" + typeHintOf("l") + ")[1, 2] FROM %s"), row(list(1, 2)));
+        assertRows(execute("SELECT (" + typeHintOf("m") + "){1: 'foo'} FROM %s"), row(map(1, "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("m") + "){} FROM %s"), row(map()));
+        assertRows(execute("SELECT (" + typeHintOf("t") + ")(1, 'foo') FROM %s"), row(tuple(1, "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("u") + "){a: 1, b: 'foo'} FROM %s"), row(userType("a", 1, "b", "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("v") + ")[1, 2] FROM %s"), row(vector(1, 2)));
+
+        assertInvalidMessage("Cannot assign value", "SELECT (" + typeHintOf("m") + "){1, 2} FROM %s");
+    }
+
+    private String typeHintOf(String column)
+    {
+        return "'" + currentTableMetadata().getColumn(ColumnIdentifier.getInterned(column, false)).type + "'";
     }
 
     @Test

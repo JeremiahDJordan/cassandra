@@ -45,7 +45,6 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MultiElementType;
-import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -94,7 +93,7 @@ public abstract class Lists
     public static AssignmentTestable.TestResult testListAssignment(ColumnSpecification receiver,
                                                                    List<? extends AssignmentTestable> elements)
     {
-        if (!(receiver.type instanceof ListType || receiver.type instanceof VectorType))
+        if (!(receiver.type.unwrap() instanceof ListType))
             return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
 
         // If there is no elements, we can't say it's an exact match (an empty list is fundamentally polymorphic).
