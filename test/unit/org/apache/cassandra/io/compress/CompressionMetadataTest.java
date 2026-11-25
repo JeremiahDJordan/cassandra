@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.io.compress;
 
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -888,10 +889,69 @@ public class CompressionMetadataTest
 
         File f = truncatedMetaDataFile();
 
+        // the compression dictionary follows the chunk offsets, so open reads past them even when they're cached lazily
+        assertThatThrownBy(() -> CompressionMetadata.open(f, 64, true)).isInstanceOf(CorruptSSTableException.class);
+    }
+
+    @Test
+    public void testCompressionMetadataReadErrorAtFirstChunkBlockCache() throws Exception
+    {
+        CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.setString("block_cache");
+        CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_BLOCK_CACHE_SIZE.setString("100MiB");
+
+        File f = generateMetaDataFile(64, 0, 16, 32, 48);
         try (CompressionMetadata metadata = CompressionMetadata.open(f, 64, true))
         {
+            // the offsets are read at the first lookup
+            try (FileChannel channel = FileChannel.open(f.toPath(), StandardOpenOption.WRITE))
+            {
+                channel.truncate(f.length() - 4 * Long.BYTES);
+            }
             assertThatThrownBy(() -> metadata.chunkFor(0)).isInstanceOf(CorruptSSTableException.class);
         }
+    }
+
+    /**
+     * The chunk offsets are complete and the dictionary that follows them is cut short.
+     */
+    @Test
+    public void testCompressionMetadataReadErrorInDictionary() throws Exception
+    {
+        testReadErrorAfterChunkOffsets(out -> {
+            out.writeByte(0);
+            out.writeInt(1);
+        }, CorruptSSTableException.class);
+    }
+
+    @Test
+    public void testCompressionMetadataInvalidDictionaryLength() throws Exception
+    {
+        testReadErrorAfterChunkOffsets(out -> {
+            out.writeByte(0);
+            out.writeLong(1);
+            out.writeInt(-1);
+        }, RuntimeException.class);
+    }
+
+    private void testReadErrorAfterChunkOffsets(DictionaryTrailer trailer, Class<? extends Throwable> expected) throws Exception
+    {
+        CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.setString("IN_MEMORY");
+        CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_BLOCK_CACHE_SIZE.setString("0B");
+
+        File f = generateMetaDataFile(64, 0, 16, 32, 48);
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(f.toPath(), StandardOpenOption.APPEND)))
+        {
+            trailer.write(out);
+        }
+
+        long before = CompressionMetadata.nativeMemoryAllocated();
+        assertThatThrownBy(() -> CompressionMetadata.open(f, 64, true)).isInstanceOf(expected);
+        assertThat(CompressionMetadata.nativeMemoryAllocated()).isEqualTo(before);
+    }
+
+    private interface DictionaryTrailer
+    {
+        void write(DataOutputStream out) throws IOException;
     }
 
     /**
