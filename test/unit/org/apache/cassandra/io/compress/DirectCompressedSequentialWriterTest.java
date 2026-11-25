@@ -1238,17 +1238,17 @@ public class DirectCompressedSequentialWriterTest
     }
 
     /**
-     * Even with no write(), finish() emits one chunk: writeChunk always appends the 4-byte CRC trailer, so the
-     * buffer is non-empty when flushFinalWithPadding runs and its {@code logicalPos == 0} early return is
-     * unreachable. Pins that premise so nobody "fixes" the guard expecting an empty file to skip the flush.
+     * With no write(), finish() writes no chunk: DataStax's CompressedSequentialWriter skips an empty buffer, so the
+     * direct writer, like the standard one, leaves an empty data file and reaches the {@code logicalPos == 0} early
+     * return of flushFinalWithPadding.
      */
     @Test
-    public void testEmptyFileWritesSingleChunkMatchingStandardWriter() throws Exception
+    public void testEmptyFileWritesNoChunkMatchingStandardWriter() throws Exception
     {
         CompressionParams params = CompressionParams.lz4();
-        int blockSize = 8; // mocked small block: the lone padded final write is a clean multiple to assert on.
+        int blockSize = 8; // mocked small block
 
-        // Oracle: the standard writer's empty SSTable (one empty chunk + CRC). Computed before the mock;
+        // Oracle: the standard writer's empty SSTable (no chunk). Computed before the mock;
         // blockSize only affects O_DIRECT padding, which is truncated away, never the logical bytes.
         byte[] standardBytes = standardWriterBytes(new byte[0], params);
 
@@ -1271,14 +1271,7 @@ public class DirectCompressedSequentialWriterTest
                 }
             }
 
-            // At least one block-aligned O_DIRECT write — the empty-buffer early return is not taken.
-            assertFalse("empty file still writes a padded final block (empty-buffer early return is unreachable)",
-                        recording.writes.isEmpty());
-            for (long[] w : recording.writes)
-            {
-                assertEquals("channel write offset not block-aligned", 0, w[0] % blockSize);
-                assertEquals("channel write length not a block multiple", 0, w[1] % blockSize);
-            }
+            assertTrue("empty file writes no block", recording.writes.isEmpty());
 
             byte[] directBytes = Files.readAllBytes(dataFile.toPath());
             assertArrayEquals("empty-file on-disk bytes differ from standard writer", standardBytes, directBytes);
