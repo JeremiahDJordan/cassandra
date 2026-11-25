@@ -103,7 +103,6 @@ public class ReadCommandExecutionInfoBench extends CQLTester
     {
         CassandraRelevantProperties.MONITORING_EXECUTION_INFO_ENABLED.setBoolean(enabled);
         CQLTester.setUpClass();
-        CQLTester.prepareServer();
         beforeTest();
 
         // create the schema
