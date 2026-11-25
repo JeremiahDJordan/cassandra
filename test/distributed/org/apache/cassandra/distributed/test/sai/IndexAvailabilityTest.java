@@ -105,6 +105,34 @@ public class IndexAvailabilityTest extends TestBaseImpl
         }
     }
 
+    /**
+     * A restarted node gossips the status of its indexes although none of them changes status, so a node restarted
+     * after it learns that they are queryable.
+     */
+    @Test
+    public void testIndexStatusPropagationAfterRestart() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start()))
+        {
+            cluster.schemaChange(String.format(CREATE_KEYSPACE, "ks", 2));
+            cluster.schemaChange(String.format(CREATE_TABLE, "ks", "cf1"));
+            cluster.schemaChange(String.format(CREATE_INDEX, "cf1_idx1", "ks", "cf1", "v1"));
+            waitForIndexQueryableOnFirstNode(cluster, "ks");
+
+            for (IInvokableInstance node : cluster)
+            {
+                node.shutdown().get();
+                node.startup();
+            }
+
+            InetAddressAndPort first = getFullAddress(cluster.get(1));
+            await().atMost(1, TimeUnit.MINUTES)
+                   .until(() -> cluster.get(2).callOnInstance(() -> getIndexStatus("ks", "cf1_idx1", first) == Index.Status.BUILD_SUCCEEDED));
+        }
+    }
+
     private void verifyIndexStatusPropagation(Cluster cluster)
     {
         String ks1 = "ks1";

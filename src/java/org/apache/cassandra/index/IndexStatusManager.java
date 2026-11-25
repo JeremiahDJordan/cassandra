@@ -200,21 +200,35 @@ public class IndexStatusManager
             // Gossiper has not been started. If we attempt to propagate when not started an exception is
             // logged and this causes a number of dtests to fail.
             if (Gossiper.instance.isEnabled())
-            {
-                String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(statusMap);
-
-                statusPropagationExecutor.submit(() -> {
-                    // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
-                    // gossiper taskLock.
-                    VersionedValue value = StorageService.instance.valueFactory.indexStatus(newSerializedStatusMap);
-                    Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
-                });
-            }
+                gossip(statusMap);
         }
         catch (Exception e)
         {
             logger.warn("Unable to propagate index status: {}", e.getMessage());
         }
+    }
+
+    /**
+     * Propagates the status of the local indexes once the gossiper has started, as the changes made before it started
+     * were not propagated.
+     */
+    public synchronized void propagateLocalIndexStatus()
+    {
+        Map<String, Index.Status> statusMap = peerIndexStatus.get(FBUtilities.getBroadcastAddressAndPort());
+        if (statusMap != null)
+            gossip(statusMap);
+    }
+
+    private void gossip(Map<String, Index.Status> statusMap)
+    {
+        String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(statusMap);
+
+        statusPropagationExecutor.submit(() -> {
+            // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
+            // gossiper taskLock.
+            VersionedValue value = StorageService.instance.valueFactory.indexStatus(newSerializedStatusMap);
+            Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
+        });
     }
 
     @VisibleForTesting
