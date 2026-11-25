@@ -52,6 +52,7 @@ public class PartitionInfoTest
     @BeforeClass
     public static void setup()
     {
+        DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         TableMetadata tableMetadata = TableMetadata.builder("test", "test")
                                                    .partitioner(Murmur3Partitioner.instance)
