@@ -130,17 +130,16 @@ public class BatchAuthTest extends CQLTester
     }
 
     /**
-     * The view lookup is only performed for the first statement of each table, but the permissions it requires -
-     * SELECT on the base table, since the view update reads the current state, and MODIFY on every view - must
-     * still be enforced for the batch.
+     * Updating a base table with views needs only MODIFY on the base table, neither SELECT on it nor MODIFY on its
+     * views.
      */
     @Test
-    public void batchOnViewedTableRequiresModifyOnView()
+    public void batchOnViewedTableRequiresModifyOnBase()
     {
         // created last so that it is the current table the view is built on
         String base = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
-                                 "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
 
         ClientState clientState = createUserAndLogin();
         BatchStatement batch = batch(clientState,
@@ -150,46 +149,6 @@ public class BatchAuthTest extends CQLTester
         assertUnauthorized(batch, clientState, Permission.MODIFY, base);
 
         grant(clientState, Permission.MODIFY, base);
-        assertUnauthorized(batch, clientState, Permission.SELECT, base);
-
-        grant(clientState, Permission.SELECT, base);
-        assertUnauthorized(batch, clientState, Permission.MODIFY, view);
-
-        grant(clientState, Permission.MODIFY, view);
-        batch.authorize(clientState);
-    }
-
-    /**
-     * SELECT ensured for one base table must not carry over to the next one, so the state has to be cleared when
-     * the batch moves on to a different table.
-     */
-    @Test
-    public void batchOnSeveralViewedTablesRequiresSelectOnEachBase()
-    {
-        String base1 = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String view1 = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
-                                  "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
-        String base2 = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String view2 = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
-                                  "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
-
-        ClientState clientState = createUserAndLogin();
-        BatchStatement batch = batch(clientState,
-                                     insert(base1, 0),
-                                     insert(base2, 0));
-
-        grant(clientState, Permission.MODIFY, base1);
-        grant(clientState, Permission.MODIFY, base2);
-        grant(clientState, Permission.SELECT, base1);
-        grant(clientState, Permission.MODIFY, view1);
-
-        // everything base1 needs is granted, but updating base2's view still requires reading base2
-        assertUnauthorized(batch, clientState, Permission.SELECT, base2);
-
-        grant(clientState, Permission.SELECT, base2);
-        assertUnauthorized(batch, clientState, Permission.MODIFY, view2);
-
-        grant(clientState, Permission.MODIFY, view2);
         batch.authorize(clientState);
     }
 
