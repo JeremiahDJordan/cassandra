@@ -997,7 +997,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private void registerSignalHandlers()
     {
-        // the handlers are JVM-wide and chain to the previous one, so in-JVM dtests would keep every instance reachable
+        // The handlers are JVM-wide and chain to the previous one, so in-JVM dtests would keep every instance reachable
         if (DTEST_IS_IN_JVM_DTEST.getBoolean())
             return;
 
