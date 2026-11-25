@@ -265,21 +265,26 @@ public class AutoRepairUtils
 
     /**
      * Migrates auto_repair_history and auto_repair_priority entries from the pre-upgrade
-     * host ID to the post-upgrade host ID (NodeId-derived UUID).
-     * No-op if the node was not upgraded or migration already happened.
-     * Called once during AutoRepair.setup(), before repair scheduling begins.
+     * host ID to the post-upgrade host ID (NodeId-derived UUID), which the node takes when the upgrade to TCM completes.
+     * No-op if the node was not upgraded, the upgrade to TCM isn't complete or migration already happened.
+     * Called during AutoRepair.setup(), before repair scheduling begins, and when the upgrade to TCM completes.
+     * Auto-repair is paused on every node while the upgrade to TCM completes (see NEWS.txt). With it running, the move
+     * is best effort: a repair of this node that starts or finishes under the new host ID while the move is queued is
+     * overwritten by it or overwrites it, a record that another node inserts under the new host ID first is kept in
+     * place of the moved one, and another node can remove the old priority entry before it moves.
      */
     public static void migrateAutoRepairHistoryForUpgrade()
     {
         try
         {
-            Directory directory = ClusterMetadata.current().directory;
+            ClusterMetadata metadata = ClusterMetadata.current();
+            Directory directory = metadata.directory;
             NodeId myNodeId = directory.peerId(FBUtilities.getBroadcastAddressAndPort());
             if (myNodeId == null)
                 return;
 
             UUID oldHostId = directory.hostId(myNodeId);
-            UUID newHostId = myNodeId.toUUID();
+            UUID newHostId = StorageService.hostId(metadata, myNodeId);
 
             if (oldHostId.equals(newHostId))
             {
@@ -300,13 +305,22 @@ public class AutoRepairUtils
                         if (entry.hostId.equals(oldHostId))
                         {
                             // Insert new entry with the post-upgrade host ID, preserving timestamps
-                            insertNewRepairHistory(repairType, newHostId, entry.lastRepairStartTime, entry.lastRepairFinishTime);
-                            // Update start timestamp and repair turn to match the original entry
-                            if (entry.repairTurn != null)
-                                updateStartAutoRepairHistory(repairType, newHostId, entry.lastRepairStartTime, RepairTurn.valueOf(entry.repairTurn));
-                            // Delete the old entry
-                            deleteAutoRepairHistory(repairType, oldHostId);
-                            logger.info("Migrated auto_repair_history for repair type {} from {} to {}", repairType, oldHostId, newHostId);
+                            if (insertNewRepairHistory(repairType, newHostId, entry.lastRepairStartTime, entry.lastRepairFinishTime))
+                            {
+                                // Update start timestamp and repair turn to match the original entry
+                                if (entry.repairTurn != null)
+                                    updateStartAutoRepairHistory(repairType, newHostId, entry.lastRepairStartTime, RepairTurn.valueOf(entry.repairTurn));
+                                if (entry.forceRepair)
+                                    setForceRepair(repairType, newHostId);
+                                // Delete the old entry
+                                deleteAutoRepairHistory(repairType, oldHostId);
+                                logger.info("Migrated auto_repair_history for repair type {} from {} to {}", repairType, oldHostId, newHostId);
+                            }
+                            else
+                            {
+                                logger.warn("Could not migrate auto_repair_history for repair type {} from {} to {}, a restart retries it while the old record exists",
+                                            repairType, oldHostId, newHostId);
+                            }
                             break;
                         }
                     }
@@ -316,13 +330,13 @@ public class AutoRepairUtils
                 Set<UUID> priorityIds = getPriorityHostIds(repairType);
                 if (priorityIds.contains(oldHostId))
                 {
-                    removePriorityStatus(repairType, oldHostId);
                     SetSerializer<UUID> serializer = SetSerializer.getInstance(UUIDSerializer.instance, UTF8Type.instance.comparatorSet);
                     addPriorityHost.execute(QueryState.forInternalCalls(),
                                            QueryOptions.forInternalCalls(internalQueryCL,
                                                                          Lists.newArrayList(serializer.serialize(Collections.singleton(newHostId)),
                                                                                             ByteBufferUtil.bytes(repairType.toString()))),
                                            Dispatcher.RequestTime.forImmediateExecution());
+                    removePriorityStatus(repairType, oldHostId);
                     logger.info("Migrated auto_repair_priority for repair type {} from {} to {}", repairType, oldHostId, newHostId);
                 }
             }
@@ -1182,7 +1196,10 @@ public class AutoRepairUtils
         logger.info("Auto repair finished for {}", myId);
     }
 
-    public static void insertNewRepairHistory(RepairType repairType, UUID hostId, long startTime, long finishTime)
+    /**
+     * @return true if the record was inserted or already existed, false if the insert failed
+     */
+    public static boolean insertNewRepairHistory(RepairType repairType, UUID hostId, long startTime, long finishTime)
     {
         try
         {
@@ -1210,10 +1227,12 @@ public class AutoRepairUtils
             {
                 logger.info("Record exists, no need to insert again for host id: {}", hostId);
             }
+            return true;
         }
         catch (Exception e)
         {
             logger.error("Exception in inserting new repair history:", e);
+            return false;
         }
     }
 

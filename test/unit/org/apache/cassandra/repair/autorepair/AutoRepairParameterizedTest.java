@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -53,6 +54,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.LocalStrategy;
@@ -332,6 +334,49 @@ public class AutoRepairParameterizedTest extends CQLTester
                                           AutoRepairUtils.getPriorityHosts(repairType).size(), 0), 0, AutoRepairUtils.getPriorityHosts(repairType).size());
         assertEquals(prevCount, state.getTotalMVTablesConsideredForRepair());
         assertEquals(prevMetricsCount, AutoRepairMetricsManager.getMetrics(repairType).totalMVTablesConsideredForRepair.getValue());
+    }
+
+    @Test
+    public void testRepairFinishesUnderHostIdTakenDuringRepair()
+    {
+        UUID myId = SystemKeyspace.getLocalHostId();
+        UUID newId = UUID.randomUUID();
+        AutoRepairService.instance.getAutoRepairConfig().setRepairMinInterval(repairType, "0s");
+        AutoRepairUtils.addPriorityHosts(repairType, Sets.newHashSet(FBUtilities.getBroadcastAddressAndPort()));
+        AutoRepair.instance.repairStates.put(repairType, autoRepairState);
+        when(autoRepairState.getRepairRunnable(Mockito.any(), Mockito.any(), Mockito.any(), anyBoolean())).thenReturn(repairRunnable);
+        doAnswer(invocation -> {
+            invocation.getArgument(0, ProgressListener.class).progress("test", new ProgressEvent(ProgressEventType.COMPLETE, 0, 0));
+            return null;
+        }).when(repairRunnable).addProgressListener(Mockito.any());
+        AtomicBoolean hostIdChanged = new AtomicBoolean();
+        doAnswer(invocation -> {
+            // after the priority removal, the upgrade to TCM gives the node another host id and moves its history there
+            if (hostIdChanged.compareAndSet(false, true))
+            {
+                SystemKeyspace.setLocalHostId(newId);
+                AutoRepairUtils.insertNewRepairHistory(repairType, newId,
+                                                       AutoRepairUtils.getLastRepairStartTimeForNode(repairType, myId),
+                                                       AutoRepairUtils.getLastRepairFinishTimeForNode(repairType, myId));
+                AutoRepairUtils.deleteAutoRepairHistory(repairType, myId);
+            }
+            return null;
+        }).when(autoRepairState).setFailedTokenRangesCount(Mockito.anyInt());
+
+        try
+        {
+            AutoRepair.instance.repair(repairType);
+        }
+        finally
+        {
+            SystemKeyspace.setLocalHostId(myId);
+        }
+
+        assertTrue(hostIdChanged.get());
+        assertEquals(Collections.emptySet(), AutoRepairUtils.getPriorityHostIds(repairType));
+        long startTime = AutoRepairUtils.getLastRepairStartTimeForNode(repairType, newId);
+        assertTrue(startTime > 0);
+        assertTrue(AutoRepairUtils.getLastRepairFinishTimeForNode(repairType, newId) >= startTime);
     }
 
     @Test

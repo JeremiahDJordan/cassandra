@@ -100,7 +100,7 @@ public class AutoRepair
     protected static BiConsumer<Long, TimeUnit> sleepFunc = Uninterruptibles::sleepUninterruptibly;
 
     @VisibleForTesting
-    public boolean isSetupDone = false;
+    public volatile boolean isSetupDone = false;
     public static AutoRepair instance = new AutoRepair();
 
     public volatile boolean isShutDown = false;
@@ -147,6 +147,9 @@ public class AutoRepair
                 TimeUnit.SECONDS);
             }
             isSetupDone = true;
+            // UpgradeMigrationListener migrates only once setup is done, so an upgrade to TCM that completed since the
+            // migration above is migrated here
+            AutoRepairUtils.migrateAutoRepairHistoryForUpgrade();
         }
     }
 
@@ -285,7 +288,7 @@ public class AutoRepair
                 // every cycle. Do not record it as finished, as that would make the failed run look successful.
                 try
                 {
-                    AutoRepairUtils.resetForcedRepair(repairType, myId);
+                    AutoRepairUtils.resetForcedRepair(repairType, currentHostId(myId));
                 }
                 catch (Exception resetError)
                 {
@@ -550,7 +553,7 @@ public class AutoRepair
         if (turn == MY_TURN_DUE_TO_PRIORITY)
         {
             logger.info("Remove current host from priority list");
-            AutoRepairUtils.removePriorityStatus(repairType, myId);
+            AutoRepairUtils.removePriorityStatus(repairType, currentHostId(myId));
         }
         long repairScheduleElapsedInMillis = timeFunc.get() - startTimeInMillis;
         if (repairScheduleElapsedInMillis < SLEEP_IF_REPAIR_FINISHES_QUICKLY.toMilliseconds())
@@ -581,7 +584,14 @@ public class AutoRepair
         repairState.setLastRepairFinishTime(timeFunc.get());
         repairState.setRepairInProgress(false);
 
-        AutoRepairUtils.updateFinishAutoRepairHistory(repairType, myId, timeFunc.get(), turn == MY_TURN_FORCE_REPAIR);
+        AutoRepairUtils.updateFinishAutoRepairHistory(repairType, currentHostId(myId), timeFunc.get(), turn == MY_TURN_FORCE_REPAIR);
+    }
+
+    // the upgrade to TCM can move the node's history and priority to another host id while it repairs
+    private static UUID currentHostId(UUID myId)
+    {
+        UUID hostId = Nodes.local().get().getHostId();
+        return hostId != null ? hostId : myId;
     }
 
     public AutoRepairState getRepairState(AutoRepairConfig.RepairType repairType)

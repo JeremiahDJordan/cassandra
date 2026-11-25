@@ -23,8 +23,11 @@ import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.repair.autorepair.AutoRepair;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -60,6 +63,9 @@ public class UpgradeMigrationListener implements ChangeListener
                 // * during CMS initialization for a brand new cluster iff the local node is the first CMS member
                 logger.info("Initialized CMS, updating local host id to {}", localId);
                 SystemKeyspace.setLocalHostId(localId.toUUID());
+                // the auto-repair history of the node moves to the host id it is known by from now on
+                if (AutoRepair.instance.isSetupDone)
+                    ScheduledExecutors.optionalTasks.execute(AutoRepairUtils::migrateAutoRepairHistoryForUpgrade);
                 if (Gossiper.instance.isEnabled())
                 {
                     Gossiper.instance.mergeNodeToGossip(localId, next);

@@ -375,6 +375,12 @@ Upgrading
       in system.paxos, such as from before the switch to HCD_1.
     - In CASSANDRA_4 and HCD_1, new column masks are refused: Cassandra 4.1 and HCD 1 have none. Drop the masks of
       existing tables before rolling back to those versions, which read the masked columns unmasked.
+    - Nodes upgraded from Cassandra 5.0 or DataStax 5.0 keep their host ids until `nodetool cms initialize`, which
+      gives each node a host id derived from its node id, and auto-repair moves the node's history and priority to
+      it then. Pause auto-repair on every node first, for each repair type it runs
+      (`nodetool setautorepairconfig -t <repair type> enabled false`), and let the repairs that are running finish.
+      Resume it (`enabled true`) once every node has applied the initialization. A repair that runs during the move
+      can lose its history, or its priority, and be repeated or delayed.
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor to 0 until every node runs
       this version or later: earlier DataStax versions recognize the option but reject 0. Apache Cassandra versions
       before 6.0-alpha3 and 5.0.10 don't recognize the option at all: don't set it while such nodes can be in the
