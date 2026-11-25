@@ -401,7 +401,7 @@ public enum Verb
     DICTIONARY_UPDATE_REQ           (172, P1, rpcTimeout, MISC, () -> CompressionDictionaryUpdateMessage.serializer, () -> CompressionDictionaryUpdateVerbHandler.instance, DICTIONARY_UPDATE_RSP ),
 
     // generic failure response
-    FAILURE_RSP            (99,  P0, noTimeout,       REQUEST_RESPONSE,  () -> RequestFailure.serializer,            RESPONSE_HANDLER                             ),
+    FAILURE_RSP            (99,  P0, noTimeout,       REQUEST_RESPONSE,  () -> RequestFailure.serializer,            CustomResponseVerbHandlerProvider.instance   ),
 
     // dummy verbs
     _TRACE                 (30,  P1, rpcTimeout,      TRACING,           () -> NoPayload.serializer,                 () -> null                                                     ),
@@ -546,7 +546,7 @@ public enum Verb
     // this is a little hacky, but reduces the number of parameters up top
     public boolean isManagedResponse()
     {
-        return handler == RESPONSE_HANDLER;
+        return handler == RESPONSE_HANDLER || handler == CustomResponseVerbHandlerProvider.instance;
     }
 
     public boolean isResponse()
