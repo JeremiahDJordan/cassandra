@@ -91,15 +91,18 @@ public class LegacyAbstractCompactionStrategyTest
     public void testGetNextBackgroundTaskDoesNotBlock(String table)
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(table);
-        CompactionStrategy strategy = cfs.getCompactionStrategyContainer()
-                                         .getStrategies(false, null)
-                                         .get(0);
 
         // Add 4 sstables
         for (int i = 1; i <= 4; i++)
         {
             insertKeyAndFlush(table, i);
         }
+
+        // looked up after the flushes, which reload the strategies if the keyspace's placements invalidated the disk
+        // boundaries since the table was created
+        CompactionStrategy strategy = cfs.getCompactionStrategyContainer()
+                                         .getStrategies(false, null)
+                                         .get(0);
 
         // Check they are returned on the next background task
         Collection<AbstractCompactionTask> tasks = strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds());
