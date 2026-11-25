@@ -58,6 +58,7 @@ public class BatchTest
     {
         // Set batch sizes for guardrails to the same values as in Apache
         // Needed for testOversizedBatch()
+        DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setBatchSizeWarnThresholdInKiB(5);
         DatabaseDescriptor.setBatchSizeFailThresholdInKiB(50);
         cassandra = ServerTestUtils.startEmbeddedCassandraService();
