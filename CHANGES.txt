@@ -105,6 +105,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Sort the sets and maps returned by Java user-defined functions and aggregates (CASSANDRA-XXXXX)
  * The empty literal {} for a descending frozen map clustering column fails with ClassCastException (CASSANDRA-XXXXX)
  * Retry a failed commit log sync from the marker it reserved (CASSANDRA-XXXXX)
  * Skip the fields of references in the strong reference leak scan (CASSANDRA-XXXXX)
