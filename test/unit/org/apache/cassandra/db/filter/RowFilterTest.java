@@ -378,20 +378,24 @@ public class RowFilterTest
         assertTrue(filter.isMutableIntersection());
 
         ColumnMetadata s = metadata.getColumn(new ColumnIdentifier("s", true));
-        RowFilter.Expression containsOne = new RowFilter.SimpleExpression(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
-        filter = filter.withNewExpressions(Collections.singletonList(containsOne));
+        builder = RowFilter.builder(false);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
         assertFalse(filter.isMutableIntersection());
 
-        // Two expressions against the same multi-cell collection column target different cells, which can be split 
+        // Two expressions against the same multi-cell collection column target different cells, which can be split
         // across replicas just like two different columns, so this is a mutable intersection.
-        RowFilter.Expression containsTwo = new RowFilter.SimpleExpression(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
-        filter = filter.withNewExpressions(ImmutableList.of(containsOne, containsTwo));
+        builder = RowFilter.builder(false);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
         assertTrue(filter.isMutableIntersection());
 
         ColumnMetadata fs = metadata.getColumn(new ColumnIdentifier("fs", true));
-        RowFilter.Expression frozenEqOne = new RowFilter.SimpleExpression(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
-        RowFilter.Expression frozenEqTwo = new RowFilter.SimpleExpression(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
-        filter = filter.withNewExpressions(ImmutableList.of(frozenEqOne, frozenEqTwo));
+        builder = RowFilter.builder(false);
+        builder.add(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        builder.add(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
         assertFalse(filter.isMutableIntersection());
     }
 

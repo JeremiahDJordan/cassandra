@@ -190,10 +190,10 @@ public class FileUtilsTest
     @Test
     public void testFolderSizeWithoutHardLinks() throws Exception
     {
-        File folder = createFolder(Paths.get(DatabaseDescriptor.getAllDataFileLocations()[0], "testFolderSizeWithoutHardLinks"));
+        File folder = createFolder(DatabaseDescriptor.getAllDataFileLocations()[0], "testFolderSizeWithoutHardLinks");
         folder.deleteOnExit();
 
-        File childFolder = createFolder(Paths.get(folder.path(), "child"));
+        File childFolder = createFolder(folder, "child");
 
         File linked = createFile(new File(folder, "001"), 10000);
         File notLinked = createFile(new File(folder, "002"), 1000);

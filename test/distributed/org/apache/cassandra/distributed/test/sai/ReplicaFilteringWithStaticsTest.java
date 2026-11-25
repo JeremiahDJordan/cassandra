@@ -232,7 +232,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         String table = "index_query_range_tombstone";
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 boolean, v1 set<int>, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(pk1) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         // node 2 has the stale element, node 1 has the range tombstone and the new row
@@ -263,7 +263,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 boolean, v1 set<int>, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(pk1) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, pk1, ck0, v1) VALUES (1, 2, false, {1}) USING TIMESTAMP 1"));
@@ -289,7 +289,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // x, not pk1, is indexed here, so a fully specified partition key can still use the index for
         // row filtering within that one partition, without turning the read into a multi-partition scan.
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         // node 2 has the stale element, node 1 has the range tombstone and the new row
@@ -315,7 +315,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // x, not pk1, is indexed here, so the fully specified partition key plus clustering range can
         // still use the index for row filtering within that one partition and clustering slice.
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         // node 2 has the stale element, node 1 has the range tombstone and the new row
@@ -338,7 +338,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         String table = "index_query_boundary_markers";
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 int, v1 set<int>, x int, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         // node 2 has a stale element in each of two adjoining ranges deleted on node 1
@@ -371,7 +371,7 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         String table = "index_query_overlapping_boundary_markers";
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 int, v1 set<int>, x int, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
         disableCompaction(CLUSTER, KEYSPACE, table);
 
         // node 2 has a stale element inside the overlap of two ranges deleted on node 1

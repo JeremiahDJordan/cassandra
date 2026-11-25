@@ -32,6 +32,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -78,12 +79,12 @@ public class ConsensusMigrationMutationHelperTest extends CQLTester
 
         // binding by offset produces the same result as rebasing the original mutation (the path taken before normalisation)
         PartitionUpdate offset = completeWrite(update, original, new TxnWrite.TimeOffsetHeaderDeserializer(EXECUTE_AT_TIMESTAMP, EXECUTE_AT_NOW_IN_SEC));
-        PartitionUpdate rebased = new PartitionUpdate.Builder(original, 0).updateTimesForAccord(EXECUTE_AT_TIMESTAMP, EXECUTE_AT_NOW_IN_SEC).build();
+        PartitionUpdate rebased = new BTreePartitionUpdate.Builder(BTreePartitionUpdate.asBTreeUpdate(original), 0).updateTimesForAccord(EXECUTE_AT_TIMESTAMP, EXECUTE_AT_NOW_IN_SEC).build();
         assertEquivalent(rebased, offset);
 
         // and both are bound to the execution time
         int checked = 0;
-        for (Row row : offset)
+        for (Row row : offset.rows())
         {
             LivenessInfo liveness = row.primaryKeyLivenessInfo();
             if (!liveness.isEmpty())

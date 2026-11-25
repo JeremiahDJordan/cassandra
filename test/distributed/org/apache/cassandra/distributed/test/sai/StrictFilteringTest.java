@@ -649,7 +649,7 @@ public class StrictFilteringTest extends TestBaseImpl
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(KEYS(km)) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(VALUES(km)) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(s) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         // the elements of a non-frozen collection are separate cells, so each replica only holds part of the collection
         CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s.split_elements_sai SET m = m + {1:10}, km = km + {1:10}, s = s + {1} WHERE pk = 0"));
@@ -670,7 +670,7 @@ public class StrictFilteringTest extends TestBaseImpl
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.probe_split_map_unindexed (k int PRIMARY KEY, a int, m map<int, int>) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.probe_split_map_unindexed(a) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.probe_split_map_unindexed(k, a) VALUES (0, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
         CLUSTER.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();
@@ -687,7 +687,7 @@ public class StrictFilteringTest extends TestBaseImpl
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.unindexed_set (k int PRIMARY KEY, a int, s set<int>) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.unindexed_set(a) USING 'sai'"));
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.unindexed_set(k, a) VALUES (0, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
         CLUSTER.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();

@@ -24,7 +24,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.test.sai.SAIUtil.waitForIndexQueryable;
+import static org.apache.cassandra.distributed.test.sai.SAIUtil.waitForIndexQueryableOnAllNodes;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -62,7 +62,7 @@ public class BetweenInversionTest extends TestBaseImpl
             cluster.schemaChange("CREATE TABLE ks.t2 (pk0 int, pk1 int, ck int, v int, PRIMARY KEY ((pk0, pk1), ck))");
             cluster.schemaChange("CREATE INDEX t2_pk1 ON ks.t2 (pk1) USING 'SAI'");
             cluster.schemaChange("CREATE INDEX t2_v ON ks.t2 (v) USING 'SAI'");
-            waitForIndexQueryable(cluster, "ks");
+            waitForIndexQueryableOnAllNodes(cluster, "ks");
 
             cluster.coordinator(1).execute("INSERT INTO ks.t2 (pk0, pk1, ck, v) VALUES (0, 1, 0, 1)", ConsistencyLevel.ALL);
             cluster.coordinator(1).execute("INSERT INTO ks.t2 (pk0, pk1, ck, v) VALUES (0, 2, 0, 2)", ConsistencyLevel.ALL);
@@ -81,7 +81,7 @@ public class BetweenInversionTest extends TestBaseImpl
 
             cluster.schemaChange("CREATE TABLE ks.t3 (pk0 int, pk1 int, ck int, v int, PRIMARY KEY ((pk0, pk1), ck)) WITH CLUSTERING ORDER BY (ck DESC)");
             cluster.schemaChange("CREATE INDEX t3_ck ON ks.t3 (ck) USING 'SAI'");
-            waitForIndexQueryable(cluster, "ks");
+            waitForIndexQueryableOnAllNodes(cluster, "ks");
 
             cluster.coordinator(1).execute("INSERT INTO ks.t3 (pk0, pk1, ck, v) VALUES (0, 1, 1, 1)", ConsistencyLevel.ALL);
             cluster.coordinator(1).execute("INSERT INTO ks.t3 (pk0, pk1, ck, v) VALUES (0, 2, 2, 2)", ConsistencyLevel.ALL);
