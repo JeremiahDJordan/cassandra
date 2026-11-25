@@ -308,6 +308,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
                          .setSerializationHeader(serializationHeader())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
+                         .setCompressionDictionaryManager(realm.compressionDictionaryManager())
                          .build(txn, realm);
     }
 

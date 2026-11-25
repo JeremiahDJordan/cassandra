@@ -111,6 +111,7 @@ public class SplittingSizeTieredCompactionWriter extends CompactionAwareWriter
                          .setSerializationHeader(serializationHeader())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
+                         .setCompressionDictionaryManager(realm.compressionDictionaryManager())
                          .build(txn, realm);
     }
 

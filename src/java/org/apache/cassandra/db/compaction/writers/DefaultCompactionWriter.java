@@ -73,6 +73,7 @@ public class DefaultCompactionWriter extends CompactionAwareWriter
                          .setSerializationHeader(serializationHeader())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
+                         .setCompressionDictionaryManager(realm.compressionDictionaryManager())
                          .build(txn, realm);
     }
 
