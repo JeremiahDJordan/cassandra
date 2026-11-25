@@ -108,8 +108,9 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
 
                     StartupMessage startup = (StartupMessage) Message.Decoder.decodeMessage(ctx.channel(), inbound);
                     InetAddress remoteAddress = ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress();
-                    final ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(remoteAddress);
 
+                    // the allocator is referenced only for a pipeline that is configured, which releases it when the
+                    // channel closes
                     boolean modernPipeline = inbound.header.version.isGreaterOrEqualTo(ProtocolVersion.V5);
                     if (!modernPipeline)
                     {
@@ -117,7 +118,7 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                         // the capacity obtained from allocator for the STARTUP message
                         // is released when flushed by the legacy dispatcher/flusher so
                         // there's no need to explicitly release that here either.
-                        configurator.configureLegacyPipeline(ctx, allocator);
+                        configurator.configureLegacyPipeline(ctx, ClientResourceLimits.getAllocatorForEndpoint(remoteAddress));
                     }
 
                     // Count the STARTUP request. This path processes STARTUP directly rather than
@@ -130,12 +131,15 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     Dispatcher.processInit(serverConnection, startup).addCallback((response, error) -> {
                         if (error == null)
                         {
+                            // encoded before the allocator is referenced, so that an encoding failure can't leak it
+                            Envelope encoded = response.encode(version, streamId);
                             ChannelPromise promise;
                             if (modernPipeline && !(response instanceof ErrorMessage))
                             {
                                 // in this case we need to defer configuring the pipeline until after the response
                                 // has been sent, as the frame encoding specified in v5 should not be applied to
                                 // the STARTUP response.
+                                ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(remoteAddress);
                                 allocator.allocate(bodySize);
                                 promise = AsyncChannelPromise.withListener(ctx, future -> {
                                     if (future.isSuccess())
@@ -149,6 +153,8 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                                         Throwable cause = future.cause();
                                         if (null == cause)
                                             cause = new ServerError("Unexpected error establishing connection");
+                                        allocator.release(bodySize);
+                                        allocator.release();
                                         logger.warn("Writing response to STARTUP failed, unable to configure pipeline", cause);
                                         ErrorMessage errorMessage = ErrorMessage.fromExceptionNoStreamId(cause);
                                         Envelope errorEnvelope = errorMessage.encode(version, streamId);
@@ -161,13 +167,13 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                             }
                             else
                             {
-                                // A rejected STARTUP doesn't establish the connection, and the client may send another
-                                // STARTUP. V5 framing begins only once STARTUP has succeeded, so this handler and its
-                                // unframed decoder stay in place; switching to the framed pipeline now would turn that
-                                // retry into a corrupt frame and close the connection without a readable error.
+                                // The pipeline is already configured before V5. From V5, a rejected STARTUP doesn't
+                                // establish the connection, and the client may send another STARTUP. V5 framing begins
+                                // only once STARTUP has succeeded, so this handler and its unframed decoder stay in
+                                // place; switching to the framed pipeline now would turn that retry into a corrupt
+                                // frame and close the connection without a readable error.
                                 promise = new VoidChannelPromise(ctx.channel(), false);
                             }
-                            Envelope encoded = response.encode(version, streamId);
                             ctx.writeAndFlush(encoded, promise);
                             logger.debug("Configured pipeline: {}", ctx.pipeline());
                         }
