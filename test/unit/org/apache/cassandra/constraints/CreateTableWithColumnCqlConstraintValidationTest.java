@@ -1328,8 +1328,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -1343,8 +1342,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -1358,8 +1356,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -1373,9 +1370,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getCause().getMessage().contains("can be used only for columns of type"));
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -1389,8 +1384,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("Unrecognized constraint function: not_a_function"));
         }
     }
 
@@ -1445,7 +1439,7 @@ public class CreateTableWithColumnCqlConstraintValidationTest extends CqlConstra
     public void testCreateTableAddConstraintWithCheckOnNonExistingColumn() throws Throwable
     {
         assertThatThrownBy(() -> createTable("CREATE TABLE %s (pk int, ck1 int CHECK ck3 > 5, ck2 text, v int, PRIMARY KEY ((pk),ck1, ck2));"))
-        .hasRootCauseMessage("Constraint ck3 > 5 was not specified on a column it operates on: ck1 but on: ck3")
-        .rootCause().isInstanceOf(InvalidConstraintDefinitionException.class);
+        .hasMessage("Constraint ck3 > 5 was not specified on a column it operates on: ck1 but on: ck3")
+        .isInstanceOf(InvalidConstraintDefinitionException.class);
     }
 }

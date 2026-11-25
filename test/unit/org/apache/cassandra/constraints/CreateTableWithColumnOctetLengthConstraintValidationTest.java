@@ -451,8 +451,7 @@ public class CreateTableWithColumnOctetLengthConstraintValidationTest extends Cq
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -466,8 +465,7 @@ public class CreateTableWithColumnOctetLengthConstraintValidationTest extends Cq
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -481,8 +479,7 @@ public class CreateTableWithColumnOctetLengthConstraintValidationTest extends Cq
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("can be used only for columns of type"));
         }
     }
 
@@ -496,9 +493,7 @@ public class CreateTableWithColumnOctetLengthConstraintValidationTest extends Cq
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getCause().getMessage().contains("Constraint 'pk =' can be used only for columns of type"));
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("Constraint 'pk =' can be used only for columns of type"));
         }
     }
 
@@ -512,8 +507,7 @@ public class CreateTableWithColumnOctetLengthConstraintValidationTest extends Cq
         }
         catch (InvalidRequestException e)
         {
-            assertTrue(e.getCause() instanceof InvalidRequestException);
-            assertTrue(e.getMessage().contains("Error setting schema for test"));
+            assertTrue(e.getMessage().contains("Unrecognized constraint function: not_a_function"));
         }
     }
 
