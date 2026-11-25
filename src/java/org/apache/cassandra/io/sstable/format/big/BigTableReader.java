@@ -202,6 +202,14 @@ public class BigTableReader extends SSTableReaderWithFilter implements IndexSumm
     }
 
     /**
+     * {@link #keyReader(boolean)} through a scan reader, for a pass over all the keys.
+     */
+    public KeyReader keyReaderForScan(boolean detailed) throws IOException
+    {
+        return BigTableKeyReader.createForScan(ifile, rowIndexEntrySerializer, detailed);
+    }
+
+    /**
      * Finds and returns the first key beyond a given token in this SSTable or null if no such key exists.
      */
     @Override

@@ -152,6 +152,22 @@ public class ScanReaderChunkCacheTest extends CQLTester
     }
 
     @Test
+    public void testVerifierWithShallowIndexEntriesBypassesChunkCache()
+    {
+        // row index entries larger than column_index_cache_size are read as shallow entries, from the index file
+        int columnIndexCacheSize = DatabaseDescriptor.getColumnIndexCacheSizeInKiB();
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
+        try
+        {
+            testVerifierBypassesChunkCache();
+        }
+        finally
+        {
+            DatabaseDescriptor.setColumnIndexCacheSizeInKiB(columnIndexCacheSize);
+        }
+    }
+
+    @Test
     public void testKeyReaderForScanBypassesChunkCache() throws IOException
     {
         assertEquals(400, readAll(sstable.keyReaderForScan()));
