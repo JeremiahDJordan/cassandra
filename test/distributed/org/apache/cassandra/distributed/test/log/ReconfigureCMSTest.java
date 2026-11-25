@@ -413,7 +413,7 @@ public class ReconfigureCMSTest extends FuzzTestBase
                                                    DistributedMetadataLogKeyspace.TABLE_NAME);
 
         if (rows.length == 0)
-            return PaxosRepairHistory.empty(METADATA_KEYSPACE_NAME, DistributedMetadataLogKeyspace.TABLE_NAME);
+            return PaxosRepairHistory.empty(MetaStrategy.partitioner);
         assertEquals(1, rows.length);
         //noinspection unchecked
         List<ByteBuffer> points = (List<ByteBuffer>)rows[0][0];
