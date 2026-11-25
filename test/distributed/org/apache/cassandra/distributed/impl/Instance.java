@@ -1007,13 +1007,15 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     public Future<Void> shutdown(boolean runOnExitThreads, boolean shutdownMessagingGracefully)
     {
-        // a drained node has already flushed every keyspace and shut down its flush executors
-        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
-            flush(SchemaKeyspace.metadata().name);
-
         Future<?> future = async((ExecutorService executor) -> {
             Throwable error = null;
             inInstancelogger.warn("Shutting down in thread {}", Thread.currentThread().getName());
+
+            // a drained node has already flushed every keyspace and shut down its flush executors
+            error = parallelRun(error, executor, () -> {
+                if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
+                    flush(SchemaKeyspace.metadata().name);
+            });
 
             error = parallelRun(error, executor, SnapshotManager.instance::close);
 
