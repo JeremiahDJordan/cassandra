@@ -213,6 +213,7 @@ public class SSTableHeaderFixTest
         ColumnMetadata cd = getColDef("regular_c");
         tableMetadata = tableMetadata.unbuild()
                                      .removeRegularOrStaticColumn(cd.name)
+                                     .recordColumnDrop(cd, FBUtilities.timestampMicros())
                                      .addRegularColumn("regular_c", FloatType.instance)
                                      .build();
 
@@ -613,7 +614,7 @@ public class SSTableHeaderFixTest
         File sstable = buildFakeSSTable(dir, 1, cols, true);
 
         SerializationHeader.Component header = readHeader(sstable);
-        assertEquals(Arrays.asList(Int32Type.instance, udtCK), header.getClusteringTypes());
+        assertEquals(Arrays.asList(Int32Type.instance, udtCK), Arrays.asList(header.getClusteringTypes()));
 
         SSTableHeaderFix headerFix = builder().withPath(sstable.toPath())
                                               .build();
@@ -624,7 +625,7 @@ public class SSTableHeaderFixTest
         assertEquals(Sets.newHashSet("pk", "ck2", "regular_b", "static_b"), updatedColumns);
 
         header = readHeader(sstable);
-        assertEquals(Arrays.asList(Int32Type.instance, udtCK.freeze()), header.getClusteringTypes());
+        assertEquals(Arrays.asList(Int32Type.instance, udtCK.freeze()), Arrays.asList(header.getClusteringTypes()));
     }
 
     /**
