@@ -50,7 +50,7 @@ from cqlshlib.formatting import (DEFAULT_DATE_FORMAT, DEFAULT_NANOTIME_FORMAT,
                                  format_by_type)
 from cqlshlib.helptopics import get_html_anchor, get_html_topics
 from cqlshlib.tracing import print_trace, print_trace_session
-from cqlshlib.util import get_file_encoding_bomsize, is_file_secure
+from cqlshlib.util import get_file_encoding_bomsize, is_file_secure, server_error_message
 
 from cqlshlib.cqlshhandling import cqlshruleset as ruleset
 
@@ -1340,8 +1340,7 @@ class Shell(cmd.Cmd):
                     self.describe_element(result)
 
             except CQL_ERRORS as err:
-                err_msg = maybe_ensure_text(err.message if hasattr(err, 'message') else str(err))
-                self.printerr(err_msg.partition("message=")[2].strip('"'))
+                self.printerr(server_error_message(err))
             except Exception:
                 import traceback
                 self.printerr(traceback.format_exc())
