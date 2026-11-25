@@ -222,7 +222,7 @@ public class CompressionDictionaryTrainingFrequencyTest extends CQLTester
                                       index, "test data " + index);
             }
 
-            flush();
+            flush(keyspace(), tableName);
         }
 
         batch++;
