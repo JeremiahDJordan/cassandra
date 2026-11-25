@@ -131,6 +131,7 @@ public abstract class SimulatedAccordCommandStoreTestBase extends CQLTester
     @BeforeClass
     public static void setUpClass()
     {
+        CassandraRelevantProperties.VECTOR_FLOAT_ONLY.setBoolean(false);
         CQLTester.setUpClass();
         DatabaseDescriptor.setIncrementalBackupsEnabled(false);
     }

@@ -271,7 +271,7 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "page_size_threshold                          [-1, -1]      \n" +
     "page_weight_threshold                        [null, null]  \n" +
     "partition_keys_in_select_threshold           [-1, -1]      \n" +
-    "partition_size_threshold                     [null, null]  \n" +
+    "partition_size_threshold                     [null, 100MiB]\n" +
     "partition_tombstones_threshold               [-1, -1]      \n" +
     "query_filters_threshold                      [-1, -1]      \n" +
     "sai_ann_rerank_k_threshold                   [4000, -1]    \n" +
@@ -285,7 +285,7 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "secondary_indexes_per_table_threshold        [-1, -1]      \n" +
     "tables_threshold                             [-1, -1]      \n" +
     "trusted_indexes_per_table_threshold          [-1, -1]      \n" +
-    "vector_dimensions_threshold                  [-1, -1]      \n" +
+    "vector_dimensions_threshold                  [8192, -1]    \n" +
     "zstd_compression_level_threshold             [-1, -1]      \n";
 
     private static final String ALL_THRESHOLDS_GETTER_VERBOSE_OUTPUT =
@@ -330,16 +330,16 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "minimum_timestamp_warn_threshold                  null \n" +
     "offset_rows_fail_threshold                        20000\n" +
     "offset_rows_warn_threshold                        10000\n" +
-    "page_size_fail_threshold                          -1   \n" +
     "page_size_in_bytes_fail_threshold                 null \n" +
     "page_size_in_bytes_warn_threshold                 null \n" +
+    "page_size_fail_threshold                          -1   \n" +
     "page_size_warn_threshold                          -1   \n" +
     "page_weight_fail_threshold                        null \n" +
     "page_weight_warn_threshold                        null \n" +
     "partition_keys_in_select_fail_threshold           -1   \n" +
     "partition_keys_in_select_warn_threshold           -1   \n" +
     "partition_size_fail_threshold                     null \n" +
-    "partition_size_warn_threshold                     null \n" +
+    "partition_size_warn_threshold                     100MiB \n" +
     "partition_tombstones_fail_threshold               -1   \n" +
     "partition_tombstones_warn_threshold               -1   \n" +
     "query_filters_fail_threshold                      -1   \n" +
@@ -366,7 +366,7 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "tables_warn_threshold                             -1   \n" +
     "trusted_indexes_per_table_fail_threshold          -1   \n" +
     "trusted_indexes_per_table_warn_threshold          -1   \n" +
-    "vector_dimensions_fail_threshold                  -1   \n" +
+    "vector_dimensions_fail_threshold                  8192 \n" +
     "vector_dimensions_warn_threshold                  -1   \n" +
     "zstd_compression_level_fail_threshold             -1   \n" +
     "zstd_compression_level_warn_threshold             -1   \n";

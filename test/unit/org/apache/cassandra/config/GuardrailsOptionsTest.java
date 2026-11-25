@@ -26,8 +26,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
 /**
- * Tests the guardrail thresholds a {@code cassandra.yaml} can carry, which {@link GuardrailsOptions} validates on
- * construction. See CASSANDRA-21517 for the treatment of zero.
+ * Tests the guardrail thresholds a {@code cassandra.yaml} can carry, which {@link GuardrailsOptions#validate()}
+ * checks. See CASSANDRA-21517 for the treatment of zero.
  */
 public class GuardrailsOptionsTest
 {
@@ -35,6 +35,13 @@ public class GuardrailsOptionsTest
     public static void setupDatabaseDescriptor()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    private static GuardrailsOptions validated(Config config)
+    {
+        GuardrailsOptions options = new GuardrailsOptions(config);
+        options.validate();
+        return options;
     }
 
     @Test
@@ -48,7 +55,7 @@ public class GuardrailsOptionsTest
         config.partition_size_fail_threshold = new DataStorageSpec.LongBytesBound("0B");
         config.column_value_size_warn_threshold = new DataStorageSpec.LongBytesBound("0B");
 
-        GuardrailsOptions options = new GuardrailsOptions(config);
+        GuardrailsOptions options = validated(config);
 
         assertEquals(0, options.getTablesFailThreshold());
         assertEquals(0, options.getKeyspacesWarnThreshold());
@@ -65,7 +72,7 @@ public class GuardrailsOptionsTest
         config.tables_fail_threshold = -1;
         config.partition_size_fail_threshold = null;
 
-        GuardrailsOptions options = new GuardrailsOptions(config);
+        GuardrailsOptions options = validated(config);
 
         assertEquals(-1, options.getTablesFailThreshold());
         assertNull(options.getPartitionSizeFailThreshold());
@@ -77,7 +84,7 @@ public class GuardrailsOptionsTest
         Config config = new Config();
         config.tables_fail_threshold = -2;
 
-        Assertions.assertThatThrownBy(() -> new GuardrailsOptions(config))
+        Assertions.assertThatThrownBy(() -> validated(config))
                   .isInstanceOf(IllegalArgumentException.class)
                   .hasMessageContaining("negative values are not allowed, outside of -1 which disables the guardrail");
     }
@@ -86,24 +93,24 @@ public class GuardrailsOptionsTest
     public void testPageSizeInBytesThresholds()
     {
         Config config = new Config();
-        GuardrailsOptions options = new GuardrailsOptions(config);
+        GuardrailsOptions options = validated(config);
         assertNull(options.getPageSizeInBytesWarnThreshold());
         assertNull(options.getPageSizeInBytesFailThreshold());
 
         config.page_size_in_bytes_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
         config.page_size_in_bytes_fail_threshold = new DataStorageSpec.LongBytesBound("1MiB");
-        options = new GuardrailsOptions(config);
+        options = validated(config);
         assertEquals(1024, options.getPageSizeInBytesWarnThreshold().toBytes());
         assertEquals(1048576, options.getPageSizeInBytesFailThreshold().toBytes());
 
         config.page_size_in_bytes_warn_threshold = new DataStorageSpec.LongBytesBound("0B");
         config.page_size_in_bytes_fail_threshold = new DataStorageSpec.LongBytesBound("0B");
-        options = new GuardrailsOptions(config);
+        options = validated(config);
         assertEquals(0, options.getPageSizeInBytesWarnThreshold().toBytes());
         assertEquals(0, options.getPageSizeInBytesFailThreshold().toBytes());
 
         config.page_size_in_bytes_warn_threshold = new DataStorageSpec.LongBytesBound("1B");
-        Assertions.assertThatThrownBy(() -> new GuardrailsOptions(config))
+        Assertions.assertThatThrownBy(() -> validated(config))
                   .isInstanceOf(IllegalArgumentException.class)
                   .hasMessageContaining("page_size_in_bytes_warn_threshold should be lower than the fail threshold");
     }

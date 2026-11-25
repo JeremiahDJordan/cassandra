@@ -288,7 +288,8 @@ public class RowsTest
             {
                 Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, false);
                 Assert.assertNotNull(purged);
-                Assert.assertEquals(purged.dataSize(), row.liveDataSize(readNow));
+                // the size of a trie-backed row leaves out its keys and cell paths
+                Assert.assertEquals(BTreeRow.asBTreeRow(purged).dataSize(), row.liveDataSize(readNow));
                 Assert.assertEquals(purged.liveDataSize(readNow), row.liveDataSize(readNow));
             }
         }
@@ -320,7 +321,7 @@ public class RowsTest
             if (!deleted)
             {
                 for (long readNow : new long[]{ now, now + 10 })
-                    Assert.assertEquals(row.purge(DeletionPurger.PURGE_ALL, readNow, false).dataSize(), row.liveDataSize(readNow));
+                    Assert.assertEquals(BTreeRow.asBTreeRow(row.purge(DeletionPurger.PURGE_ALL, readNow, false)).dataSize(), row.liveDataSize(readNow));
             }
 
             Assert.assertEquals(deleted ? 0 : deletion.dataSize() + live.dataSize() + expiring.dataSize(), data.liveDataSize(now));

@@ -97,6 +97,7 @@ public class BtiTableWriterResetAndTruncateTest extends CQLTester
 
     private SSTableFormat<?, ?> savedFormat;
     private Config.DiskAccessMode savedIndexAccessMode;
+    private Config.DiskAccessMode savedBackgroundWriteAccessMode;
     private int savedColumnIndexSizeInKiB;
 
     @Before
@@ -104,10 +105,13 @@ public class BtiTableWriterResetAndTruncateTest extends CQLTester
     {
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         savedIndexAccessMode = DatabaseDescriptor.getIndexAccessMode();
+        savedBackgroundWriteAccessMode = DatabaseDescriptor.getBackgroundWriteDiskAccessMode();
         savedColumnIndexSizeInKiB = DatabaseDescriptor.getColumnIndexSizeInKiB();
         DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
         // read plain index files through the chunk cache (encrypted ones always are)
         DatabaseDescriptor.setIndexAccessMode(Config.DiskAccessMode.standard);
+        // mark() and resetAndTruncate() need buffered writes
+        DatabaseDescriptor.setBackgroundWriteDiskAccessMode(Config.DiskAccessMode.standard);
         // index every row, so that every partition gets a row index
         DatabaseDescriptor.setColumnIndexSizeInKiB(0);
     }
@@ -118,6 +122,7 @@ public class BtiTableWriterResetAndTruncateTest extends CQLTester
         Ref.setOnLeak(null);
         DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
         DatabaseDescriptor.setIndexAccessMode(savedIndexAccessMode);
+        DatabaseDescriptor.setBackgroundWriteDiskAccessMode(savedBackgroundWriteAccessMode);
         DatabaseDescriptor.setColumnIndexSizeInKiB(savedColumnIndexSizeInKiB);
     }
 
