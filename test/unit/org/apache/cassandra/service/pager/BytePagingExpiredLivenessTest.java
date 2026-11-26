@@ -87,7 +87,7 @@ public class BytePagingExpiredLivenessTest extends CQLTester
         {
             String cql = String.format("SELECT COUNT(*) FROM %s.%s WHERE pk = 0", KEYSPACE, currentTable());
             SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(cql).prepare(ClientState.forInternalCalls());
-            QueryPager pager = statement.getPager(statement.getQuery(QueryOptions.DEFAULT, READ_NOW_IN_SEC), QueryOptions.DEFAULT);
+            QueryPager pager = statement.getPager(statement.getQuery(QueryOptions.DEFAULT, READ_NOW_IN_SEC), QueryOptions.DEFAULT, ClientState.forInternalCalls());
             try (ReadExecutionController controller = pager.executionController();
                  PartitionIterator partitions = pager.fetchPageInternal(PageSize.NONE, controller))
             {

@@ -37,6 +37,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
@@ -45,7 +46,6 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.transport.Dispatcher;
@@ -58,7 +58,6 @@ import org.apache.cassandra.transport.messages.ExecuteMessage;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
@@ -66,6 +65,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class GuardrailPageSizeInBytesTest extends ThresholdTester
 {
+    private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
+
     private PageSize previousSubPageSize;
     private int previousRowWarn;
     private int previousRowFail;
@@ -101,6 +102,7 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
         guardrails().setPageSizeThreshold(previousRowWarn, previousRowFail);
         guardrails().setPageSizeInBytesThreshold(null, null);
         DatabaseDescriptor.setAggregationSubPageSize(previousSubPageSize);
+        MessagingService.instance().versions.reset(PEER);
         ClusterMetadata metadata = ClusterMetadata.current();
         if (!metadata.directory.equals(previousDirectory))
             ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(previousDirectory).build().metadata));
@@ -199,11 +201,11 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
             authenticate(client);
-            for (String oldVersion : new String[]{ "4.0.20", "4.1.11", "5.0.8" })
+            for (int oldVersion : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50 })
             {
                 for (boolean usePrepared : new boolean[]{ false, true })
                 {
-                    setPeerVersion(NodeVersion.CURRENT);
+                    setPeerVersion(MessagingService.current_version);
                     String query = formatQuery("SELECT * FROM %s WHERE k = ? LIMIT 4");
                     ResultMessage.Prepared prepared = client.prepare(query);
                     ResultMessage.Rows first = rows(client.execute(request(query, prepared, usePrepared, 1, null)));
@@ -211,7 +213,7 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
                     PagingState state = first.result.metadata.getPagingState();
                     assertThat(state).isNotNull();
 
-                    setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+                    setPeerVersion(oldVersion);
                     ResultMessage.Rows second = rows(client.execute(request(query, prepared, usePrepared, 1, state)));
                     assertClustering(second, 1, 2);
                     assertFallbackWarning(second, 2);
@@ -234,7 +236,7 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
     @Test
     public void testFallbackWithZeroDisabledAndExcludedRowGuardrails() throws Throwable
     {
-        setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion("5.0.8")));
+        setPeerVersion(MessagingService.VERSION_50);
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
             authenticate(client);
@@ -267,7 +269,7 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
     {
         guardrails().setPageSizeThreshold(-1, 2);
         guardrails().setPageSizeInBytesThreshold(null, "0B");
-        setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion("5.0.8")));
+        setPeerVersion(MessagingService.VERSION_50);
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
             authenticate(client);
@@ -352,14 +354,14 @@ public class GuardrailPageSizeInBytesTest extends ThresholdTester
         assertThat(page.getWarnings()).noneSatisfy(warning -> assertThat(warning).contains("Guardrail"));
     }
 
-    private static void setPeerVersion(NodeVersion version)
+    private static void setPeerVersion(int messagingVersion)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        InetAddressAndPort endpoint = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
-        NodeId peer = metadata.directory.peerId(endpoint);
-        Directory directory = peer == null
-                              ? metadata.directory.with(new NodeAddresses(endpoint), new Location("dc1", "rack1"), version)
-                              : metadata.directory.withNodeVersion(peer, version);
-        ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        if (metadata.directory.peerId(PEER) == null)
+        {
+            Directory directory = metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT);
+            ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        }
+        MessagingService.instance().versions.set(PEER, messagingVersion);
     }
 }
