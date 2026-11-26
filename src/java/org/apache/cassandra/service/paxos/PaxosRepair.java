@@ -59,7 +59,6 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
@@ -70,8 +69,8 @@ import org.apache.cassandra.service.MutatorProvider;
 import org.apache.cassandra.service.paxos.PaxosPropose.Superseded;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
@@ -764,41 +763,40 @@ public class PaxosRepair extends AbstractPaxosRepair
         return SKIP_VERSION_VALIDATION;
     }
 
-    static boolean validateVersionCompatibility(CassandraVersion version)
+    static boolean validateVersionCompatibility(@Nullable Integer messagingVersion)
     {
         if (SKIP_VERSION_VALIDATION)
             return true;
 
-        if (version == null)
+        if (messagingVersion == null)
             return false;
 
-        // assume 4.0 is ok
-        return (version.major == 4 && version.minor > 0) || version.major > 4;
+        return MessagingService.supportsPaxosV2(messagingVersion);
     }
 
-    static boolean validatePeerCompatibility(ClusterMetadata metadata, Replica peer)
+    /**
+     * Whether the given peer runs Paxos v2, by the messaging version it announced. A peer whose version isn't known, as
+     * a peer that is down after this node restarted, runs it if it registered at a cluster metadata version.
+     */
+    static boolean validatePeerCompatibility(Directory directory, Replica peer)
     {
-        NodeId nodeId = metadata.directory.peerId(peer.endpoint());
-        CassandraVersion version = metadata.directory.version(nodeId).cassandraVersion;
+        Integer version = Paxos.messagingVersion(peer.endpoint());
+        if (version == null)
+        {
+            NodeId id = directory.peerId(peer.endpoint());
+            if (id != null && directory.version(id).isUpgraded())
+                return true;
+        }
         boolean result = validateVersionCompatibility(version);
         if (!result)
-            logger.info("PaxosRepair isn't supported by {} on version {}", peer, version);
-        return result;
-    }
-
-    static boolean validatePeerCompatibility(Replica peer)
-    {
-        CassandraVersion version = Nodes.getReleaseVersion(peer.endpoint(), null);
-        boolean result = validateVersionCompatibility(version);
-        if (!result)
-            logger.info("PaxosRepair isn't supported by {} on version {}", peer, version);
+            logger.info("PaxosRepair isn't supported by {} on messaging version {}", peer, version);
         return result;
     }
 
     static boolean validatePeerCompatibility(SharedContext ctx, ClusterMetadata metadata, TableMetadata table, Range<Token> range)
     {
         Participants participants = Participants.get(metadata, table, range.right, ConsistencyLevel.SERIAL, r -> ctx.failureDetector().isAlive(r.endpoint()));
-        return Iterables.all(participants.all, (participant) -> validatePeerCompatibility(metadata, participant));
+        return Iterables.all(participants.all, peer -> validatePeerCompatibility(metadata.directory, peer));
     }
 
     public static boolean validatePeerCompatibility(SharedContext ctx, ClusterMetadata metadata, TableMetadata table, Collection<Range<Token>> ranges)

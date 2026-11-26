@@ -27,7 +27,7 @@ import java.util.Set;
 import org.junit.Test;
 
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.net.MessagingService;
 
 import static org.apache.cassandra.service.paxos.PaxosRepair.validateVersionCompatibility;
 import static org.apache.cassandra.service.paxos.PaxosRepairTest.Requirements.NORMAL;
@@ -159,16 +159,15 @@ public class PaxosRepairTest
         assertTrue(topology(DC0, 1, 2).alive(DC1, 3, 4).alive(DC2, 5, 6).dead(5, 6).hasSufficientLiveNodes(STRICT_QUORUM_AND_NO_DC_CHECKS));
     }
 
-    private static CassandraVersion version(String v)
-    {
-        return new CassandraVersion(v);
-    }
-
     @Test
     public void versionValidationTest()
     {
-        assertTrue(validateVersionCompatibility(version("4.1.0")));
-        assertTrue(validateVersionCompatibility(version("4.1.0-SNAPSHOT")));
+        assertTrue(validateVersionCompatibility(MessagingService.VERSION_40));
+        assertTrue(validateVersionCompatibility(MessagingService.VERSION_50));
+        assertTrue(validateVersionCompatibility(MessagingService.VERSION_DS_20));
+        assertTrue(validateVersionCompatibility(MessagingService.VERSION_DS_30));
+        assertFalse(validateVersionCompatibility(MessagingService.VERSION_DS_12));
+        assertFalse(validateVersionCompatibility(MessagingService.VERSION_DSE_68));
         assertFalse(validateVersionCompatibility(null));
     }
 }

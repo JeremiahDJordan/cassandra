@@ -378,6 +378,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes on the given messaging version run Paxos v2 and its repair, as Cassandra 4.1 and later do: every
+     * version from {@link #VERSION_40} but those of DS Converged Cassandra 4.0 ({@link #VERSION_DS_10} to
+     * {@link #VERSION_DS_12}) and {@link #VERSION_DSE_68}. Cassandra 4.0 also speaks {@link #VERSION_40} without
+     * running Paxos v2; its nodes don't answer the Paxos v2 messages.
+     */
+    public static boolean supportsPaxosV2(int version)
+    {
+        return version >= VERSION_40 && !(version >= VERSION_DS_10 && version < VERSION_DS_20) && version != VERSION_DSE_68;
+    }
+
+    /**
      * Whether {@link org.apache.cassandra.db.filter.DataLimits} carry a bytes limit on the given messaging version:
      * {@link #VERSION_60} and the DataStax versions, which added it in the same format.
      */
