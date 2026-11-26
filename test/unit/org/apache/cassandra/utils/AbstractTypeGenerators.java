@@ -110,6 +110,7 @@ import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.serializers.MarshalException;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.TypeKind.COUNTER;
 import static org.apache.cassandra.utils.Generators.IDENTIFIER_GEN;
 import static org.apache.cassandra.utils.Generators.filter;
@@ -609,7 +610,10 @@ public final class AbstractTypeGenerators
                     case VECTOR:
                     {
                         Gen<Integer> sizeGen = vectorSizeGen != null ? vectorSizeGen : defaultSizeGen;
-                        return vectorTypeGen(filter(primitiveGen, FloatType.class::isInstance), sizeGen).generate(rnd);
+                        Gen<AbstractType<?>> elementGen = VECTOR_FLOAT_ONLY.getBoolean()
+                                                          ? filter(primitiveGen, FloatType.class::isInstance)
+                                                          : next.get().map(AbstractType::freeze);
+                        return vectorTypeGen(elementGen, sizeGen).generate(rnd);
                     }
                     case COMPOSITE:
                         return compositeTypeGen(compositeElementGen != null ? compositeElementGen : next.get(), compositeSizeGen != null ? compositeSizeGen : defaultSizeGen).generate(rnd);
