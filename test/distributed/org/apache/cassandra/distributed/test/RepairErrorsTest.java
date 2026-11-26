@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import net.bytebuddy.ByteBuddy;
@@ -98,50 +99,59 @@ public class RepairErrorsTest extends TestBaseImpl
                                            .withInstanceInitializer(ByteBuddyHelper::installStreamPlanExecutionFailure)
                                            .createWithoutStarting())
         {
-            // This test relies on the fact that 2->3 streaming is going to fail, but if we're using vnodes,
-            // 2 will effectively become 3 because of the token allocator. To avoid this, we simply start the nodes sequentially
-            // and guarantee their tokens order.
-            for (int i = 1; i <= 3; i++)
-                cluster.get(i).startup();
+            try
+            {
+                // This test relies on the fact that 2->3 streaming is going to fail, but if we're using vnodes,
+                // 2 will effectively become 3 because of the token allocator. To avoid this, we simply start the nodes sequentially
+                // and guarantee their tokens order.
+                for (int i = 1; i <= 3; i++)
+                    cluster.get(i).startup();
 
-            init(cluster);
-            cluster.schemaChange("create table " + KEYSPACE + ".tbl (id int primary key, x int)");
+                init(cluster);
+                cluster.schemaChange("create table " + KEYSPACE + ".tbl (id int primary key, x int)");
             
-            // On repair, this data layout will require two (local) syncs from node 1 and one remote sync from node 2:
-            cluster.get(1).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 1, 1);
-            cluster.get(2).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 2, 2);
-            cluster.get(3).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 3, 3);
-            cluster.forEach(i -> i.flush(KEYSPACE));
+                // On repair, this data layout will require two (local) syncs from node 1 and one remote sync from node 2:
+                cluster.get(1).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 1, 1);
+                cluster.get(2).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 2, 2);
+                cluster.get(3).executeInternal("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", 3, 3);
+                cluster.forEach(i -> i.flush(KEYSPACE));
             
-            // Flush system.peers_v2, or there won't be any SSTables...
-            cluster.forEach(i -> i.flush("system"));
+                // Flush system.peers_v2, or there won't be any SSTables...
+                cluster.forEach(i -> i.flush("system"));
             
-            // The remote sync started from node 2 will fail on plan execution and propagate the error...
-            NodeToolResult result = cluster.get(1).nodetoolResult("repair", KEYSPACE);
-            result.asserts().failure().errorContains("Sync failed between /127.0.0.2:7012 and /127.0.0.3:7012");
+                // The remote sync started from node 2 will fail on plan execution and propagate the error...
+                NodeToolResult result = cluster.get(1).nodetoolResult("repair", KEYSPACE);
+                result.asserts().failure().errorContains("Sync failed between /127.0.0.2:7012 and /127.0.0.3:7012");
 
-            // Before CASSANDRA-17466 added an abort mechanism for local sync tasks and switched the repair task
-            // executor to shut down without interrupting its threads, we could trigger the disk failure policy, as
-            // interruption could accidentally close shared channels in the middle of a blocking operation. To see
-            // this, simply revert those changes in RepairJob (aborting sync tasks) and RepairSession (shutdown()
-            // rather than shutdownNow() on failure).
-            assertTrue(cluster.get(1).logs().grep("Stopping transports as disk_failure_policy is stop").getResult().isEmpty());
-            assertTrue(cluster.get(1).logs().grep("FSReadError").getResult().isEmpty());
-            assertTrue(cluster.get(1).logs().grep("ClosedByInterruptException").getResult().isEmpty());
+                // Before CASSANDRA-17466 added an abort mechanism for local sync tasks and switched the repair task
+                // executor to shut down without interrupting its threads, we could trigger the disk failure policy, as
+                // interruption could accidentally close shared channels in the middle of a blocking operation. To see
+                // this, simply revert those changes in RepairJob (aborting sync tasks) and RepairSession (shutdown()
+                // rather than shutdownNow() on failure).
+                assertTrue(cluster.get(1).logs().grep("Stopping transports as disk_failure_policy is stop").getResult().isEmpty());
+                assertTrue(cluster.get(1).logs().grep("FSReadError").getResult().isEmpty());
+                assertTrue(cluster.get(1).logs().grep("ClosedByInterruptException").getResult().isEmpty());
 
-            // Make sync unnecessary, and repair should succeed:
-            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 1, 1);
-            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 2, 2);
-            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 3, 3);
-            cluster.forEach(i -> i.flush(KEYSPACE));
-            result = cluster.get(1).nodetoolResult("repair", KEYSPACE);
-            result.asserts().success();
+                // Make sync unnecessary, and repair should succeed:
+                cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 1, 1);
+                cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 2, 2);
+                cluster.coordinator(1).execute("insert into " + KEYSPACE + ".tbl (id, x) VALUES (?,?)", ConsistencyLevel.ALL, 3, 3);
+                cluster.forEach(i -> i.flush(KEYSPACE));
+                result = cluster.get(1).nodetoolResult("repair", KEYSPACE);
+                result.asserts().success();
 
-            assertNoActiveRepairSessions(cluster.get(1));
+                assertNoActiveRepairSessions(cluster.get(1));
 
-            cluster.forEach(i -> Assertions.assertThat(i.logs().grep("SomeRepairFailedException").getResult())
-                                           .describedAs("node%d logged hidden exception org.apache.cassandra.repair.SomeRepairFailedException", i.config().num())
-                                           .isEmpty());
+                cluster.forEach(i -> Assertions.assertThat(i.logs().grep("SomeRepairFailedException").getResult())
+                                               .describedAs("node%d logged hidden exception org.apache.cassandra.repair.SomeRepairFailedException", i.config().num())
+                                               .isEmpty());
+            }
+            finally
+            {
+                // the local syncs of the failed repair are held in getPreferredIP, without interruption, and the
+                // shutdown requires every thread of an instance to stop within 10 seconds of it
+                cluster.get(1).runOnInstance(() -> ByteBuddyHelper.releaseLocalSyncs.countDown());
+            }
         }
     }
 
@@ -286,6 +296,8 @@ public class RepairErrorsTest extends TestBaseImpl
             throw new RuntimeException("Failing stream session initialization from test!");
         }
 
+        static final CountDownLatch releaseLocalSyncs = new CountDownLatch(1);
+
         @SuppressWarnings("unused")
         public static InetAddressAndPort getPreferredIP(InetAddressAndPort ep, @SuperCall Callable<InetAddressAndPort> zuper) throws Exception
         {
@@ -293,7 +305,7 @@ public class RepairErrorsTest extends TestBaseImpl
             {
                 try
                 {
-                    TimeUnit.SECONDS.sleep(10);
+                    releaseLocalSyncs.await(10, TimeUnit.SECONDS);
                 }
                 catch (InterruptedException e)
                 {
