@@ -123,8 +123,8 @@ otherwise the node does not start ("Invalid yaml. Please remove properties [...]
     - `commitlog_sync_batch_window_in_ms`, `commitlog_periodic_queue_size`, `concurrent_replicates` and
       `native_transport_max_negotiable_protocol_version`, removed in 5.0.
 Reads paged in bytes (a page size in bytes, or the page weight guardrail) can miss rows while HCD 1.2 nodes older
-than 4.0.X and 5.0 nodes share the cluster. If reads are paged in bytes, first upgrade the HCD 1.2 nodes to 4.0.X or
-later, then upgrade them to this release.
+than 4.0.X and nodes of this release share the cluster. If reads are paged in bytes, first upgrade the HCD 1.2 nodes
+to 4.0.X or later, then upgrade them to this release.
 Behaviour that differs from HCD 1.2:
     - Existing tables with a duration where values are sorted (in a primary key column, or in the keys or elements of
       a non-frozen map or set) now always load, from `system_schema`, from a peer's schema and from sstable headers,
@@ -145,6 +145,13 @@ Behaviour that differs from HCD 1.2:
       doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
       encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
       `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+
+UPGRADING FROM HCD 2.0
+======================
+
+Reads paged in bytes (a page size in bytes, or the page weight guardrail) can miss rows while HCD 2.0 nodes older
+than 5.0.X and nodes of this release share the cluster. If reads are paged in bytes, first upgrade the HCD 2.0 nodes
+to 5.0.X or later, then upgrade them to this release.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
@@ -225,7 +232,8 @@ New features
       aggregation queries reject explicit client byte page sizes.
       Configure page_size_in_bytes_warn_threshold and page_size_in_bytes_fail_threshold in cassandra.yaml
       to warn or reject oversized client page requests. Both accept storage units and default to null (disabled).
-      Byte paging requires all cluster members to run Cassandra 6.0-alpha3 or later; until then, reads use row pages.
+      Byte paging requires every node of the cluster to run DataStax 4.0, 5.0 or 6.0, or Apache Cassandra 6.0-alpha3
+      or later; while an Apache Cassandra 5.0 node is in the cluster, reads use row pages.
       Byte budgets measure internal row data and can be exceeded to include the last row of a page.
       See "Result paging" in doc/modules/cassandra/pages/developing/cql/dml.adoc for usage and upgrade details,
       and doc/native_protocol_v5.spec for client capability discovery and request encoding.

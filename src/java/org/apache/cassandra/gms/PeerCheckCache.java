@@ -53,6 +53,9 @@ public final class PeerCheckCache<T>
 
     private static final AtomicLong peerChanges = new AtomicLong();
 
+    /** The key of the result of a check that doesn't depend on the keyspace, which no keyspace has. */
+    private static final String NO_KEYSPACE = "";
+
     /** Calls {@link #peersChanged()} when the nodes or the placements of the cluster metadata change. */
     public static final ChangeListener metadataListener = new ChangeListener()
     {
@@ -117,6 +120,23 @@ public final class PeerCheckCache<T>
             if (scope != null)
                 scope.set(new Result<>(INVALIDATED, null));
         }
+    }
+
+    /**
+     * Returns the result of the check of every node, for a check that doesn't depend on the keyspace.
+     */
+    public T get()
+    {
+        return get(ConsistencyLevel.ALL);
+    }
+
+    /**
+     * Returns the result of the check of the nodes that a read at the given consistency level can contact, for a check
+     * that doesn't depend on the keyspace (see {@link #get(String, ConsistencyLevel)}).
+     */
+    public T get(ConsistencyLevel consistency)
+    {
+        return get(NO_KEYSPACE, consistency);
     }
 
     /**

@@ -260,9 +260,10 @@ public class MultiPartitionPager<T extends SinglePartitionReadQuery> implements 
             this.clientState = clientState;
             this.executionController = executionController;
             this.requestTime = requestTime;
-            this.curPageLimits = limits.withCountedLimit(Math.min(limits.count(), remaining));
+            // the child pagers' limits come from these, so the page's reads count the bytes the same way
+            this.curPageLimits = limits.withCountedLimit(Math.min(limits.count(), remaining)).forPaging(pageSize);
             // Child pagers account for unfinished groups; this counter only sums their counts.
-            this.pageLimits = curPageLimits.withoutState().forPaging(pageSize);
+            this.pageLimits = curPageLimits.withoutState();
             this.curPageCounter = pageLimits.newCounter(nowInSec, true, true, false);
 
             if (logger.isTraceEnabled())

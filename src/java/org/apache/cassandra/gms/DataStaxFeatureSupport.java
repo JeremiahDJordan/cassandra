@@ -50,8 +50,11 @@ public final class DataStaxFeatureSupport
     /** The results of {@link #checkRead} per keyspace and scope. */
     private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead);
 
-    /** The results of {@link #checkBytesLimits} per keyspace and scope. */
+    /** The results of {@link #checkBytesLimits} per scope. */
     private static final PeerCheckCache<Boolean> bytesLimitChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkBytesLimits(datacenter));
+
+    /** The result of {@link #checkDataStax50BytesCount}. */
+    private static final PeerCheckCache<Boolean> bytesCountChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkDataStax50BytesCount());
 
     private DataStaxFeatureSupport()
     {
@@ -81,15 +84,15 @@ public final class DataStaxFeatureSupport
     }
 
     /**
-     * Whether a read of the given keyspace at the given consistency level can page by bytes: whether this node and every
-     * node of the cluster that hasn't left, of this node's datacenter only at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL,
-     * read the bytes limit of a page ({@link MessagingService#supportsBytesLimit}). Every node counts, not only the
-     * replicas of the keyspace, so that a page doesn't change unit when the placements change. A node whose messaging
-     * version isn't known counts while it's alive.
+     * Whether a read at the given consistency level can page by bytes: whether this node and every node of the cluster
+     * that hasn't left, of this node's datacenter only at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, read the bytes limit
+     * of a page ({@link MessagingService#supportsBytesLimit}). Every node counts, not only the replicas of the keyspace,
+     * so that a page doesn't change unit when the placements change. A node whose messaging version isn't known counts
+     * while it's alive.
      */
-    public static boolean supportsBytePaging(String keyspace, ConsistencyLevel consistency)
+    public static boolean supportsBytePaging(ConsistencyLevel consistency)
     {
-        return bytesLimitChecks.get(keyspace, consistency);
+        return bytesLimitChecks.get(consistency);
     }
 
     private static boolean checkBytesLimits(@Nullable String datacenter)
@@ -111,6 +114,42 @@ public final class DataStaxFeatureSupport
                 return false;
         }
         return true;
+    }
+
+    /**
+     * Whether the reads that get a bytes limit on this node count their bytes as DataStax 5.0 does (see
+     * {@link org.apache.cassandra.db.filter.DataLimits}): while this node or a node of the cluster that hasn't left runs
+     * DataStax before 6.0, as it announced a messaging version that counts so
+     * ({@link MessagingService#countsBytesAsDataStax50}) or, if its version isn't known, it isn't registered at a cluster
+     * metadata version. Otherwise every node runs 6.0, DataStax or Apache, and they count as Apache 6.0 does.
+     */
+    public static boolean countsBytesAsDataStax50()
+    {
+        return bytesCountChecks.get();
+    }
+
+    private static boolean checkDataStax50BytesCount()
+    {
+        if (MessagingService.countsBytesAsDataStax50(MessagingService.current_version))
+            return true;
+
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        if (metadata == null)
+            return false;
+
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        MessagingService messaging = MessagingService.instance();
+        Directory directory = metadata.directory;
+        for (NodeId id : directory.peerIds())
+        {
+            InetAddressAndPort node = directory.endpoint(id);
+            if (node.equals(local) || directory.peerState(id) == NodeState.LEFT)
+                continue;
+            Integer version = messaging.versions.getRawIfKnown(node);
+            if (version == null ? !directory.version(id).isUpgraded() : MessagingService.countsBytesAsDataStax50(version))
+                return true;
+        }
+        return false;
     }
 
     /** Makes the reads of the given keyspace check their nodes again, as a node refused one of them. */

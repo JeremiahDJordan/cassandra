@@ -63,7 +63,19 @@ public abstract class ComplexColumnData extends ColumnData implements Iterable<C
 
     public abstract Iterator<Cell<?>> reverseIterator();
 
-    public abstract int liveDataSize(long nowInSec);
+    @Override
+    public int liveDataSize(long nowInSec)
+    {
+        DeletionTime complexDeletion = complexDeletion();
+        int size = 0;
+        for (Cell<?> cell : this)
+        {
+            if (!complexDeletion.deletes(cell))
+                size += cell.liveDataSize(nowInSec);
+        }
+        // Exclude complex deletion metadata when no live cells contribute bytes.
+        return size == 0 ? 0 : complexDeletion.dataSize() + size;
+    }
 
     public abstract long unsharedHeapSize();
 

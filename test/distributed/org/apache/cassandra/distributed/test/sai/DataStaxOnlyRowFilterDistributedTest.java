@@ -815,7 +815,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static boolean supportsBytePaging(String keyspace, org.apache.cassandra.db.ConsistencyLevel consistency,
+        public static boolean supportsBytePaging(org.apache.cassandra.db.ConsistencyLevel consistency,
                                                  @SuperCall Callable<Boolean> zuper) throws Exception
         {
             return hideBytePagingPeersOnce.getAndSet(false) || zuper.call();

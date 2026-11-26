@@ -792,6 +792,20 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         return query;
     }
 
+    /**
+     * Applies the bytes limit of an unpaged read, which the page weight guardrail gives it, to the read's rows. A replica
+     * may count fewer bytes than this node, as DataStax 4.0 does, or get no bytes limit at an Apache Cassandra 5.0 version
+     * (see DataLimits.Serializer), and not every read applies the limits to the rows of all its partitions: StorageProxy
+     * doesn't for one partition or a serial read, nor does a read of several partitions of a virtual table. Paged reads
+     * don't come here; their pager counts the rows.
+     */
+    private static PartitionIterator withBytesLimit(ReadQuery query, PartitionIterator data)
+    {
+        if (query.limits().bytes() == DataLimits.NO_LIMIT)
+            return data;
+        return query.limits().filter(data, query.nowInSec(), query.selectsFullPartition(), query.metadata().enforceStrictLiveness());
+    }
+
     private ResultMessage.Rows execute(ReadQuery query,
                                        QueryOptions options,
                                        ClientState state,
@@ -804,7 +818,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                        boolean unmask)
     {
         ResultMessage.Rows msg;
-        try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
+        try (PartitionIterator data = withBytesLimit(query, query.execute(options.getConsistency(), state, requestTime)))
         {
             msg = processResults(data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
@@ -1083,7 +1097,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                             ? DatabaseDescriptor.getAggregationSubPageSize() : options.getPageSize();
 
         if (pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES
-            && !DataStaxFeatureSupport.supportsBytePaging(keyspace(), options.getConsistency()))
+            && !DataStaxFeatureSupport.supportsBytePaging(options.getConsistency()))
         {
             // Preserve row-based aggregation paging while nodes that can't page by bytes remain in the cluster.
             pageSize = rowPagingFallback(state);
@@ -1100,7 +1114,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     private PageSize pageSizeForCluster(PageSize pageSize, ConsistencyLevel cl, ClientState state)
     {
         if (hasAggregation() || !pageSize.isDefined() || pageSize.getUnit() != PageSize.PageUnit.BYTES
-            || DataStaxFeatureSupport.supportsBytePaging(keyspace(), cl))
+            || DataStaxFeatureSupport.supportsBytePaging(cl))
             return pageSize;
 
         PageSize rows = rowPagingFallback(state);
@@ -1395,8 +1409,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (limits.perPartitionCount() == NO_LIMIT || limits.isDistinct() || limits.isGroupByLimit())
             return limits;
 
-        DataLimits rowLimit = DataLimits.cqlLimits(Math.min(limits.count(), limits.perPartitionCount()));
-        return limits.bytes() == NO_LIMIT ? rowLimit : rowLimit.withBytesLimit(limits.bytes());
+        return limits.withCountedPerPartitionLimit(NO_LIMIT).withCountedLimit(Math.min(limits.count(), limits.perPartitionCount()));
     }
 
     private ReadQuery getRangeCommand(QueryOptions options, ClientState state, ColumnFilter columnFilter,

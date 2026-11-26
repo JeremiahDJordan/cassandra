@@ -24,6 +24,7 @@ import java.util.Collections;
 
 import org.assertj.core.api.Assertions;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -37,6 +38,7 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -47,6 +49,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
+import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
 import static org.junit.Assert.assertTrue;
 
@@ -84,6 +87,7 @@ public class GuardrailPagingTest extends GuardrailTester
     @BeforeClass
     public static void setup()
     {
+        addVirtualKeyspace();
         savedPageSizeWarnThreshold = DatabaseDescriptor.getGuardrailsConfig().getPageSizeWarnThreshold();
         savedPageSizeFailureThreshold = DatabaseDescriptor.getGuardrailsConfig().getPageSizeFailThreshold();
         savedPageWeightWarnThreshold = DatabaseDescriptor.getGuardrailsConfig().getPageWeightWarnThreshold();
@@ -165,6 +169,27 @@ public class GuardrailPagingTest extends GuardrailTester
         // technically incorrect as we compare a size of encoded message to be sent to a client to the page size,
         // but we can't know the page at this point.
         assertTrue(ResultMessage.codec.encodedSize(result, ProtocolVersion.CURRENT) < maxPageSize);
+    }
+
+    /**
+     * Test that an unpaged read of several partitions of a virtual table returns the rows that fit into the guardrail
+     * hard limit, as the range read of the same table does
+     */
+    @Test
+    public void testUnpagedVirtualTableMultiPartitionQuery()
+    {
+        Assume.assumeTrue(query.equals(MULTI_PARTITION_QUERY));
+        DatabaseDescriptor.getGuardrailsConfig().setPageWeightThreshold(DatabaseDescriptor.getGuardrailsConfig().getPageWeightWarnThreshold(),
+                                                                        new IntBytesBound(100, BYTES));
+        StringBuilder names = new StringBuilder();
+        for (UntypedResultSet.Row row : execute("SELECT name FROM system_views.settings LIMIT 20"))
+            names.append(names.length() == 0 ? "" : ", ").append('\'').append(row.getString("name")).append('\'');
+
+        ClientState state = ClientState.forExternalCalls(AuthenticatedUser.ANONYMOUS_USER);
+        int rangeRows = selectWithPaging("SELECT name, value FROM system_views.settings", PageSize.NONE, state).result.rows.size();
+        int inRows = selectWithPaging("SELECT name, value FROM system_views.settings WHERE name IN (" + names + ')', PageSize.NONE, state).result.rows.size();
+        Assertions.assertThat(rangeRows).isLessThan(20);
+        Assertions.assertThat(inRows).isEqualTo(rangeRows);
     }
 
     /**

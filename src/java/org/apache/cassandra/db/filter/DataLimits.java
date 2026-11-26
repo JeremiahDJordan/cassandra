@@ -44,6 +44,8 @@ import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BaseRowIterator;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
@@ -52,6 +54,7 @@ import org.apache.cassandra.db.transform.BasePartitions;
 import org.apache.cassandra.db.transform.BaseRows;
 import org.apache.cassandra.db.transform.StoppingTransformation;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
@@ -80,7 +83,7 @@ public abstract class DataLimits
 
     public static final int NO_LIMIT = Integer.MAX_VALUE;
 
-    public static final DataLimits NONE = new CQLLimits(NO_LIMIT, NO_LIMIT, NO_LIMIT, false)
+    public static final DataLimits NONE = new CQLLimits(NO_LIMIT, NO_LIMIT, NO_LIMIT, false, false)
     {
         @Override
         public boolean hasEnoughLiveData(CachedPartition cached, long nowInSec, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
@@ -113,7 +116,7 @@ public abstract class DataLimits
 
     // We currently deal with distinct queries by querying full partitions but limiting the result at 1 row per
     // partition (see SelectStatement.makeFilter). So an "unbounded" distinct is still actually doing some filtering.
-    public static final DataLimits DISTINCT_NONE = new CQLLimits(NO_LIMIT, NO_LIMIT, 1, true);
+    public static final DataLimits DISTINCT_NONE = new CQLLimits(NO_LIMIT, NO_LIMIT, 1, true, false);
 
     public DataLimits reducedBy(Counter counter)
     {
@@ -196,21 +199,29 @@ public abstract class DataLimits
 
     public static DataLimits cqlLimits(int cqlRowLimit)
     {
-        return cqlRowLimit == NO_LIMIT ? NONE : new CQLLimits(NO_LIMIT, cqlRowLimit, NO_LIMIT, false);
+        return cqlRowLimit == NO_LIMIT ? NONE : new CQLLimits(NO_LIMIT, cqlRowLimit, NO_LIMIT, false, false);
     }
 
     public static DataLimits cqlLimits(int cqlRowLimit, int perPartitionLimit)
     {
         return cqlRowLimit == NO_LIMIT && perPartitionLimit == NO_LIMIT
              ? NONE
-             : new CQLLimits(NO_LIMIT, cqlRowLimit, perPartitionLimit, false);
+             : new CQLLimits(NO_LIMIT, cqlRowLimit, perPartitionLimit, false, false);
     }
 
-    private static DataLimits cqlLimits(int bytesLimit, int cqlRowLimit, int perPartitionLimit, boolean isDistinct)
+    /**
+     * CQL limits of the given number of rows and of the bytes of the given limits, counted the same way.
+     */
+    public static DataLimits cqlLimitsWithBytesOf(int cqlRowLimit, DataLimits bytesOf)
+    {
+        return cqlLimits(bytesOf.bytes(), cqlRowLimit, NO_LIMIT, false, bytesOf.countsBytesAsDataStax50());
+    }
+
+    private static DataLimits cqlLimits(int bytesLimit, int cqlRowLimit, int perPartitionLimit, boolean isDistinct, boolean dataStax50BytesCount)
     {
         return bytesLimit == NO_LIMIT && cqlRowLimit == NO_LIMIT && perPartitionLimit == NO_LIMIT && !isDistinct
                ? NONE
-               : new CQLLimits(bytesLimit, cqlRowLimit, perPartitionLimit, isDistinct);
+               : new CQLLimits(bytesLimit, cqlRowLimit, perPartitionLimit, isDistinct, dataStax50BytesCount);
     }
 
     public static DataLimits groupByLimits(int groupLimit,
@@ -219,7 +230,36 @@ public abstract class DataLimits
                                            int rowLimit,
                                            AggregationSpecification groupBySpec)
     {
-        return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE);
+        return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE,
+                                    newBytesCount(bytesLimit));
+    }
+
+    /**
+     * Whether a new limit with the given bytes limit counts its bytes as DataStax 5.0 does, which the cluster decides
+     * (see {@link DataStaxFeatureSupport#countsBytesAsDataStax50}).
+     */
+    private static boolean newBytesCount(int bytesLimit)
+    {
+        return bytesLimit != NO_LIMIT && DataStaxFeatureSupport.countsBytesAsDataStax50();
+    }
+
+    /**
+     * The size of the given row as DataStax 5.0 counts it towards a bytes limit: {@link Row#liveDataSize}, but nothing
+     * for a complex column whose deletion isn't live, as DataStax 5.0 coordinators count the responses of replicas for
+     * short read protection, so that a replica doesn't count more bytes than they do.
+     */
+    @VisibleForTesting
+    static int dataStax50LiveDataSize(Row row, long nowInSec)
+    {
+        int size = row.liveDataSize(nowInSec);
+        if (!row.hasComplexDeletion())
+            return size;
+        for (ColumnData data : row)
+        {
+            if (data.column().isComplex() && !((ComplexColumnData) data).complexDeletion().isLive())
+                size -= data.liveDataSize(nowInSec);
+        }
+        return size;
     }
 
     public static DataLimits distinctLimits(int cqlRowLimit)
@@ -233,6 +273,15 @@ public abstract class DataLimits
     public abstract boolean isDistinct();
 
     public boolean isGroupByLimit()
+    {
+        return false;
+    }
+
+    /**
+     * Whether the bytes are counted as DataStax 5.0 counts them rather than as Apache 6.0 does (see
+     * {@link DataStaxFeatureSupport#countsBytesAsDataStax50}).
+     */
+    public boolean countsBytesAsDataStax50()
     {
         return false;
     }
@@ -449,6 +498,11 @@ public abstract class DataLimits
             return this;
         }
 
+        protected int liveRowSize(Row row)
+        {
+            return row.liveDataSize(nowInSec);
+        }
+
         public PartitionIterator applyTo(PartitionIterator partitions)
         {
             return Transformation.apply(partitions, this);
@@ -605,17 +659,41 @@ public abstract class DataLimits
         // Whether the query is a distinct query or not.
         protected final boolean isDistinct;
 
-        private CQLLimits(int bytesLimit, int rowLimit, int perPartitionLimit, boolean isDistinct)
+        /**
+         * Whether the bytes are counted as DataStax 5.0 counts them, while DataStax nodes before 6.0 remain in the
+         * cluster, or as Apache 6.0 does (see {@link DataStaxFeatureSupport#countsBytesAsDataStax50}), which differ in
+         * the bytes of the static row (see {@code incrementRowCount}) and of a complex column whose deletion isn't live
+         * (see {@link #dataStax50LiveDataSize}). The coordinator decides it for a read, and its replicas get it with
+         * the read (see {@link Serializer}).
+         */
+        protected final boolean dataStax50BytesCount;
+
+        private CQLLimits(int bytesLimit, int rowLimit, int perPartitionLimit, boolean isDistinct, boolean dataStax50BytesCount)
         {
             this.bytesLimit = bytesLimit;
             this.rowLimit = rowLimit;
             this.perPartitionLimit = perPartitionLimit;
             this.isDistinct = isDistinct;
+            this.dataStax50BytesCount = dataStax50BytesCount;
         }
 
         private static CQLLimits distinct(int rowLimit)
         {
-            return new CQLLimits(NO_LIMIT, rowLimit, 1, true);
+            return new CQLLimits(NO_LIMIT, rowLimit, 1, true, false);
+        }
+
+        /**
+         * Whether a limit made from this one with the given bytes limit counts its bytes as DataStax 5.0 does: as this
+         * one if it has a bytes limit, as the cluster decides for a new bytes limit.
+         */
+        protected boolean bytesCountWith(int newBytesLimit)
+        {
+            return bytesLimit != NO_LIMIT ? dataStax50BytesCount : newBytesCount(newBytesLimit);
+        }
+
+        protected int liveRowSize(Row row, long nowInSec)
+        {
+            return dataStax50BytesCount ? dataStax50LiveDataSize(row, nowInSec) : row.liveDataSize(nowInSec);
         }
 
         @Override
@@ -637,21 +715,31 @@ public abstract class DataLimits
         }
 
         @Override
+        public boolean countsBytesAsDataStax50()
+        {
+            return dataStax50BytesCount;
+        }
+
+        @Override
         public DataLimits forPaging(PageSize pageSize)
         {
-            return new CQLLimits(pageSize.minBytesCount(bytesLimit),
+            int pageBytesLimit = pageSize.minBytesCount(bytesLimit);
+            return new CQLLimits(pageBytesLimit,
                                  pageSize.minRowsCount(rowLimit),
                                  perPartitionLimit,
-                                 isDistinct);
+                                 isDistinct,
+                                 bytesCountWith(pageBytesLimit));
         }
 
         @Override
         public DataLimits forPaging(PageSize pageSize, ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining)
         {
-            return new CQLPagingLimits(pageSize.minBytesCount(bytesLimit),
+            int pageBytesLimit = pageSize.minBytesCount(bytesLimit);
+            return new CQLPagingLimits(pageBytesLimit,
                                        pageSize.minRowsCount(rowLimit),
                                        perPartitionLimit,
                                        isDistinct,
+                                       bytesCountWith(pageBytesLimit),
                                        lastReturnedKey,
                                        lastReturnedKeyRemaining);
         }
@@ -659,7 +747,7 @@ public abstract class DataLimits
         @Override
         public DataLimits forShortReadRetry(int toFetch)
         {
-            return new CQLLimits(bytesLimit, toFetch, perPartitionLimit, isDistinct);
+            return new CQLLimits(bytesLimit, toFetch, perPartitionLimit, isDistinct, dataStax50BytesCount);
         }
 
         @Override
@@ -731,19 +819,19 @@ public abstract class DataLimits
         @Override
         public DataLimits withCountedLimit(int newCountedLimit)
         {
-            return new CQLLimits(bytesLimit, newCountedLimit, perPartitionLimit, isDistinct);
+            return new CQLLimits(bytesLimit, newCountedLimit, perPartitionLimit, isDistinct, dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withCountedPerPartitionLimit(int newCountedPerPartitionLimit)
         {
-            return new CQLLimits(bytesLimit, rowLimit, newCountedPerPartitionLimit, isDistinct);
+            return new CQLLimits(bytesLimit, rowLimit, newCountedPerPartitionLimit, isDistinct, dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withBytesLimit(int bytesLimit)
         {
-            return new CQLLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct);
+            return new CQLLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, bytesCountWith(bytesLimit));
         }
 
         @Override
@@ -779,11 +867,17 @@ public abstract class DataLimits
             }
 
             @Override
+            protected int liveRowSize(Row row)
+            {
+                return CQLLimits.this.liveRowSize(row, nowInSec);
+            }
+
+            @Override
             public void applyToPartition(DecoratedKey partitionKey, Row staticRow)
             {
                 rowsInCurrentPartition = 0;
                 hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
-                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT ? staticRow.liveDataSize(nowInSec) : 0;
+                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT ? liveRowSize(staticRow) : 0;
             }
 
             @Override
@@ -798,7 +892,7 @@ public abstract class DataLimits
             public Row applyToRow(Row row)
             {
                 if (isLive(row))
-                    incrementRowCount(bytesLimit != NO_LIMIT ? row.liveDataSize(nowInSec) : 0);
+                    incrementRowCount(bytesLimit != NO_LIMIT ? liveRowSize(row) : 0);
                 return row;
             }
 
@@ -809,13 +903,23 @@ public abstract class DataLimits
                 // rows in the partition. However, if we only have the static row, it will be returned as one row
                 // so count it.
                 if (countPartitionsWithOnlyStaticData && hasLiveStaticRow && rowsInCurrentPartition == 0)
-                    incrementRowCount(staticRowBytes);
+                    incrementRowCount(dataStax50BytesCount ? staticRowBytes : 0);
                 super.onPartitionClose();
             }
 
-            protected void incrementRowCount(int liveRowSize)
+            /**
+             * Increments the number of counted rows and adds the given number of bytes to the total counted size
+             */
+            protected void incrementRowCount(int rowSizeInBytes)
             {
-                bytesCounted += liveRowSize;
+                bytesCounted += rowSizeInBytes;
+                // Apache 6.0 charges the static bytes with the first result, so a large static row cannot prevent
+                // progress; DataStax 5.0 counts them only for a partition that has no other result
+                if (!dataStax50BytesCount)
+                {
+                    bytesCounted += staticRowBytes;
+                    staticRowBytes = 0;
+                }
                 rowsCounted++;
                 rowsInCurrentPartition++;
                 if (bytesCounted >= bytesLimit || rowsCounted >= rowLimit)
@@ -901,9 +1005,10 @@ public abstract class DataLimits
         private final ByteBuffer lastReturnedKey;
         private final int lastReturnedKeyRemaining;
 
-        public CQLPagingLimits(int bytesLimit, int rowLimit, int perPartitionLimit, boolean isDistinct, ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining)
+        public CQLPagingLimits(int bytesLimit, int rowLimit, int perPartitionLimit, boolean isDistinct, boolean dataStax50BytesCount,
+                               ByteBuffer lastReturnedKey, int lastReturnedKeyRemaining)
         {
-            super(bytesLimit, rowLimit, perPartitionLimit, isDistinct);
+            super(bytesLimit, rowLimit, perPartitionLimit, isDistinct, dataStax50BytesCount);
             this.lastReturnedKey = lastReturnedKey;
             this.lastReturnedKeyRemaining = lastReturnedKeyRemaining;
         }
@@ -935,25 +1040,28 @@ public abstract class DataLimits
         @Override
         public DataLimits withoutState()
         {
-            return new CQLLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct);
+            return new CQLLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withCountedLimit(int newCountedLimit)
         {
-            return new CQLPagingLimits(bytesLimit, newCountedLimit, perPartitionLimit, isDistinct, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLPagingLimits(bytesLimit, newCountedLimit, perPartitionLimit, isDistinct, dataStax50BytesCount,
+                                       lastReturnedKey, lastReturnedKeyRemaining);
         }
 
         @Override
         public DataLimits withCountedPerPartitionLimit(int newCountedPerPartitionLimit)
         {
-            return new CQLPagingLimits(bytesLimit, rowLimit, newCountedPerPartitionLimit, isDistinct, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLPagingLimits(bytesLimit, rowLimit, newCountedPerPartitionLimit, isDistinct, dataStax50BytesCount,
+                                       lastReturnedKey, lastReturnedKeyRemaining);
         }
 
         @Override
         public DataLimits withBytesLimit(int bytesLimit)
         {
-            return new CQLPagingLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLPagingLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, bytesCountWith(bytesLimit),
+                                       lastReturnedKey, lastReturnedKeyRemaining);
         }
 
         @Override
@@ -981,7 +1089,6 @@ public abstract class DataLimits
                     rowsInCurrentPartition = perPartitionLimit - lastReturnedKeyRemaining;
                     // Count static bytes on each page, but do not count a resumed static-only fragment as a result.
                     hasLiveStaticRow = false;
-                    staticRowBytes = 0;
                 }
             }
         }
@@ -1025,23 +1132,15 @@ public abstract class DataLimits
          */
         protected final int groupPerPartitionLimit;
 
-        public CQLGroupByLimits(int groupLimit,
-                                int groupPerPartitionLimit,
-                                int bytesLimit,
-                                int rowLimit,
-                                AggregationSpecification groupBySpec)
-        {
-            this(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE);
-        }
-
         private CQLGroupByLimits(int groupLimit,
                                  int groupPerPartitionLimit,
                                  int bytesLimit,
                                  int rowLimit,
                                  AggregationSpecification groupBySpec,
-                                 GroupingState state)
+                                 GroupingState state,
+                                 boolean dataStax50BytesCount)
         {
-            super(bytesLimit, rowLimit, NO_LIMIT, false);
+            super(bytesLimit, rowLimit, NO_LIMIT, false, dataStax50BytesCount);
             this.groupLimit = groupLimit;
             this.groupPerPartitionLimit = groupPerPartitionLimit;
             this.groupBySpec = groupBySpec;
@@ -1069,7 +1168,7 @@ public abstract class DataLimits
         @Override
         public DataLimits forShortReadRetry(int toFetch)
         {
-            return new CQLLimits(NO_LIMIT, toFetch, NO_LIMIT, false);
+            return new CQLLimits(NO_LIMIT, toFetch, NO_LIMIT, false, false);
         }
 
         @Override
@@ -1087,12 +1186,14 @@ public abstract class DataLimits
             if (logger.isTraceEnabled())
                 logger.trace("{} forPaging({})", hashCode(), pageSize);
 
+            int pageBytesLimit = pageSize.minBytesCount(bytesLimit);
             return new CQLGroupByLimits(groupLimit,
                                         groupPerPartitionLimit,
-                                        pageSize.minBytesCount(bytesLimit),
+                                        pageBytesLimit,
                                         pageSize.minRowsCount(rowLimit),
                                         groupBySpec,
-                                        state);
+                                        state,
+                                        bytesCountWith(pageBytesLimit));
         }
 
         @Override
@@ -1107,12 +1208,14 @@ public abstract class DataLimits
                              state.partitionKey() == null ? "null" : ByteBufferUtil.bytesToHex(state.partitionKey()),
                              state.clustering() == null ? "null" : state.clustering().toString());
 
+            int pageBytesLimit = pageSize.minBytesCount(bytesLimit);
             return new CQLGroupByPagingLimits(groupLimit,
                                               groupPerPartitionLimit,
-                                              pageSize.minBytesCount(bytesLimit),
+                                              pageBytesLimit,
                                               pageSize.minRowsCount(rowLimit),
                                               groupBySpec,
                                               state,
+                                              bytesCountWith(pageBytesLimit),
                                               lastReturnedKey,
                                               lastReturnedKeyRemaining);
         }
@@ -1125,7 +1228,8 @@ public abstract class DataLimits
                                         bytesLimit,
                                         rowLimit,
                                         groupBySpec,
-                                        state);
+                                        state,
+                                        dataStax50BytesCount);
         }
 
         @Override
@@ -1154,25 +1258,29 @@ public abstract class DataLimits
         {
             return state == GroupingState.EMPTY_STATE
                  ? this
-                 : new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE);
+                 : new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE,
+                                        dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withCountedLimit(int newCountedLimit)
         {
-            return new CQLGroupByLimits(newCountedLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state);
+            return new CQLGroupByLimits(newCountedLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                        dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withCountedPerPartitionLimit(int newCountedPerPartitionLimit)
         {
-            return new CQLGroupByLimits(groupLimit, newCountedPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state);
+            return new CQLGroupByLimits(groupLimit, newCountedPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                        dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withBytesLimit(int bytesLimit)
         {
-            return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state);
+            return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                        bytesCountWith(bytesLimit));
         }
 
 
@@ -1321,6 +1429,12 @@ public abstract class DataLimits
             }
 
             @Override
+            protected int liveRowSize(Row row)
+            {
+                return CQLGroupByLimits.this.liveRowSize(row, nowInSec);
+            }
+
+            @Override
             public void applyToPartition(DecoratedKey partitionKey, Row staticRow)
             {
                 if (logger.isTraceEnabled())
@@ -1334,7 +1448,6 @@ public abstract class DataLimits
                     // partition was not exhausted (as the state partition key has not been updated yet).
                     // Do not count the static row as another result when continuing a partition.
                     hasLiveStaticRow = false;
-                    staticRowBytes = 0;
                     hasReturnedRowsFromCurrentPartition = true;
                     hasUnfinishedGroup = true;
                 }
@@ -1358,10 +1471,9 @@ public abstract class DataLimits
                     }
                     hasReturnedRowsFromCurrentPartition = false;
                     hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
-                    staticRowBytes = hasLiveStaticRow ? staticRow.liveDataSize(nowInSec) : 0;
                 }
                 staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
-                                 ? staticRow.liveDataSize(nowInSec) : 0;
+                                 ? liveRowSize(staticRow) : 0;
 
                 currentPartitionKey = partitionKey;
                 // If we are done we need to preserve the groupInCurrentPartition and rowsCountedInCurrentPartition
@@ -1427,7 +1539,7 @@ public abstract class DataLimits
                 if (isLive(row))
                 {
                     hasUnfinishedGroup = true;
-                    incrementRowCount(bytesLimit != NO_LIMIT ? row.liveDataSize(nowInSec) : 0);
+                    incrementRowCount(bytesLimit != NO_LIMIT ? liveRowSize(row) : 0);
                     hasReturnedRowsFromCurrentPartition = true;
                     lastRowPartitionKey = currentPartitionKey;
                     lastRowClustering = row.clustering();
@@ -1466,11 +1578,21 @@ public abstract class DataLimits
                 return rowsCountedInCurrentPartition;
             }
 
-            protected void incrementRowCount(int rowLiveSize)
+            /**
+             * Increments the number of counted rows and adds the given number of bytes to the total counted size
+             */
+            protected void incrementRowCount(int rowSizeInBytes)
             {
                 rowsCountedInCurrentPartition++;
                 rowsCounted++;
-                bytesCounted += rowLiveSize;
+                bytesCounted += rowSizeInBytes;
+                // Static data is returned once per partition in each subpage; DataStax 5.0 counts it only for a
+                // partition that has no other result.
+                if (!dataStax50BytesCount)
+                {
+                    bytesCounted += staticRowBytes;
+                    staticRowBytes = 0;
+                }
                 if (rowsCounted >= rowLimit || bytesCounted >= bytesLimit)
                     stop();
             }
@@ -1509,7 +1631,7 @@ public abstract class DataLimits
                 // so count it.
                 if (countPartitionsWithOnlyStaticData && hasLiveStaticRow && !hasReturnedRowsFromCurrentPartition)
                 {
-                    incrementRowCount(staticRowBytes);
+                    incrementRowCount(dataStax50BytesCount ? staticRowBytes : 0);
                     incrementGroupCount();
                     incrementGroupInCurrentPartitionCount();
                     hasUnfinishedGroup = false;
@@ -1567,6 +1689,7 @@ public abstract class DataLimits
                                       int rowLimit,
                                       AggregationSpecification groupBySpec,
                                       GroupingState state,
+                                      boolean dataStax50BytesCount,
                                       ByteBuffer lastReturnedKey,
                                       int lastReturnedKeyRemaining)
         {
@@ -1575,7 +1698,8 @@ public abstract class DataLimits
                   bytesLimit,
                   rowLimit,
                   groupBySpec,
-                  state);
+                  state,
+                  dataStax50BytesCount);
 
             this.lastReturnedKey = lastReturnedKey;
             this.lastReturnedKeyRemaining = lastReturnedKeyRemaining;
@@ -1621,25 +1745,29 @@ public abstract class DataLimits
         @Override
         public DataLimits withoutState()
         {
-            return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE);
+            return new CQLGroupByLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, GroupingState.EMPTY_STATE,
+                                        dataStax50BytesCount);
         }
 
         @Override
         public DataLimits withCountedLimit(int newCountedLimit)
         {
-            return new CQLGroupByPagingLimits(newCountedLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLGroupByPagingLimits(newCountedLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                              dataStax50BytesCount, lastReturnedKey, lastReturnedKeyRemaining);
         }
 
         @Override
         public DataLimits withCountedPerPartitionLimit(int newCountedPerPartitionLimit)
         {
-            return new CQLGroupByPagingLimits(groupLimit, newCountedPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLGroupByPagingLimits(groupLimit, newCountedPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                              dataStax50BytesCount, lastReturnedKey, lastReturnedKeyRemaining);
         }
 
         @Override
         public DataLimits withBytesLimit(int bytesLimit)
         {
-            return new CQLGroupByPagingLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state, lastReturnedKey, lastReturnedKeyRemaining);
+            return new CQLGroupByPagingLimits(groupLimit, groupPerPartitionLimit, bytesLimit, rowLimit, groupBySpec, state,
+                                              bytesCountWith(bytesLimit), lastReturnedKey, lastReturnedKeyRemaining);
         }
 
 
@@ -1664,7 +1792,8 @@ public abstract class DataLimits
                     groupInCurrentPartition = groupPerPartitionLimit - lastReturnedKeyRemaining;
                     hasReturnedRowsFromCurrentPartition = true;
                     hasLiveStaticRow = false;
-                    staticRowBytes = 0;
+                    staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
+                                     ? liveRowSize(staticRow) : 0;
                     hasUnfinishedGroup = state.hasClustering();
                 }
                 else
@@ -1705,6 +1834,8 @@ public abstract class DataLimits
                     out.writeUnsignedVInt32(cqlLimits.perPartitionLimit);
                     if (MessagingService.supportsBytesLimit(version))
                         out.writeUnsignedVInt32(cqlLimits.bytesLimit);
+                    if (MessagingService.carriesBytesCount(version))
+                        out.writeBoolean(cqlLimits.dataStax50BytesCount);
                     out.writeBoolean(cqlLimits.isDistinct);
                     if (limits.kind() == Kind.CQL_PAGING_LIMIT)
                     {
@@ -1721,6 +1852,8 @@ public abstract class DataLimits
                     out.writeUnsignedVInt32(groupByLimits.rowLimit);
                     if (MessagingService.supportsBytesLimit(version))
                         out.writeUnsignedVInt32(groupByLimits.bytesLimit);
+                    if (MessagingService.carriesBytesCount(version))
+                        out.writeBoolean(groupByLimits.dataStax50BytesCount);
 
                     AggregationSpecification groupBySpec = groupByLimits.groupBySpec;
                     AggregationSpecification.serializer.serialize(groupBySpec, out, version);
@@ -1754,12 +1887,13 @@ public abstract class DataLimits
                     int rowLimit = in.readUnsignedVInt32();
                     int perPartitionLimit = in.readUnsignedVInt32();
                     int bytesLimit = MessagingService.supportsBytesLimit(version) ? in.readUnsignedVInt32() : NO_LIMIT;
+                    boolean dataStax50BytesCount = deserializeBytesCount(in, version);
                     boolean isDistinct = in.readBoolean();
                     if (kind == Kind.CQL_LIMIT)
-                        return cqlLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct);
+                        return cqlLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, dataStax50BytesCount);
                     ByteBuffer lastKey = ByteBufferUtil.readWithVIntLength(in);
                     int lastRemaining = in.readUnsignedVInt32();
-                    return new CQLPagingLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, lastKey, lastRemaining);
+                    return new CQLPagingLimits(bytesLimit, rowLimit, perPartitionLimit, isDistinct, dataStax50BytesCount, lastKey, lastRemaining);
                 }
                 case CQL_GROUP_BY_LIMIT:
                 case CQL_GROUP_BY_PAGING_LIMIT:
@@ -1768,6 +1902,7 @@ public abstract class DataLimits
                     int groupPerPartitionLimit = in.readUnsignedVInt32();
                     int rowLimit = in.readUnsignedVInt32();
                     int bytesLimit = MessagingService.supportsBytesLimit(version) ? in.readUnsignedVInt32() : NO_LIMIT;
+                    boolean dataStax50BytesCount = deserializeBytesCount(in, version);
 
                     AggregationSpecification groupBySpec = AggregationSpecification.serializer.deserialize(in, version, metadata);
 
@@ -1779,7 +1914,8 @@ public abstract class DataLimits
                                                     bytesLimit,
                                                     rowLimit,
                                                     groupBySpec,
-                                                    state);
+                                                    state,
+                                                    dataStax50BytesCount);
 
                     ByteBuffer lastKey = ByteBufferUtil.readWithVIntLength(in);
                     int lastRemaining = in.readUnsignedVInt32();
@@ -1789,11 +1925,21 @@ public abstract class DataLimits
                                                       rowLimit,
                                                       groupBySpec,
                                                       state,
+                                                      dataStax50BytesCount,
                                                       lastKey,
                                                       lastRemaining);
                 }
             }
             throw new AssertionError();
+        }
+
+        /**
+         * Reads whether the bytes are counted as DataStax 5.0 does where the limits carry it. Otherwise the version
+         * tells: the nodes on a DataStax version before DS 30 count so, as their coordinator does.
+         */
+        private static boolean deserializeBytesCount(DataInputPlus in, int version) throws IOException
+        {
+            return MessagingService.carriesBytesCount(version) ? in.readBoolean() : MessagingService.countsBytesAsDataStax50(version);
         }
 
         public long serializedSize(DataLimits limits, int version, ClusteringComparator comparator)
@@ -1808,6 +1954,8 @@ public abstract class DataLimits
                     size += TypeSizes.sizeofUnsignedVInt(cqlLimits.perPartitionLimit);
                     if (MessagingService.supportsBytesLimit(version))
                         size += TypeSizes.sizeofUnsignedVInt(cqlLimits.bytesLimit);
+                    if (MessagingService.carriesBytesCount(version))
+                        size += TypeSizes.sizeof(cqlLimits.dataStax50BytesCount);
                     size += TypeSizes.sizeof(cqlLimits.isDistinct);
                     if (limits.kind() == Kind.CQL_PAGING_LIMIT)
                     {
@@ -1824,6 +1972,8 @@ public abstract class DataLimits
                     size += TypeSizes.sizeofUnsignedVInt(groupByLimits.rowLimit);
                     if (MessagingService.supportsBytesLimit(version))
                         size += TypeSizes.sizeofUnsignedVInt(groupByLimits.bytesLimit);
+                    if (MessagingService.carriesBytesCount(version))
+                        size += TypeSizes.sizeof(groupByLimits.dataStax50BytesCount);
 
                     AggregationSpecification groupBySpec = groupByLimits.groupBySpec;
                     size += AggregationSpecification.serializer.serializedSize(groupBySpec, version);

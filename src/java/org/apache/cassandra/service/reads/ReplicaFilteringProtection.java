@@ -700,8 +700,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                         if (currentRowIterator != null)
                         {
                             // Bound each page by rows and bytes before short-read protection fetches more data.
-                            DataLimits.Counter counter = DataLimits.cqlLimits(command.limits().count())
-                                                                   .withBytesLimit(command.limits().bytes())
+                            DataLimits.Counter counter = DataLimits.cqlLimitsWithBytesOf(command.limits().count(), command.limits())
                                                                    .newCounter(command.nowInSec(), true, false, command.metadata().enforceStrictLiveness());
                             counter.applyToPartition(currentRowIterator.partitionKey(), currentRowIterator.staticRow());
                             while (!counter.isDone() && currentRowIterator.hasNext())

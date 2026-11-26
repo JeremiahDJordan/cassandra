@@ -181,6 +181,8 @@ public final class AggregationQueryPager implements QueryPager
          */
         private final PageSize subPageSize;
 
+        private final DataLimits subPageLimits;
+
         // For "normal" queries
         private final ConsistencyLevel consistency;
         private final ClientState clientState;
@@ -257,7 +259,11 @@ public final class AggregationQueryPager implements QueryPager
             this.executionController = executionController;
             this.requestTime = requestTime;
             this.queryStartNanoTime = requestTime.baseTimeNanos();
-            subPager = subPager.withUpdatedLimit(limits().withCountedLimit(groupsPageSize.rows()));
+            // the subpages of this page count their bytes the same way (see DataLimits#countsBytesAsDataStax50)
+            this.subPageLimits = subPageSize.isDefined() && subPageSize.getUnit() == PageSize.PageUnit.BYTES
+                                 ? limits().forPaging(subPageSize)
+                                 : limits();
+            subPager = subPager.withUpdatedLimit(subPageLimits.withCountedLimit(groupsPageSize.rows()));
 
             if (logger.isTraceEnabled())
                 logger.trace("Fetching a new page - created {}", this);
@@ -326,7 +332,7 @@ public final class AggregationQueryPager implements QueryPager
                     return;
                 }
 
-                subPager = updatePagerLimit(subPager, limits().withCountedLimit(remaining), lastPartitionKey, lastClustering);
+                subPager = updatePagerLimit(subPager, subPageLimits.withCountedLimit(remaining), lastPartitionKey, lastClustering);
                 partitionIterator = fetchSubPage(subPageSize);
             }
 
