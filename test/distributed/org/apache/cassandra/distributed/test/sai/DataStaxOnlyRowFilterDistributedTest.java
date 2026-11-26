@@ -27,12 +27,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.StubMethod;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.assertj.core.api.Assertions;
 import org.junit.After;
@@ -50,6 +54,7 @@ import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
@@ -61,6 +66,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -471,25 +477,57 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
             String query = withKeyspace("SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'");
             waitForMarkExpiry();
             long refusals = refusals(cluster, 1, 3);
-            List<String> warnings = cluster.get(1).callOnInstance(() -> executeAsClient(query, 100));
+            List<String> warnings = cluster.get(1).callOnInstance(() -> executeAsClient(query, PageSize.inRows(100), rows -> {}));
             Assertions.assertThat(refusals(cluster, 1, 3)).isGreaterThan(refusals);
             Assertions.assertThat(warnings).filteredOn(warning -> warning.contains("page size")).hasSize(1);
         }
     }
 
-    /** Reads the first page of the given query as a client, for the guardrails, and returns the client warnings. */
-    private static List<String> executeAsClient(String query, int pageSize)
+    /**
+     * When node 3, below DS 10, refuses a read paged by bytes that the coordinator sent before it knew of node 3, the
+     * read again pages by rows, with the warning once.
+     */
+    @Test
+    public void testRowPagingOfRefusedBytePagedRead() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withInstanceInitializer(BB::installThirdNodeBelowDS10HiddenFromBytePaging)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK)
+                                                                       .set("read_request_timeout", "60s")
+                                                                       .set("range_request_timeout", "60s")
+                                                                       .set("page_size_fail_threshold", 50))
+                                           .start(), RF))
+        {
+            createGroups(cluster, 30);
+            String query = withKeyspace("SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'");
+            waitForMarkExpiry();
+            long refusals = refusals(cluster, 1, 3);
+            // the byte page holds the 90 rows, the row pages instead of it are capped by the page_size fail threshold
+            List<String> warnings = cluster.get(1).callOnInstance(() -> {
+                BB.hideBytePagingPeersOnce.set(true);
+                return executeAsClient(query, PageSize.inBytes(1 << 20), rows -> Assertions.assertThat(rows.result.size()).isEqualTo(50));
+            });
+            Assertions.assertThat(refusals(cluster, 1, 3)).isGreaterThan(refusals);
+            Assertions.assertThat(warnings).filteredOn(warning -> warning.contains("Paging in bytes")).hasSize(1);
+        }
+    }
+
+    /**
+     * Reads the first page of the given query as a client, for the guardrails, checks its rows and returns the client
+     * warnings.
+     */
+    private static List<String> executeAsClient(String query, PageSize pageSize, Consumer<ResultMessage.Rows> check)
     {
         ClientState state = ClientState.forExternalCalls(new InetSocketAddress(FBUtilities.getJustLocalAddress(), 9042));
         CQLStatement statement = QueryProcessor.getStatement(query, state);
         statement.validate(state);
         QueryOptions options = QueryOptions.create(org.apache.cassandra.db.ConsistencyLevel.ALL, Collections.emptyList(), false,
-                                                   PageSize.inRows(pageSize), null, null, ProtocolVersion.CURRENT, null);
+                                                   pageSize, null, null, ProtocolVersion.CURRENT, null);
         ClientWarn.instance.captureWarnings();
         CoordinatorWarnings.init();
         try
         {
-            statement.execute(new QueryState(state), options, Dispatcher.RequestTime.forImmediateExecution());
+            check.accept((ResultMessage.Rows) statement.execute(new QueryState(state), options, Dispatcher.RequestTime.forImmediateExecution()));
             CoordinatorWarnings.done();
             List<String> warnings = ClientWarn.instance.getWarnings();
             return warnings == null ? Collections.emptyList() : new ArrayList<>(warnings);
@@ -755,6 +793,32 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             }
+        }
+
+        public static final AtomicBoolean hideBytePagingPeersOnce = new AtomicBoolean();
+
+        /**
+         * Same as {@link #installThirdNodeBelowDS10}, and hides node 3 from the next byte paging check of node 1 once
+         * {@link #hideBytePagingPeersOnce} is set.
+         */
+        public static void installThirdNodeBelowDS10HiddenFromBytePaging(ClassLoader classLoader, int node)
+        {
+            installThirdNodeBelowDS10(classLoader, node);
+            if (node == 1)
+            {
+                new ByteBuddy().rebase(DataStaxFeatureSupport.class)
+                               .method(named("supportsBytePaging"))
+                               .intercept(MethodDelegation.to(BB.class))
+                               .make()
+                               .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+            }
+        }
+
+        @SuppressWarnings("unused")
+        public static boolean supportsBytePaging(String keyspace, org.apache.cassandra.db.ConsistencyLevel consistency,
+                                                 @SuperCall Callable<Boolean> zuper) throws Exception
+        {
+            return hideBytePagingPeersOnce.getAndSet(false) || zuper.call();
         }
 
         @SuppressWarnings("unused")

@@ -33,13 +33,13 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.transport.Message;
@@ -49,7 +49,6 @@ import org.apache.cassandra.transport.messages.ExecuteMessage;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,14 +56,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RunWith(Parameterized.class)
 public class BytePagingUpgradeTest extends CQLTester
 {
+    private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
+
+    /**
+     * The messaging versions of the nodes that don't read the bytes limit of a page: Apache 4.x and 5.0, and DataStax
+     * pinned to them.
+     */
     @Parameterized.Parameters(name = "oldVersion={0}")
     public static Collection<Object[]> versions()
     {
-        return Arrays.asList(new Object[]{ "4.0.20" }, new Object[]{ "4.1.11" }, new Object[]{ "5.0.8" });
+        return Arrays.asList(new Object[]{ MessagingService.VERSION_40 }, new Object[]{ MessagingService.VERSION_50 });
     }
 
     @Parameterized.Parameter
-    public String oldVersion;
+    public int oldVersion;
 
     private PageSize previousSubPageSize;
 
@@ -83,13 +88,14 @@ public class BytePagingUpgradeTest extends CQLTester
     public void restoreSubPageSize()
     {
         DatabaseDescriptor.setAggregationSubPageSize(previousSubPageSize);
+        MessagingService.instance().versions.reset(PEER);
     }
 
     @Test
     public void testBytePagingFallsBackDuringUpgrade() throws Exception
     {
-        // TRIGGER: a recorded peer is still on 4.x or 5.0, whether or not it is live.
-        setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+        // TRIGGER: a recorded peer still speaks the messaging version of 4.x or 5.0, whether or not it is live.
+        setPeerVersion(oldVersion);
         String query = formatQuery("SELECT * FROM %s WHERE pk = 0");
 
         // HARNESS: send both QUERY and EXECUTE through the native protocol.
@@ -104,7 +110,7 @@ public class BytePagingUpgradeTest extends CQLTester
                 assertThat(rows(client.execute(request(query, prepared, usePrepared, PageSize.NONE, null))).result.rows).hasSize(5);
                 assertRowFallback(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1), null)), 5);
 
-                setPeerVersion(NodeVersion.CURRENT);
+                setPeerVersion(MessagingService.current_version);
                 assertThat(rows(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1024), null))).result.rows).hasSize(5);
                 ResultMessage.Rows result = rows(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1), null)));
                 assertThat(result.result.rows).hasSize(1);
@@ -113,7 +119,7 @@ public class BytePagingUpgradeTest extends CQLTester
                 assertThat(pagingState).isNotNull();
 
                 // ORACLE: a downgrade between pages must preserve availability and continuation.
-                setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+                setPeerVersion(oldVersion);
                 ResultMessage.Rows remaining = assertRowFallback(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1), pagingState)), 4);
                 for (int i = 0; i < 4; i++)
                     assertThat(ByteBufferUtil.toInt(ByteBuffer.wrap(remaining.result.rows.get(i).get(1)))).isEqualTo(i + 1);
@@ -131,14 +137,14 @@ public class BytePagingUpgradeTest extends CQLTester
             ResultMessage.Prepared prepared = client.prepare(query);
             for (boolean usePrepared : new boolean[]{ false, true })
             {
-                setPeerVersion(NodeVersion.CURRENT);
+                setPeerVersion(MessagingService.current_version);
                 ResultMessage.Rows first = rows(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1), null)));
                 assertThat(first.result.rows).hasSize(1);
                 PagingState state = first.result.metadata.getPagingState();
                 assertThat(state).isNotNull();
 
                 // A larger fallback page must not skip the paging state, even when LIMIT fits in one page.
-                setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+                setPeerVersion(oldVersion);
                 ResultMessage.Rows last = assertRowFallback(client.execute(request(query, prepared, usePrepared, PageSize.inBytes(1), state)), 2);
                 assertThat(ByteBufferUtil.toInt(ByteBuffer.wrap(last.result.rows.get(0).get(1)))).isEqualTo(1);
                 assertThat(ByteBufferUtil.toInt(ByteBuffer.wrap(last.result.rows.get(1).get(1)))).isEqualTo(2);
@@ -152,7 +158,7 @@ public class BytePagingUpgradeTest extends CQLTester
     {
         for (int i = 5; i < 10001; i++)
             execute("INSERT INTO %s (pk, ck) VALUES (0, ?)", i);
-        setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+        setPeerVersion(oldVersion);
         String query = formatQuery("SELECT * FROM %s WHERE pk = 0");
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
@@ -169,31 +175,35 @@ public class BytePagingUpgradeTest extends CQLTester
     public void testAggregationUsesRowSubpagesDuringUpgrade() throws Exception
     {
         // TRIGGER: byte-sized aggregation subpages are configured during a rolling upgrade.
-        setPeerVersion(NodeVersion.fromCassandraVersion(new CassandraVersion(oldVersion)));
+        setPeerVersion(oldVersion);
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
             for (String query : new String[]{ "SELECT count(*) FROM %s WHERE pk = 0",
                                              "SELECT pk, count(*) FROM %s WHERE pk = 0 GROUP BY pk" })
             {
                 // HARNESS: actual reads count the subpages while checking the aggregate result.
-                assertThat(aggregationReads(client, query, PageSize.inRows(2))).isEqualTo(3);
+                // DataStax: the configured byte subpages come before the client's page size, as row subpages here.
+                assertThat(aggregationReads(client, query, PageSize.inRows(2))).isEqualTo(1);
                 assertThat(aggregationReads(client, query, PageSize.NONE)).isEqualTo(1);
             }
         }
     }
 
     @Test
-    public void testAggregationUsesClientPageSizeBeforeServerDefault() throws Exception
+    public void testAggregationUsesServerSubPageSizeBeforeClientPageSize() throws Exception
     {
-        setPeerVersion(NodeVersion.CURRENT);
+        setPeerVersion(MessagingService.current_version);
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
             for (String query : new String[]{ "SELECT count(*) FROM %s WHERE pk = 0",
                                              "SELECT pk, count(*) FROM %s WHERE pk = 0 GROUP BY pk" })
             {
-                // ORACLE: the client size wins; omitted sizes use the configured byte subpages.
-                assertThat(aggregationReads(client, query, PageSize.inRows(2))).isEqualTo(3);
+                // ORACLE (DataStax): the configured byte subpages win; without them, the client size applies.
+                DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(1));
+                assertThat(aggregationReads(client, query, PageSize.inRows(2))).isGreaterThanOrEqualTo(5);
                 assertThat(aggregationReads(client, query, PageSize.NONE)).isGreaterThanOrEqualTo(5);
+                DatabaseDescriptor.setAggregationSubPageSize(PageSize.NONE);
+                assertThat(aggregationReads(client, query, PageSize.inRows(2))).isEqualTo(3);
             }
         }
     }
@@ -212,15 +222,15 @@ public class BytePagingUpgradeTest extends CQLTester
         return Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount();
     }
 
-    private static void setPeerVersion(NodeVersion version)
+    private static void setPeerVersion(int messagingVersion)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        InetAddressAndPort endpoint = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
-        NodeId peer = metadata.directory.peerId(endpoint);
-        Directory directory = peer == null
-                              ? metadata.directory.with(new NodeAddresses(endpoint), new Location("dc1", "rack1"), version)
-                              : metadata.directory.withNodeVersion(peer, version);
-        ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        if (metadata.directory.peerId(PEER) == null)
+        {
+            Directory directory = metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT);
+            ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        }
+        MessagingService.instance().versions.set(PEER, messagingVersion);
     }
 
     private static ResultMessage.Rows assertRowFallback(Message.Response response, int expectedRows)

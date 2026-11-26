@@ -29,6 +29,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -48,6 +49,9 @@ public final class DataStaxFeatureSupport
 {
     /** The results of {@link #checkRead} per keyspace and scope. */
     private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead);
+
+    /** The results of {@link #checkBytesLimits} per keyspace and scope. */
+    private static final PeerCheckCache<Boolean> bytesLimitChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkBytesLimits(datacenter));
 
     private DataStaxFeatureSupport()
     {
@@ -74,6 +78,39 @@ public final class DataStaxFeatureSupport
                 scoped.add(endpoint);
         }
         return nodesNotSupporting(scoped, false);
+    }
+
+    /**
+     * Whether a read of the given keyspace at the given consistency level can page by bytes: whether this node and every
+     * node of the cluster that hasn't left, of this node's datacenter only at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL,
+     * read the bytes limit of a page ({@link MessagingService#supportsBytesLimit}). Every node counts, not only the
+     * replicas of the keyspace, so that a page doesn't change unit when the placements change. A node whose messaging
+     * version isn't known counts while it's alive.
+     */
+    public static boolean supportsBytePaging(String keyspace, ConsistencyLevel consistency)
+    {
+        return bytesLimitChecks.get(keyspace, consistency);
+    }
+
+    private static boolean checkBytesLimits(@Nullable String datacenter)
+    {
+        if (!MessagingService.supportsBytesLimit(MessagingService.current_version))
+            return false;
+
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        Locator locator = DatabaseDescriptor.getLocator();
+        MessagingService messaging = MessagingService.instance();
+        Directory directory = ClusterMetadata.current().directory;
+        for (InetAddressAndPort node : directory.allAddresses())
+        {
+            if (node.equals(local) || directory.peerState(node) == NodeState.LEFT)
+                continue;
+            if (datacenter != null && !datacenter.equals(locator.location(node).datacenter))
+                continue;
+            if (!supports(messaging, node, false, MessagingService::supportsBytesLimit))
+                return false;
+        }
+        return true;
     }
 
     /** Makes the reads of the given keyspace check their nodes again, as a node refused one of them. */

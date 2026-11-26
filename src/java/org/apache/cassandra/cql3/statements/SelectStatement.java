@@ -128,6 +128,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -187,6 +188,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     private static final Logger logger = LoggerFactory.getLogger(SelectStatement.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(SelectStatement.logger, 1, TimeUnit.MINUTES);
     public static final String USAGE_WARNING_PAGE_WEIGHT = "Applied page weight limit of ";
+    public static final int DEFAULT_PAGE_SIZE = 10000;
     public static final String TOPK_AGGREGATION_ERROR = "Top-K queries can not be run with aggregation";
     public static final String ORDER_BY_WITH_INDEX_MESSAGE = "ORDER BY with 2ndary indexes is not supported.";
     public static final String TOPK_CONSISTENCY_LEVEL_ERROR = "Top-K queries can only be run with consistency level ONE/LOCAL_ONE. Consistency level %s was used.";
@@ -495,7 +497,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         int userLimit = getLimit(options);
         int userPerPartitionLimit = getPerPartitionLimit(options);
         int userOffset = getOffset(options);
-        PageSize pageSize = options.getPageSize();
+        PageSize pageSize = pageSizeForCluster(options.getPageSize(), cl, state.getClientState());
+
         boolean unmask = !table.hasMaskedColumns() || state.getClientState().hasTablePermission(table, Permission.UNMASK);
 
         Selectors selectors = selection.newSelectors(options);
@@ -522,9 +525,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             throw new InvalidRequestException("Paging in bytes cannot be specified for aggregation queries");
 
-        // once, even if the query is read again
-        if (!skipsPaging(query, pageSize, aggregationSpec))
-            pageSize.guard(table(), state.getClientState());
+        // Guard the client request in its original unit, even after a compatibility fallback, and once if it is read again
+        if (!skipsPaging(query, options, aggregationSpec))
+            options.getPageSize().guard(table(), state.getClientState());
 
         try
         {
@@ -547,7 +550,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             CoordinatorWarnings.clearState();
             if (options.isReadThresholdsEnabled())
                 retry.trackWarnings();
-            rows = executeQuery(retry, cl, state, options, selection.newSelectors(options), pageSize, nowInSec,
+            // the refusal can have made known a node that doesn't read the bytes limit
+            rows = executeQuery(retry, cl, state, options, selection.newSelectors(options),
+                                pageSizeForCluster(pageSize, cl, state.getClientState()), nowInSec,
                                 userLimit, userOffset, getAggregationSpec(options), requestTime, unmask);
         }
 
@@ -570,11 +575,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                             Dispatcher.RequestTime requestTime,
                                             boolean unmask)
     {
-        if (skipsPaging(query, pageSize, aggregationSpec))
+        if (skipsPaging(query, options, aggregationSpec))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
                            requestTime, unmask);
 
-        QueryPager pager = getPager(query, options);
+        QueryPager pager = getPager(query, options, state.getClientState());
         return execute(state,
                        Pager.forDistributedQuery(pager, cl, state.getClientState()),
                        options,
@@ -589,11 +594,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     }
 
     /**
-     * Whether the given read of a client request is read without a pager.
+     * Whether the given read of a client request is read without a pager. That is decided on the page size the client
+     * asked for, and never for a read that resumes from a paging state.
      */
-    private boolean skipsPaging(ReadQuery query, PageSize pageSize, @Nullable AggregationSpecification aggregationSpec)
+    private boolean skipsPaging(ReadQuery query, QueryOptions options, @Nullable AggregationSpecification aggregationSpec)
     {
-        return aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK());
+        return aggregationSpec == null
+               && (query.isTopK() || options.getPagingState() == null && canSkipPaging(query.limits(), options.getPageSize(), false));
     }
 
     /**
@@ -622,7 +629,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      * <em>what order</em>) out of band — for example a custom {@link org.apache.cassandra.cql3.QueryHandler}
      * that obtains the matching primary keys from an external index and, in the desired order, assembles a
      * {@link org.apache.cassandra.db.SinglePartitionReadCommand.Group}. Result order is entirely the query's:
-     * this method pages the supplied {@code query} through {@link #getPager(ReadQuery, QueryOptions)}, and a
+     * this method pages the supplied {@code query} through {@link #getPager(ReadQuery, QueryOptions, ClientState)}, and a
      * {@link org.apache.cassandra.service.pager.MultiPartitionPager} yields partitions in the order of the
      * {@link org.apache.cassandra.db.SinglePartitionReadCommand.Group}'s commands — not token order — across
      * page boundaries.
@@ -1047,8 +1054,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 }
             }
 
-            pageSize.guard(table(), state.getClientState());
-            QueryPager pager = getPager(query, options);
+            options.getPageSize().guard(table(), state.getClientState());
+            QueryPager pager = getPager(query, options, state.getClientState());
 
             return execute(state,
                            Pager.forInternalQuery(pager, executionController),
@@ -1065,14 +1072,49 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     }
 
     @VisibleForTesting
-    public QueryPager getPager(ReadQuery query, QueryOptions options)
+    public QueryPager getPager(ReadQuery query, QueryOptions options, ClientState state)
     {
         QueryPager pager = query.getPager(options.getPagingState(), options.getProtocolVersion());
 
         if (aggregationSpecFactory == null || query.isEmpty())
             return pager;
 
-        return new AggregationQueryPager(pager, DatabaseDescriptor.getAggregationSubPageSize(), query.limits(), DatabaseDescriptor.getAggregationRpcTimeout(TimeUnit.NANOSECONDS));
+        PageSize pageSize = DatabaseDescriptor.getAggregationSubPageSize().isDefined()
+                            ? DatabaseDescriptor.getAggregationSubPageSize() : options.getPageSize();
+
+        if (pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES
+            && !DataStaxFeatureSupport.supportsBytePaging(keyspace(), options.getConsistency()))
+        {
+            // Preserve row-based aggregation paging while nodes that can't page by bytes remain in the cluster.
+            pageSize = rowPagingFallback(state);
+
+            noSpamLogger.warn("Byte paging requires all nodes to run Cassandra 6.0 or later, or DataStax at a DataStax messaging version; " +
+                              "using a row limit of {} for {}.{}", pageSize.rows(), keyspace(), table());
+        }
+        return new AggregationQueryPager(pager, pageSize, query.limits(), DatabaseDescriptor.getAggregationRpcTimeout(TimeUnit.NANOSECONDS));
+    }
+
+    /**
+     * The given page size, or pages of rows instead of bytes while nodes that can't page by bytes remain in the cluster.
+     */
+    private PageSize pageSizeForCluster(PageSize pageSize, ConsistencyLevel cl, ClientState state)
+    {
+        if (hasAggregation() || !pageSize.isDefined() || pageSize.getUnit() != PageSize.PageUnit.BYTES
+            || DataStaxFeatureSupport.supportsBytePaging(keyspace(), cl))
+            return pageSize;
+
+        PageSize rows = rowPagingFallback(state);
+        ClientWarn.instance.warn(String.format("Paging in bytes requires all nodes in the cluster to run Cassandra 6.0 or later, " +
+                                               "or DataStax at a DataStax messaging version. Using pages of %s rows instead.",
+                                               rows.rows()));
+        return rows;
+    }
+
+    private static PageSize rowPagingFallback(ClientState state)
+    {
+        long rowLimit = Guardrails.pageSize.enabled(state) ? Guardrails.pageSize.failValue(state) : Long.MAX_VALUE;
+        // A zero threshold rejects client row requests, but must not prevent a byte request from making progress.
+        return PageSize.inRows(rowLimit > 0 ? (int) Math.min(DEFAULT_PAGE_SIZE, rowLimit) : DEFAULT_PAGE_SIZE);
     }
 
     public Map<DecoratedKey, List<Row>> executeRawInternal(QueryOptions options, ClientState state, long nowInSec) throws RequestExecutionException, RequestValidationException
