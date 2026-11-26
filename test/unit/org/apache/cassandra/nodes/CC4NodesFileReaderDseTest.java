@@ -813,7 +813,7 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void noneModeArchivesAsBefore() throws Exception
     {
-        DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_8_65, false);
         // without the mode and without a marker the node takes the CC4 import, as before the DSE 6 mode
         NodesPersistence persistence = Nodes.nodesDirectoryImport();
@@ -833,7 +833,7 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void noneModeReadsDse69sEmptyPeersMapAndArchives() throws Exception
     {
-        DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, true);
         NodesPersistence persistence = Nodes.nodesDirectoryImport();
         assertThat(persistence).isExactlyInstanceOf(CC4UpgradeNodesPersistence.class);
