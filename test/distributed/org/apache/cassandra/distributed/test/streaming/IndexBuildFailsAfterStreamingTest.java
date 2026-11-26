@@ -58,7 +58,7 @@ public class IndexBuildFailsAfterStreamingTest extends TestBaseImpl
         {
             cluster.setUncaughtExceptionsFilter(t -> t.getMessage().equals("On purpose fail 2i build"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (p int, c int, v int, PRIMARY KEY(p, c))"));
-            cluster.schemaChange(withKeyspace("CREATE INDEX idx ON %s.tbl(v)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX idx ON %s.tbl(v) USING 'legacy_local_table'"));
 
             for (int i = 0; i < 100; i++)
                 cluster.get(1).executeInternal(withKeyspace("insert into %s.tbl (p, c, v) values (?, ?, ?)"), i, i, i);
