@@ -100,7 +100,8 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
     @Test
     public void withoutTheModeAndWithoutAMarkerTheCC4ImportArchivesInTheLoad() throws Exception
     {
-        DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        // a mode that can't go back to CC4, in which the CC4 import archives the directory
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         assertThat(Dse6UpgradeNodesPersistence.handlesNodesDirectory()).isFalse();
         NodesPersistence persistence = Nodes.nodesDirectoryImport();
@@ -283,7 +284,7 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
     {
         Files.createDirectories(dataDir.resolve("system_schema").resolve("vertices-17d1d9319590371bae20ff78d3c9ca0c"));
         Path archive = tempDir.resolve("nodes.migrated");
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.UPGRADING })
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
         {
             Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
             DseFixtures.setReleaseVersion(nodes.resolve("local"), "4.0.11.0");
