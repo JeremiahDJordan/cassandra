@@ -240,6 +240,11 @@ New features
 
 Upgrading
 ---------
+    - The shipped cassandra.yaml selects the trie memtable (TrieMemtable) as the default memtable configuration, which
+      the tables without a memtable property use, as the server does when cassandra.yaml has no memtable section. It
+      selected the skip-list memtable (SkipListMemtable) before. A node that keeps its earlier cassandra.yaml keeps
+      the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
+      configuration to `inherits: skiplist`.
     - This release speaks messaging version DS 21 (111), which tells the other nodes what it supports, and
       serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes, repair, hints,
       batches, streaming, commit logs and Paxos state work across an upgrade and a downgrade. Upgrade from an earlier
