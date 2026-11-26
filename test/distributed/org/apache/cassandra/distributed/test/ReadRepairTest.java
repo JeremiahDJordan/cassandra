@@ -472,6 +472,28 @@ public class ReadRepairTest extends TestBaseImpl
         }
     }
 
+    /**
+     * Short read protection asks the replicas for more rows of a partition that ends with a range tombstone on node 3
+     * and with a part of that range tombstone, with the same deletion time, on nodes 1 and 2.
+     */
+    @Test
+    public void testShortReadProtectionAfterRangeTombstoneEndingPartition() throws Throwable
+    {
+        try (Cluster cluster = init(builder().withNodes(3).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                                              "WITH read_repair = 'BLOCKING' AND speculative_retry = 'NONE'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (pk, ck, v) VALUES (1, 0, 0) USING TIMESTAMP 1"), ALL);
+            cluster.get(3).executeInternal(withKeyspace("DELETE FROM %s.t USING TIMESTAMP 9 WHERE pk = 1 AND ck >= 5"));
+
+            // read repair sends nodes 1 and 2 the range tombstone of node 3 clipped to [7, 7]
+            assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT * FROM %s.t WHERE pk = 1 AND ck IN (7)"), ALL));
+
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.t WHERE pk = 1 PER PARTITION LIMIT 10 LIMIT 10"), ALL),
+                       row(1, 0, 0));
+        }
+    }
+
     public static class RRHelper
     {
         static void install(ClassLoader cl, int nodeNumber)
