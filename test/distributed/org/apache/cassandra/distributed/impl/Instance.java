@@ -114,6 +114,7 @@ import org.apache.cassandra.hints.DTestSerializer;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
@@ -180,6 +181,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.Timer;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 import org.apache.cassandra.utils.memory.BufferPools;
@@ -1011,9 +1013,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             Throwable error = null;
             inInstancelogger.warn("Shutting down in thread {}", Thread.currentThread().getName());
 
-            // a drained node has already flushed every keyspace and shut down its flush executors
+            // a drained node has already flushed every keyspace and shut down its flush executors; a node that left and
+            // unregistered has no state in the cluster metadata, which StorageService#operationMode needs
             error = parallelRun(error, executor, () -> {
-                if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
+                if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean()
+                    && (ClusterMetadata.current().myNodeState() == null || !StorageService.instance.isDrained()))
                     flush(SchemaKeyspace.metadata().name);
             });
 
@@ -1094,6 +1098,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> EpochAwareDebounce.instance.close(),
                                 SnapshotManager.instance::close,
                                 () -> IndexStatusManager.instance.shutdownAndWait(1L, MINUTES),
+                                () -> shutdownAndWait(Collections.singletonList(SegmentBuilder.compactionExecutor)),
+                                Timer.INSTANCE::shutdown,
                                 DiskErrorsHandlerService::close,
                                 () -> ThreadLocalMetrics.shutdownCleaner(1L, MINUTES),
                                 () -> JavaBasedUDFunction.shutdownAndWait(1L, MINUTES)
