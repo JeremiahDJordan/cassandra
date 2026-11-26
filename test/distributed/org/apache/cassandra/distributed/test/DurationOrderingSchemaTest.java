@@ -27,29 +27,25 @@ import java.util.concurrent.TimeUnit;
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
-import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
-import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
-import org.apache.cassandra.gms.Gossiper;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaTestUtil;
-import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tables with a duration in a sorted position, which CREATE TABLE rejects but Apache Cassandra and nodes before
- * CNDB-9753 accept, must load from a schema push and a schema pull, take data, survive a restart and accept ALTER.
+ * CNDB-9753 accept, must apply when another node commits them to the metadata log, take data, survive a restart and
+ * accept ALTER.
  */
 public class DurationOrderingSchemaTest extends TestBaseImpl
 {
@@ -79,9 +75,9 @@ public class DurationOrderingSchemaTest extends TestBaseImpl
                 assertThatThrownBy(() -> cluster.schemaChange(String.format(ddl, KEYSPACE)))
                 .hasMessageContaining("duration types are not supported");
 
-            // Node 2 pushes the tables to node 1, as a peer that accepted the CREATE TABLE would, without applying them
-            // itself: it gets them back by pulling the schema from node 1.
-            pushTablesWithoutApplying(cluster.get(2));
+            // Node 2 commits the tables to the log of the cluster metadata, whose CMS is node 1, as a node that accepts
+            // them would; both nodes apply them.
+            commitTables(cluster.get(2));
 
             Awaitility.await().atMost(60, TimeUnit.SECONDS).untilAsserted(() -> {
                 for (IInvokableInstance instance : cluster)
@@ -103,11 +99,9 @@ public class DurationOrderingSchemaTest extends TestBaseImpl
             }
             checkData(cluster);
 
-            long[] restartMarks = new long[cluster.size()];
             for (IInvokableInstance instance : cluster)
             {
                 long mark = instance.logs().mark();
-                restartMarks[instance.config().num() - 1] = mark;
                 instance.shutdown().get();
                 instance.startup();
                 assertThat(instance.logs().grep(mark, "InvalidColumnTypeException").getResult()).isEmpty();
@@ -137,13 +131,6 @@ public class DurationOrderingSchemaTest extends TestBaseImpl
                       .untilAsserted(() -> assertThat(schemaVersion(cluster.get(1))).isEqualTo(schemaVersion(cluster.get(2))));
             checkData(cluster);
 
-            // Loading the schema warns about such a column once, whatever the number of loads since the restart (the
-            // ALTERs above reload it from system_schema on the peer)
-            for (IInvokableInstance instance : cluster)
-                assertThat(instance.logs().grep(restartMarks[instance.config().num() - 1],
-                                                "Column " + KEYSPACE + ".set_of_tuples.s of type .* has a duration in a sorted position").getResult())
-                .hasSize(1);
-
             // New tables with these types are still rejected after all this
             for (String ddl : TABLES)
                 assertThatThrownBy(() -> cluster.schemaChange(String.format(ddl.replace(".", ".new_"), KEYSPACE)))
@@ -151,23 +138,20 @@ public class DurationOrderingSchemaTest extends TestBaseImpl
         }
     }
 
-    private static void pushTablesWithoutApplying(IInvokableInstance instance)
+    /**
+     * Commits the tables to the metadata log as a node that accepts them, e.g. an Apache Cassandra node, would: without
+     * the checks of the node a statement is submitted to.
+     */
+    private static void commitTables(IInvokableInstance instance)
     {
         List<String> ddls = TABLES;
         String keyspaceName = KEYSPACE;
         instance.runOnInstance(() -> {
-            KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(keyspaceName);
-            List<Mutation> mutations = new ArrayList<>();
             for (String ddl : ddls)
             {
-                TableMetadata table = CreateTableStatement.parse(String.format(ddl, keyspaceName), keyspaceName, keyspace.types).build();
-                mutations.add(SchemaTestUtil.createTableMutation(keyspace, table, FBUtilities.timestampMicros()));
-            }
-            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-            for (InetAddressAndPort peer : Gossiper.instance.getLiveMembers())
-            {
-                if (!peer.equals(self))
-                    MessagingService.instance().send(Message.out(Verb.SCHEMA_PUSH_REQ, (Collection<Mutation>) mutations), peer);
+                SchemaTransformation transformation = (SchemaTransformation) QueryProcessor.getStatement(String.format(ddl, keyspaceName),
+                                                                                                         ClientState.forInternalCalls(keyspaceName));
+                ClusterMetadataService.instance().commit(new AlterSchema(transformation));
             }
         });
     }

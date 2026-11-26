@@ -71,9 +71,12 @@ import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.util.stream.Collectors.toList;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_TYPE_ALLOWED;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 
@@ -790,6 +793,29 @@ public interface CQL3Type
             return null;
         }
 
+        /**
+         * Checks DataStax's restrictions of the vector types in the given type: they apply to the types of submitted
+         * statements only, as a schema change committed to the metadata log, by an Apache Cassandra node or a node
+         * with another configuration, and the stored schema don't have to meet them (see {@link AlterSchema#isExecuting}).
+         */
+        public static void validateVectors(AbstractType<?> type)
+        {
+            if (type.isVector())
+                validateVector(((VectorType<?>) type).elementType instanceof FloatType, ((VectorType<?>) type).elementType.asCQL3Type());
+            for (AbstractType<?> subType : type.subTypes())
+                validateVectors(subType);
+        }
+
+        private static void validateVector(boolean isFloat, Object elementType)
+        {
+            if (AlterSchema.isExecuting())
+                return;
+            if (!VECTOR_TYPE_ALLOWED.getBoolean())
+                throw new InvalidRequestException("vector type is not allowed");
+            if (VECTOR_FLOAT_ONLY.getBoolean() && !isFloat)
+                throw new InvalidRequestException(String.format("vectors may only use float. given %s", elementType));
+        }
+
         public abstract void forEachUserType(Consumer<UTName> userTypeNameConsumer);
 
         public Raw freeze()
@@ -898,6 +924,7 @@ public interface CQL3Type
                     int dimensions = ((Vector) type).getType().dimension;
                     Guardrails.vectorDimensions.guard(dimensions, name, false, state);
                 }
+                validateVectors(type.getType());
             }
 
             @Override
@@ -964,7 +991,22 @@ public interface CQL3Type
             @Override
             public void validate(ClientState state, String name)
             {
-                // no-op
+                AbstractType<?> type = parse();
+                if (type != null)
+                    validateVectors(type);
+            }
+
+            /** The type of the class name, or null if it isn't one, which prepare reports. */
+            private AbstractType<?> parse()
+            {
+                try
+                {
+                    return TypeParser.parse(className);
+                }
+                catch (RuntimeException e)
+                {
+                    return null;
+                }
             }
 
             @Override
@@ -1123,6 +1165,11 @@ public interface CQL3Type
             {
                 Guardrails.vectorTypeEnabled.ensureEnabled(name, state);
                 Guardrails.vectorDimensions.guard(dimension, name, false, state);
+                AbstractType<?> elementType = element instanceof RawType ? ((RawType) element).type.getType()
+                                              : element instanceof RawCustom ? ((RawCustom) element).parse()
+                                              : null;
+                validateVector(elementType instanceof FloatType, element);
+                element.validate(state, name);
             }
 
             @Override

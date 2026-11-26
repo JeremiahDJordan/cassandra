@@ -72,6 +72,8 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
+import io.netty.util.concurrent.FastThreadLocal;
+
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement.NO_EXECUTION_TIMESTAMP;
@@ -86,7 +88,28 @@ public class AlterSchema implements Transformation
     private static final Logger logger = LoggerFactory.getLogger(AlterSchema.class);
     public static final Serializer serializer = new Serializer();
 
+    /** See {@link #isExecuting()}. */
+    private static final FastThreadLocal<Boolean> executing = new FastThreadLocal<>()
+    {
+        @Override
+        protected Boolean initialValue()
+        {
+            return false;
+        }
+    };
+
     private final SchemaTransformation schemaTransformation;
+
+    /**
+     * Whether this thread executes a schema change of the metadata log: commits it on a CMS member, or applies a
+     * committed one. DataStax's own schema rules, stricter than Apache's, are only checked where a statement is
+     * submitted (when its coordinator tries the change out before committing it): a committed change, e.g. one an
+     * Apache Cassandra node committed, must apply on every node.
+     */
+    public static boolean isExecuting()
+    {
+        return executing.get();
+    }
 
     public AlterSchema(SchemaTransformation schemaTransformation)
     {
@@ -118,6 +141,7 @@ public class AlterSchema implements Transformation
             // log. In this case, there is a connected client and associated ClientState, so to avoid duplicate warnings
             // pause capture and resume after in applying the schema change.
             schemaTransformation.enterExecution();
+            executing.set(true);
             // Guard against an invalid SchemaTransformation supplying a TableMetadata with a future epoch
             newKeyspaces = schemaTransformation.apply(prev);
             newKeyspaces.forEach(ksm -> {
@@ -154,6 +178,7 @@ public class AlterSchema implements Transformation
         }
         finally
         {
+            executing.set(false);
             schemaTransformation.exitExecution();
         }
 

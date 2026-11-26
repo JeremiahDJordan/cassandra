@@ -79,6 +79,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
@@ -616,7 +617,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             }
 
             // sstables can still have data of the dropped column, which is read using the name of the column
-            if (null != table.getDroppedColumn(newName.bytes))
+            if (!AlterSchema.isExecuting() && null != table.getDroppedColumn(newName.bytes))
             {
                 throw ire("Cannot rename column %s to %s in table '%s'; a dropped column with that name exists",
                           oldName,

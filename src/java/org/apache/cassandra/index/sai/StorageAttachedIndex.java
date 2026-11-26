@@ -486,6 +486,17 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
+     * Whether this node's SAI can index the target of the given index. Apache Cassandra also creates SAI indexes on the
+     * keys, values or entries of a frozen collection and on the whole of a non-frozen collection (see
+     * CreateIndexStatement), which SecondaryIndexManager holds as unavailable.
+     */
+    public static boolean isSupportedTarget(TableMetadata table, IndexMetadata index)
+    {
+        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
+        return TypeUtil.isFrozenCollection(target.left.type) == (target.right == IndexTarget.Type.FULL);
+    }
+
+    /**
      * Rejects the creation of an index on vectors whose elements aren't floats ({@link #VECTOR_NON_FLOAT_ERROR}). Such
      * columns only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked when the index is created, so
      * that an index created on such a column by an earlier version keeps working and doesn't block schema changes.
@@ -501,6 +512,28 @@ public class StorageAttachedIndex implements Index
         AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
         if (type.isVector() && !(((VectorType<?>) type).elementType instanceof FloatType))
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
+    }
+
+    /**
+     * Rejects the creation of a vector index if the current on-disk format version, or that of the other indexes of the
+     * table's sstables, doesn't support vectors. Only checked where the index is created: a node on an older version
+     * applies a committed vector index, and the later schema changes of its table, and fails to build the index.
+     */
+    public static void validateVectorVersion(TableMetadata table, IndexMetadata index)
+    {
+        String targetColumn = index.options.get(IndexTarget.TARGET_OPTION_NAME);
+        Pair<ColumnMetadata, IndexTarget.Type> target = targetColumn == null ? null : TargetParser.parse(table, targetColumn);
+        if (target == null || !TypeUtil.cellValueType(target.left, target.right).isVector())
+            return;
+
+        if (!Version.current(table.keyspace).onOrAfter(Version.JVECTOR_EARLIEST))
+            throw new InvalidRequestException(vectorUnsupportedByCurrentVersionError(Version.current(table.keyspace)));
+
+        // Also, any pre-existing indexes must be in a version compatible with vectors.
+        ColumnFamilyStore baseCfs = Schema.instance.getColumnFamilyStoreInstance(table.id);
+        StorageAttachedIndexGroup indexGroup = baseCfs == null ? null : StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+        if (indexGroup != null && !indexGroup.getMinVersion().onOrAfter(Version.JVECTOR_EARLIEST))
+            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(indexGroup.getMinVersion()));
     }
 
     /**
@@ -667,24 +700,6 @@ public class StorageAttachedIndex implements Index
         }
         else if (type.isVector())
         {
-            if (!Version.current(metadata.keyspace).onOrAfter(Version.JVECTOR_EARLIEST))
-            {
-                throw new InvalidRequestException(vectorUnsupportedByCurrentVersionError(Version.current(metadata.keyspace)));
-            }
-
-            // Also, any pre-existing indexes must be in a version compatible with vectors.
-            ColumnFamilyStore baseCfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
-            if (baseCfs != null)
-            {
-                StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-                if (indexGroup != null)
-                {
-                    Version version = indexGroup.getMinVersion();
-                    if (!version.onOrAfter(Version.JVECTOR_EARLIEST))
-                        throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(version));
-                }
-            }
-
             if (type.valueLengthIfFixed() == 4 && config.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
                 throw new InvalidRequestException("Cosine similarity is not supported for single-dimension vectors");
 

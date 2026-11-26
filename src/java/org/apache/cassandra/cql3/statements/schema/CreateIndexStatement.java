@@ -57,6 +57,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
@@ -293,7 +294,11 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         // SAI ANN indexes are only created on vectors of floats. That's checked before the table is validated, which
         // would reject a single-dimension vector with cosine similarity first.
         if (guardRails == IndexGuardrails.SAI)
+        {
             StorageAttachedIndex.validateVectorElementType(table, index);
+            if (!AlterSchema.isExecuting())
+                StorageAttachedIndex.validateVectorVersion(table, index);
+        }
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
@@ -393,11 +398,15 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1)
             throw ire(ONLY_PARTITION_KEY, column);
 
-        if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)
-            throw ire(CREATE_ON_FROZEN_COLUMN, target.type, column, column.name.toCQLString());
+        // DataStax's restrictions, which Apache Cassandra applies to non-SAI indexes only (see AlterSchema#isExecuting)
+        if (!AlterSchema.isExecuting())
+        {
+            if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)
+                throw ire(CREATE_ON_FROZEN_COLUMN, target.type, column, column.name.toCQLString());
 
-        if ((!baseType.isCollection() || baseType.isMultiCell) && target.type == Type.FULL)
-            throw ire(FULL_ON_FROZEN_COLLECTIONS);
+            if ((!baseType.isCollection() || baseType.isMultiCell) && target.type == Type.FULL)
+                throw ire(FULL_ON_FROZEN_COLLECTIONS);
+        }
 
         if (!baseType.isCollection() && target.type != Type.SIMPLE)
             throw ire(NON_COLLECTION_SIMPLE_INDEX, target.type, column);

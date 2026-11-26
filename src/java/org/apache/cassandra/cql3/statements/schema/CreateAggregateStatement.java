@@ -185,6 +185,9 @@ public final class CreateAggregateStatement extends AlterSchemaStatement
             // override return type with that of the final function
             returnType = finalFunction.returnType();
         }
+        argumentTypes.forEach(CQL3Type.Raw::validateVectors);
+        CQL3Type.Raw.validateVectors(stateType);
+        CQL3Type.Raw.validateVectors(returnType);
 
         /*
          * Validate initial condition

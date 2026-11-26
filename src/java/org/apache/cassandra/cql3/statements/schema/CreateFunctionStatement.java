@@ -156,6 +156,8 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
                             .map(t -> t.prepare(keyspaceName, keyspace.types).getType().udfType())
                             .collect(toList());
         AbstractType<?> returnType = rawReturnType.prepare(keyspaceName, keyspace.types).getType().udfType();
+        argumentTypes.forEach(CQL3Type.Raw::validateVectors);
+        CQL3Type.Raw.validateVectors(returnType);
 
         UDFunction function =
             UDFunction.create(new FunctionName(keyspaceName, functionName),

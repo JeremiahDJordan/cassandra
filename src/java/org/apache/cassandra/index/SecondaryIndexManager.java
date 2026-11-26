@@ -228,6 +228,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private final Map<String, Index> writableIndexes = Maps.newConcurrentMap();
 
     /**
+     * The indexes of the schema that this node can't serve, which Apache Cassandra creates (see
+     * {@link StorageAttachedIndex#isSupportedTarget}): they have no instance, nothing writes or builds them, and their
+     * status is {@link Index.Status#BUILD_FAILED}.
+     */
+    private final Map<String, IndexMetadata> unavailableIndexes = Maps.newConcurrentMap();
+
+    /**
      * Whether any registered index answers true to {@link Index#preparesWrites()}. Recomputed when an index is
      * registered or removed, so the write path can skip {@link #prepareWrite} -- no call, no allocation -- for
      * the tables (nearly all of them) whose indexes do not use the hook.
@@ -292,7 +299,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // figure out what needs to be added and dropped.
         Indexes tableIndexes = baseTable.indexes;
         // writableIndexes also has the indexes that didn't register themselves
-        Sets.union(indexes.keySet(), writableIndexes.keySet())
+        Sets.union(Sets.union(indexes.keySet(), writableIndexes.keySet()), unavailableIndexes.keySet())
             .immutableCopy()
             .stream()
             .filter(indexName -> !tableIndexes.has(indexName))
@@ -402,6 +409,21 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF)
     {
+        if (IndexMetadata.isSAIIndex(indexDef.getIndexClassName()) && !StorageAttachedIndex.isSupportedTarget(baseCfs.metadata(), indexDef))
+        {
+            if (indexes.containsKey(indexDef.name))
+                removeIndex(indexDef.name);
+            if (unavailableIndexes.put(indexDef.name, indexDef) == null)
+            {
+                logger.error("Index [{}] isn't available on this node: storage-attached indexes on the keys, values or entries " +
+                             "of a frozen collection, or on the whole of a non-frozen collection, aren't supported. Queries on " +
+                             "its column need ALLOW FILTERING.", indexDef.name);
+                IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexDef.name, Index.Status.BUILD_FAILED);
+            }
+            return ImmediateFuture.success(null);
+        }
+        unavailableIndexes.remove(indexDef.name);
+
         Index registered = indexes.get(indexDef.name);
         if (registered == null)
             return createIndex(indexDef, isNewCF);
@@ -510,6 +532,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public synchronized void removeIndex(String indexName)
     {
+        if (unavailableIndexes.remove(indexName) != null)
+        {
+            SystemKeyspace.setIndexRemoved(baseCfs.getKeyspaceName(), indexName);
+            IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexName, Index.Status.DROPPED);
+            return;
+        }
+
         Index removed = indexes.remove(indexName);
         logger.trace(removed == null ? "Index {} was not registered" : "Removed index {} from registry", indexName);
 
@@ -550,6 +579,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public void markAllIndexesRemoved()
     {
         listIndexes().forEach(this::markIndexRemoved);
+        unavailableIndexes.keySet().forEach(this::removeIndex);
     }
 
     /**

@@ -33,6 +33,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
@@ -60,6 +61,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 
 /**
@@ -216,6 +218,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
         Guardrails.columnsPerTable.guard(sourceTableMeta.columns().size(), targetTableName, false, state);
 
         sourceTableMeta.columns().forEach(columnMetadata -> {
+            CQL3Type.Raw.validateVectors(columnMetadata.type);
             if (columnMetadata.type.isVector())
             {
                 Guardrails.vectorTypeEnabled.ensureEnabled(columnMetadata.name.toString(), state);
@@ -260,6 +263,14 @@ public final class CopyTableStatement extends AlterSchemaStatement
                                            .id(TableId.get(metadata))
                                            .build();
         table.validate();
+        if (!AlterSchema.isExecuting())
+        {
+            for (IndexMetadata index : table.indexes)
+            {
+                if (StorageAttachedIndex.class.getCanonicalName().equals(index.getIndexClassName()))
+                    StorageAttachedIndex.validateVectorVersion(table, index);
+            }
+        }
 
         return schema.withAddedOrUpdated(targetKeyspaceMeta.withSwapped(targetKeyspaceMeta.tables.with(table)));
     }
