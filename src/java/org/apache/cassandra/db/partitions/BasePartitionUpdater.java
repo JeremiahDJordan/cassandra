@@ -34,6 +34,12 @@ public class BasePartitionUpdater implements ColumnData.PostReconciliationFuncti
         this.cloner = cloner;
     }
 
+    /** The cloner of the data this updater adds, or null if it doesn't clone it. */
+    protected Cloner cloner()
+    {
+        return cloner;
+    }
+
     public Cell<?> merge(Cell<?> previous, Cell<?> insert)
     {
         if (insert == previous)
@@ -41,8 +47,9 @@ public class BasePartitionUpdater implements ColumnData.PostReconciliationFuncti
         long timeDelta = Math.abs(insert.timestamp() - previous.timestamp());
         if (timeDelta < colUpdateTimeDelta)
             colUpdateTimeDelta = timeDelta;
-        if (cloner != null)
-            insert = cloner.clone(insert);
+        Cloner dataCloner = cloner();
+        if (dataCloner != null)
+            insert = dataCloner.clone(insert);
         dataSize += insert.dataSize() - previous.dataSize();
         heapSize += insert.unsharedHeapSizeExcludingData() - previous.unsharedHeapSizeExcludingData();
         return insert;
@@ -50,8 +57,9 @@ public class BasePartitionUpdater implements ColumnData.PostReconciliationFuncti
 
     public ColumnData insert(ColumnData insert)
     {
-        if (cloner != null)
-            insert = insert.clone(cloner);
+        Cloner dataCloner = cloner();
+        if (dataCloner != null)
+            insert = insert.clone(dataCloner);
         dataSize += insert.dataSize();
         heapSize += insert.unsharedHeapSizeExcludingData();
         return insert;

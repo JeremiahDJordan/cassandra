@@ -54,10 +54,17 @@ public class BTreePartitionUpdater extends BasePartitionUpdater implements Updat
         this.indexer = indexer;
     }
 
+    /** The cloner for the memory reserved for the partition update being merged, see {@link #makeMergedPartition}. */
+    @Override
+    protected Cloner cloner()
+    {
+        return contextCloner;
+    }
+
     @Override
     public Row insert(Row insert)
     {
-        Row data = insert.clone(cloner);
+        Row data = insert.clone(contextCloner);
         indexer.onInserted(insert);
 
         this.dataSize += data.dataSize();
