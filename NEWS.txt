@@ -318,6 +318,11 @@ Upgrading
     - ANN, BM25 and ORDER BY queries on storage-attached indexes that restrict the whole partition key may restrict
       clustering columns without an index (CASSANDRA-19544), when those restrictions don't need filtering; they were
       refused.
+    - Filtering with IN and NOT IN now compares the values with the column type, as = does. A 4-byte IPv4 address and
+      its 16-byte IPv4-mapped IPv6 form (::ffff:a.b.c.d) used to match each other, and decimals that differ only in
+      their scale, like 1.0 and 1.00, used not to. Until every node runs this release, the replicas of an earlier
+      release, and the coordinators of an earlier release that filter the rows they get from the replicas, still filter
+      IN as before.
 
 4.0.20
 ======
