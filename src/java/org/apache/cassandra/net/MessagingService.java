@@ -398,6 +398,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes on the given messaging version count the bytes of a read as DataStax 4.0 does (see
+     * {@link org.apache.cassandra.db.filter.DataLimits}): the DataStax versions before {@link #VERSION_DS_20}.
+     */
+    public static boolean countsBytesAsDataStax40(int version)
+    {
+        return isDataStax(version) && version < VERSION_DS_20;
+    }
+
+    /**
      * Whether nodes on the given messaging version count the bytes of a read as DataStax 5.0 does (see
      * {@link org.apache.cassandra.db.filter.DataLimits}): the DataStax versions before {@link #VERSION_DS_30}.
      */

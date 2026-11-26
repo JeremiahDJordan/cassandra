@@ -35,6 +35,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.aggregation.AggregationSpecification;
@@ -44,6 +45,7 @@ import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BaseRowIterator;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
@@ -262,6 +264,43 @@ public abstract class DataLimits
         return size;
     }
 
+    /**
+     * The size of the given row as DataStax 4.0 counts it towards a bytes limit: as DataStax 5.0 does (see
+     * {@link #dataStax50LiveDataSize}), but with the local deletion time of the cells it counts, and the expiration time
+     * of an expiring row liveness, on 4 bytes, where this release has 8. A replica counts so for a DataStax 4.0
+     * coordinator, which takes a response that it counts under the bytes limit for the end of the data.
+     */
+    @VisibleForTesting
+    static int dataStax40LiveDataSize(Row row, long nowInSec)
+    {
+        int narrowed = TypeSizes.LONG_SIZE - TypeSizes.INT_SIZE;
+        int size = row.liveDataSize(nowInSec);
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isExpiring() && liveness.isLive(nowInSec))
+            size -= narrowed;
+        for (ColumnData data : row)
+        {
+            if (data.column().isSimple())
+            {
+                if (((Cell<?>) data).isLive(nowInSec))
+                    size -= narrowed;
+            }
+            else if (((ComplexColumnData) data).complexDeletion().isLive())
+            {
+                for (Cell<?> cell : (ComplexColumnData) data)
+                {
+                    if (cell.isLive(nowInSec))
+                        size -= narrowed;
+                }
+            }
+            else
+            {
+                size -= data.liveDataSize(nowInSec);
+            }
+        }
+        return size;
+    }
+
     public static DataLimits distinctLimits(int cqlRowLimit)
     {
         return CQLLimits.distinct(cqlRowLimit);
@@ -282,6 +321,15 @@ public abstract class DataLimits
      * {@link DataStaxFeatureSupport#countsBytesAsDataStax50}).
      */
     public boolean countsBytesAsDataStax50()
+    {
+        return false;
+    }
+
+    /**
+     * Whether the bytes are counted as DataStax 4.0 counts them (see {@link #dataStax40LiveDataSize}).
+     */
+    @VisibleForTesting
+    public boolean countsBytesAsDataStax40()
     {
         return false;
     }
@@ -688,6 +736,10 @@ public abstract class DataLimits
          */
         protected final boolean dataStax50BytesCount;
 
+        // Whether the bytes are counted as DataStax 4.0 counts them: for the limits of a read that a replica gets from a
+        // DataStax 4.0 coordinator (see Serializer#deserialize), which the replica counts the read with
+        protected boolean dataStax40BytesCount;
+
         private CQLLimits(int bytesLimit, int rowLimit, int perPartitionLimit, boolean isDistinct, boolean dataStax50BytesCount)
         {
             this.bytesLimit = bytesLimit;
@@ -713,7 +765,9 @@ public abstract class DataLimits
 
         protected int liveRowSize(Row row, long nowInSec)
         {
-            return dataStax50BytesCount ? dataStax50LiveDataSize(row, nowInSec) : row.liveDataSize(nowInSec);
+            if (!dataStax50BytesCount)
+                return row.liveDataSize(nowInSec);
+            return dataStax40BytesCount ? dataStax40LiveDataSize(row, nowInSec) : dataStax50LiveDataSize(row, nowInSec);
         }
 
         @Override
@@ -738,6 +792,12 @@ public abstract class DataLimits
         public boolean countsBytesAsDataStax50()
         {
             return dataStax50BytesCount;
+        }
+
+        @Override
+        public boolean countsBytesAsDataStax40()
+        {
+            return dataStax40BytesCount;
         }
 
         @Override
@@ -1891,6 +1951,15 @@ public abstract class DataLimits
         }
 
         public DataLimits deserialize(DataInputPlus in, int version, TableMetadata metadata) throws IOException
+        {
+            DataLimits limits = deserializeLimits(in, version, metadata);
+            // a read with a bytes limit at a DataStax 4.0 version comes from a DataStax 4.0 coordinator
+            if (limits.bytes() != NO_LIMIT && MessagingService.countsBytesAsDataStax40(version))
+                ((CQLLimits) limits).dataStax40BytesCount = true;
+            return limits;
+        }
+
+        private DataLimits deserializeLimits(DataInputPlus in, int version, TableMetadata metadata) throws IOException
         {
             int ordinal = in.readUnsignedByte();
             Kind kind = version == MessagingService.VERSION_30 ?
