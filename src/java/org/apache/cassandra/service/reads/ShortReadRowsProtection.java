@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service.reads;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import org.apache.cassandra.db.Clustering;
@@ -47,6 +48,8 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     private final Function<ReadCommand, UnfilteredPartitionIterator> commandExecutor;
     private final TableMetadata metadata;
     private final DecoratedKey partitionKey;
+    private final BooleanSupplier hasNextPartition; // whether the replica's response has a partition after this one
+    private final boolean inFirstResponse; // whether the partition is from the replica's response to the command
 
     private Clustering<?> lastClustering; // clustering of the last observed row
     private boolean hasObservedMarkers; // whether any range tombstone marker was observed
@@ -58,7 +61,8 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
 
     ShortReadRowsProtection(DecoratedKey partitionKey, ReadCommand command, Replica source,
                             Function<ReadCommand, UnfilteredPartitionIterator> commandExecutor,
-                            DataLimits.Counter singleResultCounter, DataLimits.Counter mergedResultCounter)
+                            DataLimits.Counter singleResultCounter, DataLimits.Counter mergedResultCounter,
+                            BooleanSupplier hasNextPartition, boolean inFirstResponse)
     {
         this.command = command;
         this.source = source;
@@ -67,6 +71,8 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         this.mergedResultCounter = mergedResultCounter;
         this.metadata = command.metadata();
         this.partitionKey = partitionKey;
+        this.hasNextPartition = hasNextPartition;
+        this.inFirstResponse = inFirstResponse;
     }
 
     @Override
@@ -91,7 +97,10 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     public UnfilteredRowIterator moreContents()
     {
         // never try to request additional rows from replicas if our reconciled partition is already filled to the limit
-        assert !mergedResultCounter.isDoneForPartition();
+        // (the merged result counter stops the iteration once it's done, except in the first phase of replica filtering
+        // protection, where it only counts the rows that are known to be returned, see DataResolver)
+        if (mergedResultCounter.isDoneForPartition())
+            return null;
 
         // we do not apply short read protection when we have no limits at all
         assert !command.limits().isUnlimited();
@@ -102,7 +111,18 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
          * Can only take the short cut if there is no per partition limit set. Otherwise it's possible to hit false
          * positives due to some rows being uncounted for in certain scenarios (see CASSANDRA-13911).
          */
-        if (command.limits().isCounterBelowLimits(singleResultCounter) && command.limits().perPartitionCount() == DataLimits.NO_LIMIT)
+        if (command.limits().isReplicaExhausted(singleResultCounter) && command.limits().perPartitionCount() == DataLimits.NO_LIMIT)
+            return null;
+
+        /*
+         * A replica without a per partition limit only goes on to another partition once this one has no more rows. A
+         * GROUP BY response needs this: the replica that returned as many groups as the limit isn't exhausted, as far
+         * as the counter can tell, even when its last group is followed by the partition that closed it.
+         */
+        if (command.limits().perPartitionCount() == DataLimits.NO_LIMIT && hasNextPartition.getAsBoolean())
+            return null;
+
+        if (isCompleteWithLastRow())
             return null;
 
         /*
@@ -203,6 +223,21 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     {
         int bytesLimit = command.limits().bytes();
         return bytesLimit != DataLimits.NO_LIMIT && fetchedBytes >= bytesLimit;
+    }
+
+    /**
+     * Whether the merged result needs no more rows from the replica, whose last row so far is the last row of this
+     * partition (see DataLimits#isCompleteWithLastRowOf). GROUP BY responses need this: a replica that returned as many
+     * groups as the limit isn't exhausted, as far as its counter can tell, also when the replicas agree.
+     */
+    boolean isCompleteWithLastRow()
+    {
+        return command.limits().isCompleteWithLastRowOf(mergedResultCounter,
+                                                        inFirstResponse && lastQueried == 0 ? singleResultCounter : null,
+                                                        lastClustering == null ? null : partitionKey,
+                                                        lastClustering,
+                                                        metadata.comparator,
+                                                        command.isReversed());
     }
 
     private SinglePartitionReadCommand makeFetchAdditionalRowsReadCommand(int toQuery)
