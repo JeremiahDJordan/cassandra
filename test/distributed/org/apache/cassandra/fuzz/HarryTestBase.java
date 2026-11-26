@@ -98,6 +98,8 @@ public abstract class HarryTestBase extends TestBaseImpl
                                                  .set("write_request_timeout", "180s")
                                                  .set("native_transport_timeout", "180s")
                                                  .set("slow_query_log_timeout", "180s")
+                                                 // the tests index more columns than DataStax's default limit of 10
+                                                 .set("sai_indexes_per_table_fail_threshold", -1)
                                                  .with(GOSSIP).with(NETWORK)));
     }
 
