@@ -67,6 +67,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.ContentManagerPojo;
 import org.apache.cassandra.db.tries.ContentSerializer;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
@@ -860,9 +861,10 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
         {
-            // If the update is not TriePartitionUpdate, convert it to one before taking the lock. The cells are keyed
-            // with the column ids of this memtable's metadata, which the update may not have been built with.
-            DeletionAwareTrie<Object, TrieTombstoneMarker> mergableTrie = TriePartitionUpdate.asMergableTrie(update, metadata);
+            // An update that is not a TriePartitionUpdate is presented by a view that generates the trie's content
+            // as the mutation walks it. The cells are keyed with the column ids of this memtable's metadata, which the
+            // update may not have been built with; such an update is converted before taking the lock.
+            BasicDeletionAwareTrie<Object, TrieTombstoneMarker> mergableTrie = TriePartitionUpdate.asMergableTrie(update, metadata);
 
             boolean locked = writeLock.tryLock();
             if (locked)
@@ -984,7 +986,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// Merge an update into the given data trie using the given helpers. Extracted to separate method for testing.
     static int mergeUpdate(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> dataTrie,
                            MemtableAllocator allocator,
-                           DeletionAwareTrie<Object, TrieTombstoneMarker> updateTrie,
+                           BasicDeletionAwareTrie<Object, TrieTombstoneMarker> updateTrie,
                            UpdateTransaction indexer,
                            OpOrder.Group opGroup,
                            TriePartitionUpdater updater)

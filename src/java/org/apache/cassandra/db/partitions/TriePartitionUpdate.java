@@ -60,6 +60,7 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
@@ -231,11 +232,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
      * Column ids are positions in one version of the table's columns. The update may have been built with another
      * version than the destination's (a write in flight during a schema change is decoded before, and applied after,
      * the memtable switch, or the other way round), so its columns are resolved by name against the destination's.
+     * An update with the destination's columns is not converted, see {@link PartitionUpdateTrieView}.
      */
-    public static DeletionAwareTrie<Object, TrieTombstoneMarker> asMergableTrie(PartitionUpdate update, TableMetadata destination)
+    public static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> asMergableTrie(PartitionUpdate update, TableMetadata destination)
     {
-        if (update instanceof TriePartitionUpdate && hasSameColumns(update.metadata(), destination))
-            return ((TriePartitionUpdate) update).trie.prefixedBy(update.partitionKey());
+        if (hasSameColumns(update.metadata(), destination))
+            return PartitionUpdateTrieView.mergableTrie(update);
 
         try (UnfilteredRowIterator iterator = update.unfilteredIterator())
         {
