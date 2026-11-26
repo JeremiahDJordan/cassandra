@@ -128,6 +128,7 @@ import org.apache.cassandra.dht.Token.TokenFactory;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.fql.FullQueryLogger;
 import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.fql.FullQueryLoggerOptionsCompositeData;
@@ -6311,7 +6312,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @Override
     public List<String> getTablesForKeyspace(String keyspace)
     {
-        return Keyspace.open(keyspace).getColumnFamilyStores().stream().map(cfs -> cfs.name).collect(Collectors.toList());
+        return openExistingKeyspace(keyspace).getColumnFamilyStores().stream().map(cfs -> cfs.name).collect(Collectors.toList());
+    }
+
+    /** The keyspace of a JMX request, which may have been dropped since its caller listed it. */
+    private static Keyspace openExistingKeyspace(String keyspace)
+    {
+        Keyspace ks = Keyspace.openIfExists(keyspace);
+        if (ks == null)
+            throw new UnknownKeyspaceException(keyspace);
+        return ks;
     }
 
     @Override
@@ -6323,7 +6333,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @Override
     public List<String> mutateSSTableRepairedState(boolean repaired, boolean preview, String keyspace, List<String> tableNames)
     {
-        Map<String, ColumnFamilyStore> tables =  Keyspace.open(keyspace).getColumnFamilyStores()
+        Map<String, ColumnFamilyStore> tables =  openExistingKeyspace(keyspace).getColumnFamilyStores()
                                                          .stream().collect(Collectors.toMap(c -> c.name, c -> c));
         for (String tableName : tableNames)
         {
