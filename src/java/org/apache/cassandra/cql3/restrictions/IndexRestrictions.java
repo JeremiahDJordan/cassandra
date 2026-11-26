@@ -42,6 +42,7 @@ public final class IndexRestrictions
     public static final String INVALID_INDEX = "Target index %s cannot be used to query %s";
     public static final String CUSTOM_EXPRESSION_NOT_SUPPORTED = "Index %s does not support custom expressions";
     public static final String NON_CUSTOM_INDEX_IN_EXPRESSION = "Only CUSTOM indexes may be used in custom index expressions, %s is not valid";
+    public static final String UNAVAILABLE_INDEX = "Index %s isn't available on this node";
     public static final String MULTIPLE_EXPRESSIONS = "Multiple custom index expressions in a single query are not supported";
 
     private final List<Restrictions> regularRestrictions;
@@ -197,6 +198,11 @@ public final class IndexRestrictions
     static InvalidRequestException nonCustomIndexInExpression(QualifiedName indexName)
     {
         return invalidRequest(NON_CUSTOM_INDEX_IN_EXPRESSION, indexName.getName());
+    }
+
+    static InvalidRequestException unavailableIndex(QualifiedName indexName)
+    {
+        return invalidRequest(UNAVAILABLE_INDEX, indexName.getName());
     }
 
     static InvalidRequestException customExpressionNotSupported(QualifiedName indexName)

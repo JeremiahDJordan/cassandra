@@ -47,6 +47,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
@@ -187,9 +188,8 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                           String.join(", ", transform(tablesWithTypeInPartitionKey, TableMetadata::toString)));
             }
 
-            // refused where the statement is submitted: a node replaying it from the metadata log must not refuse it,
-            // so a remote metadata service member can apply it after an index was committed since this node's check
-            Collection<String> indexesWithTypeInKey = state == null ? List.of() : findIndexesReferencingTypeInKey(keyspace, userType);
+            // refused where the statement is submitted (see AlterSchema#isExecuting)
+            Collection<String> indexesWithTypeInKey = AlterSchema.isExecuting() ? List.of() : findIndexesReferencingTypeInKey(keyspace, userType);
             if (!indexesWithTypeInKey.isEmpty())
             {
                 throw ire("Cannot add new field %s of type %s to user type %s as the type is being used in the keys of the following indexes: %s. " +

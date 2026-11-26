@@ -50,6 +50,8 @@ import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -1101,9 +1103,10 @@ public class AlterTest extends CQLTester
         for (String index : Arrays.asList(index1, index2, index3, index4, index5, index6, index7, index8, index9, index10))
             assertInvalidMessage(index + " on ", alter);
 
-        // a node replaying the change from the metadata log applies it
+        // the metadata log commits and applies the change
         AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.parseStatement(alter).prepare(ClientState.forInternalCalls());
-        UserType altered = statement.apply(ClusterMetadata.current()).getNullable(keyspace()).types.getNullable(ByteBufferUtil.bytes(type1));
+        ClusterMetadataService.instance().commit(new AlterSchema(statement));
+        UserType altered = ClusterMetadata.current().schema.getKeyspaceMetadata(keyspace()).types.getNullable(ByteBufferUtil.bytes(type1));
         assertTrue(altered.fieldPosition(FieldIdentifier.forUnquoted("v2")) >= 0);
     }
 
