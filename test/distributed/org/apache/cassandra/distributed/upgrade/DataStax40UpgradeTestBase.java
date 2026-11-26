@@ -16,17 +16,11 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.io.File;
-
-import com.vdurmont.semver4j.Semver;
-import org.junit.Assume;
-
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
-import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
@@ -46,17 +40,7 @@ public abstract class DataStax40UpgradeTestBase extends UpgradeTestBase
      */
     protected static Version dataStax40Version()
     {
-        String dir = TEST_DATASTAX_40_DTEST_JAR_DIR.getString();
-        Assume.assumeTrue("No dtest jar directory set with -D" + TEST_DATASTAX_40_DTEST_JAR_DIR.getKey(), dir != null && !dir.isEmpty());
-
-        File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
-        if (jars == null || jars.length != 1)
-            throw new IllegalStateException("Expected one dtest jar in " + dir + ", found " + (jars == null ? 0 : jars.length));
-
-        // Versions#find keys a jar by its version without suffixes such as -SNAPSHOT
-        String name = jars[0].getName();
-        Semver version = new Semver(name.substring("dtest-".length(), name.length() - ".jar".length()), Semver.SemverType.LOOSE);
-        return Versions.find(new File(dir)).getLatest(version);
+        return ApacheMixedClusterTestBase.dtestJarVersion(TEST_DATASTAX_40_DTEST_JAR_DIR);
     }
 
     /**
