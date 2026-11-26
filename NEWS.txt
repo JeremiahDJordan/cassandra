@@ -345,6 +345,9 @@ Upgrading
       their scale, like 1.0 and 1.00, used not to. Until every node runs this release, the replicas of an earlier
       release, and the coordinators of an earlier release that filter the rows they get from the replicas, still filter
       IN as before.
+    - Collection literals and generic native functions in a selection accept a mix of frozen and non-frozen values of
+      a UDT, as Apache Cassandra 5.0 does (e.g. SELECT [v, fv] or toJson([v, fv]) for v t and fv frozen<t>); they were
+      refused.
 
 4.0.20
 ======
