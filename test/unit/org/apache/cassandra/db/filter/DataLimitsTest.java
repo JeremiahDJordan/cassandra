@@ -43,6 +43,7 @@ import org.apache.cassandra.db.aggregation.AggregationSpecification;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
@@ -50,6 +51,9 @@ import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -85,6 +89,15 @@ public class DataLimitsTest
     ColumnMetadata vSimple = metadataSimple.getColumn(vCol);
 
     final Row.Builder rowBuilder = BTreeRow.unsortedBuilder();
+
+    private static final TableMetadata ROWS = TableMetadata.builder("ks", "t")
+                                                           .partitioner(Murmur3Partitioner.instance)
+                                                           .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                           .addClusteringColumn("ck", Int32Type.instance)
+                                                           .addRegularColumn("v", Int32Type.instance)
+                                                           .addRegularColumn("w", Int32Type.instance)
+                                                           .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
+                                                           .build();
 
 
     ByteBuffer lastReturnedKey = ByteBufferUtil.bytes("lastReturnedKey");
@@ -170,14 +183,81 @@ public class DataLimitsTest
         assertThat(roundTrip(cqlLimitsForPagingInBytes, MessagingService.VERSION_DS_21).forShortReadRetry(3).countsBytesAsDataStax50()).isTrue();
     }
 
+    /**
+     * Only a read with a bytes limit at a DataStax 4.0 version comes from a DataStax 4.0 coordinator, which counts the
+     * bytes as DataStax 4.0 does.
+     */
+    @Test
+    public void testBytesCountOfReadsFromDataStax40() throws IOException
+    {
+        for (DataLimits limits : new DataLimits[]{ cqlLimitsForPagingInBytes, cqlLimitsForPagingInBytesWithLastRow,
+                                                   groupByLimitsForPagingInBytes, groupByLimitsForPagingInBytesWithLastRow })
+        {
+            assertThat(roundTrip(limits, MessagingService.VERSION_DS_12).countsBytesAsDataStax40()).isTrue();
+            assertThat(roundTrip(limits, MessagingService.VERSION_DS_20).countsBytesAsDataStax40()).isFalse();
+            assertThat(roundTrip(limits, MessagingService.VERSION_60).countsBytesAsDataStax40()).isFalse();
+            assertThat(limits.countsBytesAsDataStax40()).isFalse();
+        }
+        assertThat(roundTrip(cqlLimitsForPagingInRows, MessagingService.VERSION_DS_12).countsBytesAsDataStax40()).isFalse();
+
+        long now = 1000;
+        DataLimits page = DataLimits.cqlLimits(NO_LIMIT).forPaging(PageSize.inBytes(120));
+        assertThat(countedRows(roundTrip(page, MessagingService.VERSION_DS_12, ROWS), now)).isEqualTo(2);
+        assertThat(countedRows(roundTrip(page, MessagingService.VERSION_DS_20, ROWS), now)).isEqualTo(1);
+        assertThat(countedRows(page, now)).isEqualTo(1);
+    }
+
+    /** The rows that the limits' counter takes from a partition of three rows of {@link #row}. */
+    private static int countedRows(DataLimits limits, long now)
+    {
+        PartitionUpdate.Builder update = PartitionUpdate.builder(ROWS, ByteBufferUtil.bytes(0), ROWS.regularAndStaticColumns(), 3);
+        for (int ck = 0; ck < 3; ck++)
+            update.add(row(ck, now, DeletionTime.LIVE));
+        DataLimits.Counter counter = limits.newCounter(now, false, true, false);
+        try (UnfilteredRowIterator rows = counter.applyTo(update.build().unfilteredIterator()))
+        {
+            while (rows.hasNext())
+                rows.next();
+        }
+        return counter.counted();
+    }
+
+    /**
+     * A row of the given clustering with an expiring liveness, a live cell of v, a cell tombstone of w, and a live, an
+     * expiring and a deleted cell of m with the given complex deletion.
+     */
+    private static Row row(int ck, long now, DeletionTime complexDeletion)
+    {
+        ColumnMetadata v = ROWS.getColumn(ByteBufferUtil.bytes("v"));
+        ColumnMetadata w = ROWS.getColumn(ByteBufferUtil.bytes("w"));
+        ColumnMetadata m = ROWS.getColumn(ByteBufferUtil.bytes("m"));
+        long timestamp = now * 1000000;
+        ByteBuffer one = ByteBufferUtil.bytes(1);
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.make(ByteBufferUtil.bytes(ck)));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.expiring(timestamp, 10, now));
+        builder.addCell(BufferCell.live(v, timestamp, one));
+        builder.addCell(BufferCell.tombstone(w, timestamp, now));
+        builder.addComplexDeletion(m, complexDeletion);
+        builder.addCell(BufferCell.live(m, timestamp, one, CellPath.create(ByteBufferUtil.bytes(1))));
+        builder.addCell(BufferCell.expiring(m, timestamp, 10, now, one, CellPath.create(ByteBufferUtil.bytes(2))));
+        builder.addCell(BufferCell.tombstone(m, timestamp, now, CellPath.create(ByteBufferUtil.bytes(3))));
+        return builder.build();
+    }
+
     private DataLimits roundTrip(DataLimits limits, int version) throws IOException
+    {
+        return roundTrip(limits, version, metadataSimple);
+    }
+
+    private static DataLimits roundTrip(DataLimits limits, int version, TableMetadata metadata) throws IOException
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            DataLimits.serializer.serialize(limits, out, version, comparatorSimple);
+            DataLimits.serializer.serialize(limits, out, version, metadata.comparator);
             try (DataInputBuffer in = new DataInputBuffer(out.getData()))
             {
-                return DataLimits.serializer.deserialize(in, version, metadataSimple);
+                return DataLimits.serializer.deserialize(in, version, metadata);
             }
         }
     }
@@ -210,6 +290,10 @@ public class DataLimitsTest
         Row withoutMap = row(m, LivenessInfo.create(timestamp), simple, DeletionTime.LIVE);
         assertThat(overwritten.liveDataSize(now)).isGreaterThan(withoutMap.liveDataSize(now));
         assertThat(DataLimits.dataStax50LiveDataSize(overwritten, now)).isEqualTo(withoutMap.liveDataSize(now));
+
+        // the same for rows from a trie memtable
+        assertThat(DataLimits.dataStax50LiveDataSize(TrieBackedRow.from(metadata, appended), now)).isEqualTo(appended.liveDataSize(now));
+        assertThat(DataLimits.dataStax50LiveDataSize(TrieBackedRow.from(metadata, overwritten), now)).isEqualTo(withoutMap.liveDataSize(now));
     }
 
     private static Row row(ColumnMetadata complex, LivenessInfo liveness, Cell<?> simple, DeletionTime complexDeletion, Cell<?>... cells)
