@@ -232,6 +232,11 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     }
 
     private static final boolean disableThreadValidation = GOSSIP_DISABLE_THREAD_VALIDATION.getBoolean();
+
+    /** Why gossip doesn't change the state of a node that the cluster metadata has as left. */
+    private static final String LEFT_IN_CLUSTER_METADATA = "it left the cluster metadata, as after an assassination, " +
+                                                           "and has to join the cluster again";
+
     private static volatile boolean disableEndpointRemoval = DISABLE_GOSSIP_ENDPOINT_REMOVAL.getBoolean();
 
     private static long getVeryLongTime()
@@ -859,6 +864,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
         if (epState == null)
             throw new RuntimeException("Cannot revive endpoint " + endpoint + ": no endpoint-state");
+        if (hasLeft(endpoint))
+            throw new RuntimeException("Cannot revive endpoint " + endpoint + ": " + LEFT_IN_CLUSTER_METADATA);
 
         int generation = epState.getHeartBeatState().getGeneration();
         int heartbeat = epState.getHeartBeatState().getHeartBeatVersion();
@@ -908,6 +915,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
         if (epState == null)
             throw new RuntimeException("No state for endpoint " + endpoint);
+        if (!"left".equals(toLowerCaseLocalized(status)) && hasLeft(endpoint))
+            throw new RuntimeException("Cannot update status for endpoint " + endpoint + ": " + LEFT_IN_CLUSTER_METADATA);
 
         int generation = epState.getHeartBeatState().getGeneration();
         int heartbeat = epState.getHeartBeatState().getHeartBeatVersion();

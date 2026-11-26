@@ -47,6 +47,7 @@ public interface GossiperMBean
      * or bootstrapping a node without letting join the ring - and it's required to bring that node back
      * to a normal status (e.g. for a failed replace operation), use this method.
      * It can be called on any node, prefer a seed node, to set the status back to {@code normal}.
+     * It refuses a node that the cluster metadata has as left, which has to join the cluster again.
      *
      * @param address endpoint to revive
      */
@@ -55,8 +56,9 @@ public interface GossiperMBean
     /**
      * Completely unsafe method to set the Gossip status of an endpoint.
      * Primary intention is for testing only.
-     * The method will refuse the request if (and only if) {@link FailureDetector} - no further
-     * lifetime checks nor gossip state change safety barrier.
+     * The method refuses the request while {@link FailureDetector} has the node alive, and, for any status but
+     * {@code left}, for a node that the cluster metadata has as left - no further lifetime checks nor gossip state
+     * change safety barrier.
      *
      * @param address endpoint address
      * @param status One of {@code hibernate}, {@code normal}, {@code left}, {@code shutdown}
