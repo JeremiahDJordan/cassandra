@@ -354,6 +354,9 @@ Upgrading
     - DROP TYPE is refused while a vector column uses the type, ALTER TYPE reaches the vector columns of the type, and
       dropping a vector column of a user type no longer stops the keyspace's schema from loading at the next start.
       Don't alter such types until every node runs this release: earlier releases refuse the change.
+    - ALTER TYPE ... ADD is refused for a type used in a clustering column of a table with a storage-attached index,
+      or in the values a legacy secondary index is keyed by, as it is for a type used in a partition key; such
+      indexes stopped working after the change. Drop the indexes, alter the type and create them again.
 
 4.0.20
 ======
