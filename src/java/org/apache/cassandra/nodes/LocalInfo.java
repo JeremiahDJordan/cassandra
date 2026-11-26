@@ -40,6 +40,7 @@ public final class LocalInfo extends NodeInfo<LocalInfo> implements ILocalInfo
     private volatile BootstrapState bootstrapState;
     private volatile String clusterName;
     private volatile CassandraVersion cqlVersion;
+    private volatile Integer gossipGeneration;
     private volatile InetAddressAndPort listenAddressAndPort;
     private volatile ProtocolVersion nativeProtocolVersion;
     private volatile Class<? extends IPartitioner> partitionerClass;
@@ -90,6 +91,18 @@ public final class LocalInfo extends NodeInfo<LocalInfo> implements ILocalInfo
     public LocalInfo setCqlVersion(CassandraVersion cqlVersion)
     {
         this.cqlVersion = cqlVersion;
+        return this;
+    }
+
+    @Override
+    public Integer getGossipGeneration()
+    {
+        return gossipGeneration;
+    }
+
+    public LocalInfo setGossipGeneration(Integer gossipGeneration)
+    {
+        this.gossipGeneration = gossipGeneration;
         return this;
     }
 
