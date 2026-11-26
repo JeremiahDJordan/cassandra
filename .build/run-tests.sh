@@ -29,7 +29,7 @@ set -o pipefail
 [ "x${DIST_DIR}" != "x" ] || DIST_DIR="${CASSANDRA_DIR}/build"
 
 # target types
-TARGET_TYPES="build_dtest_jars stress-test fqltool-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-oa test-system-keyspace-directory test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode jvm-dtest-apache-5.0.9 jvm-dtest-apache-latest"
+TARGET_TYPES="build_dtest_jars stress-test fqltool-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-oa test-system-keyspace-directory test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode jvm-dtest-apache-5.0.9 jvm-dtest-apache-latest jvm-dtest-datastax-4.0"
 
 error() {
   echo >&2 $2;
@@ -228,6 +228,27 @@ _build_apache_dtest_jar() {
         rm -fR "${dir}" && mkdir -p "${dir}" || return 1
         cp "${src}/build/dtest-${version}.jar" "${dir}/" || return 1
     fi
+    echo "${dir}"
+}
+
+# builds the dtest jar of the DataStax 4.0 line (DATASTAX_40_REPO, branch DATASTAX_40_BRANCH) alone in a directory, and
+# prints the directory
+_build_datastax_40_dtest_jar() {
+    local -r repo="${DATASTAX_40_REPO:-https://github.com/datastax/cassandra.git}"
+    local -r branch="${DATASTAX_40_BRANCH:-main-4.0}"
+    local -r dir="${DIST_DIR}/datastax-40-dtest-jar"
+    local -r src="${TMP_DIR}/cassandra-datastax-40-dtest-jar"
+    local attempt
+    for attempt in 1 2 3 ; do
+        rm -fR "${src}"
+        git clone --quiet --depth 1 --branch "${branch}" "${repo}" "${src}" >&2 && break
+        echo "git clone of ${branch} failed (attempt ${attempt} of 3)" >&2
+        [ ${attempt} -lt 3 ] || return 1
+    done
+    local -r version=$(grep 'property\s*name=\"base.version\"' "${src}/build.xml" | sed -ne 's/.*value=\"\([^"]*\)\".*/\1/p')
+    ( cd "${src}" && ant jar dtest-jar -Dbuild.dir="${src}/build" ) >&2 || return 1
+    rm -fR "${dir}" && mkdir -p "${dir}" || return 1
+    cp "${src}/build/dtest-${version}.jar" "${dir}/" || return 1
     echo "${dir}"
 }
 
@@ -435,7 +456,7 @@ _main() {
   # check split_chunk is compatible with target (if not a regexp)
   if [[ "${split_chunk}" =~ ^[0-9]+/[0-9]+$ ]] && [[ "1/1" != "${split_chunk}" ]] ; then
     case ${target} in
-      "stress-test" | "fqltool-test" | "cqlsh-test" | "simulator-dtest" | "jvm-dtest-apache-5.0.9" | "jvm-dtest-apache-latest")
+      "stress-test" | "fqltool-test" | "cqlsh-test" | "simulator-dtest" | "jvm-dtest-apache-5.0.9" | "jvm-dtest-apache-latest" | "jvm-dtest-datastax-4.0")
           error 1 "Target ${target} does not support splits."
           ;;
         *)
@@ -577,6 +598,20 @@ _main() {
       test_status=$?
       set -o errexit
       ;;
+    "jvm-dtest-datastax-4.0")
+      # the tests of clusters that mix this build with DataStax 4.0 nodes, against the DataStax 4.0 line
+      [ "${java_version}" -eq 11 ] || error 1 "${target} runs on JDK 11, found ${java_version}"
+      datastax_dir="$(_build_datastax_40_dtest_jar)" || error 1 "Could not build the DataStax 4.0 dtest jar"
+      testlist=$( grep -rl 'extends DataStax40UpgradeTestBase' test/distributed | sed "s;^test/distributed/;;" | sort )
+      [ -z "${test_name_regexp}" ] || testlist=$( echo "${testlist}" | _split_tests "${test_name_regexp}" || true )
+      [ -n "${testlist}" ] || error 1 "No tests found for ${target} ${test_name_regexp}"
+      set +o errexit
+      ant testclasslist -Dtest.classlistprefix=distributed -Dtest.classlistfile=<(echo "${testlist}") \
+          -Dtest.timeout="$(_timeout_for 'test.distributed.timeout')" ${ANT_TEST_OPTS} \
+          -Dtest.jvm.args=-Dcassandra.test.datastax_40_dtest_jar_dir=${datastax_dir}
+      test_status=$?
+      set -o errexit
+      ;;
     "cqlsh-test")
       ./pylib/cassandra-cqlsh-tests.sh $(pwd)
       ;;
@@ -596,7 +631,7 @@ _main() {
         -Dbuild.test.report.dir="${DIST_DIR}/test/reports"
       ;;
   esac
-  [ ${test_status} -eq 0 ] || error ${test_status} "${target} failed against Apache Cassandra ${apache_tag}"
+  [ ${test_status} -eq 0 ] || error ${test_status} "${target} failed${apache_tag:+ against Apache Cassandra ${apache_tag}}"
 
   popd  >/dev/null
 }
