@@ -253,40 +253,10 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Override
     public boolean predatesColumnsOf(PartitionUpdate update)
     {
-        // The usual case, at the cost of one comparison: the update is built with the metadata this memtable was
-        // created with.
-        if (update.metadata() == tableMetadataAtCreation)
-            return false;
-
-        // If the table's metadata has not changed since, a memtable created now would have the same columns.
-        TableMetadata current = metadata.get();
-        if (current == tableMetadataAtCreation)
-            return false;
-
-        RegularAndStaticColumns columns = update.columns();
-        return predatesAnyOf(columns.statics, current) || predatesAnyOf(columns.regulars, current);
-    }
-
-    /// Whether a memtable created now would take one of the given columns that this memtable has no id for: a column
-    /// of the table, or a dropped column that this memtable does not know at all (added and dropped in one schema
-    /// change). A column the table never had is rejected by every memtable.
-    private boolean predatesAnyOf(Columns columns, TableMetadata current)
-    {
-        for (ColumnMetadata column : columns)
-        {
-            ColumnMetadata own = actualMetadata.getColumn(column.name);
-            if (own != null && own.isStatic() == column.isStatic())
-                continue;
-
-            ColumnMetadata now = current.getColumn(column.name);
-            if (now != null && now.isStatic() == column.isStatic())
-                return true;
-
-            if (actualMetadata.getDroppedColumn(column.name.bytes, column.isStatic()) == null
-                && current.getDroppedColumn(column.name.bytes, column.isStatic()) != null)
-                return true;
-        }
-        return false;
+        // Usually one comparison: the update is built with the metadata this memtable was created with. Otherwise,
+        // once the table's metadata has changed, the update can have columns or values of types (ALTER TYPE ... ADD)
+        // this memtable can't take, and the memtable created by the switch has the current metadata.
+        return update.metadata() != tableMetadataAtCreation && metadata.get() != tableMetadataAtCreation;
     }
 
     @Override
