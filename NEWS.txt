@@ -275,6 +275,8 @@ Upgrading
       m[1] + 1, similarity_cosine(v, ...)), max and min over list and tuple selections of it are no longer swapped,
       and a cast of it to its own type is a no-op whose result column is named after the column (ck, not
       cast(ck as int)).
+    - ALTER TABLE ... RENAME refuses to rename a primary key column to the name of a dropped column, after which the
+      sstables holding data of the dropped column failed to open. Tables already renamed that way open again.
 
 4.0.20
 ======
