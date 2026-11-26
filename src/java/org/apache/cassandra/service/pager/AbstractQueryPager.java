@@ -122,12 +122,13 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
     @Override
     public PartitionIterator fetchPage(PageSize pageSize, ConsistencyLevel consistency, ClientState clientState, Dispatcher.RequestTime requestTime)
     {
-        DataLimits nextPageLimits = nextPageLimits();
+        // the read of the page and its counter count the bytes the same way (see DataLimits#countsBytesAsDataStax50)
+        DataLimits nextPageLimits = nextPageLimits().forPaging(pageSize);
         ReadQuery readQuery = startNextPage(pageSize, nextPageLimits);
         if (readQuery == null)
             return EmptyIterators.partition();
 
-        RowPagerTransformation pagerTransformation = new RowPagerTransformation(nextPageLimits.forPaging(pageSize), query.nowInSec());
+        RowPagerTransformation pagerTransformation = new RowPagerTransformation(nextPageLimits, query.nowInSec());
         PartitionIterator page = Transformation.apply(readQuery.execute(consistency, clientState, requestTime), pagerTransformation);
         currentPagerTransformation = pagerTransformation;
         return page;
@@ -136,12 +137,13 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
     @Override
     public PartitionIterator fetchPageInternal(PageSize pageSize, ReadExecutionController executionController)
     {
-        DataLimits nextPageLimits = nextPageLimits();
+        // the read of the page and its counter count the bytes the same way (see DataLimits#countsBytesAsDataStax50)
+        DataLimits nextPageLimits = nextPageLimits().forPaging(pageSize);
         ReadQuery readQuery = startNextPage(pageSize, nextPageLimits);
         if (readQuery == null)
             return EmptyIterators.partition();
 
-        RowPagerTransformation pagerTransformation = new RowPagerTransformation(nextPageLimits.forPaging(pageSize), query.nowInSec());
+        RowPagerTransformation pagerTransformation = new RowPagerTransformation(nextPageLimits, query.nowInSec());
         PartitionIterator page = Transformation.apply(readQuery.executeInternal(executionController), pagerTransformation);
         currentPagerTransformation = pagerTransformation;
         return page;
@@ -149,12 +151,13 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
 
     public UnfilteredPartitionIterator fetchPageUnfiltered(TableMetadata metadata, PageSize pageSize, ReadExecutionController executionController)
     {
-        DataLimits nextPageLimits = nextPageLimits();
+        // the read of the page and its counter count the bytes the same way (see DataLimits#countsBytesAsDataStax50)
+        DataLimits nextPageLimits = nextPageLimits().forPaging(pageSize);
         ReadQuery readQuery = startNextPage(pageSize, nextPageLimits);
         if (readQuery == null)
             return EmptyIterators.unfilteredPartition(metadata);
 
-        UnfilteredPagerTransformation pagerTransformation = new UnfilteredPagerTransformation(nextPageLimits.forPaging(pageSize), query.nowInSec());
+        UnfilteredPagerTransformation pagerTransformation = new UnfilteredPagerTransformation(nextPageLimits, query.nowInSec());
         UnfilteredPartitionIterator page = Transformation.apply(readQuery.executeLocally(executionController), pagerTransformation);
         currentPagerTransformation = pagerTransformation;
         return page;

@@ -36,12 +36,17 @@ import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.aggregation.AggregationSpecification;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
@@ -124,16 +129,100 @@ public class DataLimitsTest
     {
         for (MessagingService.Version version : MessagingService.Version.supportedVersions())
         {
-            // The 4.0 and 5.0 format contains only the kind, row limits and distinct flag.
-            byte[] expected = MessagingService.supportsBytesLimit(version.value)
-                              ? new byte[] { 0, 19, 17, 13, 0 }
-                              : new byte[] { 0, 19, 17, 0 };
+            // The 4.0 and 5.0 format contains only the kind, row limits and distinct flag. DataStax 6.0 adds whether
+            // the bytes count as DataStax 5.0 does.
+            byte[] expected = MessagingService.carriesBytesCount(version.value)
+                              ? new byte[] { 0, 19, 17, 13, 0, 0 }
+                              : MessagingService.supportsBytesLimit(version.value)
+                                ? new byte[] { 0, 19, 17, 13, 0 }
+                                : new byte[] { 0, 19, 17, 0 };
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
                 DataLimits.serializer.serialize(cqlLimitsForPagingInBytes, out, version.value, comparatorSimple);
                 assertThat(out.asNewBuffer()).isEqualTo(ByteBuffer.wrap(expected));
             }
         }
+    }
+
+    /**
+     * Whether the bytes count as DataStax 5.0 does goes with the limits from DS 30, and follows the version before:
+     * the DataStax versions before DS 30 count so. The limits made from limits with a bytes limit keep it.
+     */
+    @Test
+    public void dataStax50BytesCountSerialization() throws IOException
+    {
+        for (DataLimits limits : new DataLimits[]{ cqlLimitsForPagingInBytes, cqlLimitsForPagingInBytesWithLastRow,
+                                                   groupByLimitsForPagingInBytes, groupByLimitsForPagingInBytesWithLastRow })
+        {
+            assertThat(limits.countsBytesAsDataStax50()).isFalse();
+            DataLimits dataStax50 = roundTrip(limits, MessagingService.VERSION_DS_21);
+            assertThat(dataStax50.countsBytesAsDataStax50()).isTrue();
+            assertThat(roundTrip(dataStax50, MessagingService.VERSION_DS_30).countsBytesAsDataStax50()).isTrue();
+            assertThat(roundTrip(limits, MessagingService.VERSION_DS_30).countsBytesAsDataStax50()).isFalse();
+            assertThat(roundTrip(dataStax50, MessagingService.VERSION_60).countsBytesAsDataStax50()).isFalse();
+
+            assertThat(dataStax50.withCountedLimit(3).countsBytesAsDataStax50()).isTrue();
+            assertThat(dataStax50.withBytesLimit(3).countsBytesAsDataStax50()).isTrue();
+            assertThat(dataStax50.withoutState().countsBytesAsDataStax50()).isTrue();
+            if (!dataStax50.isPagingContinuation())
+                assertThat(dataStax50.forPaging(PageSize.inRows(3)).countsBytesAsDataStax50()).isTrue();
+        }
+        assertThat(roundTrip(cqlLimitsForPagingInBytes, MessagingService.VERSION_DS_21).forShortReadRetry(3).countsBytesAsDataStax50()).isTrue();
+    }
+
+    private DataLimits roundTrip(DataLimits limits, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            DataLimits.serializer.serialize(limits, out, version, comparatorSimple);
+            try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+            {
+                return DataLimits.serializer.deserialize(in, version, metadataSimple);
+            }
+        }
+    }
+
+    /**
+     * DataStax 5.0 counts nothing for a complex column whose deletion isn't live, and the live size of the rest of a
+     * row, as Apache 6.0 does.
+     */
+    @Test
+    public void testDataStax50LiveDataSize()
+    {
+        TableMetadata metadata = TableMetadata.builder("ks", "complex")
+                                              .addPartitionKeyColumn("pk", Int32Type.instance)
+                                              .addClusteringColumn("ck", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
+                                              .build();
+        ColumnMetadata v = metadata.getColumn(ColumnIdentifier.getInterned("v", false));
+        ColumnMetadata m = metadata.getColumn(ColumnIdentifier.getInterned("m", false));
+        long now = 1000;
+        long timestamp = now * 1000000;
+        Cell<?> simple = BufferCell.live(v, timestamp, ByteBufferUtil.bytes(0));
+        Cell<?> live = BufferCell.live(m, timestamp, ByteBufferUtil.bytes(1), CellPath.create(ByteBufferUtil.bytes(1)));
+        Cell<?> expired = BufferCell.expiring(m, timestamp, 10, now - 20, ByteBufferUtil.bytes(2), CellPath.create(ByteBufferUtil.bytes(2)));
+
+        Row appended = row(m, LivenessInfo.expiring(timestamp, 10, now - 20), simple, DeletionTime.LIVE, live, expired);
+        assertThat(DataLimits.dataStax50LiveDataSize(appended, now)).isEqualTo(appended.liveDataSize(now));
+
+        Row overwritten = row(m, LivenessInfo.create(timestamp), simple, DeletionTime.build(timestamp - 1, now), live, expired);
+        Row withoutMap = row(m, LivenessInfo.create(timestamp), simple, DeletionTime.LIVE);
+        assertThat(overwritten.liveDataSize(now)).isGreaterThan(withoutMap.liveDataSize(now));
+        assertThat(DataLimits.dataStax50LiveDataSize(overwritten, now)).isEqualTo(withoutMap.liveDataSize(now));
+    }
+
+    private static Row row(ColumnMetadata complex, LivenessInfo liveness, Cell<?> simple, DeletionTime complexDeletion, Cell<?>... cells)
+    {
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.make(ByteBufferUtil.bytes(0)));
+        builder.addPrimaryKeyLivenessInfo(liveness);
+        builder.addCell(simple);
+        if (!complexDeletion.isLive())
+            builder.addComplexDeletion(complex, complexDeletion);
+        for (Cell<?> cell : cells)
+            builder.addCell(cell);
+        return builder.build();
     }
 
     @Test

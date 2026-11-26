@@ -72,6 +72,32 @@ public class BytePagingExpiredLivenessTest extends CQLTester
     }
 
     @Test
+    public void testExpiredCollectionCellsDoNotExhaustPager()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, PRIMARY KEY (pk, ck))");
+        for (int ck = 0; ck < ROWS; ck++)
+        {
+            execute("UPDATE %s USING TTL " + TTL + " SET m = m + {1: 1, 2: 2} WHERE pk = 0 AND ck = ?", ck);
+            execute("UPDATE %s SET m = m + {3: 3} WHERE pk = 0 AND ck = ?", ck);
+        }
+
+        assertPagesThroughAllRows();
+    }
+
+    @Test
+    public void testDeletedCollectionElementsDoNotExhaustPager()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, PRIMARY KEY (pk, ck))");
+        for (int ck = 0; ck < ROWS; ck++)
+        {
+            execute("UPDATE %s SET m = m + {1: 1, 2: 2, 3: 3} WHERE pk = 0 AND ck = ?", ck);
+            execute("DELETE m[1], m[2] FROM %s WHERE pk = 0 AND ck = ?", ck);
+        }
+
+        assertPagesThroughAllRows();
+    }
+
+    @Test
     public void testExpiredRowLivenessDoesNotShortenAggregation()
     {
         createTable("CREATE TABLE %s (pk int, ck int, a int, b int, PRIMARY KEY (pk, ck))");
