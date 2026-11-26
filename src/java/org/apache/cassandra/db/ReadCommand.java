@@ -2032,10 +2032,10 @@ public abstract class ReadCommand extends AbstractReadQuery
             );
         }
 
-        private void serializeFiltersAndLimits(ReadCommand command, DataOutputPlus out, int version) throws IOException
+        private void serializeFiltersAndLimits(ReadCommand command, RowFilter rowFilter, DataOutputPlus out, int version) throws IOException
         {
             ColumnFilter.serializer.serialize(command.columnFilter(version), out, version);
-            RowFilter.serializer.serialize(command.rowFilter(), out, version, command.isFilteredBySAI());
+            RowFilter.serializer.serialize(rowFilter, out, version, command.isFilteredBySAI());
             DataLimits.serializer.serialize(command.limits(), out, version, command.metadata().comparator);
             // Using the name of one of the indexes in the plan to identify the index group because we want
             // to keep compatibility with legacy nodes. Each replica can create its own different index query plan
@@ -2053,7 +2053,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             if (MessagingService.isVersion60OrLater(version))
                 Epoch.serializer.serialize(command.serializedAtEpoch, out);
             out.writeInt(MessagingService.Version.supportsExtendedDeletionTime(version) ? CassandraUInt.fromLong(command.nowInSec()) : (int) command.nowInSec());
-            serializeFiltersAndLimits(command, out, version);
+            serializeFiltersAndLimits(command, command.rowFilter(), out, version);
             command.serializeSelection(out, version);
         }
 
@@ -2062,7 +2062,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             Invariants.require(!command.isDigestQuery);
             serializeHeader(command, out, version);
             tables.serialize(command.metadata(), out);
-            serializeFiltersAndLimits(command, out, version);
+            serializeFiltersAndLimits(command, command.rowFilter().forAccord(command.isFilteredBySAI()), out, version);
             command.serializeSelectionWithoutKey(out, version);
         }
 

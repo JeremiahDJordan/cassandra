@@ -195,6 +195,8 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String ACCORD_UNSUPPORTED_FEATURE_ERROR = "%s is not supported in Accord transactions";
+
     public static final String FROZEN_MAP_ENTRY_RESTRICTION = "A map entry restriction on a frozen map";
     public static final String FROZEN_COLLECTION_ELEMENT_RESTRICTION =
     "A CONTAINS, NOT CONTAINS, CONTAINS KEY or NOT CONTAINS KEY on a frozen collection that SAI filters";
@@ -763,6 +765,28 @@ public class RowFilter
             return null;
 
         return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+    }
+
+    /**
+     * Returns this filter for a read of an Accord transaction, which every node reads at {@link MessagingService#VERSION_60}
+     * as Apache Cassandra nodes do: a copy that replicas can relax (see {@link #isStrict()}), as Apache Cassandra
+     * replicas do. A read that needs reconciliation is reconciled and filtered strictly by the coordinator of the
+     * transaction, and one that doesn't is filtered strictly by its replica.
+     *
+     * @param filteredBySAI whether the replicas filter the read with SAI
+     * @throws InvalidRequestException if this filter has a part that nodes can't read at that version
+     */
+    public RowFilter forAccord(boolean filteredBySAI)
+    {
+        RowFilter filter = relaxable ? this : new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        String feature = filter.unsupportedFeature(MessagingService.VERSION_60, filteredBySAI);
+        if (feature == null && optimizerOptions != OptimizerOptions.NONE)
+            feature = SelectOptions.OPTIMIZER_OPTIONS;
+        if (feature == null && annOptions() != ANNOptions.NONE)
+            feature = SelectOptions.ANN_OPTIONS;
+        if (feature != null)
+            throw new InvalidRequestException(String.format(ACCORD_UNSUPPORTED_FEATURE_ERROR, feature));
+        return filter;
     }
 
     /**
