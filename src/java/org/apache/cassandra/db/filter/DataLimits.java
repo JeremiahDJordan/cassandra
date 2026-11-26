@@ -482,6 +482,9 @@ public abstract class DataLimits
         // false means we do not propagate our stop signals onto the iterator, we only count
         protected boolean enforceLimits = true;
 
+        // true means we count the bytes of rows at their full size, see countingFullRowSize()
+        private boolean countsFullRowSize;
+
         // the partition started by countPartitionStart()
         private DecoratedKey countedPartitionKey;
 
@@ -496,6 +499,23 @@ public abstract class DataLimits
         {
             this.enforceLimits = false;
             return this;
+        }
+
+        /**
+         * Counts the bytes of rows with {@link Row#dataSize()} instead of their live size, for the responses of
+         * replicas, which hold the rows before purge and are read into BTree rows. No replica, of this release or an
+         * earlier one, counts more bytes for such a row, so a response that this counts under the bytes limit didn't
+         * stop at it.
+         */
+        public Counter countingFullRowSize()
+        {
+            this.countsFullRowSize = true;
+            return this;
+        }
+
+        protected int rowSize(Row row)
+        {
+            return countsFullRowSize ? row.dataSize() : liveRowSize(row);
         }
 
         protected int liveRowSize(Row row)
@@ -877,7 +897,7 @@ public abstract class DataLimits
             {
                 rowsInCurrentPartition = 0;
                 hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
-                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT ? liveRowSize(staticRow) : 0;
+                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT ? rowSize(staticRow) : 0;
             }
 
             @Override
@@ -892,7 +912,7 @@ public abstract class DataLimits
             public Row applyToRow(Row row)
             {
                 if (isLive(row))
-                    incrementRowCount(bytesLimit != NO_LIMIT ? liveRowSize(row) : 0);
+                    incrementRowCount(bytesLimit != NO_LIMIT ? rowSize(row) : 0);
                 return row;
             }
 
@@ -1473,7 +1493,7 @@ public abstract class DataLimits
                     hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
                 }
                 staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
-                                 ? liveRowSize(staticRow) : 0;
+                                 ? rowSize(staticRow) : 0;
 
                 currentPartitionKey = partitionKey;
                 // If we are done we need to preserve the groupInCurrentPartition and rowsCountedInCurrentPartition
@@ -1539,7 +1559,7 @@ public abstract class DataLimits
                 if (isLive(row))
                 {
                     hasUnfinishedGroup = true;
-                    incrementRowCount(bytesLimit != NO_LIMIT ? liveRowSize(row) : 0);
+                    incrementRowCount(bytesLimit != NO_LIMIT ? rowSize(row) : 0);
                     hasReturnedRowsFromCurrentPartition = true;
                     lastRowPartitionKey = currentPartitionKey;
                     lastRowClustering = row.clustering();
@@ -1793,7 +1813,7 @@ public abstract class DataLimits
                     hasReturnedRowsFromCurrentPartition = true;
                     hasLiveStaticRow = false;
                     staticRowBytes = bytesLimit != NO_LIMIT && !staticRow.isEmpty() && isLive(staticRow)
-                                     ? liveRowSize(staticRow) : 0;
+                                     ? rowSize(staticRow) : 0;
                     hasUnfinishedGroup = state.hasClustering();
                 }
                 else

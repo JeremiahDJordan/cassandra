@@ -213,7 +213,7 @@ public class EndpointGroupingCoordinator
             endpointContexts.computeIfAbsent(replica.endpoint(),
                                              k -> new EndpointQueryContext(replica.endpoint(),
                                                                            readCoordinator,
-                                                                           command.createLimitedCounter(false),
+                                                                           command.createLimitedCounter(false).countingFullRowSize(),
                                                                            requestTime,
                                                                            requestSensors,
                                                                            execTimeAccumulator)).add(handler);

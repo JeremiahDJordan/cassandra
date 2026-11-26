@@ -226,7 +226,9 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
 
         SinglePartitionReadCommand cmd = makeFetchAdditionalRowsReadCommand(lastQueried);
         lastQueriedBytes = cmd.limits().bytes();
-        lastRetryCounter = cmd.limits().newCounter(cmd.nowInSec(), false, cmd.selectsFullPartition(), metadata.enforceStrictLiveness()).onlyCount();
+        lastRetryCounter = cmd.limits().newCounter(cmd.nowInSec(), false, cmd.selectsFullPartition(), metadata.enforceStrictLiveness())
+                              .onlyCount()
+                              .countingFullRowSize();
         UnfilteredRowIterator rows = lastRetryCounter.applyTo(UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), cmd));
         return null == lastClosingBound ? rows : new RowsAfterClosingBound(rows, lastClosingBound);
     }
@@ -340,7 +342,8 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
     /**
      * Whether a replica response of the given size reached the byte limit of the read. The requests of short read
      * protection keep that limit (see {@link DataLimits#forShortReadRetry}), and the replica stops after the row that
-     * reaches it. The unmerged counter of the replica's responses counts the same rows, so it counts the same bytes.
+     * reaches it. The unmerged counter of the replica's responses counts the same rows, at no fewer bytes (see
+     * {@link DataLimits.Counter#countingFullRowSize()}).
      */
     private boolean reachedBytesLimit(int fetchedBytes)
     {
