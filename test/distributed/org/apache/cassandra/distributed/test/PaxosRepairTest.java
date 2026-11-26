@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -72,8 +73,10 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairParallelism;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.messages.RepairOption;
@@ -89,12 +92,7 @@ import org.apache.cassandra.service.paxos.cleanup.PaxosCleanup;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosRows;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ClusterMetadataService;
-import org.apache.cassandra.tcm.membership.Directory;
-import org.apache.cassandra.tcm.membership.NodeVersion;
-import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -534,21 +532,16 @@ public class PaxosRepairTest extends TestBaseImpl
         }
     }
 
-    private static void setVersion(ICluster<IInvokableInstance> cluster, InetSocketAddress peer, String version)
+    private static void setMessagingVersion(ICluster<IInvokableInstance> cluster, InetSocketAddress peer, int version)
     {
         cluster.get(1).acceptsOnInstance((InetSocketAddress addr) -> {
-            ClusterMetadata cm = ClusterMetadata.current();
-            Directory directory = cm.directory.withNodeVersion(cm.directory.peerId(InetAddressAndPort.getByAddress(addr)),
-                                                               new NodeVersion(new CassandraVersion(version), NodeVersion.CURRENT_METADATA_VERSION));
-
-            ClusterMetadata nextMetadata = cm.transformer().with(directory).build().metadata;
-            ClusterMetadataService.instance().commit(new ForceSnapshot(nextMetadata));
-        }).accept(cluster.get(2).broadcastAddress());
+            MessagingService.instance().versions.set(InetAddressAndPort.getByAddress(addr), version);
+        }).accept(peer);
     }
 
-    private static void assertRepairFailsWithVersion(Cluster cluster, String version)
+    private static void assertRepairFailsWithVersion(Cluster cluster, int version)
     {
-        setVersion(cluster, cluster.get(2).broadcastAddress(), version);
+        setMessagingVersion(cluster, cluster.get(2).broadcastAddress(), version);
 
         try
         {
@@ -556,14 +549,15 @@ public class PaxosRepairTest extends TestBaseImpl
         }
         catch (AssertionError e)
         {
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("Unsupported peer versions"));
             return;
         }
         Assert.fail("Repair should have failed on unsupported version");
     }
 
-    private static void assertRepairSucceedsWithVersion(Cluster cluster, String version)
+    private static void assertRepairSucceedsWithVersion(Cluster cluster, int version)
     {
-        setVersion(cluster, cluster.get(2).broadcastAddress(), version);
+        setMessagingVersion(cluster, cluster.get(2).broadcastAddress(), version);
         repair(cluster, KEYSPACE, TABLE);
     }
 
@@ -571,7 +565,9 @@ public class PaxosRepairTest extends TestBaseImpl
     public void paxosRepairVersionGate() throws Throwable
     {
         // TODO: fails with vnode enabled
-        try (Cluster cluster = init(Cluster.build(3).withConfig(WITHOUT_NETWORK).withoutVNodes().start()))
+        // the peer versions are messaging versions, which the repair's prepare also checks
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.ALLOW_MIXED_REPAIR, true);
+             Cluster cluster = init(Cluster.build(3).withConfig(WITHOUT_NETWORK).withoutVNodes().start()))
         {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + TABLE + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
             cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + '.' + TABLE + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM);
@@ -595,11 +591,46 @@ public class PaxosRepairTest extends TestBaseImpl
 
             assertAllAlive(cluster);
 
-            assertRepairFailsWithVersion(cluster, "3.0.24");
-            assertRepairFailsWithVersion(cluster, "4.0.0");
+            assertRepairFailsWithVersion(cluster, MessagingService.VERSION_DSE_68);
+            assertRepairFailsWithVersion(cluster, MessagingService.VERSION_DS_12);
 
             // test valid versions
-            assertRepairSucceedsWithVersion(cluster, "4.1.0");
+            assertRepairSucceedsWithVersion(cluster, MessagingService.VERSION_DS_20);
+        }
+    }
+
+    /**
+     * A peer whose messaging version isn't known, as a replica that is down when every live node restarted, doesn't
+     * stop the paxos repair of a topology change, which goes ahead with the live replicas: the peer registered at a
+     * cluster metadata version.
+     */
+    @Test
+    public void topologyChangePaxosRepairWithUnknownVersionOfDownReplica() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(WITH_NETWORK).withoutVNodes().start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + TABLE + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+            cluster.get(3).shutdown().get();
+            InetSocketAddress down = cluster.get(3).broadcastAddress();
+            for (int node = 1; node <= 2; node++)
+            {
+                cluster.get(node).acceptsOnInstance((InetSocketAddress address) -> {
+                    InetAddressAndPort endpoint = InetAddressAndPort.getByAddress(address);
+                    Assert.assertFalse(FailureDetector.instance.isAlive(endpoint));
+                    MessagingService.instance().versions.reset(endpoint);
+                }).accept(down);
+            }
+
+            cluster.get(1).runOnInstance(() -> {
+                try
+                {
+                    StorageService.instance.startRepairPaxosForTopologyChange("test").get();
+                }
+                catch (InterruptedException | ExecutionException e)
+                {
+                    throw new AssertionError(e);
+                }
+            });
         }
     }
 

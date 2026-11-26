@@ -88,6 +88,7 @@ import org.apache.cassandra.metrics.ClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -115,12 +116,10 @@ import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.triggers.TriggerExecutor;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 
@@ -128,7 +127,6 @@ import static java.util.Collections.emptyMap;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_LOG_TTL_LINEARIZABILITY_VIOLATIONS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_MODERN_RELEASE;
 import static org.apache.cassandra.config.Config.PaxosVariant.v2_without_linearizable_reads_or_rejected_writes;
 import static org.apache.cassandra.config.DatabaseDescriptor.getCasContentionTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getWriteRpcTimeout;
@@ -248,7 +246,6 @@ public class Paxos
     private static final Logger logger = LoggerFactory.getLogger(Paxos.class);
 
     private static volatile Config.PaxosVariant PAXOS_VARIANT = DatabaseDescriptor.getPaxosVariant();
-    private static final CassandraVersion MODERN_PAXOS_RELEASE = new CassandraVersion(PAXOS_MODERN_RELEASE.getString());
     static final boolean LOG_TTL_LINEARIZABILITY_VIOLATIONS = PAXOS_LOG_TTL_LINEARIZABILITY_VIOLATIONS.getBoolean();
 
     static class Electorate implements Iterable<InetAddressAndPort>
@@ -1672,20 +1669,19 @@ public class Paxos
 
     static boolean isOldParticipant(Replica replica)
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
-        NodeId addr = metadata.directory.peerId(replica.endpoint());
-        CassandraVersion version = ClusterMetadata.current().directory.version(addr).cassandraVersion;
-        if (version == null)
-            return false;
+        Integer version = messagingVersion(replica.endpoint());
+        return version != null && !MessagingService.supportsPaxosV2(version);
+    }
 
-        try
-        {
-            return version.compareTo(MODERN_PAXOS_RELEASE) < 0;
-        }
-        catch (Throwable t)
-        {
-            return false;
-        }
+    /**
+     * The messaging version the given node announced, or this node's, {@code null} if it isn't known.
+     */
+    @Nullable
+    static Integer messagingVersion(InetAddressAndPort endpoint)
+    {
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return MessagingService.current_version;
+        return MessagingService.instance().versions.getRawIfKnown(endpoint);
     }
 
     public static void evictHungRepairs()
