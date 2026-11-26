@@ -104,6 +104,21 @@ public class SSTableRepairedAtTest extends CQLTester
     }
 
     @Test
+    public void testMutateSSTableRepairedStateKeyspaceNotFound()
+    {
+        String missingKeyspace = "MISSING_KEYSPACE";
+        try
+        {
+            StorageService.instance.mutateSSTableRepairedState(true, false, missingKeyspace, List.of("table1"));
+            fail("Expected an UnknownKeyspaceException to be thrown");
+        }
+        catch (UnknownKeyspaceException e)
+        {
+            assertEquals(missingKeyspace, e.keyspaceName);
+        }
+    }
+
+    @Test
     public void testMutateSSTableRepairedStateTableNotFound()
     {
         try
