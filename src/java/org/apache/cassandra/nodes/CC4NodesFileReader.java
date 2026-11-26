@@ -374,6 +374,8 @@ public final class CC4NodesFileReader
             info.setListenAddressAndPort(withPort(cc4.listenAddress, cc4.storagePort, DatabaseDescriptor.getStoragePort()));
         if (cc4.clusterName != null)
             info.setClusterName(cc4.clusterName);
+        if (cc4.gossipGeneration != null)
+            info.setGossipGeneration(cc4.gossipGeneration);
         if (cc4.bootstrapped != null)
         {
             try
@@ -521,6 +523,8 @@ public final class CC4NodesFileReader
         Integer storagePort;
         @JsonProperty("cluster_name")
         String clusterName;
+        @JsonProperty("gossip_generation")
+        Integer gossipGeneration;
         @JsonProperty("bootstrapped")
         CC4BootstrapState bootstrapped;
         @JsonProperty("truncated_at")
