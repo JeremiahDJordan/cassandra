@@ -41,7 +41,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
-import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -176,12 +175,14 @@ public class StorageAttachedIndex implements Index
 
                                 // If this is not a full manual index rebuild we can skip SSTables that already have an
                                 // attached index. Otherwise, we override any pre-existent index.
-                                Collection<SSTableReader> ss = sstablesToRebuild;
-                                if (!isFullRebuild)
+                                // Never build a compaction result opened early. The compaction is still writing it, with
+                                // its index components, and adds it when it completes.
+                                Collection<SSTableReader> ss = new ArrayList<>();
+                                for (SSTableReader sstable : sstablesToRebuild)
                                 {
-                                    ss = sstablesToRebuild.stream()
-                                                          .filter(s -> !IndexDescriptor.isIndexBuildCompleteOnDisk(s, indexContext))
-                                                          .collect(Collectors.toList());
+                                    if (sstable.openReason != SSTableReader.OpenReason.EARLY
+                                        && (isFullRebuild || !IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext)))
+                                        ss.add(sstable);
                                 }
 
                                 // A truncation can have made the index queryable since the rebuild started
@@ -1421,7 +1422,9 @@ public class StorageAttachedIndex implements Index
      */
     private synchronized List<SSTableReader> findNonIndexedSSTables(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, boolean validate)
     {
-        Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
+        // The canonical set has the sources of a running compaction as they were, rather than the readers whose starts it
+        // has moved (which can't be built, as their first keys aren't readable) or its results opened early.
+        Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
 
         assert group != null : "Missing index group on " + baseCfs.name;
         List<SSTableReader> nonIndexed = new ArrayList<>();
