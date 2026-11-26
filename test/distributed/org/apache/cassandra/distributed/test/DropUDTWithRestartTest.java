@@ -396,7 +396,7 @@ public class DropUDTWithRestartTest extends TestBaseImpl
                 assertThat(table1Json.toJSONString()).as(missingMsg).isEqualTo(table0Json);
             }
             String jsonData1 = JSONObject.toJSONString(data1);
-            assertThat(jsonData1).isEqualTo(jsonData0);
+            assertThat(new JSONParser().parse(jsonData1)).isEqualTo(new JSONParser().parse(jsonData0));
 
             node.flush(KS);
             node.shutdown(true).get(10, TimeUnit.SECONDS);
