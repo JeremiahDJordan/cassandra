@@ -21,7 +21,10 @@ package org.apache.cassandra.db.streaming;
 import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+
+import com.google.common.collect.Iterables;
 
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -41,10 +44,12 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
@@ -221,6 +226,38 @@ public class CassandraOutgoingFileTest
         finally
         {
             cof.getRef().release();
+        }
+    }
+
+    /**
+     * While the messaging version of a peer isn't known, a follower's session plans an entire bti "da" sstable by the
+     * version of the peer's stream initialization, and an initiator's session, made before it connects, refuses it.
+     */
+    @Test
+    public void testPlanningForPeerOfUnknownVersion() throws UnknownHostException
+    {
+        Assume.assumeTrue("the sstable is a bti da one", sstable.descriptor.version.toFormatAndVersionString().equals("bti-da"));
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.3");
+        MessagingService.instance().versions.reset(peer);
+        Token min = store.getPartitioner().getMinimumToken();
+        RangesAtEndpoint ranges = RangesAtEndpoint.toDummyList(Collections.singleton(new Range<>(min, min)));
+        for (boolean follower : new boolean[]{ false, true })
+        {
+            StreamSession session = new StreamSession(StreamOperation.BOOTSTRAP, peer, new NettyStreamingConnectionFactory(), null,
+                                                      MessagingService.current_version, follower, 0, null, PreviewKind.NONE);
+            CassandraOutgoingFile cof = CassandraOutgoingFile.fromStream(Iterables.getOnlyElement(store.getStreamManager().createOutgoingStreams(session, ranges, ActiveRepairService.NO_PENDING_REPAIR, PreviewKind.NONE)));
+            try
+            {
+                if (follower)
+                    cof.checkCanSend();
+                else
+                    assertThatThrownBy(cof::checkCanSend).isInstanceOf(IllegalStateException.class);
+            }
+            finally
+            {
+                cof.releaseStreamRebuildStatus();
+                cof.getRef().release();
+            }
         }
     }
 

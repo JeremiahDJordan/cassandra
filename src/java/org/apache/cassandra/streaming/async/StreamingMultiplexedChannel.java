@@ -136,6 +136,12 @@ public class StreamingMultiplexedChannel
                 .withKeepAlive(1L, SECONDS).build();
     }
 
+    /** The messaging version of this session's connections. */
+    public int messagingVersion()
+    {
+        return messagingVersion;
+    }
+
 
 
     public InetAddressAndPort peer()

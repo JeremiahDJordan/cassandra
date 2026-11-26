@@ -293,6 +293,16 @@ public class StreamSession
         return isFollower;
     }
 
+    /**
+     * The messaging version negotiated with the peer: a follower's session has the version of the peer's stream
+     * initialization, an initiator's session is made, with this node's version, before it connects.
+     */
+    @Nullable
+    public Integer negotiatedMessagingVersion()
+    {
+        return isFollower ? channel.messagingVersion() : null;
+    }
+
     public TimeUUID planId()
     {
         return streamResult == null ? null : streamResult.planId;

@@ -379,9 +379,21 @@ public class CassandraOutgoingFile implements OutgoingStream
          */
         public static Receiver of(InetAddressAndPort peer)
         {
+            return of(peer, null);
+        }
+
+        /**
+         * {@link #of(InetAddressAndPort)} for a stream session with the peer, whose negotiated messaging version
+         * (see {@link StreamSession#negotiatedMessagingVersion}) stands for the peer's while that isn't known yet, e.g.
+         * for a node that streams to replace another before it connected for messaging.
+         */
+        public static Receiver of(InetAddressAndPort peer, @Nullable Integer sessionVersion)
+        {
             if (peer.equals(FBUtilities.getBroadcastAddressAndPort()))
                 return ENTIRE;
             Integer version = MessagingService.instance().versions.getRawIfKnown(peer);
+            if (version == null)
+                version = sessionVersion;
             Receiver receiver = version == null ? null : forVersion(version);
             if (receiver != null)
                 return receiver;
