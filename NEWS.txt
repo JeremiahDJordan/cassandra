@@ -361,6 +361,8 @@ Upgrading
       other operation that runs one task per sstable of the table, instead of waiting for it to finish.
     - With snapshot_before_compaction, the snapshot of each compaction task is named <millis>-compact-<compaction id>,
       so the tasks of a parallel compaction take one each. Before, it was named <millis>-compact-<table>.
+    - After a background compaction task fails, other than by interruption, the compaction checks of its table wait
+      10 seconds, instead of starting the same compaction again at once.
 
 4.0.20
 ======
