@@ -125,7 +125,7 @@ fi
 
 # TODO: Factor this out to something we source so we don't have the duplication all over our scripts
 # Matches variable 'java.supported' in build.xml
-java_versions_supported=(11 17 21)
+java_versions_supported=(11 17 21 25)
 java_version_string=$(IFS=" "; echo "${java_versions_supported[*]}")
 
 # Determine the major version of the selected JVM
@@ -161,7 +161,9 @@ fi
 
 # Read user-defined JVM options from jvm-server.options file
 JVM_OPTS_FILE=$CASSANDRA_CONF/jvm${jvmoptions_variant:--clients}.options
-if [ $JAVA_VERSION -ge 21 ] ; then
+if [ $JAVA_VERSION -ge 25 ] ; then
+    JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm25${jvmoptions_variant:--clients}.options
+elif [ $JAVA_VERSION -ge 21 ] ; then
     JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm21${jvmoptions_variant:--clients}.options
 elif [ $JAVA_VERSION -ge 17 ] ; then
     JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm17${jvmoptions_variant:--clients}.options
@@ -171,7 +173,7 @@ fi
 
 for opt in `grep "^-" $JVM_OPTS_FILE` `grep "^-" $JVM_DEP_OPTS_FILE`
 do
-  # Java 24 and later use the jvm21 options but refuse to start with this one
+  # Java 24 uses the jvm21 options but refuses to start with this one
   if [ "$opt" = "-Djava.security.manager=allow" ] && [ "$JAVA_VERSION" -ge 24 ]; then
     continue
   fi
