@@ -23,7 +23,6 @@ package org.apache.cassandra.utils.concurrent;
 import java.lang.ref.PhantomReference;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.security.Provider;
@@ -493,27 +492,7 @@ public final class Ref<T> implements RefCounted<T>
 
             //If o is a ConcurrentMap, BlockingQueue, or Object[], then an iterator will be stored to return the elements
             if (collectionIterator != null)
-            {
-                if (!collectionIterator.hasNext())
-                    return null;
-                Object nextItem = null;
-                //Find the next non-null element to traverse since returning null will cause the visitor to stop
-                while (collectionIterator.hasNext() && (nextItem = collectionIterator.next()) == null){}
-                if (nextItem != null)
-                {
-                    if (isMapIterator & nextItem instanceof Map.Entry)
-                    {
-                        Map.Entry entry = (Map.Entry)nextItem;
-                        mapEntryValue = entry.getValue();
-                        return Pair.create(entry.getKey(), field);
-                    }
-                    return Pair.create(nextItem, field);
-                }
-                else
-                {
-                    return null;
-                }
-            }
+                return nextCollectionChild();
 
             //Basic traversal of an object by its member fields
             //Don't return null values as that indicates no more objects
@@ -523,15 +502,37 @@ public final class Ref<T> implements RefCounted<T>
                 if (nextField == null)
                     return null;
 
-                //A weak reference isn't strongly reachable
-                //subclasses of WeakReference contain strong references in their fields, so those need to be traversed
-                //The weak reference fields are in the common Reference class base so filter those out
-                if (o instanceof WeakReference & nextField.getDeclaringClass() == Reference.class)
+                //The GC manages the fields declared by Reference, and reading them through Unsafe can crash the JVM
+                //with ZGC. Fields declared by subclasses of Reference can hold strong references, so traverse those
+                if (o instanceof Reference & nextField.getDeclaringClass() == Reference.class)
                     continue;
 
                 Object nextObject = getFieldValue(o, nextField);
                 if (nextObject != null)
                     return Pair.create(nextObject, nextField);
+            }
+        }
+
+        private Pair<Object, Field> nextCollectionChild()
+        {
+            if (!collectionIterator.hasNext())
+                return null;
+            Object nextItem = null;
+            //Find the next non-null element to traverse since returning null will cause the visitor to stop
+            while (collectionIterator.hasNext() && (nextItem = collectionIterator.next()) == null){}
+            if (nextItem != null)
+            {
+                if (isMapIterator & nextItem instanceof Map.Entry)
+                {
+                    Map.Entry entry = (Map.Entry)nextItem;
+                    mapEntryValue = entry.getValue();
+                    return Pair.create(entry.getKey(), field);
+                }
+                return Pair.create(nextItem, field);
+            }
+            else
+            {
+                return null;
             }
         }
 
