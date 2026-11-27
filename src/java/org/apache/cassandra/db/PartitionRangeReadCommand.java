@@ -296,11 +296,12 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         {
             // avoid iterating over the memtable if we purge all tombstones
             boolean useMinLocalDeletionTime = cfs.onlyPurgeRepairedTombstones();
+            ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
 
             for (Memtable memtable : view.memtables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(columnFilter(), dataRange());
+                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(sourceColumnFilter, dataRange());
                 if (useMinLocalDeletionTime)
                     controller.updateMinOldestUnrepairedTombstone(iter.getMinLocalDeletionTime());
                 inputCollector.addMemtableIterator(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
@@ -310,7 +311,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
             for (SSTableReader sstable : view.sstables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                UnfilteredPartitionIterator iter = sstable.getScanner(columnFilter(), dataRange(), readCountUpdater);
+                UnfilteredPartitionIterator iter = sstable.getScanner(sourceColumnFilter, dataRange(), readCountUpdater);
                 inputCollector.addSSTableIterator(sstable, RTBoundValidator.validate(iter, RTBoundValidator.Stage.SSTABLE, false));
 
                 if (!sstable.isRepaired())
