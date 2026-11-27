@@ -566,6 +566,27 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                    row(1), row(2));
     }
 
+    /**
+     * Partition 1 has an older st = 4 and a small row 0 on node 1, which only matches with the newer st = 5 of node 2,
+     * before a row of 500 bytes on both nodes. The second phase returns row 0 in place of that row for PER PARTITION
+     * LIMIT 1, so the row of partition 2 needs a short read protection request after the page of 256 bytes.
+     */
+    @Test
+    public void testDifferingStaticRowBeforePerPartitionLimit()
+    {
+        String table = createTable("differing_static_row_before_per_partition_limit", "(k int, c int, st int static, v int, t text, PRIMARY KEY (k, c))");
+        String text = "x".repeat(500);
+        write(1, "INSERT INTO %s (k, st) VALUES (1, 4) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v, t) VALUES (1, 0, 2, 'a') USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, st) VALUES (1, 5) USING TIMESTAMP 2", table);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, t) VALUES (1, 1, 1, ?) USING TIMESTAMP 1", ALL, text);
+        write(1, "INSERT INTO %s (k, c, v, t) VALUES (0, 0, 1, '" + text + "') USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, c, v, t) VALUES (0, 0, 0, '" + text + "') USING TIMESTAMP 2", table);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, t) VALUES (2, 0, 1, 'z') USING TIMESTAMP 1", ALL);
+
+        assertEquals(2, rowsInPagesOfBytes("SELECT k, c, t FROM " + table + " WHERE st = 5 OR v = 1 PER PARTITION LIMIT 1 ALLOW FILTERING", 256));
+    }
+
     private String createTable(String name, String columns)
     {
         cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsWarnThreshold(DEFAULT_WARN_THRESHOLD));
