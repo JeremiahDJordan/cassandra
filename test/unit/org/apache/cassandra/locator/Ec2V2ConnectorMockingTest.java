@@ -87,7 +87,8 @@ public class Ec2V2ConnectorMockingTest
                                                           .willReturn(aResponse().withStatus(401)
                                                                                  .withStatusMessage("Unauthorized")
                                                                                  .withHeader("Content-Type", "text/html")
-                                                                                 .withHeader("Content-Length", String.valueOf(unauthorizedBody.getBytes(UTF_8).length))));
+                                                                                 .withHeader("Content-Length", String.valueOf(unauthorizedBody.getBytes(UTF_8).length))
+                                                                                 .withBody(unauthorizedBody)));
 
         V2Connector.HTTP_REQUEST_RETRIES = 0;
         Ec2MetadataServiceConnector v2Connector = getConnector(100);

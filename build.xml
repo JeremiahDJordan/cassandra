@@ -443,6 +443,8 @@
 
     <resources id="_jvm21_test_arg_items">
         <string>-XX:+HeapDumpOnOutOfMemoryError</string>
+        <!-- Tests attach agents, such as Byte Buddy and Byteman, at runtime -->
+        <string>-XX:+EnableDynamicAgentLoading</string>
         <string>-Dnet.bytebuddy.experimental=true</string>
         <string>-Djava.security.manager=allow</string>
         <string>-Dio.netty.tryReflectionSetAccessible=true</string>
@@ -450,11 +452,6 @@
         <!-- Open things up so we don't run into any jamm rejections that'd then go unsafe and crash out  on in-jvm dtests-->
         <string>--add-opens=java.base/java.lang=ALL-UNNAMED</string>
         <string>--add-exports=java.base/jdk.internal.vm.annotation=ALL-UNNAMED</string>
-
-        <!-- Revert to pre-JEP-416 Core Reflection implementation (without method handles) -->
-        <!-- without this, FieldUtils cannot overwrite static final fields, breaking some tests -->
-        <!-- removed in 22 (JDK-8309635) so will need a proper fix for 25 -->
-        <string>-Djdk.reflect.useDirectMethodHandle=false</string>
     </resources>
     <pathconvert property="_jvm21_test_arg_items_concat" refid="_jvm21_test_arg_items" pathsep=" "/>
 

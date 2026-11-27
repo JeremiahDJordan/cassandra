@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Paths;
-import java.security.Permission;
 
 import com.google.common.net.HostAndPort;
 
@@ -33,6 +32,7 @@ import org.apache.cassandra.io.util.File;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 // LoaderOptionsTester for custom configuration
 public class LoaderOptionsTest
@@ -216,25 +216,11 @@ public class LoaderOptionsTest
 
     private void failureHelper(String[] args, int expectedErrorCode)
     {
-        // install security manager to get informed about the exit-code
-        System.setSecurityManager(new SecurityManager()
-        {
-            public void checkExit(int status)
-            {
-                throw new SystemExitException(status);
-            }
-
-            public void checkPermission(Permission perm)
-            {
-            }
-
-            public void checkPermission(Permission perm, Object context)
-            {
-            }
-        });
+        Object exitBlock = SystemExitInterceptor.block();
         try
         {
             LoaderOptions.builder().parseArgs(args).build();
+            fail("expected an exit");
         }
         catch (SystemExitException e)
         {
@@ -242,7 +228,7 @@ public class LoaderOptionsTest
         }
         finally
         {
-            System.setSecurityManager(null);
+            SystemExitInterceptor.unblock(exitBlock);
         }
     }
 
@@ -268,17 +254,4 @@ public class LoaderOptionsTest
         FileUtils.copyDirectory(new File(srcDir, "legacy_tables").toJavaIOFile(), new File(dataDir, "legacy_sstables").toJavaIOFile());
         return dataDir;
     }
-
-    // Copied from SystemExitException in unit tests
-
-    private static class SystemExitException extends Error
-    {
-        public final int status;
-
-        public SystemExitException(int status)
-        {
-            this.status = status;
-        }
-    }
 }
-
