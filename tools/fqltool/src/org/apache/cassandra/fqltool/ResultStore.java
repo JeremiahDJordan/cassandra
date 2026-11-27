@@ -107,9 +107,9 @@ public class ResultStore
     public ResultStore(List<File> resultPaths, File queryFilePath)
     {
         queues = resultPaths.stream().map(path -> SingleChronicleQueueBuilder.single(path).build()).collect(Collectors.toList());
-        appenders = queues.stream().map(ChronicleQueue::acquireAppender).collect(Collectors.toList());
+        appenders = queues.stream().map(ChronicleQueue::createAppender).collect(Collectors.toList());
         queryStoreQueue = queryFilePath != null ? SingleChronicleQueueBuilder.single(queryFilePath).build() : null;
-        queryStoreAppender = queryStoreQueue != null ? queryStoreQueue.acquireAppender() : null;
+        queryStoreAppender = queryStoreQueue != null ? queryStoreQueue.createAppender() : null;
     }
 
     /**
