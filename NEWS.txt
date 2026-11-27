@@ -551,6 +551,8 @@ Upgrading
       the upgrade. If there are any, take a snapshot first, because the first start can delete an sstable that the node
       has used since. Run a full repair of the node after the start, or import the sstable from the snapshot if no other
       replica has its data.
+    - The RPM and Debian packages require Java 11 or 17 (the RPM java-11-headless where it can't express a choice);
+      they accepted Java 8, on which the node can't start.
 
 4.0.20
 ======
