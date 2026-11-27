@@ -610,7 +610,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
 
         RegularAndStaticColumns columns;
 
-        EncodingStats stats;
+        volatile EncodingStats stats;
 
         private final MemtableAllocator allocator;
 
