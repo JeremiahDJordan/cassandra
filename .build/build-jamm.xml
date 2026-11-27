@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<project basedir=".." name="apache-cassandra-jamm-build"
+         xmlns:resolver="antlib:org.apache.maven.resolver.ant"
+         xmlns:unless="ant:unless">
+    <!-- jamm 0.4.0 prints a warning to stdout on Java 25, which no longer has the UseEmptySlotsInSupers option,
+         so build jamm 0.4.1-SNAPSHOT, which fixes it, from modules/jamm and install it in the local Maven repository -->
+    <target name="_build-jamm" depends="resolver-init" unless="no-build-jamm">
+      <available property="jamm.checked-out" file="${basedir}/${jamm.dir}/src" type="dir"/>
+      <exec unless:set="jamm.checked-out" executable="git" dir="${basedir}" failonerror="true">
+        <arg line="submodule update --init ${jamm.dir}"/>
+      </exec>
+      <property name="jamm.build.dir" location="${build.dir}/jamm"/>
+      <delete dir="${jamm.build.dir}" quiet="true"/>
+      <mkdir dir="${jamm.build.dir}/classes"/>
+      <javac srcdir="${basedir}/${jamm.dir}/src" destdir="${jamm.build.dir}/classes" includeantruntime="false"
+             encoding="utf-8" debug="true" nowarn="true" source="${java.default}" target="${java.default}">
+        <compilerarg value="-proc:none"/>
+      </javac>
+      <jar destfile="${jamm.build.dir}/jamm-${jamm.version}.jar" basedir="${jamm.build.dir}/classes">
+        <manifest>
+          <attribute name="Premain-Class" value="org.github.jamm.MemoryMeter"/>
+        </manifest>
+      </jar>
+      <resolver:install>
+        <resolver:pom file="${basedir}/${jamm.dir}/pom.xml"/>
+        <resolver:artifact file="${jamm.build.dir}/jamm-${jamm.version}.jar" type="jar"/>
+      </resolver:install>
+      <delete>
+        <fileset dir="${basedir}" includes="build/lib/jars/jamm-*.jar"/>
+      </delete>
+    </target>
+</project>
