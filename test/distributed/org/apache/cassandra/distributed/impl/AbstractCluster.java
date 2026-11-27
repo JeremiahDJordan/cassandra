@@ -101,6 +101,7 @@ import org.apache.cassandra.distributed.shared.ShutdownException;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.tools.SystemExitInterceptor;
 import org.apache.cassandra.utils.AssertionUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Isolated;
@@ -1184,9 +1185,8 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     @Override
     public void close()
     {
-        // Make sure that a nodetool call is not preventing us from stopping the instance
-        if (System.getSecurityManager() != null)
-            System.setSecurityManager(null);
+        // Make sure that a nodetool call is not preventing the JVM from exiting
+        SystemExitInterceptor.reset();
 
         logger.info("Closing cluster {}", this.clusterId);
         FBUtilities.closeQuietly(instanceInitializer);
