@@ -424,7 +424,9 @@ Upgrading
       that the replica missed; the partitions whose first merge has no live data; and, by name, from the replicas that
       didn't return them, the rows that the coordinator selects from every partition read whole. LIMIT and the page size don't bound these reads. Their rows are held at the coordinator while the
       partition is merged, but don't count against replica_filtering_protection.cached_rows_warn_threshold and
-      cached_rows_fail_threshold.
+      cached_rows_fail_threshold. With PER PARTITION LIMIT, the rows of a partition whose static row differs between
+      replicas don't count towards the limits until the partition is completed, so short read protection can ask the
+      replicas for more rows.
     - The intersect_filtering_query guardrail no longer takes the branches of an OR for an intersection on mutable
       columns: at a consistency level that needs reconciliation, a = 1 OR b = 2 ALLOW FILTERING used to warn, or fail
       with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,
