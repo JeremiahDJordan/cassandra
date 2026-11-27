@@ -44,11 +44,13 @@ public class ClusterMetadataUpgradeReplaceTest extends UpgradeTestBase
         .runAfterClusterUpgrade((cluster) -> {
             cluster.get(3).shutdown().get();
             cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
+            useCassandra5Mode(cluster.get(3));
             String address = cluster.get(3).config().getString("broadcast_address");
             try (WithProperties x = new WithProperties().set(CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT, address))
             {
                 cluster.get(3).startup();
             }
+            assertCassandra5Mode(cluster.get(3));
 
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
         }).run();

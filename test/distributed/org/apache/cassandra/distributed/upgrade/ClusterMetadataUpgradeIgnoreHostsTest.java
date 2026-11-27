@@ -82,7 +82,14 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                     cluster.get(3).shutdown().get();
                     cluster.filters().reset();
                     cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
+                    // the settings the nodes upgraded from the same release start with
+                    for (String setting : new String[]{ "storage_compatibility_mode", "sstable" })
+                    {
+                        if (cluster.get(1).config().get(setting) != null)
+                            cluster.get(3).config().set(setting, cluster.get(1).config().get(setting));
+                    }
                     cluster.get(3).startup();
+                    assertEquals(storageCompatibilityMode(cluster.get(1)), storageCompatibilityMode(cluster.get(3)));
                     cluster.schemaChange(withKeyspace("ALTER TABLE " + KEYSPACE + ".tbl with comment = 'test'"));
                     ((IInvokableInstance)cluster.get(3)).runOnInstance(() -> {
                         Epoch current = ClusterMetadata.current().epoch;

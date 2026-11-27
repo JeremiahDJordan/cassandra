@@ -55,8 +55,10 @@ public class ClusterMetadataUpgradeHibernateTest extends UpgradeTestBase
             // manually upgrade node3 to be able to keep join_ring=false
             cluster.get(3).shutdown().get();
             cluster.get(3).setVersion(Versions.find().getLatest(v60));
+            useCassandra5Mode(cluster.get(3));
             assertTrue(hibernating(cluster.get(1), "127.0.0.3"));
             withProperty(CassandraRelevantProperties.JOIN_RING, false, () -> cluster.get(3).startup());
+            assertCassandra5Mode(cluster.get(3));
             cluster.forEach(i -> checkPlacements(i, true));
             assertTrue(hibernating(cluster.get(1), "127.0.0.3"));
             cluster.forEach(i -> checkPlacements(i, true));

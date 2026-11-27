@@ -46,7 +46,8 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
     @Test
     public void testUpgradeFromApache() throws Throwable
     {
-        try (UpgradeableCluster cluster = startCluster(1, ApacheNullComponentTest::configure, apacheVersion()))
+        Version apache = apacheVersion();
+        try (UpgradeableCluster cluster = startCluster(1, ApacheNullComponentTest::configure, apache))
         {
             IUpgradeableInstance node = cluster.get(1);
             createSchema(cluster, 1);
@@ -54,7 +55,11 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
             node.flush(KEYSPACE);
             node.shutdown().get();
             node.setVersion(CURRENT);
+            if (hasUpgradeMode(apache.version))
+                useUpgradeMode(node.config(), apache.version);
             node.startup();
+            if (hasUpgradeMode(apache.version))
+                assertUpgradeMode(node, apache.version);
             assertReads(node);
         }
     }
@@ -91,8 +96,10 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
     private static void configure(IInstanceConfig config)
     {
         config.set("column_index_size", "0KiB")
-              .set("sstable", Map.of("selected_format", "bti"))
-              .set("storage_compatibility_mode", "NONE");
+              .set("sstable", Map.of("selected_format", "bti"));
+        // next to Apache Cassandra 5.0 nodes, the nodes of this build run in CASSANDRA_5 (see configureFor)
+        if (apacheVersion().version.getMajor() != 5)
+            config.set("storage_compatibility_mode", "NONE");
     }
 
     private static void createSchema(UpgradeableCluster cluster, int rf)
