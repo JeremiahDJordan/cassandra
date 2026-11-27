@@ -344,6 +344,7 @@ Upgrading
     - With disk_access_mode: standard and an uncompressed commit log, a segment is fsynced only when a sync flushes,
       as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms in periodic
       mode), as earlier DataStax 4.0 builds did.
+    - cqlsh accepts the --credentials option (CASSANDRA-16983), which names the credentials file.
 
 4.0.20
 ======
