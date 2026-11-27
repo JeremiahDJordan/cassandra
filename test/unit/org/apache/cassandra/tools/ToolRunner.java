@@ -24,7 +24,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
-import java.security.Permission;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,25 +71,9 @@ public class ToolRunner
 
     public static int runClassAsTool(String clazz, String... args)
     {
+        SystemExitInterceptor.block();
         try
         {
-            // install security manager to get informed about the exit-code
-            System.setSecurityManager(new SecurityManager()
-            {
-                public void checkExit(int status)
-                {
-                    throw new SystemExitException(status);
-                }
-
-                public void checkPermission(Permission perm)
-                {
-                }
-
-                public void checkPermission(Permission perm, Object context)
-                {
-                }
-            });
-
             try
             {
                 Class.forName(clazz).getDeclaredMethod("main", String[].class).invoke(null, (Object) args);
@@ -121,8 +104,7 @@ public class ToolRunner
         }
         finally
         {
-            // uninstall security manager
-            System.setSecurityManager(null);
+            SystemExitInterceptor.unblock();
         }
     }
 
