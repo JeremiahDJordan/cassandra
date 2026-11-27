@@ -45,6 +45,8 @@ import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.service.AutoRepairService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.awaitility.Awaitility.await;
@@ -62,7 +64,8 @@ import static org.junit.Assert.assertTrue;
  * <ol>
  *   <li>3 repair history entries exist before the upgrade (on 5.0)</li>
  *   <li>Before cms initialize, repair runs under the pre-upgrade host IDs</li>
- *   <li>cms initialize moves each node's history (timestamps and force repair flag) and priority to its new host ID</li>
+ *   <li>After a rolling restart through UPGRADING and NONE, with auto-repair paused on every node, cms initialize
+ *   moves each node's history (timestamps and force repair flag) and priority to its new host ID</li>
  *   <li>After that, repair runs under the new host IDs and clears the priority and the force repair flag</li>
  * </ol>
  *
@@ -123,28 +126,30 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
             preUpgradeTimestamps.putAll(captureFinishTimestamps(cluster));
             logger.info("Pre-upgrade timestamps: {}", preUpgradeTimestamps);
             preUpgradeHostIds.putAll(captureLocalHostIds(cluster));
-
-            // Seed auto_repair_priority with pre-upgrade host IDs, which repair uses before the upgrade to TCM completes.
-            seedPriority(cluster, preUpgradeTimestamps.keySet());
-            logger.info("Seeded auto_repair_priority with pre-upgrade host IDs: {}", preUpgradeTimestamps.keySet());
         })
         .runAfterClusterUpgrade(cluster -> {
             // Phase 1: until the upgrade to TCM completes the nodes keep their pre-upgrade host IDs, so the
             // history isn't migrated yet and auto-repair keeps running under those IDs
+            assertModes(cluster, "CASSANDRA_5");
             assertEquals("Expected the pre-upgrade host IDs before the upgrade to TCM completes",
                          preUpgradeTimestamps.keySet(), captureFinishTimestamps(cluster).keySet());
             waitForAllTimestampsExceeded(cluster, preUpgradeTimestamps);
 
-            // Phase 2: with auto-repair paused, completing the upgrade to TCM moves each node's history and
-            // priority to its new host ID
+            restartThroughUpgradingToNone(cluster);
+            // a repair that a restart stopped stays in progress in the history until its node repairs again
+            waitForAllTimestampsExceeded(cluster, captureFinishTimestamps(cluster));
+
+            // Phase 2: with auto-repair paused on every node, as the upgrade notes say, completing the upgrade to TCM
+            // moves each node's history and priority to its new host ID
             setAutoRepairEnabled(cluster, false);
             waitForNoInFlightRepairs(cluster);
             ((IInvokableInstance) cluster.get(1)).runOnInstance(() -> AutoRepairService.instance.setForceRepairForHosts("full", "127.0.0.2"));
-            seedPriority(cluster, Set.of(preUpgradeHostIds.get(1), preUpgradeHostIds.get(3)));
+            seedPriority(cluster, Set.of(preUpgradeHostIds.get(3)));
             Map<String, List<Object>> preMigrationHistory = captureHistory(cluster);
             assertEquals(preUpgradeTimestamps.keySet(), preMigrationHistory.keySet());
             assertEquals(true, preMigrationHistory.get(preUpgradeHostIds.get(2)).get(2));
 
+            assertModes(cluster, "NONE");
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             await().atMost(1, TimeUnit.MINUTES)
                    .pollInterval(1, TimeUnit.SECONDS)
@@ -158,7 +163,7 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
             for (int node = 1; node <= 3; node++)
                 assertEquals("History of node " + node,
                              preMigrationHistory.get(preUpgradeHostIds.get(node)), migratedHistory.get(newHostIds.get(node)));
-            assertEquals(Set.of(newHostIds.get(1), newHostIds.get(3)), capturePriorityHostIds(cluster));
+            assertEquals(Set.of(newHostIds.get(3)), capturePriorityHostIds(cluster));
 
             // Phase 3: repair runs under the new host IDs and clears the priority and the force repair flag
             Map<String, Long> migratedTimestamps = captureFinishTimestamps(cluster);
@@ -218,8 +223,13 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
                                                                    .map(Object::toString)
                                                                    .collect(Collectors.toSet())));
 
+            restartThroughUpgradingToNone(cluster);
+            setAutoRepairEnabled(cluster, false);
+            assertModes(cluster, "NONE");
             node1.nodetoolResult("cms", "initialize").asserts().success();
             assertNotEquals(preUpgradeHostId3, hostId(node1, 3));
+            awaitInitialized(cluster);
+            setAutoRepairEnabled(cluster, true);
 
             // node3's priority moves to its new host id, and node2's is written under its new one
             node1.runOnInstance(() -> AutoRepairService.instance.setRepairPriorityForHosts(AutoRepairConfig.RepairType.FULL.toString(), "127.0.0.2"));
@@ -242,6 +252,38 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
         .run();
     }
 
+    /** Restarts every node in UPGRADING, then in NONE: the upgrade procedure initializes the CMS with every node in NONE. */
+    private static void restartThroughUpgradingToNone(UpgradeableCluster cluster) throws Throwable
+    {
+        for (String mode : new String[]{ "UPGRADING", "NONE" })
+        {
+            for (int node = 1; node <= cluster.size(); node++)
+            {
+                cluster.get(node).shutdown().get();
+                cluster.get(node).config().set("storage_compatibility_mode", mode);
+                cluster.get(node).startup();
+            }
+            assertModes(cluster, mode);
+        }
+    }
+
+    /**
+     * Waits until every node has applied the initialization of the cluster metadata service, INITIALIZE_CMS, which
+     * comes after PRE_INITIALIZE_CMS at Epoch.FIRST.
+     */
+    private static void awaitInitialized(UpgradeableCluster cluster)
+    {
+        await().atMost(1, TimeUnit.MINUTES)
+               .until(() -> cluster.stream().allMatch(node -> ((IInvokableInstance) node).callOnInstance(
+                   () -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST))));
+    }
+
+    private static void assertModes(UpgradeableCluster cluster, String mode)
+    {
+        for (int node = 1; node <= cluster.size(); node++)
+            assertEquals("Storage compatibility mode of node " + node, mode, storageCompatibilityMode(cluster.get(node)));
+    }
+
     private static String myTurnToRunRepair(IInvokableInstance instance)
     {
         return instance.callOnInstance(() -> AutoRepairUtils.myTurnToRunRepair(AutoRepairConfig.RepairType.FULL,
@@ -262,7 +304,8 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
             ConsistencyLevel.ALL);
     }
 
-    private void setAutoRepairEnabled(UpgradeableCluster cluster, boolean enabled)
+    // what nodetool setautorepairconfig -t full enabled <enabled> does, which the in-JVM nodetool can't run
+    private static void setAutoRepairEnabled(UpgradeableCluster cluster, boolean enabled)
     {
         for (int node = 1; node <= cluster.size(); node++)
             ((IInvokableInstance) cluster.get(node)).runOnInstance(() -> AutoRepairService.instance.setAutoRepairEnabled("full", enabled));
