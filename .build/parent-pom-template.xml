@@ -878,14 +878,13 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-queue</artifactId>
-        <version>5.23.37</version>
+        <version>2026.9</version>
         <exclusions>
           <exclusion>
             <artifactId>tools</artifactId>
             <groupId>com.sun</groupId>
           </exclusion>
           <exclusion>
-              <!-- pulls in affinity-3.23ea1 which pulls in third-party-bom-3.22.4-SNAPSHOT -->
             <groupId>net.openhft</groupId>
             <artifactId>affinity</artifactId>
           </exclusion>
@@ -894,7 +893,7 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-core</artifactId>
-        <version>2.23.36</version>
+        <version>2026.7</version>
         <exclusions>
           <exclusion>
             <artifactId>chronicle-analytics</artifactId>
@@ -909,7 +908,7 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-bytes</artifactId>
-        <version>2.23.33</version>
+        <version>2026.4</version>
         <exclusions>
           <exclusion>
             <artifactId>annotations</artifactId>
@@ -920,14 +919,13 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-wire</artifactId>
-        <version>2.23.39</version>
+        <version>2026.11</version>
         <exclusions>
           <exclusion>
             <artifactId>compiler</artifactId>
             <groupId>net.openhft</groupId>
           </exclusion>
           <exclusion>
-              <!-- pulls in affinity-3.23ea1 which pulls in third-party-bom-3.22.4-SNAPSHOT -->
             <groupId>net.openhft</groupId>
             <artifactId>affinity</artifactId>
           </exclusion>
@@ -936,10 +934,9 @@
       <dependency>
         <groupId>net.openhft</groupId>
         <artifactId>chronicle-threads</artifactId>
-        <version>2.23.25</version>
+        <version>2026.5</version>
         <exclusions>
           <exclusion>
-              <!-- pulls in affinity-3.23ea1 which pulls in third-party-bom-3.22.4-SNAPSHOT -->
             <groupId>net.openhft</groupId>
             <artifactId>affinity</artifactId>
           </exclusion>
@@ -949,13 +946,13 @@
         <!-- transitive to chronicle-queue, declared explicit to use newer version -->
         <groupId>net.openhft</groupId>
         <artifactId>affinity</artifactId>
-        <version>3.23.3</version>
+        <version>2026.2</version>
       </dependency>
       <dependency>
         <!-- transitive to chronicle-queue, declared explicit to use newer version -->
         <groupId>net.openhft</groupId>
         <artifactId>posix</artifactId>
-        <version>2.24ea4</version>
+        <version>2026.2</version>
       </dependency>
       <!-- end of chronicle-queue -->
 
