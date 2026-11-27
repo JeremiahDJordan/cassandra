@@ -97,7 +97,7 @@ echo $JVM_OPTS | grep -q ParallelGCThreads
 DEFINED_PARALLEL_GC_THREADS=$?
 echo $JVM_OPTS | grep -q ConcGCThreads
 DEFINED_CONC_GC_THREADS=$?
-echo $JVM_OPTS | grep -q UseConcMarkSweepGC
+echo $JVM_OPTS | grep -q +UseConcMarkSweepGC
 USING_CMS=$?
 echo $JVM_OPTS | grep -q +UseG1GC
 USING_G1=$?
@@ -129,10 +129,10 @@ if [ "x$HEAP_NEWSIZE" != "x" -a $USING_G1 -eq 0 ]; then
 fi
 
 # Only use the calculated size if it's not set manually
-if [ "x$MAX_HEAP_SIZE" = "x" ] && [ "x$HEAP_NEWSIZE" = "x" -o $USING_G1 -eq 0 ]; then
+if [ "x$MAX_HEAP_SIZE" = "x" ] && [ "x$HEAP_NEWSIZE" = "x" -o $USING_CMS -ne 0 ]; then
     MAX_HEAP_SIZE="$CALCULATED_MAX_HEAP_SIZE"
     HEAP_NEWSIZE="$CALCULATED_CMS_HEAP_NEWSIZE"
-elif [ "x$MAX_HEAP_SIZE" = "x" ] ||  [ "x$HEAP_NEWSIZE" = "x" -a $USING_G1 -ne 0 ]; then
+elif [ "x$MAX_HEAP_SIZE" = "x" ] ||  [ "x$HEAP_NEWSIZE" = "x" -a $USING_CMS -eq 0 ]; then
     echo "please set or unset MAX_HEAP_SIZE and HEAP_NEWSIZE in pairs when using CMS GC (see cassandra-env.sh)"
     exit 1
 fi

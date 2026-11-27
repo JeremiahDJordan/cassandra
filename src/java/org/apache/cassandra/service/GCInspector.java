@@ -189,9 +189,16 @@ public class GCInspector implements NotificationListener, GCInspectorMXBean
             case "G1 Young Generation":
                 //CMS young generation collector
             case "ParNew":
+                //ZGC, and generational ZGC
+            case "ZGC Pauses":
+            case "ZGC Minor Pauses":
+            case "ZGC Major Pauses":
                 return false;
             case "ConcurrentMarkSweep":
             case "G1 Old Generation":
+            case "ZGC Cycles":
+            case "ZGC Minor Cycles":
+            case "ZGC Major Cycles":
                 return true;
             default:
                 //Assume possibly concurrent if unsure
@@ -213,11 +220,18 @@ public class GCInspector implements NotificationListener, GCInspectorMXBean
             case "PS Scavenge":
             case "G1 Young Generation":
             case "ParNew":
+            case "ZGC Minor Cycles":
+            case "ZGC Minor Pauses":
                 return false;
             case "MarkSweepCompact":
             case "PS MarkSweep":
             case "ConcurrentMarkSweep":
             case "G1 Old Generation":
+            case "ZGC Major Cycles":
+            case "ZGC Major Pauses":
+                //ZGC without generations collects the whole heap
+            case "ZGC Cycles":
+            case "ZGC Pauses":
                 return true;
             default:
                 //Assume not old gen otherwise, don't call
