@@ -309,13 +309,18 @@ Upgrading
       org.apache.cassandra:cassandra-jamm instead of com.github.jbellis:jamm. conf/jvm21-server.options no longer
       sets -XX:-UseCompressedOops. This has no effect with the default ZGC. With G1 the JVM may now use compressed
       object pointers when the heap size permits. (CASSANDRA-21954)
+    - Chronicle Queue, which audit logging, full query logging and fqltool replay use, is upgraded to 2026.9.
+      Earlier versions cannot write to a queue directory whose metadata.cq4t this version created; before
+      downgrading, delete metadata.cq4t from audit_logging_options.audit_logs_dir and
+      full_query_logging_options.log_dir, and use fresh fqltool replay --results and --store-queries output
+      directories. (CASSANDRA-21171)
 
 Deprecation
 -----------
     - `use_deterministic_table_id` is no longer supported and should be removed from cassandra.yaml. Table IDs may still be supplied explicitly on CREATE.
     - Updating dependencies for JDK21 necessitated updating Chronicle Queue, which has changed the enums used for log
-    rolling (cassandra.yaml -> full_query_logging_options:roll_cycle). Older legacy options will still work for the
-    foreseeable future but you will see warnings in logs and future dependency upgrades may break your log rolling param.
+    rolling (cassandra.yaml -> full_query_logging_options:roll_cycle). Older legacy options such as HOURLY keep working
+    and name their files as before.
     The default log rolling param has been changed from HOURLY to FAST_HOURLY, primarily different on how frequently
     indexes are built (256 in FAST_HOURLY vs. 16 in HOURLY).
     - IEndpointSnitch has been deprecated as ClusterMetadata is now the source of truth regarding topology information.

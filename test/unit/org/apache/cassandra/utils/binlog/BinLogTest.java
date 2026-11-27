@@ -47,6 +47,7 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -117,6 +118,23 @@ public class BinLogTest
     public void testConstructorLogSize() throws Exception
     {
         new BinLog.Builder().path(tempDir()).rollCycle(TestRollCycles.TEST_SECONDLY.toString()).maxLogSize(0).build(false);
+    }
+
+    @Test
+    public void testRollCycle()
+    {
+        assertEquals("yyyyMMdd-HHmm", BinLog.rollCycle("MINUTELY").format());
+        assertEquals("yyyyMMdd-HH", BinLog.rollCycle("HOURLY").format());
+        assertEquals("yyyyMMdd", BinLog.rollCycle("DAILY").format());
+        assertEquals("yyyyMMdd-HH'F'", BinLog.rollCycle("FAST_HOURLY").format());
+        assertEquals("yyyyMMdd'F'", BinLog.rollCycle("FAST_DAILY").format());
+        assertSame(TestRollCycles.TEST_SECONDLY, BinLog.rollCycle("TEST_SECONDLY"));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testUnknownRollCycle()
+    {
+        BinLog.rollCycle("NOT_A_ROLL_CYCLE");
     }
 
     /**
