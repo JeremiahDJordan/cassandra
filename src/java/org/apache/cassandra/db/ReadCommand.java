@@ -38,6 +38,7 @@ import org.slf4j.LoggerFactory;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.config.*;
 import org.apache.cassandra.db.filter.*;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.transform.BasePartitions;
 import org.apache.cassandra.db.transform.BaseRows;
 import org.apache.cassandra.exceptions.QueryCancelledException;
@@ -859,6 +860,43 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     public abstract Verb verb();
+
+    /**
+     * The column filter for the sources of this read. A source drops the cells of the fetched but not queried columns
+     * that are older than its row's liveness info when that info can't expire (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}). When a newer liveness info of another source supersedes
+     * it and isn't live, whether the row exists depends on those cells, so the sources keep them when one of them may
+     * hold a liveness info that isn't live at this read's time: one that holds data with a TTL and expired or deleted
+     * data, as seen before the read opens them: a concurrent write of a liveness info that has already expired when it
+     * arrives can be missed. A read that tracks repaired data always keeps them, so that its repaired data digest
+     * doesn't depend on its unrepaired sources. That doesn't apply to a table that enforces strict liveness, whose rows
+     * are dead without a live liveness info.
+     * <p>
+     * A replica only knows its own data: when its liveness info without TTL, superseded or not by a live one with a
+     * TTL, made a source drop cells, or a read by name stopped at its live liveness info without reading older sources,
+     * and another replica has a newer liveness info with a TTL that has expired, the coordinator reconciles the row
+     * without those cells.
+     */
+    ColumnFilter sourceColumnFilter(ColumnFamilyStore.ViewFragment view, ReadExecutionController controller)
+    {
+        ColumnFilter filter = columnFilter();
+        if (filter.allFetchedColumnsAreQueried() || metadata().enforceStrictLiveness())
+            return filter;
+        if (controller.isTrackingRepairedStatus())
+            return filter.withOlderNotQueriedCellsKept();
+
+        for (Memtable memtable : view.memtables)
+        {
+            if (memtable.hasExpiringData() && memtable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        for (SSTableReader sstable : view.sstables)
+        {
+            if (sstable.getMaxTTL() > LivenessInfo.NO_TTL && sstable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        return filter;
+    }
 
     protected abstract void appendCQLWhereClause(StringBuilder sb);
 

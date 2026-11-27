@@ -247,6 +247,12 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      */
     long operationCount();
 
+    /** Whether some of the stored data may have a TTL */
+    default boolean hasExpiringData()
+    {
+        return true;
+    }
+
     /**
      * The table's definition metadata.
      *
