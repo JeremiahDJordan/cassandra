@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Paths;
-import java.security.Permission;
 
 import com.google.common.net.HostAndPort;
 
@@ -216,22 +215,7 @@ public class LoaderOptionsTest
 
     private void failureHelper(String[] args, int expectedErrorCode)
     {
-        // install security manager to get informed about the exit-code
-        System.setSecurityManager(new SecurityManager()
-        {
-            public void checkExit(int status)
-            {
-                throw new SystemExitException(status);
-            }
-
-            public void checkPermission(Permission perm)
-            {
-            }
-
-            public void checkPermission(Permission perm, Object context)
-            {
-            }
-        });
+        SystemExitInterceptor.block();
         try
         {
             LoaderOptions.builder().parseArgs(args).build();
@@ -242,7 +226,7 @@ public class LoaderOptionsTest
         }
         finally
         {
-            System.setSecurityManager(null);
+            SystemExitInterceptor.unblock();
         }
     }
 
@@ -268,17 +252,4 @@ public class LoaderOptionsTest
         FileUtils.copyDirectory(new File(srcDir, "legacy_tables").toJavaIOFile(), new File(dataDir, "legacy_sstables").toJavaIOFile());
         return dataDir;
     }
-
-    // Copied from SystemExitException in unit tests
-
-    private static class SystemExitException extends Error
-    {
-        public final int status;
-
-        public SystemExitException(int status)
-        {
-            this.status = status;
-        }
-    }
 }
-

@@ -118,7 +118,8 @@ public class DisableBinaryTest extends TestBaseImpl
     @Test
     public void testDisallowsNewRequests() throws Throwable
     {
-        ExecutorService executor = Executors.newFixedThreadPool(REQUESTS);
+        // one thread more than the blocked requests, for the request sent after the transport stops
+        ExecutorService executor = Executors.newFixedThreadPool(REQUESTS + 1);
         try (Cluster control = init(Cluster.build().withNodes(1)
                                            .withInstanceInitializer(BlockingSelect::install)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)).start());
@@ -151,7 +152,7 @@ public class DisableBinaryTest extends TestBaseImpl
                 }
             });
 
-            Future<?> afterShutdown = CompletableFuture.supplyAsync(() -> session.execute("select * from tbl").one());
+            Future<?> afterShutdown = CompletableFuture.supplyAsync(() -> session.execute("select * from tbl").one(), executor);
             try
             {
                 session.execute("select * from tbl").one();
