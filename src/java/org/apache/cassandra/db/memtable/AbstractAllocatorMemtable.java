@@ -39,6 +39,7 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
@@ -134,6 +135,8 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
     public final long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
         allocator.awaitRoomToStart(opGroup);
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         return performPut(update, indexer, opGroup);
     }
 
@@ -146,6 +149,8 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
     @Override
     public final long putNested(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         return performPut(update, indexer, opGroup);
     }
 
