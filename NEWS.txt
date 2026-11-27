@@ -103,6 +103,10 @@ Upgrading
       that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table
       that sets the option. Before downgrading, remove the option from those tables with ALTER TABLE ... WITH
       compaction = {...} listing the other options only. (CASSANDRA-21615)
+    - Chronicle Queue, which audit logging and full query logging use, is upgraded to 2026.9 so that it runs on
+      Java 21 and later. Earlier versions cannot write to an audit log or full query log directory whose
+      metadata.cq4t this version created; before downgrading, delete metadata.cq4t from
+      audit_logging_options.audit_logs_dir and full_query_logging_options.log_dir. (CASSANDRA-21171)
 
 5.0.9
 =====

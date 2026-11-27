@@ -40,7 +40,7 @@ import net.openhft.chronicle.core.io.IORuntimeException;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.queue.ExcerptAppender;
-import net.openhft.chronicle.queue.RollCycles;
+import net.openhft.chronicle.queue.rollcycles.TestRollCycles;
 import net.openhft.chronicle.wire.WireOut;
 import org.apache.cassandra.audit.BinAuditLogger;
 import org.apache.cassandra.tools.ToolRunner.ObservableTool;
@@ -162,16 +162,16 @@ public class AuditLogViewerTest
         records.add("Test foo bar 1");
         records.add("Test foo bar 2");
 
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(RollCycles.TEST_SECONDLY).build())
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write bunch of records
             records.forEach(s -> appender.writeDocument(new BinAuditLogger.Message(s)));
 
             //Read those written records
             List<String> actualRecords = new ArrayList<>();
-            AuditLogViewer.dump(ImmutableList.of(path.toString()), RollCycles.TEST_SECONDLY.toString(), false, false, actualRecords::add);
+            AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, false, actualRecords::add);
 
             assertRecordsMatch(records, actualRecords);
         }
@@ -180,12 +180,12 @@ public class AuditLogViewerTest
     @Test (expected = IORuntimeException.class)
     public void testRejectFutureVersionRecord()
     {
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(RollCycles.TEST_SECONDLY).build())
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(createFutureRecord());
 
-            AuditLogViewer.dump(ImmutableList.of(path.toString()), RollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
+            AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
         }
         catch (Exception e)
         {
@@ -201,9 +201,9 @@ public class AuditLogViewerTest
         records.add("Test foo bar 1");
         records.add("Test foo bar 2");
 
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(RollCycles.TEST_SECONDLY).build())
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write future record
             appender.writeDocument(createFutureRecord());
@@ -213,7 +213,7 @@ public class AuditLogViewerTest
 
             //Read those written records
             List<String> actualRecords = new ArrayList<>();
-            AuditLogViewer.dump(ImmutableList.of(path.toString()), RollCycles.TEST_SECONDLY.toString(), false, true, actualRecords::add);
+            AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, true, actualRecords::add);
 
             // Assert all current records are present
             assertRecordsMatch(records, actualRecords);
@@ -223,12 +223,12 @@ public class AuditLogViewerTest
     @Test (expected = IORuntimeException.class)
     public void testRejectUnknownTypeRecord()
     {
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(RollCycles.TEST_SECONDLY).build())
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(createUnknownTypeRecord());
 
-            AuditLogViewer.dump(ImmutableList.of(path.toString()), RollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
+            AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
         }
         catch (Exception e)
         {
@@ -244,9 +244,9 @@ public class AuditLogViewerTest
         records.add("Test foo bar 1");
         records.add("Test foo bar 2");
 
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(RollCycles.TEST_SECONDLY).build())
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write unrecognized type record
             appender.writeDocument(createUnknownTypeRecord());
@@ -256,7 +256,7 @@ public class AuditLogViewerTest
 
             //Read those written records
             List<String> actualRecords = new ArrayList<>();
-            AuditLogViewer.dump(ImmutableList.of(path.toString()), RollCycles.TEST_SECONDLY.toString(), false, true, actualRecords::add);
+            AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, true, actualRecords::add);
 
             // Assert all supported records are present
             assertRecordsMatch(records, actualRecords);
