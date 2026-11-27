@@ -1,7 +1,7 @@
 [submodule "modules/accord"]
 	path = modules/accord
-	url = https://github.com/apache/cassandra-accord.git
-	branch = trunk
+	url = https://github.com/JeremiahDJordan/cassandra-accord.git
+	branch = CASSANDRA-21171-jdk25-trunk
 [submodule "modules/jamm"]
 	path = modules/jamm
 	url = https://github.com/JeremiahDJordan/jamm.git
