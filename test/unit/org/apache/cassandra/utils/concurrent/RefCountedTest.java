@@ -19,6 +19,8 @@
 package org.apache.cassandra.utils.concurrent;
 
 import java.lang.ref.PhantomReference;
+import java.lang.ref.Reference;
+import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -393,16 +395,27 @@ public class RefCountedTest
         Assert.assertTrue(visitor.iterations > (entryCount / 2) && visitor.iterations < (entryCount / 2) + fudgeFactor);
     }
 
-    //Make sure a weak ref is ignored by the visitor looking for strong ref leaks
+    //Make sure weak and soft refs are ignored by the visitor looking for strong ref leaks
     @Test
-    public void testWeakRef() throws Exception
+    public void testWeakRef()
+    {
+        testReferenceIgnored(WeakReference::new);
+    }
+
+    @Test
+    public void testSoftRef()
+    {
+        testReferenceIgnored(SoftReference::new);
+    }
+
+    private void testReferenceIgnored(Function<Object, Reference<Object>> newReference)
     {
         AtomicReference dontRefMe = new AtomicReference();
 
-        WeakReference<Object> weakRef = new WeakReference(dontRefMe);
+        Reference<Object> reference = newReference.apply(dontRefMe);
 
         RefCounted.Tidy tidier = new RefCounted.Tidy() {
-            WeakReference<Object> ref = weakRef;
+            Reference<Object> ref = reference;
 
             @Override
             public void tidy() throws Exception
@@ -526,6 +539,7 @@ public class RefCountedTest
         @Override
         public void tidy()
         {
+            // nothing to release
         }
 
         @Override
