@@ -196,6 +196,8 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
             }
         }
 
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
         updateMin(minTimestamp, update.stats().minTimestamp);
         // EncodingStats uses a synthetic epoch for no local deletion time
