@@ -47,7 +47,7 @@ build-stamp: $(QUILT_STAMPFN)
 	printf "version=%s" $(VERSION) > build.properties
 
 	$(ANT) generate-cql-html
-	$(ANT) db-all-jar -Drat.skip=true -Dant.gen-doc.skip=true
+	$(ANT) db-all-jar -Djava.supported=11 -Drat.skip=true -Dant.gen-doc.skip=true
 	cd pylib && python3 setup.py install --no-compile --install-layout deb \
 		--root $(CURDIR)/debian/cassandra
 
