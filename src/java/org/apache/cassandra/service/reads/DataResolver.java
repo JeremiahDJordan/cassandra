@@ -193,10 +193,13 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
             // If we have only one result, there is no read repair to do, and we can't get short reads, unless the
             // replica returned rows that don't match the row filter for us to filter out: an index query whose row
-            // filter isn't strict (CASSANDRA-19018). The replica stopped at the limit counting those rows, so it can
+            // filter isn't strict (CASSANDRA-19018), or partitions without matching rows (see
+            // ReadCommand#returnsStaticCandidates). The replica stopped at the limit counting those, so it can
             // have more matching rows, which we have to ask for. This happens when the consistency level needs
             // reconciliation but reads a single replica, such as LOCAL_QUORUM in a datacenter with one replica.
-            return replicas.size() > 1 || (command.indexQueryPlan() != null && !command.rowFilter().isStrict());
+            return replicas.size() > 1
+                   || (command.indexQueryPlan() != null && !command.rowFilter().isStrict())
+                   || command.returnsStaticCandidates();
         }
     }
 
