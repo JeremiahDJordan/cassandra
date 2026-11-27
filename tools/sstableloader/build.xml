@@ -49,8 +49,10 @@
     </target>
 
     <target name="sstableloader-build-test" depends="sstableloader-build" description="Compile sstableloader tests">
+        <!-- the unit test sources provide the helpers the tests use, such as SystemExitInterceptor -->
         <javac debug="true" debuglevel="${debuglevel}" destdir="${sstableloader.test.classes}"
                source="${ant.java.version}" target="${ant.java.version}"
+               sourcepath="${sstableloader.test.src}${path.separator}${test.unit.src}"
                includeantruntime="false" encoding="utf-8">
             <classpath>
                 <path refid="cassandra.classpath.test"/>
