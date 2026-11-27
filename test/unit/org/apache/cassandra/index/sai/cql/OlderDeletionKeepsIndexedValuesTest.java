@@ -89,6 +89,8 @@ public class OlderDeletionKeepsIndexedValuesTest extends SAITester
                 execute(rowWrite);
                 execute("UPDATE %s USING TIMESTAMP 1540 SET svec = [3.0, 4.0] WHERE pk = 0");
                 execute(String.format(deletion, 1535));
+                // a write of another column of the row, which carries the older deletion
+                execute("UPDATE %s USING TIMESTAMP 1545 SET v = 1 WHERE pk = 0 AND ck = 1");
 
                 String context = memtable + ": " + rowWrite + "; " + describe(deletion);
                 if (!keyUnderVector(1f, 2f))
@@ -127,9 +129,11 @@ public class OlderDeletionKeepsIndexedValuesTest extends SAITester
                 execute("INSERT INTO %s (pk, ck, v, t, vec) VALUES (1, 2, 2, 'cherry', [5.0, 5.0]) USING TIMESTAMP 1550");
 
                 String context = memtable + ": " + rowWrite + "; " + describe(deletion);
-                // TrieMemtable and TrieMemtableStage3 remove what a deletion shadows, and so must their vector index;
-                // the other memtables keep stale entries, which the queries and the flush filter out
-                if ((memtable.equals("trie") || memtable.equals("trie_stage3")) && keyUnderVector(1f, 2f))
+                // Every memtable's vector index drops a vector its row or cell deletion shadows; TrieMemtable and
+                // TrieMemtableStage3 also drop what a range or partition deletion shadows, which the other memtables
+                // keep as stale entries that the queries and the flush filter out
+                boolean dropsVector = deletion.contains("ck = 1") || memtable.equals("trie") || memtable.equals("trie_stage3");
+                if (dropsVector && keyUnderVector(1f, 2f))
                     wrong.add(context + ": the memtable index still has the key under the deleted vector");
                 for (String source : new String[]{ "memtable", "sstable" })
                 {

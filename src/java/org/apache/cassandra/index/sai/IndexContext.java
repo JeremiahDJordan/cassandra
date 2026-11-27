@@ -50,7 +50,6 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.GuardrailViolatedException;
@@ -70,7 +69,6 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
-import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
@@ -108,7 +106,6 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -377,7 +374,7 @@ public class IndexContext
 
     /**
      * @param graphInserts where a vector index leaves its graph inserts for the caller, see
-     *                     {@link CassandraOnHeapGraph#add(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
      */
     public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
@@ -391,12 +388,13 @@ public class IndexContext
         // leave the index without a value that a later update hands back as the old value: an update that writes the
         // same value again would see no change and leave the row unindexed, and one that removes the old value would
         // remove an occurrence that was never added. An expired value in the index only costs a candidate that
-        // post-filtering rejects, the same as a value that expires after it was indexed.
+        // post-filtering rejects, the same as a value that expires after it was indexed. The vector of a regular or
+        // static column is the exception: its index moves the row to the vector of the live cell, without old values.
         if (indexesVectorCells())
         {
             Cell<?> cell = vectorCell(row);
             if (cell != null)
-                ((VectorMemtableIndex) target).update(key, row.clustering(), withoutOversizedVector(key, cell), mt, opGroup, graphInserts);
+                ((VectorMemtableIndex) target).updateRowVector(key, row.clustering(), vectorOf(key, cell), mt, opGroup, graphInserts);
         }
         else if (isNonFrozenCollection())
         {
@@ -512,17 +510,6 @@ public class IndexContext
         if (value == null || !isVector() || validateMaxTermSize(key, value))
             return value;
         return null;
-    }
-
-    // the cell of an oversized vector is indexed as the cell of no vector, see withoutOversizedVector(DecoratedKey, ByteBuffer);
-    // the client is warned if the cell is live, as the memtable only passes the cells a write changed
-    private Cell<?> withoutOversizedVector(DecoratedKey key, Cell<?> cell)
-    {
-        if (cell.isTombstone() || withoutOversizedVector(key, cell.buffer()) != null)
-            return cell;
-        if (cell.isLive(FBUtilities.nowInSeconds()))
-            warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
-        return cell.withUpdatedValue(ByteBufferUtil.EMPTY_BYTE_BUFFER);
     }
 
     /**
@@ -815,7 +802,7 @@ public class IndexContext
 
     /**
      * @param graphInserts where a vector index leaves its graph inserts for the caller, see
-     *                     {@link CassandraOnHeapGraph#add(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
      */
     public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
@@ -832,11 +819,14 @@ public class IndexContext
 
         if (indexesVectorCells())
         {
-            // The rows passed here only hold the cells the write changed, so the vector index gets the cell of every
-            // write and reconciles it itself, see VectorMemtableIndex#update(..., Cell, ...).
+            // The rows passed here only hold the cells the write changed, and the old row those it removed: a vector
+            // cell only in the old row was removed with nothing in its place, e.g. by a row deletion.
             Cell<?> cell = vectorCell(newRow);
-            if (cell != null)
-                ((VectorMemtableIndex) target).update(key, newRow.clustering(), withoutOversizedVector(key, cell), memtable, opGroup, graphInserts);
+            if (cell != null || vectorCell(oldRow) != null)
+            {
+                ByteBuffer vector = cell == null ? null : vectorOf(key, cell);
+                ((VectorMemtableIndex) target).updateRowVector(key, newRow.clustering(), vector, memtable, opGroup, graphInserts);
+            }
             return;
         }
 
@@ -865,19 +855,22 @@ public class IndexContext
                && (column.kind == ColumnMetadata.Kind.REGULAR || column.kind == ColumnMetadata.Kind.STATIC);
     }
 
-    // the vector cell of the row or, if it has none, a tombstone for its row deletion, which may shadow the vector
     private Cell<?> vectorCell(Row row)
     {
-        // the cell of a static column is only in the static row, and a row deletion doesn't delete it
-        if (column.isStatic() != row.isStatic())
+        // the cell of a static column is only in the static row
+        return column.isStatic() == row.isStatic() ? row.getCell(column) : null;
+    }
+
+    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector, of which
+    // the client is warned
+    private ByteBuffer vectorOf(DecoratedKey key, Cell<?> cell)
+    {
+        if (!cell.isLive(FBUtilities.nowInSeconds()) || !cell.buffer().hasRemaining())
             return null;
-
-        Cell<?> cell = row.getCell(column);
-        if (cell != null || row.deletion().isLive())
-            return cell;
-
-        DeletionTime deletion = row.deletion().time();
-        return BufferCell.tombstone(column, deletion.markedForDeleteAt(), deletion.localDeletionTime());
+        ByteBuffer vector = withoutOversizedVector(key, cell.buffer());
+        if (vector == null)
+            warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
+        return vector;
     }
 
     /**
@@ -900,6 +893,13 @@ public class IndexContext
         MemtableIndex target = liveMemtables.get(memtable);
         if (target == null)
             return;
+
+        if (indexesVectorCells())
+        {
+            if (vectorCell(oldRow) != null)
+                ((VectorMemtableIndex) target).updateRowVector(key, oldRow.clustering(), null, memtable, opGroup, null);
+            return;
+        }
 
         // Use 0 for nowInSecs to get the value(s) of the removed row regardless of their liveness, as update() does
         if (isNonFrozenCollection())

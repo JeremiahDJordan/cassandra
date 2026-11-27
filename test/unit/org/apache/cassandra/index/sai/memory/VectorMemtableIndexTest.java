@@ -50,8 +50,6 @@ import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.VectorType;
-import org.apache.cassandra.db.rows.BufferCell;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Bounds;
@@ -72,11 +70,9 @@ import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.locator.TokenMetadata;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -220,55 +216,9 @@ public class VectorMemtableIndexTest extends SAITester
                    actualVectorsReturned.get() >= expectedVectorsReturned.get() * expectedRecall);
     }
 
-    /**
-     * The cells of concurrent writes of a row can reach the index in any order, and more than once. The row must be
-     * indexed under the vector of the cell that wins their reconciliation only.
-     */
-    @Test
-    public void testUpdateIndexesVectorOfReconciledCell()
+    private void updateRowVector(int pk, ByteBuffer vector)
     {
-        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
-        ColumnMetadata column = indexContext.getDefinition();
-        long nowInSec = FBUtilities.nowInSeconds();
-        ByteBuffer older = randomVectorSerialized();
-        ByteBuffer newer = randomVectorSerialized();
-        ByteBuffer other = randomVectorSerialized();
-        update(0, BufferCell.live(column, 1, randomVectorSerialized()));
-
-        // the newest cell first, then older ones, then the newest one again
-        update(1, BufferCell.live(column, 20, newer));
-        update(1, BufferCell.live(column, 10, older));
-        update(1, BufferCell.tombstone(column, 15, nowInSec));
-        update(1, BufferCell.live(column, 20, newer));
-        assertIndexedUnder(1, newer);
-
-        // a tombstone wins over a live cell of the same timestamp
-        update(1, BufferCell.tombstone(column, 20, nowInSec));
-        assertIndexedUnder(1, null);
-        update(1, BufferCell.live(column, 20, other));
-        assertIndexedUnder(1, null);
-        update(1, BufferCell.live(column, 21, other));
-        assertIndexedUnder(1, other);
-
-        // of two live cells of the same timestamp, the one with the greater value wins, whatever the order
-        boolean newerIsGreater = ByteBufferUtil.compareUnsigned(newer, older) > 0;
-        ByteBuffer greater = newerIsGreater ? newer : older;
-        ByteBuffer lesser = newerIsGreater ? older : newer;
-        update(2, BufferCell.live(column, 30, greater));
-        update(2, BufferCell.live(column, 30, lesser));
-        assertIndexedUnder(2, greater);
-        update(3, BufferCell.live(column, 30, lesser));
-        update(3, BufferCell.live(column, 30, greater));
-        assertIndexedUnder(3, greater);
-
-        // an expired cell removes the vector
-        update(3, BufferCell.expiring(column, 40, 1, nowInSec - 10, other));
-        assertIndexedUnder(3, null);
-    }
-
-    private void update(int pk, Cell<?> cell)
-    {
-        memtableIndex.update(makeKey(cfs.metadata(), pk), Clustering.EMPTY, cell, cfs.getCurrentMemtable(), new OpOrder().start());
+        memtableIndex.updateRowVector(makeKey(cfs.metadata(), pk), Clustering.EMPTY, vector, cfs.getCurrentMemtable(), new OpOrder().start(), null);
     }
 
     /**
@@ -315,6 +265,66 @@ public class VectorMemtableIndexTest extends SAITester
         }
     }
 
+    /**
+     * A row is in the postings of the vector it is indexed under only, and once. Rows with the same vector share its
+     * postings.
+     */
+    @Test
+    public void testUpdateKeepsRowInPostingsOfItsVectorOnce()
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        ByteBuffer shared = randomVectorSerialized();
+        ByteBuffer other = randomVectorSerialized();
+        for (int pk = 0; pk < 5; pk++)
+            updateRowVector(pk, shared);
+        assertPostings(shared, 0, 1, 2, 3, 4);
+
+        // the same vector again
+        updateRowVector(0, shared);
+        // another vector, then back
+        updateRowVector(1, other);
+        assertPostings(shared, 0, 2, 3, 4);
+        assertPostings(other, 1);
+        updateRowVector(1, shared);
+        // deleted, then written again
+        updateRowVector(2, null);
+        assertPostings(shared, 0, 1, 3, 4);
+        updateRowVector(2, shared);
+
+        assertPostings(shared, 0, 1, 2, 3, 4);
+        assertPostings(other);
+        for (int pk = 0; pk < 5; pk++)
+            assertIndexedUnder(pk, shared);
+
+        // concurrent writes of different rows with the same vectors
+        IntStream.range(5, 1000).parallel().forEach(pk -> updateRowVector(pk, pk % 2 == 0 ? shared : other));
+        assertPostings(shared, IntStream.range(0, 1000).filter(pk -> pk < 5 || pk % 2 == 0).boxed().toArray(Integer[]::new));
+        assertPostings(other, IntStream.range(5, 1000).filter(pk -> pk % 2 != 0).boxed().toArray(Integer[]::new));
+    }
+
+    /**
+     * A key indexed again under the same vector, as one of a vector in a primary key column is, is in its postings once.
+     */
+    @Test
+    public void testIndexAddsKeyToPostingsOnce()
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        ByteBuffer vector = randomVectorSerialized();
+        addRow(0, vector);
+        addRow(1, vector);
+        addRow(0, vector);
+        assertPostings(vector, 0, 1);
+    }
+
+    private void assertPostings(ByteBuffer vector, Integer... pks)
+    {
+        List<Integer> keys = memtableIndex.getGraph().keysOf(vector).stream()
+                                          .map(key -> Int32Type.instance.compose(key.partitionKey().getKey()))
+                                          .sorted()
+                                          .collect(Collectors.toList());
+        assertEquals(List.of(pks), keys);
+    }
+
     @Test
     public void preFlushWithRowIdClaimedByTwoVectorsTest()
     {
@@ -342,7 +352,7 @@ public class VectorMemtableIndexTest extends SAITester
     public void preFlushDoesGraphInsertsLeftToItTest() throws Throwable
     {
         CassandraOnHeapGraph<Integer> graph = new CassandraOnHeapGraph<>(indexContext, false, null);
-        graph.add(randomVectorSerialized(), 0, new CassandraOnHeapGraph.PendingInserts());
+        graph.addAbsent(randomVectorSerialized(), 0, new CassandraOnHeapGraph.PendingInserts());
         assertEquals(0, graph.graphSize());
         assertTrue(graph.preFlush(key -> key));
         assertEquals(1, graph.graphSize());
@@ -356,7 +366,7 @@ public class VectorMemtableIndexTest extends SAITester
         Injections.inject(failure);
         CassandraOnHeapGraph<Integer> failing = new CassandraOnHeapGraph<>(indexContext, false, null);
         ByteBuffer vector = randomVectorSerialized();
-        failing.add(vector, 0, new CassandraOnHeapGraph.PendingInserts());
+        failing.addAbsent(vector, 0, new CassandraOnHeapGraph.PendingInserts());
         assertThatThrownBy(() -> failing.preFlush(key -> key)).hasMessageContaining("Injected graph insert failure");
 
         VectorFloat<?> query = vts.createFloatVector(((VectorType.VectorSerializer) indexContext.getValidator().getSerializer()).deserializeFloatArray(vector));
