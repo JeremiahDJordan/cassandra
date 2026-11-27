@@ -1009,6 +1009,12 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
 
     /**
+     * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
+     * releases the partition's lock, instead of doing them under it.
+     */
+    SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED("cassandra.sai.vector.deferred_graph_insert.enabled", "false"),
+
+    /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors
      * are stored inline with the graph nodes (FusedPQ). This is an experimental feature that significantly increases
      * disk usage and should only be enabled where it makes sense.
