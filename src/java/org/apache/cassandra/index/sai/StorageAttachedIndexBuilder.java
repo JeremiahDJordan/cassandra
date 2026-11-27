@@ -21,7 +21,6 @@
 
 package org.apache.cassandra.index.sai;
 
-import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Map;
@@ -284,8 +283,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         {
             if (indexWriter != null)
             {
-                // A stop by a truncate that removed the SSTables this build hasn't built isn't a failure of the index
-                boolean truncated = t instanceof CompactionInterruptedException && removedByTruncate();
+                // A stop by a truncate that removed the SSTables this build hasn't built isn't a failure of the index. An
+                // initial build looks for those that the truncate has kept at its end.
+                boolean truncated = t instanceof CompactionInterruptedException && trigger() == TRUNCATE
+                                    && (isInitialBuild || removedByTruncate());
                 indexWriter.abort(t, !truncated);
             }
 
@@ -550,7 +551,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // there is nothing to commit. Close() effectively abort the transaction.
         txn.close();
 
-        Set<StorageAttachedIndex> incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, false);
+        Set<StorageAttachedIndex> incomplete = group.onSSTableBuilt(sstable, existing, false);
         if (!incomplete.isEmpty())
         {
             // If this occurs during an initial index build, there is only one index in play, and

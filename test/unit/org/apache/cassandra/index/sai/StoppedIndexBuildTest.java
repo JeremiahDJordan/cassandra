@@ -50,6 +50,7 @@ import static org.junit.Assert.assertTrue;
  * rebuilt. It waits for the truncate to be over to tell, for at most a minute longer than the truncate waits for the
  * operations it stops, and otherwise fails like any other stopped build. The "truncate" here is
  * {@link ColumnFamilyStore#runWithCompactionsDisabled} with the truncate trigger.
+ * An initial build ends as a success, and builds the SSTables that the truncate has kept.
  */
 public class StoppedIndexBuildTest extends SAITester
 {
@@ -186,6 +187,34 @@ public class StoppedIndexBuildTest extends SAITester
         assertFalse(cfs.indexManager.isIndexQueryable(index));
         release(buildHeld);
         rebuild.get(60, TimeUnit.SECONDS);
+        assertEquals(1, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+    }
+
+    @Test
+    public void testInitialBuildStoppedByATruncateThatKeepsAnSSTable() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction();
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('0', 0, '0')");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // the truncate has picked its time, before which it removes SSTables
+        Injections.Barrier truncateHeld = hold("truncateHeld", ColumnFamilyStore.class.getName(), "runWithCompactionsDisabled");
+        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+        waitForAssert(() -> assertEquals(1, truncateHeld.getCount()), 60, TimeUnit.SECONDS);
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('1', 1, '0')");
+        flush();
+
+        Injections.Barrier buildHeld = hold("buildHeld", StorageAttachedIndexWriter.class.getName(), "startPartition");
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        waitForAssert(() -> assertEquals(1, buildHeld.getCount()), 60, TimeUnit.SECONDS);
+        release(truncateHeld);
+        truncate.get(60, TimeUnit.SECONDS);
+        release(buildHeld);
+
+        waitForIndexBuilds(index);
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
         assertEquals(1, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
     }
 
