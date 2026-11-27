@@ -36,6 +36,7 @@ import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -199,6 +200,9 @@ public class StorageAttachedIndex implements Index
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
+
+    /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
+    private static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
 
     private static final Set<String> VALID_OPTIONS = ImmutableSet.of(NonTokenizingOptions.CASE_SENSITIVE,
                                                                      NonTokenizingOptions.NORMALIZE,
@@ -441,10 +445,74 @@ public class StorageAttachedIndex implements Index
         // New storage-attached indexes will be available for queries after on disk index data are built.
         // Memtable data will be indexed via flushing triggered by schema change
         // We only want to validate the index files if we are starting up
-        return () -> startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+        return () -> {
+            Set<Descriptor> existing = new HashSet<>();
+            Object result = startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped(), existing).get();
+            if (!decision.skipped())
+                buildSSTablesMissedByInitialBuild(existing);
+            return result;
+        };
     }
 
-    private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
+    /**
+     * Builds this index on the sstables that are still without it once its initial build is over, until there are
+     * none. The builders skip an sstable they can't reference any more. That's right when a compaction has replaced it
+     * (its result has the index, as its writers were created after the initial build stopped the compactions of the
+     * table), but not when that compaction was then stopped, which restores its sources as other readers. A compaction
+     * that is being committed has marked its sources compacted, but not added its result to the index yet.
+     *
+     * @param existing the sstables of the table when the initial build selected those it builds. Sstables added since
+     * have the index, or get a build of their own.
+     * @throws IllegalStateException if some sstables are still without this index after several attempts
+     */
+    private void buildSSTablesMissedByInitialBuild(Set<Descriptor> existing) throws Exception
+    {
+        int builds = 0;
+        while (true)
+        {
+            // Usually, every sstable is in the view, so don't reload the index on all of them to find that out.
+            View view = indexContext.getView();
+            boolean anyMissing = false;
+            for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+                anyMissing |= existing.contains(sstable.descriptor) && !view.containsSSTableIndex(sstable.descriptor);
+            if (!anyMissing)
+                return;
+
+            // A compaction can take a moment to add its result, or to restore its sources if it's being stopped
+            TimeUnit.SECONDS.sleep(1);
+
+            // the view of an index that was dropped or unloaded meanwhile is empty
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (dropped || unloaded || group == null || !group.containsIndex(this))
+                return;
+
+            List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
+            nonIndexed.removeIf(sstable -> !existing.contains(sstable.descriptor));
+            if (nonIndexed.isEmpty())
+                continue;
+
+            if (builds++ == MAX_BUILDS_OF_MISSED_SSTABLES)
+                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
+
+            logger.info(indexContext.logMessage("Building {} SSTables that are still without this index after its initial build: {}"),
+                        nonIndexed.size(), nonIndexed);
+            buildSSTables(group, nonIndexed);
+        }
+    }
+
+    private void buildSSTables(StorageAttachedIndexGroup group, List<SSTableReader> sstables) throws Exception
+    {
+        List<ListenableFuture<?>> futures = new ArrayList<>();
+        for (List<SSTableReader> sstablesGroup : groupBySize(sstables, DatabaseDescriptor.getConcurrentCompactors()))
+        {
+            SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(SSTableReader.idComparator);
+            sstablesGroup.forEach(sstable -> current.put(sstable, Collections.singleton(this)));
+            futures.add(CompactionManager.instance.submitIndexBuild(new StorageAttachedIndexBuilder(group, current, false, true)));
+        }
+        Futures.allAsList(futures).get();
+    }
+
+    private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild, Set<Descriptor> existing)
     {
         if (skipIndexBuild)
         {
@@ -511,6 +579,8 @@ public class StorageAttachedIndex implements Index
         // From now on, all memtable will have attached memtable index. It is now safe to flush indexes directly from flushing Memtables.
         canFlushFromMemtableIndex = true;
 
+        for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+            existing.add(sstable.descriptor);
         List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, indexGroup, validate);
 
         if (nonIndexed.isEmpty())
