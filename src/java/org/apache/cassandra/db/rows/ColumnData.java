@@ -229,9 +229,21 @@ public abstract class ColumnData
                         long structureBefore = ComplexColumnData.EMPTY_SIZE
                                                + existingComplex.complexDeletion().unsharedHeapSize()
                                                + BTree.sizeOnHeapOf(existingTree);
-                        long structureAfter = result == null ? 0 : ComplexColumnData.EMPTY_SIZE
-                                                                   + DeletionTime.LIVE.unsharedHeapSize()
-                                                                   + BTree.sizeOnHeapOf(cells);
+                        long structureAfter;
+                        if (result == null)
+                        {
+                            // The column's data size counts its complex deletion even when live, so release the dropped
+                            // column's deletion through delete, which also releases the structure it measures.
+                            ComplexColumnData dropped = new ComplexColumnData(existingComplex.column, cells, existingComplex.complexDeletion());
+                            recordDeletion.delete(dropped);
+                            structureAfter = dropped.unsharedHeapSizeExcludingData();
+                        }
+                        else
+                        {
+                            structureAfter = ComplexColumnData.EMPTY_SIZE
+                                             + DeletionTime.LIVE.unsharedHeapSize()
+                                             + BTree.sizeOnHeapOf(cells);
+                        }
                         recordDeletion.onAllocatedOnHeap(structureAfter - structureBefore);
                     }
                     return result;
