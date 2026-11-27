@@ -524,6 +524,8 @@ Upgrading
       its tables stayed empty until a repair. A 4.0 node doesn't get the schema from nodes of another major version, so
       during an upgrade to 5.0 or a rollback a new 4.0 node needs another 4.0 node that is up, and can need one of these
       properties to skip the 5.0 nodes. If no 4.0 node is up, bootstrap or replace with a 5.0 node.
+    - The RPM and Debian packages require Java 11 or 17 (the RPM java-11-headless where it can't express a choice);
+      they accepted Java 8, on which the node can't start.
 
 4.0.20
 ======
