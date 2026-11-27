@@ -846,7 +846,7 @@ public class FQLReplayTest
         File dir = Files.createTempDirectory("chronicle").toFile();
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(dir).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(new BinLog.ReleaseableWriteMarshallable() {
                 protected long version()
                 {
@@ -887,7 +887,7 @@ public class FQLReplayTest
         File dir = Files.createTempDirectory("chronicle").toFile();
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(dir).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(new BinLog.ReleaseableWriteMarshallable() {
                 protected long version()
                 {
@@ -938,7 +938,7 @@ public class FQLReplayTest
         File dir = Files.createTempDirectory("chronicle").toFile();
         try (ChronicleQueue readQueue = SingleChronicleQueueBuilder.single(dir).build())
         {
-            ExcerptAppender appender = readQueue.acquireAppender();
+            ExcerptAppender appender = readQueue.createAppender();
 
             for (int i = 0; i < count; i++)
             {
