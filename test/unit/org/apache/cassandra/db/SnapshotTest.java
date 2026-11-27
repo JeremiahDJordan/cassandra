@@ -33,6 +33,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -149,6 +150,17 @@ public class SnapshotTest extends CQLTester
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("Snapshot name '..' is reserved");
         }
+    }
+
+    @Test
+    public void testInvalidSnapshotNameDoesNotFlush()
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThatThrownBy(() -> cfs.snapshot(".."))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Snapshot name '..' is reserved");
+        assertThat(cfs.getLiveSSTables()).isEmpty();
+        assertThat(cfs.getTracker().getView().getCurrentMemtable().isClean()).isFalse();
     }
 
     private static String repeat(char c, int times)
