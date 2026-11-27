@@ -131,7 +131,7 @@ case "$JAVA_VERSION" in
 esac
 
 if [ "$JAVA_VERSION" -ne 11 ] && [ "$JAVA_VERSION" -lt 17 ] ; then
-    echo "Cassandra 5.0 requires Java 11 or Java 17."
+    echo "Cassandra 5.0 requires Java 11, 17, 21 or 25."
     exit 1;
 fi
 
@@ -156,7 +156,11 @@ esac
 
 # Read user-defined JVM options from jvm-server.options file
 JVM_OPTS_FILE=$CASSANDRA_CONF/jvm${jvmoptions_variant:--clients}.options
-if [ $JAVA_VERSION -ge 17 ] ; then
+if [ $JAVA_VERSION -ge 25 ] ; then
+    JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm25${jvmoptions_variant:--clients}.options
+elif [ $JAVA_VERSION -ge 21 ] ; then
+    JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm21${jvmoptions_variant:--clients}.options
+elif [ $JAVA_VERSION -ge 17 ] ; then
     JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm17${jvmoptions_variant:--clients}.options
 elif [ $JAVA_VERSION -ge 11 ] ; then
     JVM_DEP_OPTS_FILE=$CASSANDRA_CONF/jvm11${jvmoptions_variant:--clients}.options
@@ -164,7 +168,7 @@ fi
 
 for opt in `grep "^-" $JVM_OPTS_FILE` `grep "^-" $JVM_DEP_OPTS_FILE`
 do
-  # Java 24 and later refuse to start with this option
+  # Java 24 uses the jvm21 options but refuses to start with this one
   if [ "$opt" = "-Djava.security.manager=allow" ] && [ "$JAVA_VERSION" -ge 24 ]; then
     continue
   fi
