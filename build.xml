@@ -113,6 +113,7 @@
     <property name="final.name" value="${ant.project.name}-${version}"/>
 
     <property name="accord.dir" value="modules/accord" />
+    <property name="jamm.dir" value="modules/jamm" />
     <property name="accord-core.build.libs" value="${accord.dir}/accord-core/build" />
     <property name="accord-core.build.name" value="accord-core-${version}" />
     <property name="accord-core.build.pom" value="${accord-core.build.libs}/publications/mavenJava/pom-default.xml" />
@@ -173,7 +174,7 @@
     </condition>
 
     <property name="jflex.version" value="1.8.2"/>
-    <property name="jamm.version" value="0.4.0"/>
+    <property name="jamm.version" value="0.4.1-SNAPSHOT"/>
     <property name="ecj.version" value="3.33.0"/>
     <!-- When updating ASM, please, do consider whether you might need to update also FBUtilities#ASM_BYTECODE_VERSION
       and the simulator InterceptClasses#BYTECODE_VERSION, in particular if we are looking to provide Cassandra support
@@ -755,7 +756,7 @@
     <!--
         The build target builds all the .class files
     -->
-    <target name="_build_subprojects" depends="_build-accord" description="Builds all subprojects needed for the build" />
+    <target name="_build_subprojects" depends="_build-accord,_build-jamm" description="Builds all subprojects needed for the build" />
     <target name="build" depends="resolver-retrieve-build,_build_subprojects,build-project" description="Compile Cassandra classes"/>
     <target name="codecoverage" depends="jacoco-run,jacoco-report" description="Create code coverage report"/>
 
@@ -2455,6 +2456,7 @@
   <import file="${build.helpers.dir}/build-bench.xml"/>
   <import file="${build.helpers.dir}/build-sonar.xml"/>
   <import file="${build.helpers.dir}/build-accord.xml" />
+  <import file="${build.helpers.dir}/build-jamm.xml" />
   <import file="${basedir}/tools/sstableloader/build.xml"/>
   <import file="${build.helpers.dir}/build-autocomplete.xml"/>
 </project>
