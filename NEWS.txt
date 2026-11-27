@@ -78,6 +78,8 @@ New features
       checks each compiled UDF against an allowlist. The new JVM property cassandra.udf.security_mechanism selects
       the sandbox, and its default, 'auto', uses 'securitymanager' up to Java 23 and 'bytecode' on Java 24 and
       later. See "UDF sandbox" in the functions documentation. (CASSANDRA-21670)
+    - Cassandra runs on Java 21 and 25 and builds with them. The conf/jvm21-* and conf/jvm25-* options files hold
+      the options for these versions, which use G1 like Java 17. (CASSANDRA-21171)
     - Amazon Corretto Crypto Provider is installed on macOS on Apple silicon, as well as on Linux on x86_64 and
       aarch64. (CASSANDRA-XXXXX)
 
