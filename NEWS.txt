@@ -283,6 +283,11 @@ New features
       InMemoryResponses, InMemoryRowLimitHits and InMemorySizeLimitHits count the responses kept in memory and the ones
       serialized because of each limit. Responses kept in memory are not counted in the ReplicaResponseSize metrics.
       (CASSANDRA-21354)
+    - -Dcassandra.sai.vector.deferred_graph_insert.enabled=true (default false) makes a write insert the new vectors it
+      adds to an SAI vector memtable index into the index's graph after the memtable releases the partition's lock
+      (skip-list) or the shard's write lock (trie), so that the writes of one partition or shard don't wait for each
+      other's graph inserts. With either setting, a write that adds a row to a vector that a write of another
+      partition is adding returns only once ANN searches find that vector.
 
 Upgrading
 ---------

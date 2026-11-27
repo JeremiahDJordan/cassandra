@@ -2588,6 +2588,24 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             Throwables.maybeFail(finish(null));
         }
 
+        @Override
+        public void afterPut()
+        {
+            Throwable failures = null;
+            for (Index.Indexer indexer : indexers)
+            {
+                try
+                {
+                    indexer.afterPut();
+                }
+                catch (Throwable t)
+                {
+                    failures = addFailure(failures, t);
+                }
+            }
+            Throwables.maybeFail(failures);
+        }
+
         /// Calls finish() on every indexer, even if some fail, and records their failures.
         @Nullable
         private Throwable finish(@Nullable Throwable failures)
