@@ -319,7 +319,12 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
             // If all versions are empty, there's no divergence to resolve:
             if (merged.isEmpty())
+            {
+                // a partition deletion can empty the merged static row of a replica whose static row is stricter
+                if (completeRows != null && merged.isStatic())
+                    completeRows.setStaticRow(merged, versions);
                 return;
+            }
 
             markSilentReplicas(merged, versions);
 
@@ -336,7 +341,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (completeRows != null)
             {
                 if (merged.isStatic())
-                    completeRows.setStaticRow(complete ? merged : null);
+                    completeRows.setStaticRow(complete ? merged : null, versions);
                 else
                     completeRows.add(merged, complete);
             }
@@ -758,8 +763,9 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
         /**
          * @param merged the merged static row, or {@code null} if some replica is silent about it
+         * @param versions the static row of each replica
          */
-        private void setStaticRow(@Nullable Row merged)
+        private void setStaticRow(@Nullable Row merged, Row[] versions)
         {
             if (merged == null)
             {
@@ -768,6 +774,21 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             }
             Row row = purge(merged);
             staticRow = row == null ? Rows.EMPTY_STATIC_ROW : row;
+
+            // a replica whose static row differs can be stricter, and its entire partition, with rows that no replica
+            // returned, read in the second phase (see PartitionMergeListerner#fetchWhereStaticRowIsStricter)
+            if (command.rowFilter().hasStaticExpression())
+            {
+                for (Row version : versions)
+                {
+                    if (!merged.equals(version))
+                    {
+                        mayHaveRows = true;
+                        mayHaveUncountedRows = true;
+                        break;
+                    }
+                }
+            }
         }
 
         /**
