@@ -19,7 +19,26 @@
 <project basedir=".." name="apache-cassandra-accord-build"
          xmlns:if="ant:if">
     <target name="_build-accord" depends="init" unless="no-build-accord">
-      <exec executable="${basedir}/${accord.dir}/gradlew" dir="${basedir}/${accord.dir}" logError="true" failonerror="true" failifexecutionfails="true">
+      <!-- Accord's Gradle 8 wrapper does not run on Java 25 and Gradle 9 does not run on Java 11,
+           so on Java 25 run a copy of the wrapper that uses Gradle 9 -->
+      <condition property="accord.gradle9">
+        <equals arg1="${ant.java.version}" arg2="25"/>
+      </condition>
+      <property name="accord.gradle9.dir" location="${build.dir}/accord-gradle9"/>
+      <copy if:set="accord.gradle9" todir="${accord.gradle9.dir}" overwrite="true">
+        <fileset dir="${basedir}/${accord.dir}" includes="gradlew,gradle/wrapper/gradle-wrapper.jar"/>
+      </copy>
+      <copy if:set="accord.gradle9" todir="${accord.gradle9.dir}" overwrite="true">
+        <fileset dir="${basedir}/${accord.dir}" includes="gradle/wrapper/gradle-wrapper.properties"/>
+        <filterchain>
+          <replaceregex pattern="gradle-[0-9.]+-bin\.zip" replace="gradle-9.9.3-bin.zip"/>
+        </filterchain>
+      </copy>
+      <chmod if:set="accord.gradle9" file="${accord.gradle9.dir}/gradlew" perm="u+x"/>
+      <condition property="accord.gradlew" value="${accord.gradle9.dir}/gradlew" else="${basedir}/${accord.dir}/gradlew">
+        <isset property="accord.gradle9"/>
+      </condition>
+      <exec executable="${accord.gradlew}" dir="${basedir}/${accord.dir}" logError="true" failonerror="true" failifexecutionfails="true">
         <!-- Need to call clean as a version change with a jar that didn't have code changes will not produce a new jar with the new version... so need clean to make sure build is stable -->
         <arg value="clean" />
         <arg value="build" />

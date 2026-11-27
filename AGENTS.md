@@ -7,7 +7,7 @@ Apache Cassandra is a NoSQL distributed database. This is the official Git repos
 
 ## Environment
 
-- Java 11 (default), 17, 21.
+- Java 11 (default), 17, 21, 25.
 - Python 3 for `cqlsh` and dtests.
 - Apache Ant >= 1.10 for all builds. Do NOT attempt to use Maven, Gradle, or any other build tool. Cassandra uses Ant exclusively.
 - Do NOT attempt to install dependencies, every dependency requires OSS community approval first.
