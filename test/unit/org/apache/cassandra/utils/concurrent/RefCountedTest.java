@@ -21,7 +21,9 @@ package org.apache.cassandra.utils.concurrent;
 import java.lang.ref.Reference;
 import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -58,8 +60,6 @@ import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Ref.Visitor;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VERSION;
-import static org.apache.cassandra.utils.JavaUtils.parseJavaVersion;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SuppressWarnings({"unused", "unchecked", "rawtypes"})
@@ -525,10 +525,9 @@ public class RefCountedTest
     {
         assertThat(testCycles(LambdaTestClass::getRunOnCloseLambdaWithThis)).isNotEmpty(); // sanity test
 
-        // Behavior changed in JDK21; this was a sanity check to explore the way things worked but doesn't impact
-        // the correctness of the final actual check of the test.
-        int version = parseJavaVersion(JAVA_VERSION.getString());
-        boolean runOnCloseInnerState = version >= 21;
+        // javac 18+ omits the enclosing instance of an inner class that doesn't use it
+        Runnable inner = new LambdaTestClass().getRunOnCloseInner();
+        boolean runOnCloseInnerState = Arrays.stream(inner.getClass().getDeclaredFields()).noneMatch(Field::isSynthetic);
 
         var result = testCycles(LambdaTestClass::getRunOnCloseInner);
         if (runOnCloseInnerState)

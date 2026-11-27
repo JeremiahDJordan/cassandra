@@ -84,7 +84,12 @@ public class FileTest
         Files.createSymbolicLink(nonEmptySubdirLink.toPath(), nonEmptySubdir.toPath());
         new java.io.File(nonEmptySubdir, "something").createNewFile(); //checkstyle: permit this instantiation
 
-        testEquivalence("");
+        // java.io.File resolves an empty path to the working directory since JDK 25, Cassandra's File does not
+        File emptyPath = new File("");
+        Assert.assertFalse(emptyPath.exists());
+        Assert.assertFalse(emptyPath.isDirectory());
+        Assert.assertFalse(emptyPath.isFile());
+        Assert.assertEquals(0L, emptyPath.lastModified());
 
         List<Runnable> setup = ImmutableList.of(
             () -> {},
