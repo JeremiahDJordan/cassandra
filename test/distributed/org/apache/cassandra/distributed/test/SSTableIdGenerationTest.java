@@ -44,13 +44,13 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
-import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.tools.SystemExitException;
+import org.apache.cassandra.tools.SystemExitInterceptor;
 import org.apache.cassandra.utils.TimeUUID;
 import org.assertj.core.api.Assertions;
 import org.assertj.core.data.Offset;
@@ -75,23 +75,20 @@ public class SSTableIdGenerationTest extends TestBaseImpl
 
     private int v;
 
-    private static SecurityManager originalSecurityManager;
-
     @BeforeClass
     public static void beforeClass() throws Throwable
     {
         TestBaseImpl.beforeClass();
 
-        originalSecurityManager = System.getSecurityManager();
         // we prevent system exit and convert it to exception becuase this is one of the expected test outcomes,
         // and we want to make an assertion on that
-        ClusterUtils.preventSystemExit();
+        SystemExitInterceptor.block();
     }
 
     @AfterClass
     public static void afterClass() throws Throwable
     {
-        System.setSecurityManager(originalSecurityManager);
+        SystemExitInterceptor.unblock();
     }
 
     /**
