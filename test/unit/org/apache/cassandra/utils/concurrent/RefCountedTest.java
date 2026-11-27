@@ -27,6 +27,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.security.Provider;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -589,7 +590,16 @@ public class RefCountedTest
     public void testCycles()
     {
         assertThat(testCycles(LambdaTestClass::getRunOnCloseLambdaWithThis)).isNotEmpty(); // sanity test
-        assertThat(testCycles(LambdaTestClass::getRunOnCloseInner)).isNotEmpty(); // sanity test
+
+        // javac 18+ omits the enclosing instance of an inner class that doesn't use it
+        Runnable inner = new LambdaTestClass().getRunOnCloseInner();
+        boolean runOnCloseInnerState = Arrays.stream(inner.getClass().getDeclaredFields()).noneMatch(Field::isSynthetic);
+
+        var result = testCycles(LambdaTestClass::getRunOnCloseInner);
+        if (runOnCloseInnerState)
+            assertThat(result).isEmpty();
+        else
+            assertThat(result).isNotEmpty();
 
         assertThat(testCycles(LambdaTestClass::getRunOnCloseLambda)).isEmpty();
     }
