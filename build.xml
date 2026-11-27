@@ -161,7 +161,8 @@
     </condition>
 
     <property name="jflex.version" value="1.8.2"/>
-    <property name="jamm.version" value="0.4.0"/>
+    <property name="jamm.version" value="0.4.1-SNAPSHOT"/>
+    <property name="jamm.dir" value="modules/jamm" />
     <property name="ecj.version" value="3.33.0"/>
     <!-- When updating ASM, please, do consider whether you might need to update also FBUtilities#ASM_BYTECODE_VERSION
       and the simulator InterceptClasses#BYTECODE_VERSION, in particular if we are looking to provide Cassandra support
@@ -2100,4 +2101,5 @@
   <import file="${build.helpers.dir}/build-cqlsh.xml"/>
   <import file="${build.helpers.dir}/build-bench.xml"/>
   <import file="${build.helpers.dir}/build-sonar.xml"/>
+  <import file="${build.helpers.dir}/build-jamm.xml"/>
 </project>
