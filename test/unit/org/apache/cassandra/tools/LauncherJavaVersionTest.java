@@ -41,12 +41,14 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Sources the launcher includes with fake {@code java} executables and checks the JVM options they assemble. Java 24
- * and later refuse to start with {@code -Djava.security.manager=allow}, which the jvm21 options contain.
+ * and later refuse to start with {@code -Djava.security.manager=allow}, which the jvm21 options contain and Java 24
+ * uses.
  */
 public class LauncherJavaVersionTest
 {
     private static final String SM_ALLOW = "-Djava.security.manager=allow";
     private static final String JVM21_ONLY = "-XX:+UseZGC";
+    private static final String JVM25_ONLY = "--sun-misc-unsafe-memory-access=allow";
     private static final List<String> INCLUDES = Arrays.asList("bin/cassandra.in.sh", "tools/bin/cassandra.in.sh",
                                                                "redhat/cassandra.in.sh");
 
@@ -67,16 +69,23 @@ public class LauncherJavaVersionTest
         for (String include : INCLUDES)
         {
             // JAVA_HOME selects Java 25, PATH has Java 21
-            Result mixed = source(include, "25.0.3", "21.0.11", true);
+            Result mixed = source(include, "25.0.3", "21.0.11", false);
             assertEquals(include, "25", mixed.javaVersion);
             assertFalse(include, mixed.jvmOpts.contains(SM_ALLOW));
-            assertTrue(include, mixed.jvmOpts.contains(JVM21_ONLY));
+            assertTrue(include, mixed.jvmOpts.contains(JVM25_ONLY));
 
-            Result reverse = source(include, "21.0.11", "25.0.3", true);
+            Result reverse = source(include, "21.0.11", "25.0.3", false);
             assertEquals(include, "21", reverse.javaVersion);
             assertTrue(include, reverse.jvmOpts.contains(SM_ALLOW));
+            assertFalse(include, reverse.jvmOpts.contains(JVM25_ONLY));
 
-            Result jdk17 = source(include, "17.0.19", null, true);
+            Result jdk24 = source(include, "24.0.2", null, true);
+            assertEquals(include, "24", jdk24.javaVersion);
+            assertFalse(include, jdk24.jvmOpts.contains(SM_ALLOW));
+            assertTrue(include, jdk24.jvmOpts.contains(JVM21_ONLY));
+            assertFalse(include, jdk24.jvmOpts.contains(JVM25_ONLY));
+
+            Result jdk17 = source(include, "17.0.19", null, false);
             assertEquals(include, "17", jdk17.javaVersion);
             assertFalse(include, jdk17.jvmOpts.contains(JVM21_ONLY));
         }
@@ -89,20 +98,20 @@ public class LauncherJavaVersionTest
         {
             for (String version : new String[]{ "25", "25-ea", "25-ea+14" })
             {
-                Result result = source(include, version, null, true);
+                Result result = source(include, version, null, false);
                 assertEquals(include + ' ' + version, "25", result.javaVersion);
                 assertFalse(include + ' ' + version, result.jvmOpts.contains(SM_ALLOW));
-                assertTrue(include + ' ' + version, result.jvmOpts.contains(JVM21_ONLY));
+                assertTrue(include + ' ' + version, result.jvmOpts.contains(JVM25_ONLY));
             }
 
             // unsupported versions are rejected by default
             Result legacy = source(include, "1.8.0_462", null, false);
             assertEquals(include, 1, legacy.exitCode);
-            assertTrue(legacy.output, legacy.output.contains("Unsupported Java 8. Supported are 11 17 21"));
+            assertTrue(legacy.output, legacy.output.contains("Unsupported Java 8. Supported are 11 17 21 25"));
 
-            Result unsupported = source(include, "25.0.3", null, false);
+            Result unsupported = source(include, "26.0.1", null, false);
             assertEquals(include, 1, unsupported.exitCode);
-            assertTrue(unsupported.output, unsupported.output.contains("Unsupported Java 25. Supported are 11 17 21"));
+            assertTrue(unsupported.output, unsupported.output.contains("Unsupported Java 26. Supported are 11 17 21 25"));
 
             Result garbage = sourceBanner(include, true, "no version here");
             assertEquals(include, 1, garbage.exitCode);
@@ -115,13 +124,13 @@ public class LauncherJavaVersionTest
     {
         for (String include : INCLUDES)
         {
-            Result result = sourceBanner(include, true,
+            Result result = sourceBanner(include, false,
                                          "Picked up JAVA_TOOL_OPTIONS: -Dexample.label=\"21 java version\"",
                                          "openjdk version \"25.0.5\" 2025-10-21 LTS");
             assertEquals(include + ' ' + result.output, "25", result.javaVersion);
             assertFalse(include, result.jvmOpts.contains(SM_ALLOW));
 
-            Result unparsable = sourceBanner(include, true,
+            Result unparsable = sourceBanner(include, false,
                                              "Picked up JAVA_TOOL_OPTIONS: -Dexample.label=\"java version 21\"",
                                              "openjdk version \"21.0.11\" 2026-04-21 LTS");
             assertEquals(include + ' ' + unparsable.output, "21", unparsable.javaVersion);
