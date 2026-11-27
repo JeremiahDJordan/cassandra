@@ -1,4 +1,5 @@
 5.0.10
+ * Skip the fields of references in the strong reference leak scan (CASSANDRA-XXXXX)
  * Do not abort the Ref strong-reference leak detector on unreadable fields (CASSANDRA-21880)
  * Various fixes for local SAI query path post-filtering and SSTable reference bookkeeping (CASSANDRA-21926)
  * ADD IDENTITY should check inherited superuser status of the target role (CASSANDRA-21922)

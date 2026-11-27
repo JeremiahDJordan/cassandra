@@ -23,7 +23,6 @@ package org.apache.cassandra.utils.concurrent;
 import java.lang.ref.PhantomReference;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.security.Provider;
@@ -523,10 +522,9 @@ public final class Ref<T> implements RefCounted<T>
                 if (nextField == null)
                     return null;
 
-                //A weak reference isn't strongly reachable
-                //subclasses of WeakReference contain strong references in their fields, so those need to be traversed
-                //The weak reference fields are in the common Reference class base so filter those out
-                if (o instanceof WeakReference & nextField.getDeclaringClass() == Reference.class)
+                //The GC manages the fields declared by Reference, and reading them through Unsafe can crash the JVM
+                //with ZGC. Fields declared by subclasses of Reference can hold strong references, so traverse those
+                if (o instanceof Reference & nextField.getDeclaringClass() == Reference.class)
                     continue;
 
                 Object nextObject = getFieldValue(o, nextField);
