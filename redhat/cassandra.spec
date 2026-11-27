@@ -48,8 +48,9 @@ BuildRoot:     %{_tmppath}/%{relname}root-%(%{__id_u} -n)
 
 BuildRequires: ant >= 1.9
 BuildRequires: ant-junit >= 1.9
+BuildRequires: java-11-openjdk-devel
 
-Requires:      (java-1.8.0-headless or java-11-headless)
+Requires:      (java-11-headless or java-17-headless)
 Requires:      python(abi) >= 3.6
 Requires:      procps-ng >= 3.3
 Requires(pre): user(cassandra)
@@ -72,7 +73,7 @@ Cassandra is a distributed (peer-to-peer) system for the management and storage 
 %build
 export LANG=en_US.UTF-8
 export JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"
-ant db-all-jar -Dversion=%{upstream_version} -Drat.skip=true -Dant.gen-doc.skip=true
+ant db-all-jar -Dversion=%{upstream_version} -Djava.supported=11 -Drat.skip=true -Dant.gen-doc.skip=true
 
 %install
 %{__rm} -rf %{buildroot}
