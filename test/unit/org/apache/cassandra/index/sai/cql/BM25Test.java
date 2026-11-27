@@ -33,16 +33,24 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.assertj.core.api.Assertions;
 
@@ -1374,7 +1382,7 @@ public class BM25Test extends SAITester
         // Verify hybrid queries
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5", row(0), row(1), row(2))
-                .uses(Plan.Bm25IndexScan.class);
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'orange' LIMIT 5", row(3), row(4), row(5), row(6), row(7))
                 .uses(Plan.Bm25IndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'banana' LIMIT 5")
@@ -1392,7 +1400,7 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'banana' LIMIT 5")
                 .uses(Plan.NumericIndexScan.class);
 
-        // Verify index hints with a hybrid query that would use the sort-then-filter index without hints
+        // Verify index hints with a hybrid query that would use filter-then-sort with the BM25 term scan without hints
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
                           row(0), row(1), row(2))
@@ -1448,9 +1456,10 @@ public class BM25Test extends SAITester
         for (int c = 10; c < 2000; c++)
             execute("INSERT INTO %s (k, c, a, b, s) VALUES (0, ?, 1, 1, 'orange')", c);
 
-        // When the BM25 orderer is more selective than the WHERE intersection, sort-then-filter (Bm25IndexScan) is chosen
+        // The BM25 term scan narrows a WHERE intersection that doesn't match every row, so filter-then-sort is chosen even
+        // when the BM25 orderer is more selective
         assertThatPlanFor("SELECT c FROM %s WHERE a = 1 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1")
-                .uses(Plan.Bm25IndexScan.class);
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
 
         // When the WHERE filters combined with the BM25 term are more selective than the BM25 orderer alone,
         // filter-then-sort is chosen and the BM25 term scan is included in the intersection.
@@ -1510,6 +1519,51 @@ public class BM25Test extends SAITester
         // we use filter-then-sort without including BM25 as a filter
         assertThatPlanFor("SELECT k FROM %s WHERE a < 1 AND b < 1 ORDER BY s BM25 OF '0' LIMIT 10", 1)
                 .uses(Plan.NumericIndexScan.class);
+    }
+
+    @Test
+    public void testMemtableDocumentFrequenciesWithUnevenShards()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // apple is in 100 of the 400 rows of the first shard and in the 1500 rows of the third, banana in 50 rows of
+        // the first shard and in the 100 rows of the second
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ShardBoundaries boundaries = cfs.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
+        int[] shardRows = { 400, 100, 1500 };
+        int[] written = new int[shardRows.length];
+        int moreBananas = -1;
+        for (int k = 0; !Arrays.equals(written, shardRows); k++)
+        {
+            int shard = boundaries.getShardForKey(cfs.decorateKey(Int32Type.instance.decompose(k)));
+            if (shard >= shardRows.length || written[shard] == shardRows[shard])
+                continue;
+            int row = written[shard]++;
+            String s;
+            if (shard == 0 && row == 0)
+                s = "apple apple banana";
+            else if (shard == 0 && row == 1)
+            {
+                moreBananas = k;
+                s = "apple banana banana";
+            }
+            else if (shard == 0)
+                s = row < 100 ? "apple filler filler" : row < 148 ? "banana filler filler" : "filler filler filler";
+            else
+                s = shard == 1 ? "banana filler filler" : "apple filler filler";
+            execute("INSERT INTO %s (k, s) VALUES (?, ?)", k, s);
+        }
+
+        IndexContext context = getIndexContext(index);
+        MemtableIndex memtableIndex = context.getLiveMemtables().get(cfs.getCurrentMemtable());
+        assertEquals(1600, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("apple"))));
+        assertEquals(150, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("banana"))));
+
+        // banana is the rarer term
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+        flush();
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)
