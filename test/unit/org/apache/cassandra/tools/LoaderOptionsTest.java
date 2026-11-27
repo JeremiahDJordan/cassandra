@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Paths;
-import java.security.Permission;
 
 import com.google.common.net.HostAndPort;
 import org.junit.Test;
@@ -32,6 +31,7 @@ import org.apache.cassandra.io.util.File;
 import static org.apache.cassandra.tools.OfflineToolUtils.sstableDirName;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 // LoaderOptionsTester for custom configuration
 public class LoaderOptionsTest
@@ -186,25 +186,11 @@ public class LoaderOptionsTest
 
     private void failureHelper(String[] args, int expectedErrorCode)
     {
-        // install security manager to get informed about the exit-code
-        System.setSecurityManager(new SecurityManager()
-        {
-            public void checkExit(int status)
-            {
-                throw new SystemExitException(status);
-            }
-
-            public void checkPermission(Permission perm)
-            {
-            }
-
-            public void checkPermission(Permission perm, Object context)
-            {
-            }
-        });
+        SystemExitInterceptor.block();
         try
         {
             LoaderOptions.builder().parseArgs(args).build();
+            fail("expected an exit");
         }
         catch (SystemExitException e)
         {
@@ -212,7 +198,7 @@ public class LoaderOptionsTest
         }
         finally
         {
-            System.setSecurityManager(null);
+            SystemExitInterceptor.unblock();
         }
     }
 }

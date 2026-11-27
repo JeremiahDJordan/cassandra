@@ -93,6 +93,8 @@ public abstract class OfflineToolUtils
                               .stream()
                               .map(ThreadInfo::getThreadName)
                               .collect(Collectors.toSet());
+        // started by the agent SystemExitInterceptor attaches
+        initial.add("Attach Listener");
 
         Set<String> current = Arrays.stream(threads.getThreadInfo(threads.getAllThreadIds()))
                                     .filter(Objects::nonNull)
