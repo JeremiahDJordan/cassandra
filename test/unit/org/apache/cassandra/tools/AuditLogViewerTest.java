@@ -165,7 +165,7 @@ public class AuditLogViewerTest
 
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write bunch of records
             records.forEach(s -> appender.writeDocument(new BinAuditLogger.Message(s)));
@@ -183,7 +183,7 @@ public class AuditLogViewerTest
     {
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(createFutureRecord());
 
             AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
@@ -204,7 +204,7 @@ public class AuditLogViewerTest
 
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write future record
             appender.writeDocument(createFutureRecord());
@@ -226,7 +226,7 @@ public class AuditLogViewerTest
     {
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
             appender.writeDocument(createUnknownTypeRecord());
 
             AuditLogViewer.dump(ImmutableList.of(path.toString()), TestRollCycles.TEST_SECONDLY.toString(), false, false, dummy -> {});
@@ -247,7 +247,7 @@ public class AuditLogViewerTest
 
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(path.toFile()).rollCycle(TestRollCycles.TEST_SECONDLY).build())
         {
-            ExcerptAppender appender = queue.acquireAppender();
+            ExcerptAppender appender = queue.createAppender();
 
             //Write unrecognized type record
             appender.writeDocument(createUnknownTypeRecord());
