@@ -1,0 +1,80 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test.sai;
+
+import java.io.IOException;
+
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
+
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
+import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
+
+/**
+ * Filtering reads that need reconciliation and restrict a static column and a regular column get, from each replica,
+ * the partitions without matching rows whose static row satisfies a static restriction, as their static row alone,
+ * counted in the replica's limits (see {@link ReadCommand#returnsStaticCandidates()}). Node 1 is in its own
+ * datacenter, and nodes 2 and 3 in another.
+ */
+public class StaticCandidatesTest extends TestBaseImpl
+{
+    /** One replica per node */
+    private static final String ALL_NODES = "all_nodes";
+
+    private static Cluster CLUSTER;
+
+    @BeforeClass
+    public static void setUpCluster() throws IOException
+    {
+        CLUSTER = Cluster.build(3)
+                         .withNodeIdTopology(networkTopology(3, node -> dcAndRack(node == 1 ? "dc1" : "dc2", "rack1")))
+                         .withConfig(config -> config.set("hinted_handoff_enabled", false).with(GOSSIP).with(NETWORK))
+                         .start();
+        CLUSTER.schemaChange("CREATE KEYSPACE " + ALL_NODES + " WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 2}");
+    }
+
+    @AfterClass
+    public static void shutDownCluster()
+    {
+        if (CLUSTER != null)
+            CLUSTER.close();
+    }
+
+    @Test
+    public void testStaticColumnsNewerOnDifferentReplicas()
+    {
+        String table = ALL_NODES + ".two_statics";
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (pk int, ck int, s int static, sx int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'");
+        CLUSTER.get(1).executeInternal("INSERT INTO " + table + " (pk, s, sx) VALUES (0, 0, 5) USING TIMESTAMP 2");
+        CLUSTER.get(2).executeInternal("INSERT INTO " + table + " (pk, ck, s, sx, v) VALUES (0, 1, 5, 0, 1) USING TIMESTAMP 1");
+        CLUSTER.get(2).executeInternal("UPDATE " + table + " USING TIMESTAMP 3 SET s = 5 WHERE pk = 0");
+
+        String select = "SELECT pk, ck FROM " + table + " WHERE s = 5 AND sx = 5 AND v = 1 ALLOW FILTERING";
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, 1));
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(0, 1));
+    }
+}
