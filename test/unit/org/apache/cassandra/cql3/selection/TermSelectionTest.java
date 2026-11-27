@@ -30,8 +30,10 @@ import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TypeParser;
@@ -494,6 +496,29 @@ public class TermSelectionTest extends CQLTester
                      selectedValue("SELECT (map<int, int>){i: k, i: i} FROM %s"));
         assertEquals(intMap.pack(Arrays.asList(null, ByteBufferUtil.bytes(0))),
                      selectedValue("SELECT (map<int, int>){i2: i, i2: k} FROM %s"));
+
+        // a set, list or map with a null element, as a set element or a map key, is sorted with the null first
+        ListType<ByteBuffer> bytesList = ListType.getInstance(BytesType.instance, false);
+        MapType<ByteBuffer, ByteBuffer> bytesMap = MapType.getInstance(BytesType.instance, BytesType.instance, false);
+        ByteBuffer setWithNull = bytesList.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)));
+        ByteBuffer set = bytesList.pack(Arrays.asList(ByteBufferUtil.bytes(7)));
+        ByteBuffer listWithNull = bytesList.pack(Arrays.asList(ByteBufferUtil.bytes(7), null));
+        ByteBuffer list = bytesList.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)));
+        ByteBuffer mapWithNullKey = bytesMap.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)));
+        ByteBuffer mapWithNullValue = bytesMap.pack(Arrays.asList(ByteBufferUtil.bytes(7), null));
+        ByteBuffer map = bytesMap.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)));
+        assertEquals(bytesList.pack(Arrays.asList(setWithNull)),
+                     selectedValue("SELECT {{i, i2}} FROM %s"));
+        assertEquals(bytesList.pack(Arrays.asList(setWithNull, set)),
+                     selectedValue("SELECT {{i}, {i, i2}} FROM %s"));
+        assertEquals(bytesList.pack(Arrays.asList(listWithNull, list)),
+                     selectedValue("SELECT {[i, i], [i, i2]} FROM %s"));
+        assertEquals(bytesList.pack(Arrays.asList(mapWithNullKey, map)),
+                     selectedValue("SELECT {(map<int, int>){i: i}, (map<int, int>){i2: i}} FROM %s"));
+        assertEquals(bytesList.pack(Arrays.asList(mapWithNullValue, map)),
+                     selectedValue("SELECT {(map<int, int>){i: i}, (map<int, int>){i: i2}} FROM %s"));
+        assertEquals(bytesMap.pack(Arrays.asList(setWithNull, ByteBufferUtil.bytes(1), set, ByteBufferUtil.bytes(2))),
+                     selectedValue("SELECT (map<frozen<set<int>>, int>){{i}: 2, {i, i2}: 1} FROM %s"));
 
         assertEquals(new HashSet<>(Arrays.asList(null, "x")), executeNet("SELECT {t, t2} FROM %s").one().getSet(0, String.class));
         assertEquals(2, executeNet("SELECT {u, u2} FROM %s").one().getSet(0, com.datastax.driver.core.UDTValue.class).size());
