@@ -216,6 +216,29 @@ public class VectorMemtableIndexTest extends SAITester
     }
 
     /**
+     * A key indexed again under the same vector, as one of a vector in a primary key column is, is in its postings once.
+     */
+    @Test
+    public void testIndexAddsKeyToPostingsOnce()
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        ByteBuffer vector = randomVectorSerialized();
+        addRow(0, vector);
+        addRow(1, vector);
+        addRow(0, vector);
+        assertPostings(vector, 0, 1);
+    }
+
+    private void assertPostings(ByteBuffer vector, Integer... pks)
+    {
+        List<Integer> keys = memtableIndex.getGraph().keysOf(vector).stream()
+                                          .map(key -> Int32Type.instance.compose(key.partitionKey().getKey()))
+                                          .sorted()
+                                          .collect(Collectors.toList());
+        assertEquals(List.of(pks), keys);
+    }
+
+    /**
      * The flush does a graph insert that its write left undone, and fails if that insert fails, leaving the vector to
      * the searches that score pending vectors.
      */
@@ -223,7 +246,7 @@ public class VectorMemtableIndexTest extends SAITester
     public void preFlushDoesGraphInsertsLeftToItTest() throws Throwable
     {
         CassandraOnHeapGraph<Integer> graph = new CassandraOnHeapGraph<>(indexContext, false, null);
-        graph.add(randomVectorSerialized(), 0, new CassandraOnHeapGraph.PendingInserts(true));
+        graph.addAbsent(randomVectorSerialized(), 0, new CassandraOnHeapGraph.PendingInserts(true));
         assertEquals(0, graph.graphSize());
         assertTrue(graph.preFlush(key -> key));
         assertEquals(1, graph.graphSize());
@@ -237,7 +260,7 @@ public class VectorMemtableIndexTest extends SAITester
         Injections.inject(failure);
         CassandraOnHeapGraph<Integer> failing = new CassandraOnHeapGraph<>(indexContext, false, null);
         ByteBuffer vector = randomVectorSerialized();
-        failing.add(vector, 0, new CassandraOnHeapGraph.PendingInserts(true));
+        failing.addAbsent(vector, 0, new CassandraOnHeapGraph.PendingInserts(true));
         assertThatThrownBy(() -> failing.preFlush(key -> key)).hasMessageContaining("Injected graph insert failure");
 
         VectorFloat<?> query = vts.createFloatVector(((VectorType.VectorSerializer) indexContext.getValidator().getSerializer()).deserializeFloatArray(vector));
