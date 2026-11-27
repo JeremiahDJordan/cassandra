@@ -26,9 +26,18 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.RangeTombstone;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 
 /**
@@ -140,5 +149,175 @@ public class MemtableLiveDataSizeTest extends CQLTester
         assertSame(memtableBatched, cfsBatched.getTracker().getView().getCurrentMemtable());
         assertEquals(memtable, memtableMerged.getClass().getSimpleName());
         assertEquals(Memtable.getMemoryUsage(memtableBatched).ownsOnHeap, Memtable.getMemoryUsage(memtableMerged).ownsOnHeap);
+    }
+
+    /**
+     * A failed merge leaves the trie of a trie memtable unchanged, so it must not change the memtable's live data size,
+     * which {@link Memtable#estimateRowCount} divides by the average row size, nor its other statistics.
+     */
+    @Test
+    public void testFailedMergeLeavesLiveDataSizeUnchanged()
+    {
+        createTrieMemtableTable();
+        execute("INSERT INTO %s (pk, ck, v, s) VALUES (0, 1, 1, {1, 2}) USING TIMESTAMP 10");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long liveDataSize = memtable().getLiveDataSize();
+
+        // A new row, failing once it has been merged.
+        PartitionUpdate.SimpleBuilder insertBuilder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0).timestamp(20);
+        insertBuilder.row(2).add("v", 2).add("s", set(3, 4));
+        PartitionUpdate insert = insertBuilder.build();
+        putFailing(insert, new FailingUpdateTransaction(false, 0));
+        assertEquals(liveDataSize, memtable().getLiveDataSize());
+
+        // A row deletion, failing once it has been merged.
+        PartitionUpdate.SimpleBuilder deleteBuilder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0).timestamp(30);
+        deleteBuilder.row(1).delete();
+        PartitionUpdate deletion = deleteBuilder.build();
+        putFailing(deletion, new FailingUpdateTransaction(false, 0));
+        assertEquals(liveDataSize, memtable().getLiveDataSize());
+
+        // A failure before anything is merged.
+        putFailing(insert, new FailingUpdateTransaction(true, Integer.MAX_VALUE));
+        assertEquals(liveDataSize, memtable().getLiveDataSize());
+
+        put(insert, new FailingUpdateTransaction(false, Integer.MAX_VALUE));
+        put(deletion, new FailingUpdateTransaction(false, Integer.MAX_VALUE));
+        assertRows(execute("SELECT ck, v, s FROM %s WHERE pk = 0"), row(2, 2, set(3, 4)));
+    }
+
+    /**
+     * Failed deletions of a row can't take the live data size below zero, which would make the estimated row count
+     * negative and fail SAI queries.
+     */
+    @Test
+    public void testSAIQueryAfterFailedDeletions()
+    {
+        createTrieMemtableTable();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1) USING TIMESTAMP 10");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long liveDataSize = memtable().getLiveDataSize();
+
+        for (int i = 0; i < 5; ++i)
+        {
+            PartitionUpdate.SimpleBuilder deleteBuilder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0).timestamp(20);
+            deleteBuilder.row(1).delete();
+            putFailing(deleteBuilder.build(), new FailingUpdateTransaction(false, 0));
+        }
+
+        assertEquals(liveDataSize, memtable().getLiveDataSize());
+        assertTrue(Memtable.estimateRowCount(memtable()) >= 0);
+        assertRows(execute("SELECT pk, ck FROM %s WHERE v = 1"), row(0, 1));
+    }
+
+    /**
+     * The minimum timestamp of the memtable, which flush writes to the SSTable metadata, and its operation count.
+     */
+    @Test
+    public void testFailedMergeLeavesStatisticsUnchanged()
+    {
+        createTrieMemtableTable();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1) USING TIMESTAMP 10");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Memtable current = memtable();
+        long minTimestamp = current.getMinTimestamp();
+        long operations = current.getOperations();
+
+        // An older row, failing once it has been merged.
+        PartitionUpdate.SimpleBuilder insertBuilder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0).timestamp(5);
+        insertBuilder.row(2).add("v", 2);
+        putFailing(insertBuilder.build(), new FailingUpdateTransaction(false, 0));
+        // An older partition deletion, failing before anything is merged.
+        putFailing(PartitionUpdate.simpleBuilder(cfs.metadata(), 0).timestamp(3).delete().build(),
+                   new FailingUpdateTransaction(true, Integer.MAX_VALUE));
+
+        assertEquals(minTimestamp, current.getMinTimestamp());
+        assertEquals(operations, current.getOperations());
+        assertRows(execute("SELECT pk, ck, v FROM %s"), row(0, 1, 1));
+    }
+
+    private void createTrieMemtableTable()
+    {
+        assumeTrue(!memtable.equals("SkipListMemtable"));
+        createTable("CREATE TABLE %s (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck)) WITH memtable = {'class': '" + memtable + "'}");
+    }
+
+    private Memtable memtable()
+    {
+        Memtable current = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable();
+        assertEquals(memtable, current.getClass().getSimpleName());
+        return current;
+    }
+
+    private void put(PartitionUpdate update, UpdateTransaction indexer)
+    {
+        try (OpOrder.Group writeGroup = Keyspace.writeOrder.start())
+        {
+            memtable().put(update, indexer, writeGroup);
+        }
+    }
+
+    private void putFailing(PartitionUpdate update, FailingUpdateTransaction indexer)
+    {
+        try
+        {
+            put(update, indexer);
+            fail("Expected the write to fail");
+        }
+        catch (InjectedFailure e)
+        {
+            // expected
+        }
+    }
+
+    private static class InjectedFailure extends RuntimeException
+    {
+        InjectedFailure()
+        {
+            super("Injected failure");
+        }
+    }
+
+    /**
+     * Index transaction that fails the write in {@link #start}, or at the row event that follows the given number of
+     * successful ones. The trie memtables report a row while merging, after it has been applied.
+     */
+    private static class FailingUpdateTransaction implements UpdateTransaction
+    {
+        private final boolean failInStart;
+        private int rowsBeforeFailure;
+
+        FailingUpdateTransaction(boolean failInStart, int rowsBeforeFailure)
+        {
+            this.failInStart = failInStart;
+            this.rowsBeforeFailure = rowsBeforeFailure;
+        }
+
+        public void start()
+        {
+            if (failInStart)
+                throw new InjectedFailure();
+        }
+
+        public void onInserted(Row row)
+        {
+            maybeFail();
+        }
+
+        public void onUpdated(Row existing, Row updated)
+        {
+            maybeFail();
+        }
+
+        private void maybeFail()
+        {
+            if (rowsBeforeFailure-- == 0)
+                throw new InjectedFailure();
+        }
+
+        public void onPartitionDeletion(DeletionTime deletionTime) {}
+        public void onRangeTombstone(RangeTombstone rangeTombstone) {}
+        public void commit() {}
     }
 }
