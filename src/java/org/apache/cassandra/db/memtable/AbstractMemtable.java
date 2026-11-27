@@ -61,6 +61,8 @@ public abstract class AbstractMemtable implements Memtable
     private volatile Map<Object, BiConsumer<Long, TableMetadata>> onFlush = ImmutableMap.of();
     // Note: statsCollector has corresponding statistics to the two above, but starts with an epoch value which is not
     // correct for their usage.
+    // Whether some data of this memtable has a TTL
+    protected volatile boolean hasExpiringData;
 
     @Unmetered
     protected TableMetadataRef metadata;
@@ -107,6 +109,12 @@ public abstract class AbstractMemtable implements Memtable
     public long getMinLocalDeletionTime()
     {
         return minLocalDeletionTime.get();
+    }
+
+    @Override
+    public boolean hasExpiringData()
+    {
+        return hasExpiringData;
     }
 
     protected static void updateMin(AtomicLong minTracker, long newValue)
