@@ -102,6 +102,8 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
             cluster.bootstrap(config, versions[i]);
         }
         cluster.startup();
+        for (int i = 0; i < versions.length; i++)
+            checkMode(cluster.get(i + 1), versions[i]);
         return cluster;
     }
 
@@ -115,6 +117,7 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
         config.set("auto_bootstrap", true);
         IUpgradeableInstance instance = cluster.bootstrap(config, version);
         instance.startup(cluster);
+        checkMode(instance, version);
         return instance;
     }
 
@@ -166,11 +169,20 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
     }
 
     /**
-     * Replaces settings of this build's test configuration that the Apache node of {@code version} doesn't accept.
+     * Replaces settings of this build's test configuration that the Apache node of {@code version} doesn't accept, and
+     * gives a node of this build next to Apache Cassandra nodes the mode of the upgrade from their release.
      */
     protected static void configureFor(IInstanceConfig config, Version version)
     {
         if (version != CURRENT)
             config.set("storage_compatibility_mode", "NONE");
+        else if (hasUpgradeMode(apacheVersion().version))
+            useUpgradeMode(config, apacheVersion().version);
+    }
+
+    private static void checkMode(IUpgradeableInstance node, Version version)
+    {
+        if (version == CURRENT && hasUpgradeMode(apacheVersion().version))
+            assertUpgradeMode(node, apacheVersion().version);
     }
 }

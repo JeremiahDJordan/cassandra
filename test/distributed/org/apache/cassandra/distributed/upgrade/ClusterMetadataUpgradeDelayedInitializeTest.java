@@ -163,7 +163,9 @@ public class ClusterMetadataUpgradeDelayedInitializeTest extends UpgradeTestBase
         instance.shutdown(true).get(60, TimeUnit.SECONDS);
         logger.info("Starting instanceId {} on version {}", instanceId, upgradeTo.version);
         instance.setVersion(upgradeTo);
+        useUpgradeMode(instance.config(), v41);
         instance.startup();
+        assertUpgradeMode(instance, v41);
         logger.info("Started instanceId {}", instanceId);
     }
 

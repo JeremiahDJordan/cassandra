@@ -40,12 +40,15 @@ import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
@@ -394,6 +397,8 @@ public class UpgradeTestBase extends DistributedTestBase
 
                     for (Version nextVersion : upgrade.upgrade)
                     {
+                        // from an Apache release before 6.0 to this release, whose nodes start in a compatibility mode
+                        boolean isApacheUpgrade = upgrade.initial.version.getMajor() < 6 && nextVersion.version.getMajor() == 6;
                         try
                         {
                             runBeforeClusterUpgrade.run(cluster);
@@ -404,13 +409,19 @@ public class UpgradeTestBase extends DistributedTestBase
                                 cluster.get(n).shutdown().get();
                                 triggerGC();
                                 cluster.get(n).setVersion(nextVersion);
+                                if (isApacheUpgrade)
+                                    useUpgradeMode(cluster.get(n).config(), upgrade.initial.version);
                                 runBeforeNodeRestart.run(cluster, n);
                                 cluster.get(n).startup();
+                                if (isApacheUpgrade)
+                                    assertUpgradeMode(cluster.get(n), upgrade.initial.version);
                                 upgradeListener.startup(n);
                                 runAfterNodeUpgrade.run(cluster, n);
                             }
 
                             runAfterClusterUpgrade.run(cluster);
+                            if (isApacheUpgrade)
+                                checkUpgradeModes(cluster, upgrade.initial.version);
 
                             cluster.checkAndResetUncaughtExceptions();
                         }
@@ -462,6 +473,96 @@ public class UpgradeTestBase extends DistributedTestBase
                              .upgradesToCurrentFrom(OLDEST)
                              .withConfig(c -> c.with(Feature.GOSSIP))
                              .nodesToUpgrade(toUpgrade);
+    }
+
+    /**
+     * Gives a node moved from Apache 5.0 to this release the storage compatibility mode the upgrade procedure uses.
+     */
+    protected static void useCassandra5Mode(IUpgradeableInstance node)
+    {
+        useCassandra5Mode(node.config());
+    }
+
+    /**
+     * Gives the config of a node of this release that replaces one moved from Apache 5.0 the storage compatibility mode
+     * the upgrade procedure uses. A node takes its config when it's created.
+     */
+    protected static void useCassandra5Mode(IInstanceConfig config)
+    {
+        useUpgradeMode(config, v50);
+    }
+
+    /**
+     * Gives the config of a node moved from the given Apache release to this release the storage compatibility mode
+     * the upgrade procedure uses, CASSANDRA_4 or CASSANDRA_5. CASSANDRA_4 doesn't accept the bti sstable format, the
+     * default, so the node also writes big sstables.
+     */
+    protected static void useUpgradeMode(IInstanceConfig config, Semver from)
+    {
+        config.set("storage_compatibility_mode", upgradeMode(from));
+        if (from.getMajor() == 4)
+            config.set("sstable", Map.of("selected_format", "big"));
+    }
+
+    /**
+     * Checks that a node of this release, just started after its move from Apache 5.0, runs in CASSANDRA_5.
+     */
+    protected static void assertCassandra5Mode(IUpgradeableInstance node)
+    {
+        assertUpgradeMode(node, v50);
+    }
+
+    /**
+     * Checks that a node of this release, just started after its move from the given Apache release, runs in the mode
+     * of {@link #useUpgradeMode}.
+     */
+    protected static void assertUpgradeMode(IUpgradeableInstance node, Semver from)
+    {
+        String mode = storageCompatibilityMode(node);
+        if (!upgradeMode(from).equals(mode))
+            throw new AssertionError("Node " + node.config().num() + ", moved from Apache " + from.getMajor() + ".x, started in storage_compatibility_mode " + mode);
+    }
+
+    /**
+     * Whether this release has a storage compatibility mode for the upgrade from the given Apache release; there is
+     * none for Apache Cassandra 6.0 yet.
+     */
+    protected static boolean hasUpgradeMode(Semver from)
+    {
+        return from.getMajor() < 6;
+    }
+
+    private static String upgradeMode(Semver from)
+    {
+        switch (from.getMajor())
+        {
+            case 4: return "CASSANDRA_4";
+            case 5: return "CASSANDRA_5";
+            default: throw new IllegalArgumentException("No upgrade from Apache " + from + " to this release");
+        }
+    }
+
+    /** The storage compatibility mode the given running node of this release runs in. */
+    protected static String storageCompatibilityMode(IUpgradeableInstance node)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> DatabaseDescriptor.getStorageCompatibilityMode().name());
+    }
+
+    /**
+     * Checks that the running nodes of this release, in a cluster upgraded from the given Apache release, run in a mode
+     * of the upgrade procedure from that release, so that a test that moves a node itself and doesn't set its mode
+     * fails.
+     */
+    private static void checkUpgradeModes(UpgradeableCluster cluster, Semver from)
+    {
+        for (IUpgradeableInstance node : cluster)
+        {
+            if (node.isShutdown() || !node.getReleaseVersionString().startsWith("6."))
+                continue;
+            String mode = storageCompatibilityMode(node);
+            if (!Arrays.asList(upgradeMode(from), "UPGRADING", "NONE").contains(mode))
+                throw new AssertionError("Node " + node.config().num() + ", moved from Apache " + from.getMajor() + ".x, runs in storage_compatibility_mode " + mode);
+        }
     }
 
     protected static int primaryReplica(List<Long> initialTokens, Long token)

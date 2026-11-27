@@ -68,7 +68,9 @@ public class ClusterMetadataUpgradeJoinRingTest extends UpgradeTestBase
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();
             cluster.get(4).shutdown().get();
             cluster.get(4).setVersion(Versions.find().getLatest(v60));
+            useCassandra5Mode(cluster.get(4));
             withProperty(CassandraRelevantProperties.JOIN_RING, false, () -> cluster.get(4).startup());
+            assertCassandra5Mode(cluster.get(4));
             checkGossipinfo(cluster, false);
             checkPlacements(cluster.get(1), "127.0.0.4", false);
 

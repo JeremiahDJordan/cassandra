@@ -75,8 +75,10 @@ public class ClusterMetadataUpgradeChangeIPTestBase extends UpgradeTestBase
                 IInstanceConfig nodeConfig = cluster.newInstanceConfig();
                 nodeConfig.set("seed_provider", seedConf);
                 nodeConfig.set("data_file_directories", cluster.get(i).config().get("data_file_directories"));
+                useCassandra5Mode(nodeConfig);
                 IUpgradeableInstance newInstance = cluster.bootstrap(nodeConfig, AbstractCluster.CURRENT_VERSION);
                 newInstance.startup();
+                assertCassandra5Mode(newInstance);
             }
 
             cluster.get(randomNode(r)).nodetoolResult("cms", "initialize").asserts().success();
