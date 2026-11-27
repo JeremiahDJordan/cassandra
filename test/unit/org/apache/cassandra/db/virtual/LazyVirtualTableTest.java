@@ -27,8 +27,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
 
-import net.openhft.chronicle.core.util.IntBiPredicate;
-
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
@@ -283,6 +281,11 @@ public class LazyVirtualTableTest extends CQLTester
         }
 
         VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(KEYSPACE, tables));
+    }
+
+    interface IntBiPredicate
+    {
+        boolean test(int a, int b);
     }
 
     enum Cmp

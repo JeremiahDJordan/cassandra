@@ -174,6 +174,12 @@ Upgrading
       org.apache.cassandra:cassandra-jamm instead of com.github.jbellis:jamm. conf/jvm21-server.options no longer
       sets -XX:-UseCompressedOops. This has no effect with the default ZGC. With G1 the JVM may now use compressed
       object pointers when the heap size permits. (CASSANDRA-21954)
+    - Chronicle Queue, which audit logging, full query logging and fqltool replay use, is upgraded to 2026.9.
+      Earlier versions cannot write to a queue directory whose metadata.cq4t this version created; before
+      downgrading, delete metadata.cq4t from audit_logging_options.audit_logs_dir and
+      full_query_logging_options.log_dir, and use fresh fqltool replay --results and --store-queries output
+      directories. Legacy roll cycle names such as HOURLY and DAILY keep working and name their files as before,
+      without the Chronicle deprecation warning logged in earlier versions. (CASSANDRA-21171)
 
 Deprecation
 -----------
