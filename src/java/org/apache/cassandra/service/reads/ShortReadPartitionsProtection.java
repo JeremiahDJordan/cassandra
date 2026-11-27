@@ -204,6 +204,9 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         int toQuery = command.limits().count() != DataLimits.NO_LIMIT
                       ? command.limits().count() - mergedResultCounter.counted()
                       : command.limits().perPartitionCount();
+        // a GROUP BY without a limit has no number of groups to aim for: ask for as many rows as the read's row limit
+        if (toQuery == DataLimits.NO_LIMIT)
+            toQuery = command.limits().rows();
 
         ColumnFamilyStore.metricsFor(command.metadata().id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", toQuery, source);
