@@ -30,6 +30,8 @@ import java.util.function.Supplier;
 
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptTailer;
+import net.openhft.chronicle.queue.RollCycle;
+import net.openhft.chronicle.queue.RollCycles;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.queue.rollcycles.TestRollCycles;
 import net.openhft.chronicle.wire.WireOut;
@@ -47,6 +49,7 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -117,6 +120,14 @@ public class BinLogTest
     public void testConstructorLogSize() throws Exception
     {
         new BinLog.Builder().path(tempDir()).rollCycle(TestRollCycles.TEST_SECONDLY.toString()).maxLogSize(0).build(false);
+    }
+
+    @Test
+    public void testRollCycle()
+    {
+        for (RollCycle rollCycle : RollCycles.all())
+            assertSame(rollCycle, BinLog.rollCycle(rollCycle.toString()));
+        assertEquals("yyyyMMdd-HH", BinLog.rollCycle("HOURLY").format());
     }
 
     /**
