@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Random;
 
@@ -32,6 +33,8 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.Message;
@@ -125,6 +128,33 @@ public class ReadCommandVerbHandlerTest
                               .from(peer())
                               .build());
         assertFalse(command.isTrackingRepairedData());
+    }
+
+    /**
+     * Replicas return static candidates only to coordinators that ask for them with the custom message parameter.
+     */
+    @Test
+    public void coordinatorAsksForStaticCandidatesOnlyWithTheParameter() throws IOException
+    {
+        ReadCommand command = new TrackingSinglePartitionReadCommand(metadata);
+
+        Message<ReadCommand> withoutParam = Message.builder(READ_REQ, command).from(peer()).withId(messageId()).build();
+        assertFalse(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(withoutParam));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(ReadCommand.withStaticCandidatesParam(withoutParam)));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(serializeRoundTrip(ReadCommand.withStaticCandidatesParam(withoutParam))));
+    }
+
+    private static Message<ReadCommand> serializeRoundTrip(Message<ReadCommand> message) throws IOException
+    {
+        int version = MessagingService.current_version;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(message, out, version);
+            try (DataInputBuffer in = new DataInputBuffer(out.unsafeGetBufferAndFlip(), false))
+            {
+                return Message.serializer.deserialize(in, message.from(), version);
+            }
+        }
     }
 
     @Test (expected = InvalidRequestException.class)
