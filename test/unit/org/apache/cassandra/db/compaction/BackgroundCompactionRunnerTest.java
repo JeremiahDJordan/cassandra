@@ -523,6 +523,27 @@ public class BackgroundCompactionRunnerTest
         verifyCFSWasMarkedForCompaction();
     }
 
+    // handling task interruption
+    @Test
+    public void handleTaskInterruption() throws Exception
+    {
+        CompletableFuture<RequestResult> result = markCFSAndRunCheck();
+        clearInvocations(checkExecutor);
+
+        doThrow(new CompactionInterruptedException(null, TableOperation.StopTrigger.UNIT_TESTS)).when(compactionTasks.get(0)).execute(activeOperations);
+        capturedCompactionRunnables.getValue().run();
+
+        // so we expect that:
+        assertThat(result).isCompletedExceptionally();
+        verifyState(0, 0);
+        verifyCFSWasMarkedForCompaction();
+
+        // and the next check should look for new tasks for that CFS at once
+        clearInvocations(compactionStrategy);
+        capturedCheckRunnables.getValue().run();
+        verify(compactionStrategy).getNextBackgroundTasks(anyInt());
+    }
+
     @Test
     public void handleOOMError()
     {
