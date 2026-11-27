@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.db;
 
+import com.google.common.collect.ImmutableMultimap;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -23,6 +24,9 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.locator.TokenMetadataProvider;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -30,7 +34,9 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_TMD_PROVIDER_PROPERTY;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
 
 /**
  * Cleanup with a {@link TokenMetadataProvider} that keeps a keyspace's token metadata apart from the node's.
@@ -52,6 +58,21 @@ public class KeyspaceTokenMetadataTest
     public void clearKeyspaceTokenMetadata()
     {
         StorageService.instance.getTokenMetadataForKeyspace(KEYSPACE).clearUnsafe();
+    }
+
+    @Test
+    public void testCleanupIsAbortedWhenKeyspaceTokenMetadataHasPendingRanges() throws Exception
+    {
+        TokenMetadata keyspaceTokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(KEYSPACE);
+        assertNotSame(StorageService.instance.getTokenMetadata(), keyspaceTokenMetadata);
+
+        Range<Token> range = new Range<>(new BytesToken(new byte[]{ 0 }), new BytesToken(new byte[]{ 1 }));
+        keyspaceTokenMetadata.setPendingRangesUnsafe(KEYSPACE, ImmutableMultimap.of(range, Replica.fullReplica(FBUtilities.getBroadcastAddressAndPort(), range)));
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
+        assertEquals(CompactionManager.AllSSTableOpStatus.ABORTED, CompactionManager.instance.performCleanup(cfs, 1));
+        assertThatThrownBy(() -> StorageService.instance.forceKeyspaceCleanup(1, KEYSPACE)).hasMessageContaining("Node is involved in cluster membership changes");
+        assertEquals(1, StorageService.instance.getPendingRangeToEndpointMap(KEYSPACE).size());
     }
 
     @Test
