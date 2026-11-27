@@ -99,7 +99,7 @@ public final class Ref<T> implements RefCounted<T>
 {
     static final Logger logger = LoggerFactory.getLogger(Ref.class);
     public static final boolean DEBUG_ENABLED = TEST_DEBUG_REF_COUNT.getBoolean();
-    static OnLeak ON_LEAK;
+    static volatile OnLeak ON_LEAK;
 
     @Shared(scope = SIMULATION)
     public interface OnLeak
@@ -247,6 +247,7 @@ public final class Ref<T> implements RefCounted<T>
                 }
                 return;
             }
+            OnLeak onLeak = leak ? ON_LEAK : null;
             Throwable fail = globalState.release(this, null);
             if (leak)
             {
@@ -254,7 +255,6 @@ public final class Ref<T> implements RefCounted<T>
                 logger.error("LEAK DETECTED: a reference ({}) to {} was not released before the reference was garbage collected", id, globalState);
                 if (DEBUG_ENABLED)
                     debug.log(id);
-                OnLeak onLeak = ON_LEAK;
                 if (onLeak != null)
                     onLeak.onLeak(this);
             }
