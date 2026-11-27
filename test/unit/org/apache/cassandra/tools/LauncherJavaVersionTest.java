@@ -43,13 +43,15 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Sources the launcher includes with fake {@code java} executables and checks the JVM options they assemble. Java 24
- * and later refuse to start with {@code -Djava.security.manager=allow}, which the jvm17 options contain.
+ * and later refuse to start with {@code -Djava.security.manager=allow}, which the jvm17 and jvm21 options contain.
  */
 public class LauncherJavaVersionTest
 {
     private static final String SM_ALLOW = "-Djava.security.manager=allow";
     private static final String JVM11_ONLY = "-XX:-UseBiasedLocking";
-    private static final String UNSUPPORTED = "Cassandra 5.0 requires Java 11 or Java 17";
+    private static final String JVM17_ONLY = "java.base/jdk.internal.util.jar=ALL-UNNAMED";
+    private static final String JVM25_ONLY = "--sun-misc-unsafe-memory-access=allow";
+    private static final String UNSUPPORTED = "Cassandra 5.0 requires Java 11, 17, 21 or 25";
     private static final List<String> INCLUDES = Arrays.asList("bin/cassandra.in.sh", "tools/bin/cassandra.in.sh",
                                                                "redhat/cassandra.in.sh");
     // the launch scripts are #!/bin/sh, which is not bash on every system
@@ -83,15 +85,39 @@ public class LauncherJavaVersionTest
             assertEquals(include, "25", mixed.javaVersion);
             assertFalse(include, mixed.jvmOpts.contains(SM_ALLOW));
             assertFalse(include, mixed.jvmOpts.contains(JVM11_ONLY));
+            assertTrue(include, mixed.jvmOpts.contains(JVM25_ONLY));
 
             Result reverse = source(include, "17.0.19", "25.0.3");
             assertEquals(include, "17", reverse.javaVersion);
             assertTrue(include, reverse.jvmOpts.contains(SM_ALLOW));
+            assertTrue(include, reverse.jvmOpts.contains(JVM17_ONLY));
+            assertFalse(include, reverse.jvmOpts.contains(JVM25_ONLY));
+
+            Result jdk21 = source(include, "21.0.9", null);
+            assertEquals(include, "21", jdk21.javaVersion);
+            assertTrue(include, jdk21.jvmOpts.contains(SM_ALLOW));
+            assertFalse(include, jdk21.jvmOpts.contains(JVM17_ONLY));
+            assertFalse(include, jdk21.jvmOpts.contains(JVM25_ONLY));
+
+            // Java 24 uses the Java 21 options without the Security Manager
+            Result jdk24 = source(include, "24.0.2", null);
+            assertEquals(include, "24", jdk24.javaVersion);
+            assertFalse(include, jdk24.jvmOpts.contains(SM_ALLOW));
+            assertFalse(include, jdk24.jvmOpts.contains(JVM17_ONLY));
+            assertFalse(include, jdk24.jvmOpts.contains(JVM25_ONLY));
 
             Result jdk11 = source(include, "11.0.31", null);
             assertEquals(include, "11", jdk11.javaVersion);
             assertFalse(include, jdk11.jvmOpts.contains(SM_ALLOW));
             assertTrue(include, jdk11.jvmOpts.contains(JVM11_ONLY));
+
+            Result clients25 = source(include, "25.0.3", null, "-clients");
+            assertEquals(include, "25", clients25.javaVersion);
+            assertFalse(include, clients25.jvmOpts.contains(SM_ALLOW));
+            assertFalse(include, clients25.jvmOpts.contains(JVM11_ONLY));
+            assertFalse(include, clients25.jvmOpts.contains(JVM17_ONLY));
+            assertFalse(include, clients25.jvmOpts.contains("-XX:+UseG1GC"));
+            assertTrue(include, clients25.jvmOpts.contains(JVM25_ONLY));
         }
     }
 
@@ -144,17 +170,22 @@ public class LauncherJavaVersionTest
 
     private Result source(String include, String javaHomeVersion, String pathVersion) throws Exception
     {
+        return source(include, javaHomeVersion, pathVersion, "-server");
+    }
+
+    private Result source(String include, String javaHomeVersion, String pathVersion, String variant) throws Exception
+    {
         Path javaHome = fakeJdk("home-" + javaHomeVersion, "openjdk version \"" + javaHomeVersion + "\" 2026-01-20");
         Path pathJdk = pathVersion == null ? null : fakeJdk("path-" + pathVersion, "openjdk version \"" + pathVersion + "\" 2026-01-20");
-        return run(include, javaHome, pathJdk);
+        return run(include, javaHome, pathJdk, variant);
     }
 
     private Result sourceBanner(String include, String... banner) throws Exception
     {
-        return run(include, fakeJdk("banner", banner), null);
+        return run(include, fakeJdk("banner", banner), null, "-server");
     }
 
-    private Result run(String include, Path javaHome, Path pathJdk) throws Exception
+    private Result run(String include, Path javaHome, Path pathJdk, String variant) throws Exception
     {
         Path script = Path.of(include).toAbsolutePath();
         if (include.startsWith("redhat/"))
@@ -175,7 +206,7 @@ public class LauncherJavaVersionTest
         env.put("JAVA_HOME", javaHome.toString());
         env.put("CASSANDRA_HOME", dir.resolve("home").toString());
         env.put("CASSANDRA_CONF", conf.toString());
-        env.put("jvmoptions_variant", "-server");
+        env.put("jvmoptions_variant", variant);
         for (String unset : new String[]{ "CLASSPATH", "EXTRA_CLASSPATH", "JAVA", "JAVA_AGENT", "JAVA_OPTS", "JVM_OPTS" })
             env.put(unset, "");
         Result first = null;
