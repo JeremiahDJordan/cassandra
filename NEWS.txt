@@ -225,8 +225,8 @@ Upgrading
       gone, and the CommitLog MBean's RestorePointInTime is in microseconds.
     - The short option of nodetool import --copy-data is -cd instead of -p, which also meant --port
       (CASSANDRA-20214).
-    - The classes named in the schema and in the configuration (custom indexes, compaction strategies,
-      compressors, types, triggers, replication strategies, authenticators, authorizers, role managers, network
+    - The classes named in the schema and in the configuration (custom indexes, compaction strategies, compressors,
+      types, memtables, triggers, replication strategies, authenticators, authorizers, role managers, network
       authorizers and internode authenticators) are checked to be of the expected type before they are initialized
       (CASSANDRA-21525), so the static initializer of a wrong class doesn't run. Some of the errors for a wrong class
       change, e.g. to "... must extend or implement ..." for a custom index.
