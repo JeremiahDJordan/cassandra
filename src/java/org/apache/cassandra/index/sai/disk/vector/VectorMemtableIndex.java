@@ -161,7 +161,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
      * the update of every merge attempt, and a lost attempt can leave the row under its vector.
      *
      * @param graphInserts where the graph inserts are left for the caller, or null to do them here, see
-     *                     {@link CassandraOnHeapGraph#add(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
      */
     public void updateRowVector(DecoratedKey key, Clustering clustering, @Nullable ByteBuffer value, Memtable memtable,
                                 OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
@@ -178,7 +178,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             // index at all
             updateKeyBounds(primaryKey);
             primaryKeys.add(primaryKey);
-            memtable.markExtraOnHeapUsed(graph.add(value, primaryKey, graphInserts), opGroup);
+            memtable.markExtraOnHeapUsed(graph.addAbsent(value, primaryKey, graphInserts), opGroup);
             if (oldVector == null)
                 writeCount.increment();
             else
