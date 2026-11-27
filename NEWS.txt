@@ -113,6 +113,10 @@ Upgrading
       names lib/jamm-0.4.0.jar must be updated, otherwise Cassandra fails to start, and so must a customised
       cassandra.in.sh, otherwise nodetool and the offline tools fail to start. The cassandra-all artifact depends on
       org.apache.cassandra:cassandra-jamm instead of com.github.jbellis:jamm. (CASSANDRA-21954)
+    - Chronicle Queue, which audit logging and full query logging use, is upgraded to 2026.9 so that it runs on
+      Java 21 and later. Earlier versions cannot write to an audit log or full query log directory whose
+      metadata.cq4t this version created; before downgrading, delete metadata.cq4t from
+      audit_logging_options.audit_logs_dir and full_query_logging_options.log_dir. (CASSANDRA-21171)
 
 5.0.9
 =====
