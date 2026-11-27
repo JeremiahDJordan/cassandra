@@ -194,6 +194,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         try
         {
+            if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+                hasExpiringData = true;
             DecoratedKey key = update.partitionKey();
             MemtableShard shard = shards[boundaries.getShardForKey(key)];
             long colUpdateTimeDelta = shard.put(key, update, indexer, opGroup);

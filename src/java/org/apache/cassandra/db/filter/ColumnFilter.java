@@ -308,6 +308,25 @@ public abstract class ColumnFilter
     public abstract Tester newTester(ColumnMetadata column);
 
     /**
+     * Whether a source read with this filter keeps the cells of the fetched but not queried columns that are older than
+     * the primary key liveness info of their row, see {@link #withOlderNotQueriedCellsKept}.
+     */
+    public boolean keepsOlderNotQueriedCells()
+    {
+        return false;
+    }
+
+    /**
+     * Returns this filter for a source that keeps, with their values skipped, the cells of the fetched but not queried
+     * columns that are older than the primary key liveness info of their row. This filter is local to a replica and is
+     * not serialized. See {@code ReadCommand#sourceColumnFilter} for when a read uses it.
+     */
+    public ColumnFilter withOlderNotQueriedCellsKept()
+    {
+        return this;
+    }
+
+    /**
      * Checks if this {@code ColumnFilter} is for a wildcard query.
      *
      * @return {@code true} if this {@code ColumnFilter} is for a wildcard query, {@code false} otherwise.
@@ -691,6 +710,8 @@ public abstract class ColumnFilter
 
         private final SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections; // can be null
 
+        private final boolean keepsOlderNotQueriedCells;
+
         public static SelectionColumnFilter newInstance(FetchingStrategy fetchingStrategy,
                                                         TableMetadata metadata,
                                                         RegularAndStaticColumns queried,
@@ -721,6 +742,15 @@ public abstract class ColumnFilter
                                      RegularAndStaticColumns fetched,
                                      SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections)
         {
+            this(fetchingStrategy, queried, fetched, subSelections, false);
+        }
+
+        private SelectionColumnFilter(FetchingStrategy fetchingStrategy,
+                                      RegularAndStaticColumns queried,
+                                      RegularAndStaticColumns fetched,
+                                      SortedSetMultimap<ColumnIdentifier, ColumnSubselection> subSelections,
+                                      boolean keepsOlderNotQueriedCells)
+        {
             assert queried != null;
             assert fetched.includes(queried) : String.format("Queries columns %s are not included in the fetch strategy %s", queried, fetched);
 
@@ -728,6 +758,21 @@ public abstract class ColumnFilter
             this.queried = queried;
             this.fetched = fetched;
             this.subSelections = subSelections;
+            this.keepsOlderNotQueriedCells = keepsOlderNotQueriedCells;
+        }
+
+        @Override
+        public boolean keepsOlderNotQueriedCells()
+        {
+            return keepsOlderNotQueriedCells;
+        }
+
+        @Override
+        public ColumnFilter withOlderNotQueriedCellsKept()
+        {
+            if (keepsOlderNotQueriedCells || allFetchedColumnsAreQueried())
+                return this;
+            return new SelectionColumnFilter(fetchingStrategy, queried, fetched, subSelections, true);
         }
 
         @Override
@@ -846,13 +891,14 @@ public abstract class ColumnFilter
             return otherCf.fetchingStrategy == this.fetchingStrategy &&
                    Objects.equals(otherCf.queried, this.queried) &&
                    Objects.equals(otherCf.fetched, this.fetched) &&
-                   Objects.equals(otherCf.subSelections, this.subSelections);
+                   Objects.equals(otherCf.subSelections, this.subSelections) &&
+                   otherCf.keepsOlderNotQueriedCells == this.keepsOlderNotQueriedCells;
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(fetchingStrategy, queried, fetched, subSelections);
+            return Objects.hash(fetchingStrategy, queried, fetched, subSelections, keepsOlderNotQueriedCells);
         }
 
         @Override
