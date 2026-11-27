@@ -299,6 +299,9 @@ Upgrading
       while another element still holds the value. Earlier releases return a partition once per entry of
       such an index. An element whose key is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps
       sharing the entry written before NONE, with its limitation.
+    - nodetool clearsnapshot refuses a snapshot name that is an absolute path or has . or .. components with an
+      IllegalArgumentException, before deleting anything; such names deleted directories outside the snapshots
+      directories. An empty name still clears every snapshot.
 
 4.0.20
 ======
