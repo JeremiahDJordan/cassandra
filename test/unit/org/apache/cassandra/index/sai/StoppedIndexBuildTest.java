@@ -382,6 +382,50 @@ public class StoppedIndexBuildTest extends SAITester
     }
 
     /**
+     * The full rebuild of w has built its SSTables and checked its view, and w fails to load an SSTable flushed before
+     * the rebuild completes. The rebuild fails rather than make w queryable without the SSTable.
+     */
+    @Test
+    public void testFullRebuildCompletingAfterAFlushedSSTableFailsToLoad() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String w = createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex'");
+        writeSSTables();
+        StorageAttachedIndex index = (StorageAttachedIndex) cfs.indexManager.getIndexByName(w);
+
+        // the builders of the rebuild are held once they are done, and the last one has checked the view
+        holdBuilders(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndexBuilder.class).onMethod("build").atExit());
+        CompletableFuture<Throwable> rebuild = rebuildAsync(cfs, w);
+        waitForAssert(() -> assertThat(buildersHeld.get()).isEqualTo(CONCURRENT_COMPACTORS), 120, TimeUnit.SECONDS);
+        assertThat(index.getIndexContext().getView().getIndexes()).hasSize(SSTABLES);
+
+        Injections.Counter loadFailures = Injections.newCounter("fail_index_load")
+                                                    .add(InvokePointBuilder.newInvokePoint().onClass(SSTableIndex.class).onMethod("createSearchableIndex").atEntry())
+                                                    .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                                    .build();
+        Injections.inject(loadFailures);
+        flushAsync(SSTABLES * ROWS_PER_SSTABLE).get(120, TimeUnit.SECONDS);
+        assertThat(loadFailures.get()).isGreaterThan(0);
+        loadFailures.disable();
+        assertFalse(rebuild.isDone());
+
+        holdBuilders = false;
+        Throwable failure = rebuild.get(180, TimeUnit.SECONDS);
+        Injections.deleteAll();
+        waitForIndexBuildsToSettle();
+        assertNotNull("the rebuild must fail", failure);
+        assertThat(failure).hasStackTraceContaining("lost data while it was being built");
+        assertFalse("w must not be queryable without the SSTable", cfs.indexManager.isIndexQueryable(w));
+
+        // a rebuild brings it back
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(w));
+        assertTrue(cfs.indexManager.isIndexQueryable(w));
+        assertEquals((SSTABLES + 1) * ROWS_PER_SSTABLE, rows("w"));
+    }
+
+    /**
      * While a full rebuild of v is between deleting the per-SSTable components of an SSTable and those of v, a load of
      * the SSTables doesn't flag v as unable to serve it: the rebuild is building it and checks it when it is over.
      */
