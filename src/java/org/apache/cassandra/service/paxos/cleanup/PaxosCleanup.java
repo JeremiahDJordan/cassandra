@@ -131,7 +131,7 @@ public class PaxosCleanup extends AsyncFuture<Void> implements Runnable
                                                                  .get(ctx.broadcastAddressAndPort())
                                                                  .ranges());
 
-        RangesAtEndpoint pendingRanges = StorageService.instance.getTokenMetadata().getPendingRanges(ksName, ctx.broadcastAddressAndPort());
+        RangesAtEndpoint pendingRanges = StorageService.instance.getTokenMetadataForKeyspace(ksName).getPendingRanges(ksName, ctx.broadcastAddressAndPort());
         if (!pendingRanges.isEmpty())
         {
             localRanges.addAll(pendingRanges.ranges());
