@@ -1055,6 +1055,12 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
 
     /**
+     * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
+     * releases the partition's lock, instead of doing them under it.
+     */
+    SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED("cassandra.sai.vector.deferred_graph_insert.enabled", "false"),
+
+    /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors
      * are stored inline with the graph nodes (FusedPQ). This is an experimental feature that significantly increases
      * disk usage and should only be enabled where it makes sense.
