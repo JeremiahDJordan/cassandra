@@ -449,6 +449,10 @@ Upgrading
       non-queryable on the node. An index build that finds per-SSTable files whose row count doesn't match the rows it
       numbered fails, and the index stays non-queryable: then rebuild all the SAI indexes of the table in one command,
       nodetool rebuild_index <keyspace> <table> <index> [<index> ...].
+    - Writes and deletions of rows of a table with a storage-attached index are refused when their clustering has an
+      empty value of a fixed-length type (e.g. blobAsInt(0x)) in a field of a tuple or UDT clustering column: SAI
+      can't tell such a field from a null one, and such rows failed the flushes and compactions of the table. Rows
+      written before keep failing them, now with an error that names the row; delete them with a range deletion.
 
 4.0.20
 ======
