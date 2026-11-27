@@ -28,6 +28,7 @@ import java.lang.reflect.Method;
 import java.net.URLClassLoader;
 import java.security.Provider;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -601,10 +602,9 @@ public class RefCountedTest
     {
         assertThat(testCycles(LambdaTestClass::getRunOnCloseLambdaWithThis)).isNotEmpty(); // sanity test
 
-        // Behavior changed in JDK21; this was a sanity check to explore the way things worked but doesn't impact
-        // the correctness of the final actual check of the test.
-        int version = parseJavaVersion(JAVA_VERSION.getString());
-        boolean runOnCloseInnerState = version >= 21;
+        // javac 18+ omits the enclosing instance of an inner class that doesn't use it
+        Runnable inner = new LambdaTestClass().getRunOnCloseInner();
+        boolean runOnCloseInnerState = Arrays.stream(inner.getClass().getDeclaredFields()).noneMatch(Field::isSynthetic);
 
         var result = testCycles(LambdaTestClass::getRunOnCloseInner);
         if (runOnCloseInnerState)
