@@ -20,9 +20,12 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.base.Predicates;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -33,6 +36,7 @@ import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
@@ -62,6 +66,9 @@ public class IndexBuildDuringCompactionTest extends SAITester
     private static volatile ColumnFamilyStore holdTable;
     private static volatile boolean hold;
     private static volatile boolean holding;
+    private static final AtomicBoolean holdBuilder = new AtomicBoolean();
+    private static volatile CountDownLatch builderHeld;
+    private static volatile CountDownLatch releaseBuilder;
 
     @Before
     public void saveConfig()
@@ -74,6 +81,8 @@ public class IndexBuildDuringCompactionTest extends SAITester
     {
         hold = false;
         holdTable = null;
+        if (releaseBuilder != null)
+            releaseBuilder.countDown();
         Injections.deleteAll();
         DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMB(preemptiveOpenInterval);
     }
@@ -207,9 +216,180 @@ public class IndexBuildDuringCompactionTest extends SAITester
         assertAllRowsFound("w", SSTABLES * LARGE_ROWS_PER_SSTABLE);
     }
 
+    /**
+     * The initial build of an index has selected its sstables when a compaction replaces them and is stopped (as a
+     * cleanup would), restoring them as other readers that the builders can't reference. The build still builds them.
+     */
+    @Test
+    public void testInitialBuildWhenCompactionReplacingItsSSTablesIsStopped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, pad blob)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+        writeLargeSSTables();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMB(1);
+
+        // Hold the initial build of a new index once it has selected its sstables
+        Injections.Barrier holdBuild = Injections.newBarrier("hold_initial_build_after_selection", 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(StorageAttachedIndex.class)
+                                                                        .onMethod("findNonIndexedSSTables")
+                                                                        .atExit())
+                                                 .build();
+        Injections.inject(holdBuild);
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForAssert(() -> assertThat(holdBuild.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
+
+        // Start a compaction, hold it once it has moved the starts of its sources, and stop it
+        CompletableFuture<Void> compaction = startCompactionHeldOnceStartsAreMoved(cfs);
+        stopCompactions(cfs, compaction);
+
+        // Let the initial build go on
+        holdBuild.countDown();
+        holdBuild.disable();
+        waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(index)).isFalse(), 120, TimeUnit.SECONDS);
+
+        assertThat(cfs.indexManager.isIndexQueryable(index)).isTrue();
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * The initial build of an index has read an sstable, but not completed its components, when a compaction that has
+     * moved the start of the sstable is stopped, and the index group loads the restored reader.
+     */
+    @Test
+    public void testInitialBuildWhenCompactionOfSSTableItBuildsIsStopped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, pad blob)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+        writeLargeSSTables();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMB(1);
+
+        injectHoldOfFirstBuilder();
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        assertThat(builderHeld.await(60, TimeUnit.SECONDS)).isTrue();
+
+        stopCompactions(cfs, startCompactionHeldOnceStartsAreMoved(cfs));
+
+        releaseBuilder.countDown();
+        waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(index)).isFalse(), 120, TimeUnit.SECONDS);
+        assertThat(cfs.indexManager.isIndexQueryable(index)).isTrue();
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * The rebuild of an index also replaces the per-sstable components, which the other index of the table uses. A
+     * compaction of an sstable that the rebuild has read is stopped before the components are complete again.
+     */
+    @Test
+    public void testRebuildWhenCompactionOfSSTableItBuildsIsStopped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, pad blob)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForTableIndexesQueryable();
+        writeLargeSSTables();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMB(1);
+
+        injectHoldOfFirstBuilder();
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index)));
+        assertThat(builderHeld.await(60, TimeUnit.SECONDS)).isTrue();
+
+        stopCompactions(cfs, startCompactionHeldOnceStartsAreMoved(cfs));
+
+        releaseBuilder.countDown();
+        rebuild.get(120, TimeUnit.SECONDS);
+        assertAllRowsFound("v", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+        assertAllRowsFound("w", SSTABLES * LARGE_ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * A compaction that started after the initial build has stopped the others marks its sources compacted before it
+     * adds its result to the index. The index must not become queryable in between, without the rows of the compaction.
+     */
+    @Test
+    public void testInitialBuildWhileCompactionIsCommitted() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+        writeSSTables();
+
+        // Hold the initial build of a new index before it selects its sstables
+        Injections.Barrier holdBuild = Injections.newBarrier("hold_initial_build_before_selection", 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(StorageAttachedIndex.class)
+                                                                        .onMethod("findNonIndexedSSTables"))
+                                                 .build();
+        Injections.inject(holdBuild);
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForAssert(() -> assertThat(holdBuild.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
+
+        Injections.Barrier holdCommit = Injections.newBarrier("hold_commit", 2, false)
+                                                  .add(InvokePointBuilder.newInvokePoint()
+                                                                         .onClass(LifecycleTransaction.class)
+                                                                         .onMethod("doCommit")
+                                                                         .atInvoke("notifySSTablesChanged"))
+                                                  .build();
+        Injections.inject(holdCommit);
+        CompletableFuture<Void> compaction = CompletableFuture.runAsync(cfs::forceMajorCompaction);
+        waitForAssert(() -> assertThat(holdCommit.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
+
+        holdBuild.countDown();
+        holdBuild.disable();
+        Uninterruptibles.sleepUninterruptibly(3, TimeUnit.SECONDS);
+        assertThat(cfs.indexManager.isIndexQueryable(index)).isFalse();
+
+        holdCommit.countDown();
+        holdCommit.disable();
+        compaction.get(60, TimeUnit.SECONDS);
+        waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(index)).isFalse(), 60, TimeUnit.SECONDS);
+        assertThat(cfs.indexManager.isIndexQueryable(index)).isTrue();
+        assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /** Holds one builder, so that a compaction still gets a thread. */
+    private static void injectHoldOfFirstBuilder() throws Throwable
+    {
+        builderHeld = new CountDownLatch(1);
+        releaseBuilder = new CountDownLatch(1);
+        holdBuilder.set(true);
+        Injections.inject(Injections.newCustom("hold_builder")
+                                    .add(InvokePointBuilder.newInvokePoint()
+                                                           .onClass(StorageAttachedIndexBuilder.class)
+                                                           .onMethod("completeSSTable"))
+                                    .add(ActionBuilder.newActionBuilder()
+                                                      .actions()
+                                                      .doAction(Expression.expr(IndexBuildDuringCompactionTest.class.getName())
+                                                                          .method("holdBuilder")
+                                                                          .args()))
+                                    .build());
+    }
+
+    /** Called by the injected rule before a builder completes the components of an sstable. Holds the first one. */
+    public static void holdBuilder()
+    {
+        if (!holdBuilder.compareAndSet(true, false))
+            return;
+        builderHeld.countDown();
+        assertThat(Uninterruptibles.awaitUninterruptibly(releaseBuilder, 2, TimeUnit.MINUTES)).isTrue();
+    }
+
     private CompletableFuture<Void> startCompactionHeldOnceStartsAreMoved(ColumnFamilyStore cfs) throws Throwable
     {
         holdTable = cfs;
+        holding = false;
         hold = true;
         Injections.inject(Injections.newCustom("hold_compaction_once_starts_are_moved")
                                     .add(InvokePointBuilder.newInvokePoint()
