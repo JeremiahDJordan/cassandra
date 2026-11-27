@@ -1,4 +1,5 @@
 5.0.10
+ * Skip the fields of references in the strong reference leak scan (CASSANDRA-XXXXX)
  * Do not abort the Ref strong-reference leak detector on unreadable fields (CASSANDRA-21880)
  * Upgrade Amazon Corretto Crypto Provider to 2.5.0 and install it on macOS on Apple silicon (CASSANDRA-XXXXX)
  * Keep pooled direct buffer attachments usable by SunJCE on JDK 25 (CASSANDRA-XXXXX)
