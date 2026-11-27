@@ -439,6 +439,8 @@
 
     <resources id="_jvm21_test_arg_items">
         <string>-XX:+HeapDumpOnOutOfMemoryError</string>
+        <!-- Tests attach agents, such as Byte Buddy and Byteman, at runtime -->
+        <string>-XX:+EnableDynamicAgentLoading</string>
         <string>-Dnet.bytebuddy.experimental=true</string>
         <string>-Djava.security.manager=allow</string>
         <string>-Dio.netty.tryReflectionSetAccessible=true</string>

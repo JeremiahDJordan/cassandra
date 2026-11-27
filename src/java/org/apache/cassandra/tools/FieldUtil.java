@@ -19,9 +19,10 @@
 package org.apache.cassandra.tools;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 
 import org.apache.cassandra.utils.ReflectionUtils;
+
+import sun.misc.Unsafe;
 
 public class FieldUtil
 {
@@ -40,13 +41,20 @@ public class FieldUtil
     private static void setInstanceUnsafeThrowing(Class<?> klass, Object v, String fieldName) throws Throwable
     {
         Field field = ReflectionUtils.getField(klass, fieldName);
-        field.setAccessible(true);
+        if (field.getType().isPrimitive())
+            throw new IllegalArgumentException("Cannot set primitive field " + fieldName);
+        if (v != null && !field.getType().isInstance(v))
+            throw new IllegalArgumentException("Cannot set field " + fieldName + " of type " +
+                                               field.getType().getName() + " to " + v.getClass().getName());
 
-        Field modifiers = ReflectionUtils.getModifiersField();
-        modifiers.setAccessible(true);
-        modifiers.setInt(field, field.getModifiers() & ~Modifier.FINAL);
+        // run the static initializer now, so it cannot overwrite the value later
+        Class.forName(field.getDeclaringClass().getName(), true, field.getDeclaringClass().getClassLoader());
 
-        field.set(null, v);
+        // reflection cannot write a static final field since Java 18 (JEP 416)
+        Field theUnsafe = Unsafe.class.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Unsafe unsafe = (Unsafe) theUnsafe.get(null);
+        unsafe.putObjectVolatile(unsafe.staticFieldBase(field), unsafe.staticFieldOffset(field), v);
     }
 
     public static void transferFields(Object sourceInstance, Class<?> klass)
