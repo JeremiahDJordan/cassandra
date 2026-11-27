@@ -326,6 +326,9 @@ Upgrading
     - Collection literals and generic native functions in a selection accept a mix of frozen and non-frozen values of
       a UDT, as Apache Cassandra 5.0 does (e.g. SELECT [v, fv] or toJson([v, fv]) for v t and fv frozen<t>); they were
       refused.
+    - A collection literal in a selection takes the type of its first element when that type can read the values of
+      the others, as in Apache Cassandra 5.0: SELECT [vi, i] for a varint vi and an int i returns a list<varint>
+      instead of being refused.
 
 4.0.20
 ======
