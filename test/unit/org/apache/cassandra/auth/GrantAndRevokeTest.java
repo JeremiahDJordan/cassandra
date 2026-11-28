@@ -32,6 +32,7 @@ import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.PlainTextAuthProvider;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import com.datastax.driver.core.exceptions.UnauthorizedException;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -319,6 +320,28 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testGrantAndRevokeOnMissingFunction() throws Throwable
+    {
+        Session superuser = session(SUPERUSER);
+        superuser.execute("CREATE ROLE " + user);
+        String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (s int, i int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + i;'");
+        String aggregate = createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0");
+
+        superuser.execute(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int, int) TO %s", function, user));
+        superuser.execute(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int) TO %s", aggregate, user));
+        superuser.execute(format("REVOKE EXECUTE ON FUNCTION %s(int) FROM %s", aggregate, user));
+
+        for (String missing : Arrays.asList(KEYSPACE + ".nofunc()", function + "(int, text)", "nosuchks.nofunc()"))
+        {
+            String message = format("Resource <function %s> doesn't exist", missing);
+            for (String query : Arrays.asList(format("GRANT EXECUTE ON FUNCTION %s TO %s", missing, user),
+                                              format("GRANT ALL PERMISSIONS ON FUNCTION %s TO %s", missing, user),
+                                              format("REVOKE EXECUTE ON FUNCTION %s FROM %s", missing, user)))
+                assertInvalidQuery(superuser, InvalidQueryException.class, message, query);
+        }
+    }
+
+    @Test
     public void testWarnings() throws Throwable
     {
         Session superuser = session(SUPERUSER);
@@ -379,6 +402,11 @@ public class GrantAndRevokeTest extends CQLTester
 
     private void assertUnauthorizedQuery(Session session, String errorMessage, String query) throws Throwable
     {
+        assertInvalidQuery(session, UnauthorizedException.class, errorMessage, query);
+    }
+
+    private void assertInvalidQuery(Session session, Class<? extends Exception> exception, String errorMessage, String query) throws Throwable
+    {
         try
         {
             session.execute(query);
@@ -386,10 +414,10 @@ public class GrantAndRevokeTest extends CQLTester
         }
         catch (Exception e)
         {
-            if (!UnauthorizedException.class.isAssignableFrom(e.getClass()))
+            if (!exception.isAssignableFrom(e.getClass()))
             {
                 Assert.fail("Query should be invalid but wrong error was thrown. " +
-                            "Expected: " + UnauthorizedException.class.getName() + ", got: " + e.getClass().getName() + ". " +
+                            "Expected: " + exception.getName() + ", got: " + e.getClass().getName() + ". " +
                             "Query is: " + query);
             }
             if (errorMessage != null)
