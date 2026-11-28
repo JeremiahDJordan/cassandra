@@ -231,9 +231,11 @@ public class RepairOption
         boolean pushRepair = Boolean.parseBoolean(options.get(PUSH_REPAIR_KEY));
         boolean pullRepair = Boolean.parseBoolean(options.get(PULL_REPAIR_KEY));
         boolean ignoreUnreplicatedKeyspaces = Boolean.parseBoolean(options.get(IGNORE_UNREPLICATED_KS));
+        // nodetool and JMX clients before 6.0 ask for a Paxos-only repair with paxosOnly, without repairData
+        boolean paxosOnly = Boolean.parseBoolean(options.get(PAXOS_ONLY_KEY));
         // Default to true because historically it was a default and some tests were written to expect it
-        boolean repairData = Boolean.parseBoolean(options.getOrDefault(REPAIR_DATA_KEY, "true"));
-        boolean repairPaxos = Boolean.parseBoolean(options.get(REPAIR_PAXOS_KEY));
+        boolean repairData = !paxosOnly && Boolean.parseBoolean(options.getOrDefault(REPAIR_DATA_KEY, "true"));
+        boolean repairPaxos = paxosOnly || Boolean.parseBoolean(options.get(REPAIR_PAXOS_KEY));
         boolean dontPurgeTombstones = Boolean.parseBoolean(options.get(NO_TOMBSTONE_PURGING));
         boolean repairAccord = Boolean.parseBoolean(options.get(REPAIR_ACCORD_KEY));
         if (repairAccord && !DatabaseDescriptor.getAccordTransactionsEnabled())
