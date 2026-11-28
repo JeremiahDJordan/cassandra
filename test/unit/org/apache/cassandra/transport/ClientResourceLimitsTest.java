@@ -251,6 +251,41 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
     }
 
     @Test
+    public void testStartupOnReadyConnectionV4() throws IOException
+    {
+        testStartupOnReadyConnection(ProtocolVersion.V4);
+    }
+
+    @Test
+    public void testStartupOnReadyConnectionV5() throws IOException
+    {
+        testStartupOnReadyConnection(ProtocolVersion.V5);
+    }
+
+    private void testStartupOnReadyConnection(ProtocolVersion version) throws IOException
+    {
+        try (SimpleClient client = SimpleClient.builder(nativeAddr.getHostAddress(), nativePort)
+                                               .protocolVersion(version)
+                                               .useBeta()
+                                               .build()
+                                               .connect(false))
+        {
+            try
+            {
+                client.execute(new StartupMessage(Collections.singletonMap(StartupMessage.CQL_VERSION, QueryProcessor.CQL_VERSION.toString())));
+                fail();
+            }
+            catch (RuntimeException e)
+            {
+                assertTrue(e.getCause() instanceof ProtocolException);
+            }
+        }
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .untilAsserted(() -> assertEquals(0, ClientResourceLimits.getCurrentGlobalUsage()));
+    }
+
+    @Test
     public void testRefusedStartupV4() throws IOException
     {
         testRefusedStartup(ProtocolVersion.V4);
