@@ -126,9 +126,9 @@ public class SSTableIndexWriter implements PerIndexWriter
             return;
 
         boolean addedRow = false;
-        if (indexContext.isNonFrozenCollection())
+        if (indexContext.indexesCollectionElements())
         {
-            Iterator<ByteBuffer> valueIterator = indexContext.getValuesOf(row, nowInSec);
+            Iterator<ByteBuffer> valueIterator = indexContext.getValuesOf(key.partitionKey(), row, nowInSec);
             if (valueIterator != null)
             {
                 while (valueIterator.hasNext())

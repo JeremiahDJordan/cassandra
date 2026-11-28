@@ -38,24 +38,24 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * An SAI index on the keys of a frozen map, which Apache Cassandra commits to the metadata log and DataStax SAI can't
+ * A full SAI index of a non-frozen collection, which Apache Cassandra commits to the metadata log and DataStax SAI can't
  * serve, is unavailable on every node, which tells its peers so, also after a restart.
  */
 public class UnavailableIndexTest extends TestBaseImpl
 {
     @Test
-    public void testIndexOnFrozenCollectionKeys() throws Throwable
+    public void testFullIndexOnNonFrozenCollection() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(2).withConfig(config -> config.with(GOSSIP, NETWORK)).start()))
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int PRIMARY KEY, fm frozen<map<int, text>>)"));
-            String index = withKeyspace("CREATE INDEX fm_idx ON %s.t(KEYS(fm)) USING 'sai'");
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int PRIMARY KEY, s set<int>)"));
+            String index = withKeyspace("CREATE INDEX s_idx ON %s.t(FULL(s)) USING 'sai'");
             String keyspace = KEYSPACE;
             cluster.get(2).runOnInstance(() -> {
                 SchemaTransformation transformation = (SchemaTransformation) QueryProcessor.getStatement(index, ClientState.forInternalCalls(keyspace));
                 ClusterMetadataService.instance().commit(new AlterSchema(transformation));
             });
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (pk, fm) VALUES (0, {1: 'a'})"), ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (pk, s) VALUES (0, {1})"), ConsistencyLevel.ALL);
             assertUnavailable(cluster);
 
             for (IInvokableInstance instance : cluster)
@@ -65,7 +65,7 @@ public class UnavailableIndexTest extends TestBaseImpl
             }
             assertUnavailable(cluster);
             cluster.forEach(instance -> instance.flush(KEYSPACE));
-            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.t WHERE fm CONTAINS KEY 1 ALLOW FILTERING"),
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.t WHERE s CONTAINS 1 ALLOW FILTERING"),
                                                       ConsistencyLevel.ALL),
                        row(0));
         }
@@ -74,11 +74,11 @@ public class UnavailableIndexTest extends TestBaseImpl
     private static void assertUnavailable(Cluster cluster)
     {
         for (IInvokableInstance node : cluster)
-            node.runOnInstance(() -> assertThat(Keyspace.open(KEYSPACE).getColumnFamilyStore("t").indexManager.getIndexByName("fm_idx")).isNull());
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).untilAsserted(() -> {
+            node.runOnInstance(() -> assertThat(Keyspace.open(KEYSPACE).getColumnFamilyStore("t").indexManager.getIndexByName("s_idx")).isNull());
+        Awaitility.await().dontCatchUncaughtExceptions().atMost(60, TimeUnit.SECONDS).untilAsserted(() -> {
             for (IInvokableInstance coordinator : cluster)
                 for (IInvokableInstance replica : cluster)
-                    SAIUtil.assertIndexBuildFailed(coordinator, replica, KEYSPACE, "fm_idx");
+                    SAIUtil.assertIndexBuildFailed(coordinator, replica, KEYSPACE, "s_idx");
         });
     }
 }

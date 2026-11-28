@@ -277,14 +277,10 @@ public class FilterTree
             return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
 
-        if (TypeUtil.isNonFrozenCollection(column.type))
+        if (filter.context.indexesCollectionElements())
         {
-            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
+            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(key, row, now);
             return filter.isSatisfiedBy(valueIterator);
-        }
-        else if (filter.context.isFrozenCollectionElements())
-        {
-            return filter.isSatisfiedBy(filter.context.getFrozenCollectionElementsOf(key, row, now));
         }
         else
         {

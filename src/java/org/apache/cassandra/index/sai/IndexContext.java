@@ -57,6 +57,8 @@ import org.apache.cassandra.db.guardrails.GuardrailsConfig;
 import org.apache.cassandra.db.guardrails.MaxThreshold;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
@@ -269,7 +271,7 @@ public class IndexContext
             this.termSizeFailThreshold = GuardrailsConfig::getSaiVectorTermSizeFailThreshold;
             maxTermSizeProperty = SAI_MAX_VECTOR_TERM_SIZE;
         }
-        else if (isFrozen())
+        else if (isFrozen() && !isFrozenCollectionElements())
         {
             this.termSizeGuardrail = Guardrails.saiFrozenTermSize;
             this.termSizeFailThreshold = GuardrailsConfig::getSaiFrozenTermSizeFailThreshold;
@@ -378,9 +380,9 @@ public class IndexContext
             if (cell != null)
                 ((VectorMemtableIndex) target).updateRowVector(key, row.clustering(), vectorOf(key, cell), mt, opGroup, graphInserts);
         }
-        else if (isNonFrozenCollection())
+        else if (indexesCollectionElements())
         {
-            Iterator<ByteBuffer> bufferIterator = getValuesOf(row, 0);
+            Iterator<ByteBuffer> bufferIterator = getValuesOf(key, row, 0);
             if (bufferIterator != null)
             {
                 while (bufferIterator.hasNext())
@@ -508,9 +510,9 @@ public class IndexContext
         if (state != null && (state.isSuper() || state.isSystem()))
             return;
 
-        if (isNonFrozenCollection())
+        if (indexesCollectionElements())
         {
-            Iterator<ByteBuffer> bufferIterator = getValuesOf(row, FBUtilities.nowInSeconds());
+            Iterator<ByteBuffer> bufferIterator = getValuesOf(key, row, FBUtilities.nowInSeconds());
             while (bufferIterator != null && bufferIterator.hasNext())
                 guardTermSizeForCell(bufferIterator.next(), state);
         }
@@ -637,9 +639,9 @@ public class IndexContext
     public void validateMaxTermSizeForRow(DecoratedKey key, Row row)
     {
         AbstractAnalyzer analyzer = getAnalyzerFactory().create();
-        if (isNonFrozenCollection())
+        if (indexesCollectionElements())
         {
-            Iterator<ByteBuffer> bufferIterator = getValuesOf(row, FBUtilities.nowInSeconds());
+            Iterator<ByteBuffer> bufferIterator = getValuesOf(key, row, FBUtilities.nowInSeconds());
             while (bufferIterator != null && bufferIterator.hasNext())
                 validateMaxTermSizeForCell(analyzer, key, bufferIterator.next());
         }
@@ -747,10 +749,10 @@ public class IndexContext
         // C* has already determined this is the current represntation of the oldRow in the memtable, and that means
         // we need to add the newValue to the index and remove the oldValue from it, even if it has already expired via
         // TTL. The new values are read the same way, for the reason given in index().
-        if (isNonFrozenCollection())
+        if (indexesCollectionElements())
         {
-            Iterator<ByteBuffer> oldValues = getValuesOf(oldRow, 0);
-            Iterator<ByteBuffer> newValues = getValuesOf(newRow, 0);
+            Iterator<ByteBuffer> oldValues = getValuesOf(key, oldRow, 0);
+            Iterator<ByteBuffer> newValues = getValuesOf(key, newRow, 0);
             target.update(key, oldRow.clustering(), oldValues, newValues, memtable, opGroup, newRow);
         }
         else
@@ -764,7 +766,7 @@ public class IndexContext
     private boolean indexesVectorCells()
     {
         return isVector()
-               && !isNonFrozenCollection()
+               && !indexesCollectionElements()
                && (column.kind == ColumnMetadata.Kind.REGULAR || column.kind == ColumnMetadata.Kind.STATIC);
     }
 
@@ -815,9 +817,9 @@ public class IndexContext
         }
 
         // Use 0 for nowInSecs to get the value(s) of the removed row regardless of their liveness, as update() does
-        if (isNonFrozenCollection())
+        if (indexesCollectionElements())
         {
-            Iterator<ByteBuffer> oldValues = getValuesOf(oldRow, 0);
+            Iterator<ByteBuffer> oldValues = getValuesOf(key, oldRow, 0);
             if (oldValues != null)
                 target.remove(key, oldRow.clustering(), oldValues, memtable, opGroup);
         }
@@ -895,7 +897,7 @@ public class IndexContext
      */
     public static boolean canSubtractMatches(Expression expression)
     {
-        return !expression.context.isNonFrozenCollection();
+        return !expression.context.indexesCollectionElements();
     }
 
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -995,6 +997,11 @@ public class IndexContext
     public AbstractType<?> getValidator()
     {
         return validator;
+    }
+
+    public IndexTarget.Type getIndexTargetType()
+    {
+        return indexType;
     }
 
     public boolean isNonFrozenCollection()
@@ -1200,7 +1207,7 @@ public class IndexContext
     private boolean hasValuesAsTerms()
     {
         // not the keys or values of a collection, whose validator is the element type
-        return !isNonFrozenCollection() && !isAnalyzed;
+        return !indexesCollectionElements() && !isAnalyzed;
     }
 
     public boolean supports(Operator op)
@@ -1240,7 +1247,7 @@ public class IndexContext
                                                                         // or differ from the cell value
 
         Expression.Op operator = Expression.Op.valueOf(op);
-        if (isNonFrozenCollection())
+        if (indexesCollectionElements())
         {
             if (indexType == IndexTarget.Type.KEYS)
                 return operator == Expression.Op.CONTAINS_KEY
@@ -1307,28 +1314,37 @@ public class IndexContext
     }
 
     /**
-     * Whether this context evaluates expressions on the keys or values of a frozen collection, which only an unindexed
-     * context does (see {@link org.apache.cassandra.index.sai.plan.QueryController#determineIndexTargetType}).
+     * Whether this context indexes or evaluates expressions on the keys, values or entries of a frozen collection, as
+     * an index on them does (CASSANDRA-18492), or an unindexed context on its keys or values (see
+     * {@link org.apache.cassandra.index.sai.plan.QueryController#determineIndexTargetType}).
      */
     public boolean isFrozenCollectionElements()
     {
-        return TypeUtil.isFrozenCollection(column.type)
-               && (indexType == IndexTarget.Type.KEYS || indexType == IndexTarget.Type.VALUES);
+        return TypeUtil.isFrozenCollection(column.type) && indexType.hasElementTarget();
     }
 
     /**
-     * @return the keys or values of the frozen collection of the row, see {@link #isFrozenCollectionElements()}
+     * Whether the terms of this context are the elements, keys, values or entries of a collection, frozen or not (see
+     * {@link #isFrozenCollectionElements()}), rather than whole values.
      */
-    public Iterator<ByteBuffer> getFrozenCollectionElementsOf(DecoratedKey key, Row row, long nowInSecs)
+    public boolean indexesCollectionElements()
     {
-        ByteBuffer value = getValueOf(key, row, nowInSecs);
-        return value == null ? null : TypeUtil.frozenCollectionIterator(column.type, value, indexType);
+        return isNonFrozenCollection() || isFrozenCollectionElements();
     }
 
-    public Iterator<ByteBuffer> getValuesOf(Row row, long nowInSecs)
+    /**
+     * @return the terms of the collection of the row, see {@link #indexesCollectionElements()}
+     */
+    public Iterator<ByteBuffer> getValuesOf(DecoratedKey key, Row row, long nowInSecs)
     {
         if (row == null)
             return null;
+
+        if (isFrozenCollectionElements())
+        {
+            ByteBuffer value = getValueOf(key, row, nowInSecs);
+            return value == null ? null : TypeUtil.frozenCollectionIterator(column.type, value, indexType, this::logUnindexableMapEntry);
+        }
 
         switch (column.kind)
         {
@@ -1378,7 +1394,12 @@ public class IndexContext
      */
     private void logUnindexableMapEntry(Cell<?> cell)
     {
-        noSpamLogger.warn(logMessage(MAP_ENTRY_OVERSIZE_LOG_MESSAGE), getColumnName(), describeOversizedMapEntry(cell));
+        logUnindexableMapEntry(cell.path().get(0), cell.buffer());
+    }
+
+    private void logUnindexableMapEntry(ByteBuffer key, ByteBuffer value)
+    {
+        noSpamLogger.warn(logMessage(MAP_ENTRY_OVERSIZE_LOG_MESSAGE), getColumnName(), describeOversizedMapEntry(key, value));
     }
 
     /**
@@ -1386,14 +1407,14 @@ public class IndexContext
      * than the 65534 bytes an entry key can hold". The sizes are those the index holds (see
      * {@link TypeUtil#mapEntryKeySize}).
      */
-    private String describeOversizedMapEntry(Cell<?> cell)
+    private String describeOversizedMapEntry(ByteBuffer key, ByteBuffer value)
     {
         List<String> parts = new ArrayList<>(2);
-        int keySize = TypeUtil.mapEntryKeySize(cell, validator);
+        int keySize = TypeUtil.mapEntryKeySize(key, validator);
         if (keySize > TypeUtil.MAX_MAP_ENTRY_KEY_SIZE)
             parts.add(String.format("its key is %d bytes, more than the %d bytes an entry key can hold",
                                     keySize, TypeUtil.MAX_MAP_ENTRY_KEY_SIZE));
-        int valueSize = TypeUtil.mapEntryValueSize(cell, validator);
+        int valueSize = TypeUtil.mapEntryValueSize(value, validator);
         if (valueSize > TypeUtil.MAX_MAP_ENTRY_VALUE_SIZE)
             parts.add(String.format("its value is %d bytes, more than the %d bytes an entry value can hold",
                                     valueSize, TypeUtil.MAX_MAP_ENTRY_VALUE_SIZE));
@@ -1407,9 +1428,24 @@ public class IndexContext
      *
      * @param row a row of a client mutation, possibly the static row, or {@code null}
      */
-    public void validateIndexableMapEntries(@Nullable Row row)
+    public void validateIndexableMapEntries(DecoratedKey key, @Nullable Row row)
     {
-        if (row == null || indexType != IndexTarget.Type.KEYS_AND_VALUES || !isNonFrozenCollection())
+        if (row == null || indexType != IndexTarget.Type.KEYS_AND_VALUES)
+            return;
+
+        if (isFrozenCollectionElements())
+        {
+            ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+            if (value == null || !value.hasRemaining())
+                return;
+
+            List<ByteBuffer> keysAndValues = ((CollectionType<?>) column.type.unwrap()).unpack(value, ByteBufferAccessor.instance);
+            for (int i = 0; i < keysAndValues.size(); i += 2)
+                validateIndexableMapEntry(keysAndValues.get(i), keysAndValues.get(i + 1));
+            return;
+        }
+
+        if (!isNonFrozenCollection())
             return;
 
         ComplexColumnData data = row.getComplexColumnData(column);
@@ -1418,12 +1454,18 @@ public class IndexContext
 
         for (Cell<?> cell : data)
         {
-            if (!cell.isTombstone() && !TypeUtil.isIndexableMapEntry(cell, validator))
-                throw new InvalidRequestException(String.format(MAP_ENTRY_OVERSIZE_ERROR_MESSAGE,
-                                                                column.name,
-                                                                getIndexName(),
-                                                                describeOversizedMapEntry(cell)));
+            if (!cell.isTombstone())
+                validateIndexableMapEntry(cell.path().get(0), cell.buffer());
         }
+    }
+
+    private void validateIndexableMapEntry(ByteBuffer key, ByteBuffer value)
+    {
+        if (!TypeUtil.isIndexableMapEntry(key, value, validator))
+            throw new InvalidRequestException(String.format(MAP_ENTRY_OVERSIZE_ERROR_MESSAGE,
+                                                            column.name,
+                                                            getIndexName(),
+                                                            describeOversizedMapEntry(key, value)));
     }
 
     /**
@@ -1445,7 +1487,7 @@ public class IndexContext
      */
     public void validate(DecoratedKey key, Row row, @Nullable ClientState state, @Nullable Boolean validateMaxTermSize)
     {
-        validateIndexableMapEntries(row);
+        validateIndexableMapEntries(key, row);
 
         // Validate the size of the inserted term.
         if (validateMaxTermSize == null)

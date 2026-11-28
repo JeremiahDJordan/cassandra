@@ -313,10 +313,12 @@ public final class SimpleRestriction implements SingleRestriction
         if (isOnToken())
             return false;
 
+        boolean isMapElement = columnsExpression.isMapElementExpression();
         for (Index index : indexes)
         {
-            // an index filtering map entries doesn't serve them (see #isSupportedBy(Index))
-            if (columnsExpression.isMapElementExpression() && index.supportsFilteringOnMapElementExpression())
+            // an index filtering map entries doesn't serve them, and one on the entries of a frozen map serves only
+            // them (see #isSupportedBy(Index))
+            if (isMapElement ? index.supportsFilteringOnMapElementExpression() : index.supportsMapElementExpression())
                 continue;
             if (index.supportsExpression(column, indexedOperator()))
                 return true;
@@ -395,6 +397,11 @@ public final class SimpleRestriction implements SingleRestriction
             // Supports post-filtering only and require ALLOW FILTERING
             if (index.supportsFilteringOnMapElementExpression())
                 return false;
+        }
+        else if (index.supportsMapElementExpression())
+        {
+            // an index on the entries of a frozen map doesn't serve the map as a whole
+            return false;
         }
 
         for (ColumnMetadata column : columns())
