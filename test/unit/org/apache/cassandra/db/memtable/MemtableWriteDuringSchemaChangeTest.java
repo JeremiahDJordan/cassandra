@@ -228,25 +228,26 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
 
     /** A clustering, a set element or a map key with the new field, which a trie memtable keys by its byte-comparable form. */
     @Test
-    public void testWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch() throws Throwable
+    public void testWriteOfAFieldAddedToAType() throws Throwable
     {
-        checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch("frozen<%s>", true, "{a: 1, b: 2, c: 3}",
-                                                              userType("a", 1, "b", 2, "c", 3));
-        checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch("frozen<list<frozen<%s>>>", true, "[{a: 1, b: 2, c: 3}]",
-                                                              list(userType("a", 1, "b", 2, "c", 3)));
-        checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch("frozen<tuple<int, frozen<%s>>>", true, "(5, {a: 1, b: 2, c: 3})",
-                                                              tuple(5, userType("a", 1, "b", 2, "c", 3)));
-        checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch("set<frozen<%s>>", false, "{{a: 1, b: 2, c: 3}}",
-                                                              set(userType("a", 1, "b", 2, "c", 3)));
-        checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch("map<frozen<%s>, int>", false, "{{a: 1, b: 2, c: 3}: 7}",
-                                                              map(userType("a", 1, "b", 2, "c", 3), 7));
+        checkWriteOfAFieldAddedToAType("frozen<%s>", true, "{a: 1, b: 2, c: 3}",
+                                       userType("a", 1, "b", 2, "c", 3));
+        checkWriteOfAFieldAddedToAType("frozen<list<frozen<%s>>>", true, "[{a: 1, b: 2, c: 3}]",
+                                       list(userType("a", 1, "b", 2, "c", 3)));
+        checkWriteOfAFieldAddedToAType("frozen<tuple<int, frozen<%s>>>", true, "(5, {a: 1, b: 2, c: 3})",
+                                       tuple(5, userType("a", 1, "b", 2, "c", 3)));
+        checkWriteOfAFieldAddedToAType("set<frozen<%s>>", false, "{{a: 1, b: 2, c: 3}}",
+                                       set(userType("a", 1, "b", 2, "c", 3)));
+        checkWriteOfAFieldAddedToAType("map<frozen<%s>, int>", false, "{{a: 1, b: 2, c: 3}: 7}",
+                                       map(userType("a", 1, "b", 2, "c", 3), 7));
     }
 
     /**
-     * Writes the given literal without its field c, then the literal before the memtable switch of the ALTER TYPE
-     * that adds c, and reads the second write back as the given value.
+     * Writes the given literal without its field c, then the literal once the ALTER TYPE that adds c is published, and
+     * reads the second write back as the given value. A write can't be built with the new field before: the table is
+     * reloaded before the change is published (see writeBeforeAndAfterTheColumnIsPublished).
      */
-    private void checkWriteOfAFieldAddedToATypeBeforeTheMemtableSwitch(String type, boolean clustering, String literal, Object value) throws Throwable
+    private void checkWriteOfAFieldAddedToAType(String type, boolean clustering, String literal, Object value) throws Throwable
     {
         String udt = createType("CREATE TYPE %s (a int, b int)");
         String column = String.format(type, udt);
@@ -256,7 +257,8 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         {
             createTable("CREATE TABLE %s (pk int, ck " + column + ", x int, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + '\'');
             execute("INSERT INTO %s (pk, ck, x) VALUES (0, " + withoutC + ", 0)");
-            beforeTheMemtableSwitchOf(alter, () -> execute("INSERT INTO %s (pk, ck, x) VALUES (0, " + literal + ", 1)"));
+            execute(alter);
+            execute("INSERT INTO %s (pk, ck, x) VALUES (0, " + literal + ", 1)");
             beforeAndAfterFlush(() -> {
                 assertRows(execute("SELECT ck FROM %s WHERE x = 1 ALLOW FILTERING"), row(value));
                 assertRows(execute("SELECT x FROM %s"), row(0), row(1));
@@ -266,7 +268,8 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
         {
             createTable("CREATE TABLE %s (pk int, ck int, v " + column + ", PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + '\'');
             execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, " + withoutC + ")");
-            beforeTheMemtableSwitchOf(alter, () -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, " + literal + ")"));
+            execute(alter);
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, " + literal + ")");
             beforeAndAfterFlush(() -> {
                 assertRows(execute("SELECT v FROM %s WHERE pk = 0 AND ck = 1"), row(value));
                 assertRows(execute("SELECT ck FROM %s"), row(0), row(1));
@@ -276,14 +279,14 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
 
     /** With a column added in the same schema change, as a node that is behind on the schema can get them. */
     @Test
-    public void testWriteBeforeTheMemtableSwitchOfAChangeOfTheMemtableClass() throws Throwable
+    public void testWriteOfAChangeOfTheMemtableClass() throws Throwable
     {
         String other = memtable.equals("trie") ? "skiplist" : "trie";
         TableMetadata before = createTable();
         TableMetadata after = before.unbuild().addRegularColumn("a", Int32Type.instance).memtable(MemtableParams.get(other)).build();
 
-        beforeTheMemtableSwitchOf(() -> SchemaTestUtil.announceTableUpdate(after),
-                                  () -> execute("INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, 1, 2, 4)"));
+        SchemaTestUtil.announceTableUpdate(after);
+        execute("INSERT INTO %s (pk, ck, a, b, d) VALUES (0, 1, 1, 2, 4)");
 
         assertCurrentMemtableIs(other);
         assertRows(execute("SELECT pk, ck, a, b, d FROM %s"), row(0, 1, 1, 2, 4));
