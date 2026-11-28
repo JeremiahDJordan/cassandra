@@ -429,11 +429,9 @@ public class RowFilterEmptyRangesTest extends CQLTester
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE (a['k1'] = 0 AND b['k1'] = 0) OR (b['k1'] < 1 AND b['k1'] > 2)", "a['k1'] = 0 AND b['k1'] = 0", "b['k1'] = 0 AND a['k1'] = 0");
         // map entry ranges combine with other restrictions on the same map
         assertIsEmptyQuery("SELECT * FROM %s WHERE a['k1'] <= 0 AND a['k1'] >= 0 AND a['k1'] != 0");
-        // Similar cases that don't need simplification because they are forbidden by pre-binding validation
-        assertInvalidMessage("More than one restriction was found for the start bound on a",
-                             "SELECT * FROM %s WHERE a['k1'] > 0 AND a['k1'] < 2 AND a['k1'] > 4 AND a['k1'] < 6 ALLOW FILTERING");
-        assertInvalidMessage("More than one restriction was found for the start bound on a",
-                             "SELECT * FROM %s WHERE (a['k1'] > 0 AND a['k1'] < 2) AND (a['k1'] > 4 AND a['k1'] < 6) ALLOW FILTERING");
+        // several bounds on the same map element aren't checked
+        assertIsNotEmptyQuery("SELECT * FROM %s WHERE a['k1'] > 0 AND a['k1'] < 2 AND a['k1'] > 4 AND a['k1'] < 6");
+        assertIsNotEmptyQuery("SELECT * FROM %s WHERE (a['k1'] > 0 AND a['k1'] < 2) AND (a['k1'] > 4 AND a['k1'] < 6)");
     }
 
     @Test

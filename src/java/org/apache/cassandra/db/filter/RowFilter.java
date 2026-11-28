@@ -2406,15 +2406,13 @@ public class RowFilter
      * Accumulates lower and upper bounds for the expressions for a single cell to detect sets of expressions that are
      * unsatisfiable when combined into a conjunction. For example, {@code x < 0 AND x > 1} is unsatisfiable.
      * </p>
-     * CQL validation forbids more than one lower bound and more than one upper bound on the same column or
-     * map element in a conjunction (e.g. x > 1 AND x >= 2), so there is no need to keep the tightest bound.
+     * CQL validation forbids more than one lower bound and more than one upper bound on the same column in a
+     * conjunction (e.g. x > 1 AND x >= 2), and an equality with other relations on it, so there is no need to keep the
+     * tightest bound. Map elements can have them (e.g. m['k'] > 1 AND m['k'] >= 2); such a cell isn't checked.
      */
     @VisibleForTesting
     static class CellBounds
     {
-        static final String MULTIPLE_LOWER_BOUNDS_MESSAGE = "Unexpected multiple lower bounds on the same cell";
-        static final String MULTIPLE_UPPER_BOUNDS_MESSAGE = "Unexpected multiple upper bounds on the same cell";
-        static final String EQUALITY_WITH_BOUNDS_MESSAGE = "Unexpected equality combined with slice bounds on the same cell";
         static final String UNEXPECTED_OPERATOR_MESSAGE = "Unexpected operator: ";
         // the operators of the expressions whose value is one bound or value of the cell
         static final Set<Operator> OPERATORS = EnumSet.of(Operator.GT, Operator.GTE, Operator.LT, Operator.LTE,
@@ -2425,8 +2423,10 @@ public class RowFilter
         private ByteBuffer upperBound = null;
         private boolean includesLower = true;
         private boolean includesUpper = true;
-        private ByteBuffer eqValue = null; // CQL forbids multiple equalities in a conjunction
+        private ByteBuffer eqValue = null;
         private List<ByteBuffer> neqValues = null;
+        // whether the cell has more than one lower bound, upper bound or equality, which isn't checked
+        private boolean unchecked = false;
 
         @VisibleForTesting
         CellBounds(AbstractType<?> type)
@@ -2440,26 +2440,27 @@ public class RowFilter
             switch (op)
             {
                 case GT:
-                    assert lowerBound == null : MULTIPLE_LOWER_BOUNDS_MESSAGE;
+                    unchecked |= lowerBound != null;
                     lowerBound = value;
                     includesLower = false;
                     break;
                 case GTE:
-                    assert lowerBound == null : MULTIPLE_LOWER_BOUNDS_MESSAGE;
+                    unchecked |= lowerBound != null;
                     lowerBound = value;
                     includesLower = true;
                     break;
                 case LT:
-                    assert upperBound == null : MULTIPLE_UPPER_BOUNDS_MESSAGE;
+                    unchecked |= upperBound != null;
                     upperBound = value;
                     includesUpper = false;
                     break;
                 case LTE:
-                    assert upperBound == null : MULTIPLE_UPPER_BOUNDS_MESSAGE;
+                    unchecked |= upperBound != null;
                     upperBound = value;
                     includesUpper = true;
                     break;
                 case EQ:
+                    unchecked |= eqValue != null;
                     eqValue = value;
                     break;
                 case NEQ:
@@ -2483,11 +2484,7 @@ public class RowFilter
          */
         private boolean isUnsatisfiable()
         {
-            // CQL validation forbids combining an equality with any other relation on the same column or map element
-            // (e.g. x = 2 AND x > 5), so there is no need to check an equality against the slice bounds.
-            assert eqValue == null || (lowerBound == null && upperBound == null) : EQUALITY_WITH_BOUNDS_MESSAGE;
-
-            if (eqValue != null || lowerBound == null || upperBound == null)
+            if (unchecked || eqValue != null || lowerBound == null || upperBound == null)
                 return false;
 
             int cmp = type.compareForCQL(lowerBound, upperBound);
