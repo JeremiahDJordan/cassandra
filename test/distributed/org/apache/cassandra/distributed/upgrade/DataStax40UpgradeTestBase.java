@@ -16,7 +16,10 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.function.Consumer;
+
 import org.apache.cassandra.distributed.UpgradeableCluster;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
@@ -48,9 +51,17 @@ public abstract class DataStax40UpgradeTestBase extends UpgradeTestBase
      */
     protected static UpgradeableCluster.Builder clusterBuilder(int nodes, Version version)
     {
+        return clusterBuilder(nodes, version, config -> {});
+    }
+
+    /**
+     * As {@link #clusterBuilder(int, Version)}, with {@code config} applied to the config of each node.
+     */
+    protected static UpgradeableCluster.Builder clusterBuilder(int nodes, Version version, Consumer<IInstanceConfig> config)
+    {
         return UpgradeableCluster.build(nodes)
                                  .withVersion(version)
-                                 .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL))
+                                 .withConfig(c -> config.accept(c.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)))
                                  // DataStax 4.0's NativeLibrary classes have other method signatures than this build's
                                  .withSharedClasses(name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && AbstractCluster.SHARED_PREDICATE.test(name));
     }
