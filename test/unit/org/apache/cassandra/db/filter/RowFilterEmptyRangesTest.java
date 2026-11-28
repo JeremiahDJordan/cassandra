@@ -98,6 +98,7 @@ public class RowFilterEmptyRangesTest extends CQLTester
         // with multiple expressions in the same column that don't need optimization
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE a >= 0 AND a <= 0");
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE a > 1 AND a < 2");
+        assertIsNotEmptyQuery("SELECT * FROM %s WHERE a BETWEEN 0 AND 1 AND a != 2");
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE a > 1 AND a <= 2");
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE a >= 1 AND a < 2");
         assertIsNotEmptyQuery("SELECT * FROM %s WHERE a >= 1 AND a <= 2");

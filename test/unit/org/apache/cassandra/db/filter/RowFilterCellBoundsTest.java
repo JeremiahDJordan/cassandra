@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.db.filter;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.assertj.core.api.Assertions;
@@ -25,6 +26,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -157,9 +159,11 @@ public class RowFilterCellBoundsTest
         assertIsNotUnsatisfiable(simple(Operator.GT, 1));
         assertIsNotUnsatisfiable();
 
-        // operators other than slices, EQ and NEQ are ignored
+        // operators other than GT, GTE, LT, LTE, EQ and NEQ are ignored
         assertIsNotUnsatisfiable(simple(Operator.CONTAINS, 1), simple(Operator.GT, 1));
         assertIsUnsatisfiable(simple(Operator.GT, 2), simple(Operator.CONTAINS, 1), simple(Operator.LT, 1));
+        assertIsNotUnsatisfiable(notIn(1), simple(Operator.GT, 1));
+        assertIsUnsatisfiable(simple(Operator.GT, 2), notIn(1), simple(Operator.LT, 1));
 
         // counters are not comparable
         assertIsNotUnsatisfiable(counter(Operator.GT, 2), counter(Operator.LT, 1));
@@ -179,7 +183,7 @@ public class RowFilterCellBoundsTest
     {
         for (Operator op : Operator.values())
         {
-            if (op.isSlice() || op == Operator.EQ || op == Operator.NEQ)
+            if (RowFilter.CellBounds.OPERATORS.contains(op))
                 continue;
 
             Assertions.assertThatThrownBy(() -> new RowFilter.CellBounds(Int32Type.instance).add(op, ByteBufferUtil.bytes(1)))
@@ -198,6 +202,12 @@ public class RowFilterCellBoundsTest
     private static RowFilter.Expression simple(Operator operator, int value)
     {
         return new RowFilter.SimpleExpression(regularColumn, operator, ByteBufferUtil.bytes(value), null, null);
+    }
+
+    private static RowFilter.Expression notIn(Integer... values)
+    {
+        ByteBuffer value = ListType.getInstance(Int32Type.instance, false).decompose(Arrays.asList(values));
+        return new RowFilter.SimpleExpression(regularColumn, Operator.NOT_IN, value, null, null);
     }
 
     private static RowFilter.Expression counter(Operator operator, long value)
