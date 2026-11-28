@@ -714,6 +714,9 @@ Upgrading
       coordinators, the partition-restricted queries they count as strict (such as those with several restrictions on
       one collection column), the queries with an IN restriction, and the rows that their range reads fetch again from
       a partition after a short read.
+    - If a node crashes while it applies a schema change that replaces a storage-attached index with a new index of
+      the same name, the new index can use the files of the earlier one on that node after the restart. Run
+      nodetool rebuild_index <keyspace> <table> <index> for that index on that node.
     - The coordinator caches the candidate rows of the replicas to filter them (replica filtering protection).
       Queries over several partitions, and queries without a limit or page size, cache whole partitions before
       filtering them, as in Apache Cassandra, and so do partition-restricted queries with GROUP BY, whatever they
