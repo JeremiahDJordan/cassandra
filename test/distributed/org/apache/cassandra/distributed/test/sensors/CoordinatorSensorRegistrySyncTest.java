@@ -98,6 +98,9 @@ public class CoordinatorSensorRegistrySyncTest extends TestBaseImpl
     {
         String tbl = "tbl_write_sync";
         cluster.schemaChange(withKeyspace("CREATE TABLE IF NOT EXISTS %s." + tbl + " (pk int PRIMARY KEY, v1 text)"));
+        // every node coordinates its own writes to system_auth.roles at startup
+        double coordinatorWriteCostBefore = cluster.get(1).callOnInstance(() -> registryValueOnNode(null, Type.WRITE_COST));
+        double replicaWriteCostBefore = cluster.get(2).callOnInstance(() -> registryValueOnNode(null, Type.WRITE_COST));
 
         AtomicReference<double[]> coordinatorRef = new AtomicReference<>();
         cluster.get(1).acceptsOnInstance(
@@ -130,13 +133,13 @@ public class CoordinatorSensorRegistrySyncTest extends TestBaseImpl
         Assertions.assertThat((long) (coordinator[0] / perReplicaWb))
                   .describedAs("coordinator WRITE_BYTES must equal per-replica value * NODES_COUNT")
                   .isEqualTo(NODES_COUNT);
-        // WRITE_COST is only computed on the coordinator — replicas have no WRITE_COST in their registry
+        // WRITE_COST is only computed on the coordinator
         Assertions.assertThat(replica[1])
-                  .describedAs("WRITE_COST must be zero on replicas (only computed at coordinator)")
-                  .isEqualTo(0D);
+                  .describedAs("WRITE_COST must not change on replicas (only computed at coordinator)")
+                  .isEqualTo(replicaWriteCostBefore);
         Assertions.assertThat(coordinator[1])
-                  .describedAs("coordinator WRITE_COST must be positive")
-                  .isGreaterThan(0D);
+                  .describedAs("coordinator WRITE_COST must grow with the write")
+                  .isGreaterThan(coordinatorWriteCostBefore);
     }
 
     /**
