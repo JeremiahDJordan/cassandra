@@ -32,6 +32,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.utils.CassandraVersion;
 
 /**
@@ -48,6 +49,12 @@ public class UpgradeMigrationListener implements ChangeListener
     private static final Logger logger = LoggerFactory.getLogger(UpgradeMigrationListener.class);
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
+        if (next.epoch.isAfter(Epoch.FIRST) && Election.instance.isMigrating())
+        {
+            logger.info("Enacted epoch {}, marking in progress migration complete", next.epoch);
+            Election.instance.migrated();
+        }
+
         // the initialization commits after Epoch.FIRST, and a node in gossip mode may apply it from a snapshot; system.local
         // gets the node id only if it holds the node's pre-upgrade host id, not when the log is replayed at startup or a
         // new node catches up, as the node at the broadcast address may be another one

@@ -32,6 +32,7 @@ import accord.utils.Invariants;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -43,6 +44,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.VerboseMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -294,12 +296,11 @@ public class LogState
 
         public void doVerb(Message<LogState> message) throws IOException
         {
-            // If another node (CMS or otherwise) is sending log notifications then
-            // we can infer that the post-upgrade enablement of CMS has completed
-            if (ClusterMetadataService.instance().isMigrating())
+            if (Election.isGossipModeNonMember(ClusterMetadata.current(), message.from()))
             {
-                logger.info("Received metadata log notification from {}, marking in progress migration complete", message.from());
-                ClusterMetadataService.instance().migrated();
+                logger.warn("Ignoring metadata log notification from {}, which is not a joined node of this cluster", message.from());
+                MessagingService.instance().respondWithFailure(RequestFailureReason.UNKNOWN, message);
+                return;
             }
 
             log.append(message.payload);

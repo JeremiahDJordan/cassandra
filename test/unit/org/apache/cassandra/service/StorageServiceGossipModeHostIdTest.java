@@ -109,7 +109,7 @@ public class StorageServiceGossipModeHostIdTest
         return setGossipModeMetadataFromStates(states);
     }
 
-    private static ClusterMetadata setGossipModeMetadataFromStates(Map<InetAddressAndPort, EndpointState> states)
+    public static ClusterMetadata setGossipModeMetadataFromStates(Map<InetAddressAndPort, EndpointState> states)
     {
         ClusterMetadata metadata = GossipHelper.fromEndpointStates(states, DatabaseDescriptor.getPartitioner(), DistributedSchema.empty());
         LocalLog log = LocalLog.logSpec()
@@ -129,7 +129,7 @@ public class StorageServiceGossipModeHostIdTest
         return ClusterMetadata.current();
     }
 
-    private static EndpointState gossipState(InetAddressAndPort endpoint, UUID hostId)
+    public static EndpointState gossipState(InetAddressAndPort endpoint, UUID hostId)
     {
         return gossipState(endpoint, hostId, 1);
     }
