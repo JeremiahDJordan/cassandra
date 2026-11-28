@@ -180,6 +180,22 @@ public class UserType extends TupleType implements SchemaElement
                             fieldSecurityLabels);
     }
 
+    /**
+     * The definition of this type in another keyspace, whose fields refer to the given types of that keyspace.
+     */
+    public UserType withNewKeyspace(String newKeyspace, Iterable<UserType> newKeyspaceTypes)
+    {
+        return new UserType(newKeyspace,
+                            name,
+                            fieldNames,
+                            subTypes().stream().map(t -> t.withUpdatedUserTypes(newKeyspaceTypes)).collect(ImmutableList.toImmutableList()),
+                            true,
+                            comment,
+                            securityLabel,
+                            fieldComments,
+                            fieldSecurityLabels);
+    }
+
     @Override
     public boolean isUDT()
     {

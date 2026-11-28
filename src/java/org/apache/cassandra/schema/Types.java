@@ -322,14 +322,7 @@ public final class Types implements Iterable<UserType>
 
         for (UserType originalType : getTypesOrderedByDependencies())
         {
-            UserType type = new UserType(newKeyspace,
-                                         originalType.name,
-                                         originalType.fieldNames(),
-                                         originalType.fieldTypes()
-                                                     .stream()
-                                                     .map(t -> t.withUpdatedUserTypes(updatedTypes.values()))
-                                                     .collect(ImmutableList.toImmutableList()),
-                                         true);
+            UserType type = originalType.withNewKeyspace(newKeyspace, updatedTypes.values());
 
             updatedTypes.put(type.name, type);
         }

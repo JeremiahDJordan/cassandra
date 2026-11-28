@@ -30,6 +30,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
@@ -84,6 +85,26 @@ public class KeyspaceMetadataTest extends CQLTester
                     " v " + type2 + "," +
                     " v2 frozen<tuple<int, " + type1 + ">>," +
                     " v3 frozen<set<" + type1 + ">>, PRIMARY KEY (pk, c))");
+
+        KeyspaceMetadata ksMetadata = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+
+        checkKeyspaceRenaming(ksMetadata, NEW_KEYSPACE);
+    }
+
+    @Test
+    public void testRenameWithTypeCommentsAndSecurityLabels()
+    {
+        String type1 = createType("CREATE TYPE %s (a int, b int)");
+        String type2 = createType("CREATE TYPE %s (x frozen<" + type1 + ">, b int)");
+        for (String type : new String[]{ type1, type2 })
+        {
+            schemaChange(String.format("COMMENT ON TYPE %s.%s IS 'type comment'", KEYSPACE, type));
+            schemaChange(String.format("SECURITY LABEL ON TYPE %s.%s IS 'type label'", KEYSPACE, type));
+            schemaChange(String.format("COMMENT ON FIELD %s.%s.b IS 'field comment'", KEYSPACE, type));
+            schemaChange(String.format("SECURITY LABEL ON FIELD %s.%s.b IS 'field label'", KEYSPACE, type));
+        }
+
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v " + type2 + ")");
 
         KeyspaceMetadata ksMetadata = Schema.instance.getKeyspaceMetadata(KEYSPACE);
 
@@ -247,6 +268,15 @@ public class KeyspaceMetadataTest extends CQLTester
             assertEquals(keyspace, updatedUserType.keyspace);
             assertEquals(originalUserType.name, updatedUserType.name);
             assertEquals(originalUserType.fieldNames(), updatedUserType.fieldNames());
+            assertEquals(originalUserType.comment, updatedUserType.comment);
+            assertEquals(originalUserType.securityLabel, updatedUserType.securityLabel);
+            for (FieldIdentifier field : originalUserType.fieldNames())
+            {
+                assertEquals(originalUserType.fieldComment(field), updatedUserType.fieldComment(field));
+                assertEquals(originalUserType.fieldSecurityLabel(field), updatedUserType.fieldSecurityLabel(field));
+            }
+            for (int i = 0; i < originalUserType.size(); i++)
+                checkKeyspaceRenamingForType(keyspace, newTypes, originalUserType.fieldType(i), updatedUserType.fieldType(i));
         }
         else if (originalType.referencesUserTypes())
         {
