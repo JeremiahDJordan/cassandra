@@ -108,6 +108,7 @@ import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -297,6 +298,21 @@ public class ReadCommandTest
                                     metadata14);
 
         LocalSessionAccessor.startup();
+    }
+
+    @Test
+    public void testDeserializedReadWithoutSyntheticColumnsKeepsTableMetadata() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2);
+        ReadCommand command = Util.cmd(cfs, Util.dk("key")).build();
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            ReadCommand.serializer.serialize(command, out, MessagingService.current_version);
+            try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+            {
+                assertSame(Schema.instance.getTableMetadata(cfs.metadata.id), ReadCommand.serializer.deserialize(in, MessagingService.current_version).metadata());
+            }
+        }
     }
 
     /**
