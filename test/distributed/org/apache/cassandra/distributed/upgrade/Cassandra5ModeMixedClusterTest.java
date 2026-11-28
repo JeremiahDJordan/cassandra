@@ -16,10 +16,12 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -30,6 +32,7 @@ import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
@@ -48,7 +51,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * A node of this build in storage_compatibility_mode CASSANDRA_5 beside an Apache node: messaging version 13, Apache's
- * schema tables, equal schema versions, and batches, repair and analyzed index reads across both kinds of node.
+ * schema tables, equal schema versions, and batches, hints, repair and analyzed index reads across both kinds of node.
  */
 public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
 {
@@ -142,6 +145,40 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
                 cluster.get(node).nodetoolResult("repair", "-full", KEYSPACE).asserts().success();
                 assertEquals(1, cluster.get(3 - node).executeInternal(withKeyspace("SELECT ck FROM %s.tbl WHERE pk = ?"), pk).length);
             }
+        }
+    }
+
+    @Test
+    public void testHintToApacheNodeBehindOnTableCreation() throws Throwable
+    {
+        try (UpgradeableCluster cluster = startCluster(2,
+                                                       config -> {
+                                                           if (config.num() == 2)
+                                                               config.set("storage_compatibility_mode", "CASSANDRA_5");
+                                                       },
+                                                       apacheVersion(), CURRENT_VERSION))
+        {
+            IUpgradeableInstance apache = cluster.get(1);
+            IUpgradeableInstance mode = cluster.get(2);
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"), false, mode);
+            assertSchemaAgreement(cluster);
+
+            // the Apache node doesn't get the new table, and misses a write to it, which the mode node hints
+            IMessageFilters.Filter noSchema = cluster.filters().verbs(Verb.SCHEMA_PUSH_REQ.id, Verb.SCHEMA_PULL_REQ.id).drop();
+            mode.coordinator().execute(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"), ONE);
+            IMessageFilters.Filter noWrites = cluster.filters().verbs(Verb.MUTATION_REQ.id).from(2).to(1).drop();
+            mode.coordinator().execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"), ONE);
+            UUID apacheHostId = (UUID) apache.executeInternal("SELECT host_id FROM system.local")[0][0];
+            await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) mode).callOnInstance(() -> HintsService.instance.getTotalHintsSize(apacheHostId)) > 0);
+            noWrites.off();
+
+            mode.logs().watchFor(Duration.ofMinutes(1), "Not delivering hints to endpoint");
+            assertTrue(((IInvokableInstance) mode).callOnInstance(() -> HintsService.instance.getTotalHintsSize(apacheHostId)) > 0);
+
+            noSchema.off();
+            apache.nodetoolResult("resetlocalschema").asserts().success();
+            assertSchemaAgreement(cluster);
+            await().atMost(1, TimeUnit.MINUTES).until(() -> apache.executeInternal(withKeyspace("SELECT v FROM %s.tbl WHERE pk = 1")).length == 1);
         }
     }
 
