@@ -59,6 +59,7 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.schema.MockSchema;
@@ -560,6 +561,29 @@ public class MessagingServiceTest
         // hintRecorder should not see any ECHO_REQ messages
         sendMessages(numOfMessages, Verb.ECHO_REQ);
         assertEquals(0, hintSink.count);
+    }
+
+    @Test
+    public void testRespondWithFailureCarriesRequestVerb() throws UnknownHostException
+    {
+        Message<NoPayload> request = Message.builder(Verb.MUTATION_REQ, noPayload).from(InetAddressAndPort.getByName("127.0.0.253")).build();
+        List<Message<?>> sent = new ArrayList<>();
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
+            sent.add(message);
+            return false;
+        });
+        try
+        {
+            MessagingService.instance().respondWithFailure(RequestFailureReason.REPLICA_BEHIND_SCHEMA, request);
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.clear();
+        }
+
+        assertEquals(1, sent.size());
+        assertEquals(Verb.FAILURE_RSP, sent.get(0).verb());
+        assertEquals(Verb.MUTATION_REQ.name(), sent.get(0).header.params().get(ParamType.REQUEST_VERB_NAME));
     }
 
     public static class TestMessagingMetrics extends MessagingMetrics {}
