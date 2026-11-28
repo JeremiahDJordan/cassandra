@@ -56,6 +56,7 @@ public class ClusterMetadataSingleNodeUpgradeTest extends UpgradeTestBase
             {
                 assertTrue(e.getMessage().contains("Unknown keyspace system_cluster_metadata"));
             }
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             ((IInvokableInstance) cluster.get(1)).callOnInstance(() -> StorageService.instance.getRangeToAddressMap("system_cluster_metadata").isEmpty());
             // make sure we can execute transformations:

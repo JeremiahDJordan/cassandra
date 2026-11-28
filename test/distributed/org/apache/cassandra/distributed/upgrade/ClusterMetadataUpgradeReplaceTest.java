@@ -52,6 +52,7 @@ public class ClusterMetadataUpgradeReplaceTest extends UpgradeTestBase
             }
             assertCassandra5Mode(cluster.get(3));
 
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
         }).run();
     }

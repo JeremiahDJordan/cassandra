@@ -60,6 +60,7 @@ public class ClusterMetadataUpgradeHostIdTest extends UpgradeTestBase
             for (int i = 1; i <= 3; i++)
                 assertEquals(expectedUUIDs, getHostIds(cluster, i));
 
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
 
             Map<InetAddressAndPort, UUID> postUpgradeUUIDs = new HashMap<>(getHostIds(cluster, 1));

@@ -44,6 +44,7 @@ public class ClusterMetadataUpgradeCleanupPreInitializeTest extends UpgradeTestB
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).executeInternal("INSERT INTO system.local_metadata_log (epoch, kind) VALUES (1, 0)");
             cluster.get(1).flush("system");
             cluster.get(1).shutdown().get();

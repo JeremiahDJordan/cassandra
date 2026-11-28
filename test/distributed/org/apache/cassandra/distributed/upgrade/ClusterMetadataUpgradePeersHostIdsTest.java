@@ -69,6 +69,7 @@ public class ClusterMetadataUpgradePeersHostIdsTest extends UpgradeTestBase
             }
 
             // initialize the CMS and fetch new ids from the ClusterMetadata Directory
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             Map<InetAddressAndPort, UUID> postUpgradeIDs = getHostIdsFromClusterMetadata(cluster.get(1));
 

@@ -54,6 +54,7 @@ public class ClusterMetadataUpgradeDC2InitializeTest extends UpgradeTestBase
             });
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             // Run cms initialize on the node in dc2 (node 2) instead of dc1.
             cluster.get(2).nodetoolResult("cms", "initialize").asserts().success();
 

@@ -62,6 +62,15 @@ public class ClusterMetadataUpgradeHibernateTest extends UpgradeTestBase
             cluster.forEach(i -> checkPlacements(i, true));
             assertTrue(hibernating(cluster.get(1), "127.0.0.3"));
             cluster.forEach(i -> checkPlacements(i, true));
+            restartThroughUpgradingToNone(cluster,
+                                          node -> {
+                                              if (node.config().num() == 3)
+                                                  withProperty(CassandraRelevantProperties.JOIN_RING, false, node::startup);
+                                              else
+                                                  node.startup();
+                                          },
+                                          1, 2, 3);
+            assertTrue(hibernating(cluster.get(1), "127.0.0.3"));
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             assertTrue(hibernating(cluster.get(1), "127.0.0.3"));
             cluster.forEach(i -> checkPlacements(i, true));
@@ -98,6 +107,8 @@ public class ClusterMetadataUpgradeHibernateTest extends UpgradeTestBase
             checkPlacements(cluster.get(1), false);
             checkPlacements(cluster.get(2), false);
             // 127.0.0.3 should have been ignored on upgrade:
+            assertFalse(hibernating(cluster.get(1), "127.0.0.3"));
+            restartThroughUpgradingToNone(cluster);
             assertFalse(hibernating(cluster.get(1), "127.0.0.3"));
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             assertFalse(hibernating(cluster.get(1), "127.0.0.3"));

@@ -71,6 +71,14 @@ public class ClusterMetadataUpgradeJoinRingTest extends UpgradeTestBase
             useCassandra5Mode(cluster.get(4));
             withProperty(CassandraRelevantProperties.JOIN_RING, false, () -> cluster.get(4).startup());
             assertCassandra5Mode(cluster.get(4));
+            restartThroughUpgradingToNone(cluster,
+                                          node -> {
+                                              if (node.config().num() == 4)
+                                                  withProperty(CassandraRelevantProperties.JOIN_RING, false, node::startup);
+                                              else
+                                                  node.startup();
+                                          },
+                                          1, 2, 3, 4);
             checkGossipinfo(cluster, false);
             checkPlacements(cluster.get(1), "127.0.0.4", false);
 

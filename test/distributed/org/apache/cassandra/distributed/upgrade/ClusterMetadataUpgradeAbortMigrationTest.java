@@ -40,6 +40,7 @@ public class ClusterMetadataUpgradeAbortMigrationTest extends UpgradeTestBase
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             cluster.filters().verbs(Verb.TCM_INIT_MIG_RSP.id,
                                     Verb.TCM_ABORT_MIG.id).drop();
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();

@@ -65,6 +65,7 @@ public class ClusterMetadataUpgradeInconsistentPeersV2Test extends UpgradeTestBa
             // The system_cluster_metadata keyspace shouldn't be created until the CMS is intialized
             assertNoMetaKeyspace(cluster);
 
+            restartThroughUpgradingToNone(cluster);
             cluster.get(3).nodetoolResult("cms", "initialize").asserts().success();
 
             // post-initialization, the replication params for system_cluster_metadata should be RF 1 in the DC of the

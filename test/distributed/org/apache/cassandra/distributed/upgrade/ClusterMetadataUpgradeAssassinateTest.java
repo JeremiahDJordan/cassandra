@@ -46,6 +46,7 @@ public class ClusterMetadataUpgradeAssassinateTest extends UpgradeTestBase
         .runAfterClusterUpgrade((cluster) -> {
             checkPlacements(cluster.get(1), false);
             checkPlacements(cluster.get(2), false);
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             checkPlacements(cluster.get(1), false);
             checkPlacements(cluster.get(2), false);
