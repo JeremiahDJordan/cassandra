@@ -188,6 +188,14 @@ public class UpdateTest extends CQLTester
     }
 
     @Test
+    public void testUpdateWithUnquotedColumnNameStartingWithDigit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertInvalidSyntaxMessage("mismatched character 'M'",
+                                   "UPDATE %s SET 9AMu = 2, v = 1 WHERE k = 1");
+    }
+
+    @Test
     public void testUpdateWithContainsAndContainsKey() throws Throwable
     {
         createTable("CREATE TABLE %s (a int, b frozen<map<int, int>>, c int, primary key (a, b))");
