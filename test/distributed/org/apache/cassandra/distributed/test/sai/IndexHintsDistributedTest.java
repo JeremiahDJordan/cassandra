@@ -18,23 +18,23 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
-import net.bytebuddy.ByteBuddy;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
-import net.bytebuddy.implementation.MethodDelegation;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
-import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.IndexMetadata;
 
-import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
-import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -45,60 +45,24 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 public class IndexHintsDistributedTest extends TestBaseImpl
 {
     private static final int NUM_REPLICAS = 2;
-    private static final int RF = 2;
 
     /**
-     * Test that index hints are accepted in clusters with all nodes in DS 12.
+     * Index hints are accepted with every node on the current version, and reach the other node: with RF 1, each read
+     * reads half of the rows from it, and node 2 decodes the hints of the reads of node 1. {@code QueryOptionsPeerGateTest}
+     * checks their refusal for nodes on earlier versions.
      */
     @Test
-    public void testIndexHintsWithAllDS12() throws Throwable
+    public void testIndexHintsWithCurrentVersion() throws Throwable
     {
-        CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.setInt(MessagingService.VERSION_DS_12);
-
         try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(),
-                                    RF))
+                                           .start(), 1))
         {
-            // null indicates that the query should succeed
-            testSelectWithIndexHints(cluster, null);
+            testSelectWithIndexHints(cluster);
         }
     }
 
-    /**
-     * Test that index hints are rejected in clusters with all nodes below DS 12.
-     */
-    @Test
-    public void testIndexHintsWithAllDS11() throws Throwable
-    {
-        CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.setInt(MessagingService.VERSION_DS_11);
-
-        try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), RF))
-        {
-            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below DS 12.");
-        }
-    }
-
-    /**
-     * Test that index hints are rejected in clusters with some nodes below DS 12.
-     */
-    @Test
-    public void testIndexHintsWithMixedDS11AndDS12() throws Throwable
-    {
-        assert CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt() >= MessagingService.VERSION_DS_12;
-
-        try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
-                                           .withInstanceInitializer(BB::install)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).with(NATIVE_PROTOCOL))
-                                           .start(), RF))
-        {
-            testSelectWithIndexHints(cluster, "Index hints are not supported in clusters below DS 12.");
-        }
-    }
-
-    private static void testSelectWithIndexHints(Cluster cluster, String expectedErrorMessage) throws Throwable
+    private static void testSelectWithIndexHints(Cluster cluster) throws Throwable
     {
         // create a schema with various indexes in the same column, so we can provide hints to select between them
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v text)"));
@@ -118,52 +82,59 @@ public class IndexHintsDistributedTest extends TestBaseImpl
         Object[][] eqRows = new Object[][]{ row(1, "apple") }; // without analyzer
         Object[][] matchRows = new Object[][]{ row(1, "apple"), row(0, "apple banana") }; // with analyzer
 
+        Set<String> received = recordReceivedHints(cluster);
         beforeAndAfterFlush(cluster, KEYSPACE, () -> {
             // test included indexes
-            assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {legacy_idx}", eqRows);
-            assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {non_analyzed_sai_idx}", eqRows);
-            assertSelect(cluster, expectedErrorMessage, select + " WITH included_indexes = {analyzed_sai_idx}", matchRows);
+            assertSelect(cluster, received, select + " WITH included_indexes = {legacy_idx}",
+                         "included [legacy_idx] excluded []", eqRows);
+            assertSelect(cluster, received, select + " WITH included_indexes = {non_analyzed_sai_idx}",
+                         "included [non_analyzed_sai_idx] excluded []", eqRows);
+            assertSelect(cluster, received, select + " WITH included_indexes = {analyzed_sai_idx}",
+                         "included [analyzed_sai_idx] excluded []", matchRows);
 
             // test excluded indexes
-            assertSelect(cluster, expectedErrorMessage, select + " WITH excluded_indexes = {legacy_idx, non_analyzed_sai_idx}", matchRows);
-            assertSelect(cluster, expectedErrorMessage, select + " ALLOW FILTERING WITH excluded_indexes = {*}", eqRows);
+            assertSelect(cluster, received, select + " WITH excluded_indexes = {legacy_idx, non_analyzed_sai_idx}",
+                         "included [] excluded [legacy_idx, non_analyzed_sai_idx]", matchRows);
+            assertSelect(cluster, received, select + " ALLOW FILTERING WITH excluded_indexes = {*}",
+                         "included [] excluded [analyzed_sai_idx, legacy_idx, non_analyzed_sai_idx]", eqRows);
         });
     }
 
-    private static void assertSelect(Cluster cluster, String expectedErrorMessage, String select, Object[]... expectedRows)
+    /**
+     * Records the index hints that node 2 decodes from the range reads of node 1, as "included [...] excluded [...]".
+     */
+    private static Set<String> recordReceivedHints(Cluster cluster)
     {
-        for (int i = 1; i <= cluster.size(); i++)
-        {
-            ICoordinator coordinator = cluster.coordinator(i);
-            if (expectedErrorMessage == null)
-                assertRows(coordinator.execute(select, ConsistencyLevel.ONE), expectedRows);
-            else
-                Assertions.assertThatThrownBy(() -> coordinator.execute(select, ConsistencyLevel.ONE))
-                          .hasMessageContaining(expectedErrorMessage);
-        }
+        Set<String> received = ConcurrentHashMap.newKeySet();
+        cluster.filters()
+               .verbs(Verb.RANGE_REQ.id, Verb.MULTI_RANGE_REQ.id)
+               .from(1)
+               .to(2)
+               .messagesMatching((from, to, message) -> {
+                   received.add(cluster.get(to).callOnInstance(() -> {
+                       IndexHints hints = ((ReadCommand) Instance.deserializeMessage(message).payload).rowFilter().indexHints;
+                       return "included " + names(hints.included) + " excluded " + names(hints.excluded);
+                   }));
+                   return false;
+               })
+               .drop();
+        return received;
     }
 
-    /**
-     * Injection to set the current version of the first cluster node to DS 11.
-     */
-    public static class BB
+    private static Set<String> names(Set<IndexMetadata> indexes)
     {
-        public static void install(ClassLoader classLoader, int node)
-        {
-            if (node == 1)
-            {
-                new ByteBuddy().rebase(MessagingService.class)
-                               .method(named("currentVersion"))
-                               .intercept(MethodDelegation.to(BB.class))
-                               .make()
-                               .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            }
-        }
+        Set<String> names = new TreeSet<>();
+        for (IndexMetadata index : indexes)
+            names.add(index.name);
+        return names;
+    }
 
-        @SuppressWarnings("unused")
-        public static MessagingService.Version currentVersion()
-        {
-            return MessagingService.Version.VERSION_DS_11;
-        }
+    private static void assertSelect(Cluster cluster, Set<String> received, String select, String expectedHints,
+                                     Object[]... expectedRows)
+    {
+        received.clear();
+        for (int i = 1; i <= cluster.size(); i++)
+            assertRows(cluster.coordinator(i).execute(select, ConsistencyLevel.ONE), expectedRows);
+        Assertions.assertThat(received).as(select).containsExactly(expectedHints);
     }
 }
