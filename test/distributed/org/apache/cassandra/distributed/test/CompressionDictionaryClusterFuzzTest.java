@@ -163,8 +163,10 @@ public class CompressionDictionaryClusterFuzzTest extends TestBaseImpl
     @Test
     public void fuzz() throws IOException
     {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
         try (Cluster cluster = Cluster.build(NODES)
                                       .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                        .set("storage_compatibility_mode", "NONE")
                                                         .set("compression_dictionary_cache_size", DEFAULT_DICTIONARY_CACHE_SIZE)
                                                         .set("compression_dictionary_cache_expire", DEFAULT_DICTIONARY_CACHE_EXPIRE)
                                                         .set("compression_dictionary_refresh_initial_delay", c.num() == REFRESHING_NODE ? "5s" : "1h")

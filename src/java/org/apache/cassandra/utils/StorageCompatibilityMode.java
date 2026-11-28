@@ -53,7 +53,7 @@ public enum StorageCompatibilityMode
     /**
      * Similar to CASSANDRA_4.
      * The new features in 6.0 are
-     * - ZSTD dictionary-based compression. Once SSTables are compressed with dictionary, they cannot be rolled back.
+     * - ZSTD dictionary-based compression, which is refused in this mode and the others before 6.0.
      * Commit log, hints and batchlog are written at the Cassandra 5.0 messaging version, and the system_schema tables
      * have the Cassandra 5.0 columns, without fast_path and with auto_repair only if
      * {@link org.apache.cassandra.config.CassandraRelevantProperties#AUTOREPAIR_ENABLE} is set.

@@ -62,8 +62,10 @@ public class DictionaryCompressionStreamingTest extends TestBaseImpl
 
     private static void testRepair(boolean streamEntireSSTables, boolean subrange) throws Exception
     {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(2)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK)
+                                                                       .set("storage_compatibility_mode", "NONE")
                                                                        .set("flush_compression", "table")
                                                                        .set("stream_entire_sstables", streamEntireSSTables))
                                            .start()))

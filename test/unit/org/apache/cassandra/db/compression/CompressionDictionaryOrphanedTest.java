@@ -24,11 +24,13 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compression.CompressionDictionary.LightweightCompressionDictionary;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetool;
@@ -46,6 +48,8 @@ public class CompressionDictionaryOrphanedTest extends CQLTester
     {
         requireNetwork();
         startJMXServer();
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Test

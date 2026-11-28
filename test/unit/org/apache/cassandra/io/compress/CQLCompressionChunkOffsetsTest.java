@@ -33,6 +33,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.CompressionDictionaryHelper;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -43,6 +44,8 @@ public class CQLCompressionChunkOffsetsTest extends CQLTester
     public static void setUpClass()
     {
         CQLTester.setUpClass();
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Before

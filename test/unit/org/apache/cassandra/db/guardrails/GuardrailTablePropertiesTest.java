@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableSet;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.GuardrailsOptions;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -44,6 +45,7 @@ import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertEquals;
@@ -228,6 +230,32 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         createView.validate(userClientState);
         createView.apply(ClusterMetadata.current());
         assertFalse(createView.cql(), createView.cql().contains("memtable = {"));
+    }
+
+    /** An ignored compression option is removed before the storage compatibility mode refuses a dictionary compressor. */
+    @Test
+    public void testIgnoredDictionaryCompression() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+        try
+        {
+            guardrails().setTablePropertiesDisallowed(Collections.emptySet());
+            guardrails().setTablePropertiesIgnored("compression");
+            String dictionary = "compression = {'class': 'ZstdDictionaryCompressor', 'training_min_frequency': '1d'}";
+
+            AtomicReference<String> table = new AtomicReference<>();
+            assertWarns(() -> table.set(createTableWithProperties("WITH " + dictionary)), "[compression]");
+            assertFalse(getCurrentColumnFamilyStore().metadata().params.compression.isDictionaryCompressionEnabled());
+            assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH %s", keyspace(), table.get(), dictionary)), "[compression]");
+
+            assertWarns(() -> createViewWithProperties("WITH " + dictionary), "[compression]");
+            assertWarns(() -> alterViewWithProperties(dictionary), "[compression]");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

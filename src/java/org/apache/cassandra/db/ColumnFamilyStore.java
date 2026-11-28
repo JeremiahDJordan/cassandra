@@ -654,6 +654,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             CompressionParams params = CompressionParams.fromMap(opts);
             params.validate();
+            params.validateStorageCompatibility();
 
             TableMetadata orig = metadata();
             metadata.setLocalOverrides(orig.unbuild().compression(params).epoch(orig.epoch).build());

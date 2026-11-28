@@ -18,7 +18,11 @@
 
 package org.apache.cassandra.db.guardrails;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class GuardrailUnsetTrainingMinFrequencyTest extends GuardrailTester
 {
@@ -36,6 +40,13 @@ public class GuardrailUnsetTrainingMinFrequencyTest extends GuardrailTester
     public GuardrailUnsetTrainingMinFrequencyTest()
     {
         super(Guardrails.unsetTrainingMinFrequency);
+    }
+
+    @BeforeClass
+    public static void setUpStorageCompatibilityMode()
+    {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Test

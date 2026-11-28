@@ -71,8 +71,10 @@ public class CompressionDictionaryBackgroundTasksTest extends TestBaseImpl
     @Test
     public void shutdownWhileStoring() throws Throwable
     {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(2)
-                                           .withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "5m"))
+                                           .withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "5m")
+                                                             .set("storage_compatibility_mode", "NONE"))
                                            .start()))
         {
             prepareTable(cluster, 2);
@@ -231,6 +233,7 @@ public class CompressionDictionaryBackgroundTasksTest extends TestBaseImpl
         Cluster cluster = init(Cluster.build(1)
                                       .withInstanceInitializer(slowOpeningOfKeyspaceWithDictionaries ? BB::installWithSlowOpening : BB::install)
                                       .withConfig(c -> c.set("disk_failure_policy", "ignore")
+                                                        .set("storage_compatibility_mode", "NONE")
                                                         .set("compression_dictionary_refresh_initial_delay", "1s")
                                                         .set("compression_dictionary_refresh_interval", "1s"))
                                       .start());

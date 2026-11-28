@@ -321,6 +321,10 @@ Upgrading
       in system.paxos, such as from before the switch to HCD_1.
     - In CASSANDRA_4 and HCD_1, new column masks are refused: Cassandra 4.1 and HCD 1 have none. Drop the masks of
       existing tables before rolling back to those versions, which read the masked columns unmasked.
+    - In CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2, ZstdDictionaryCompressor is refused: as a compression option of
+      CREATE or ALTER TABLE and MATERIALIZED VIEW, as the default compression of new tables and views, as the
+      compression CREATE TABLE LIKE copies, and as a local compression override through JMX. Cassandra 4.x and 5.0
+      and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that uses it.
     - Nodes upgraded from Cassandra 5.0 or DataStax 5.0 keep their host ids until `nodetool cms initialize`, which
       gives each node a host id derived from its node id, and auto-repair moves the node's history and priority to
       it then. Pause auto-repair on every node first, for each repair type it runs
