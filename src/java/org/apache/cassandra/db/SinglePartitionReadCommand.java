@@ -299,6 +299,9 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                       RowFilter rowFilter,
                                                       ClusteringIndexFilter clusteringIndexFilter)
     {
+        if (table.indexes.isEmpty() || rowFilter.isEmpty())
+            return null;
+
         // We can skip the indexes if the query is for a specific set of primary keys, there is no ordering,
         // and there are no hints telling us otherwise. But not if the row filter isn't strict: without an index, the
         // replicas would apply it strictly, each to its own data, and miss the rows whose columns are on different
@@ -311,7 +314,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             && !rowFilter.hasOrdering()
             && rowFilter.isStrict()
             && !rowFilter.requiresIndex()
-            && rowFilter.expressions().stream().noneMatch(RowFilter.Expression::isCustom)
+            && !rowFilter.hasCustomExpression()
             && !rowFilter.requiresIndexBelowDS10(table.keyspace))
             return null;
 
