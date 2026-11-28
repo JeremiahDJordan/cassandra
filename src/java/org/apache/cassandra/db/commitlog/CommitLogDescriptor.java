@@ -82,8 +82,6 @@ public class CommitLogDescriptor
      * Increment this number if there is a changes in the commit log disc layout or MessagingVersion changes.
      * Note: make sure to handle  {@link #currentVersion()} and {@link #getMessagingVersion()}
      */
-    @VisibleForTesting
-    public static final int current_version = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? VERSION_40 : VERSION_60;
     public static final int CURRENT_VERSION = currentVersion();
 
     final int version;
