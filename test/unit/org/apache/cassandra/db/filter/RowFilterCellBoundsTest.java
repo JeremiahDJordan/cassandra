@@ -33,15 +33,12 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
-import static org.apache.cassandra.db.filter.RowFilter.CellBounds.EQUALITY_WITH_BOUNDS_MESSAGE;
-import static org.apache.cassandra.db.filter.RowFilter.CellBounds.MULTIPLE_LOWER_BOUNDS_MESSAGE;
-import static org.apache.cassandra.db.filter.RowFilter.CellBounds.MULTIPLE_UPPER_BOUNDS_MESSAGE;
 import static org.apache.cassandra.db.filter.RowFilter.CellBounds.UNEXPECTED_OPERATOR_MESSAGE;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-/// Tests for the assertions in `RowFilter.CellBounds` about restrictions that are forbidden by CQL validation,
-/// and therefore can't be tested with CQL queries (see [RowFilterEmptyRangesTest]).
+/// Tests for `RowFilter.CellBounds` with restrictions that CQL validation forbids, and therefore can't be tested
+/// with CQL queries (see [RowFilterEmptyRangesTest]).
 public class RowFilterCellBoundsTest
 {
     private static TableMetadata table;
@@ -67,72 +64,30 @@ public class RowFilterCellBoundsTest
         mapColumn = table.getColumn(ByteBufferUtil.bytes("m"));
     }
 
+    /// More than one lower bound, upper bound or equality on a cell, which CQL refuses on a column but accepts on a map
+    /// element, isn't checked.
     @Test
-    public void testMultipleLowerBounds()
+    public void testUncheckedCells()
     {
         for (Operator first : Arrays.asList(Operator.GT, Operator.GTE))
         {
             for (Operator second : Arrays.asList(Operator.GT, Operator.GTE))
             {
-                assertFails(MULTIPLE_LOWER_BOUNDS_MESSAGE, simple(first, 1), simple(second, 2));
-                assertFails(MULTIPLE_LOWER_BOUNDS_MESSAGE, simple(first, 2), simple(second, 1));
-                assertFails(MULTIPLE_LOWER_BOUNDS_MESSAGE, simple(first, 1), simple(second, 1));
-                assertFails(MULTIPLE_LOWER_BOUNDS_MESSAGE, map(first, "k", 1), map(second, "k", 2));
+                assertIsNotUnsatisfiable(map(first, "k", 1), map(second, "k", 2), map(Operator.LT, "k", 0));
+                assertIsNotUnsatisfiable(simple(first, 1), simple(second, 2), simple(Operator.LT, 0));
             }
         }
-    }
-
-    @Test
-    public void testMultipleUpperBounds()
-    {
         for (Operator first : Arrays.asList(Operator.LT, Operator.LTE))
         {
             for (Operator second : Arrays.asList(Operator.LT, Operator.LTE))
-            {
-                assertFails(MULTIPLE_UPPER_BOUNDS_MESSAGE, simple(first, 1), simple(second, 2));
-                assertFails(MULTIPLE_UPPER_BOUNDS_MESSAGE, simple(first, 2), simple(second, 1));
-                assertFails(MULTIPLE_UPPER_BOUNDS_MESSAGE, simple(first, 1), simple(second, 1));
-                assertFails(MULTIPLE_UPPER_BOUNDS_MESSAGE, map(first, "k", 1), map(second, "k", 2));
-            }
+                assertIsNotUnsatisfiable(map(first, "k", 1), map(second, "k", 2), map(Operator.GT, "k", 3));
         }
+        assertIsNotUnsatisfiable(map(Operator.EQ, "k", 0), map(Operator.GT, "k", 1));
+        assertIsNotUnsatisfiable(map(Operator.EQ, "k", 0), map(Operator.EQ, "k", 1));
+        assertIsNotUnsatisfiable(simple(Operator.GT, 0), simple(Operator.LT, 2), simple(Operator.EQ, 3));
     }
 
-    @Test
-    public void testEqualityWithLowerBound()
-    {
-        for (Operator slice : Arrays.asList(Operator.GT, Operator.GTE))
-        {
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.EQ, 0), simple(slice, 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(slice, 1), simple(Operator.EQ, 0));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.EQ, 2), simple(slice, 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(slice, 1), simple(Operator.EQ, 2));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, map(Operator.EQ, "k", 0), map(slice, "k", 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, map(slice, "k", 1), map(Operator.EQ, "k", 0));
-        }
-    }
-
-    @Test
-    public void testEqualityWithUpperBound()
-    {
-        for (Operator slice : Arrays.asList(Operator.LT, Operator.LTE))
-        {
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.EQ, 2), simple(slice, 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(slice, 1), simple(Operator.EQ, 2));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.EQ, 0), simple(slice, 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(slice, 1), simple(Operator.EQ, 0));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, map(Operator.EQ, "k", 2), map(slice, "k", 1));
-            assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, map(slice, "k", 1), map(Operator.EQ, "k", 2));
-        }
-    }
-
-    @Test
-    public void testEqualityWithBothBounds()
-    {
-        assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.GT, 0), simple(Operator.LT, 2), simple(Operator.EQ, 1));
-        assertFails(EQUALITY_WITH_BOUNDS_MESSAGE, simple(Operator.EQ, 1), simple(Operator.GT, 0), simple(Operator.LT, 2));
-    }
-
-    /// Verifies that the assertions are not triggered by combinations of expressions that are valid in CQL.
+    /// Verifies combinations of expressions that are valid in CQL.
     @Test
     public void testValidCombinations()
     {
@@ -190,13 +145,6 @@ public class RowFilterCellBoundsTest
                       .isInstanceOf(AssertionError.class)
                       .hasMessage(UNEXPECTED_OPERATOR_MESSAGE + op);
         }
-    }
-
-    private static void assertFails(String message, RowFilter.Expression... expressions)
-    {
-        Assertions.assertThatThrownBy(() -> isUnsatisfiable(expressions))
-                  .isInstanceOf(AssertionError.class)
-                  .hasMessage(message);
     }
 
     private static RowFilter.Expression simple(Operator operator, int value)
