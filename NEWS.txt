@@ -143,6 +143,10 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
     - Apache 5.0.9 numbers rows wrongly when it builds an index on an sstable whose rows have expired since its flush,
       or that has a static row with only tombstones: after going back, such an index gives wrong results until the
       table's sstables are rewritten with `nodetool upgradesstables -a <keyspace> <table>`.
+    - SAI indexes written in the mode hold varints as Apache 5.0 does, with their redundant sign bytes: a value written
+      as blobAsVarint(0x0003) is found by an equality query on 3 from the memtable, but after a flush equality
+      queries find it only with those same bytes, and some range queries miss it, as on Apache 5.0. CQL literals
+      and the drivers write varints without redundant sign bytes.
     - CQLSSTableWriter and the other clients write for the mode, `aa` included, only with a Config that sets it.
     - Commit log replay follows commit_failure_policy as on Apache; skipped mutations are lost. Index status values over
       65535 bytes aren't gossiped at messaging version 13.
