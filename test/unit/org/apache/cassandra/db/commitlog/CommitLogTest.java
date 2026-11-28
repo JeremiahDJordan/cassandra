@@ -158,6 +158,9 @@ public abstract class CommitLogTest
         List<Object[]> params = new ArrayList<>();
         for (Config.DiskAccessMode mode : Config.DiskAccessMode.values())
         {
+            // the configuration refuses direct for disk_access_mode
+            if (mode == Config.DiskAccessMode.direct)
+                continue;
             params.addAll(Arrays.asList(new Object[][]{
             { null, EncryptionContextGenerator.createDisabledContext(), mode }, // No compression, no encryption
             { null, newEncryptionContext(), mode }, // Encryption
