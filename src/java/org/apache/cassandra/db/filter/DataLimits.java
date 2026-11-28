@@ -611,7 +611,8 @@ public abstract class DataLimits
 
         /**
          * Counts the static row of the partition started by {@link #countPartitionStart(DecoratedKey)}, which has no rows
-         * counted: a partition without rows counts for its static row when it is closed.
+         * counted: a partition without rows counts for its static row when it is closed, and the bytes of the static row
+         * are counted with the first row of a partition, unless the bytes are counted as DataStax 5.0 counts them.
          */
         public void countStaticRow(Row staticRow)
         {

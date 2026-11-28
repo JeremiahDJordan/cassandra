@@ -753,6 +753,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         // whether the second phase can return rows of the partition that aren't counted, which, with a per-partition
         // limit, take the place of the rows after them
         private boolean mayHaveUncountedRows;
+        // whether a row of the partition is counted
+        private boolean hasCountedRows;
 
         private CompleteRows(DataLimits.Counter counter)
         {
@@ -771,6 +773,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             staticRow = Rows.EMPTY_STATIC_ROW;
             mayHaveRows = false;
             mayHaveUncountedRows = false;
+            hasCountedRows = false;
             if (!counter.isDone())
                 counter.countPartitionStart(key);
         }
@@ -820,7 +823,14 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             Row row = purge(merged);
             // This is what the coordinator filter does with the row (see RowFilter#filter)
             if (row != null && (!filtersRows || command.rowFilter().root().isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec())))
+            {
+                // when the read counts bytes as Apache 6.0 does, the static row's bytes are counted with the first row
+                // of the partition, as the second phase does (see DataLimits.Counter#countStaticRow)
+                if (!hasCountedRows && !staticRow.isEmpty())
+                    counter.countStaticRow(staticRow);
+                hasCountedRows = true;
                 counter.countRow(row);
+            }
         }
 
         // The second phase purges the merged rows before filtering them

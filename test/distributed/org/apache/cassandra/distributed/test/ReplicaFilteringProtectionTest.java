@@ -525,6 +525,37 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
     }
 
     /**
+     * Partition 1 has a small row, and partition 0, next in token order, has 16 rows and a static value of 1200 bytes,
+     * on both replicas. The replicas and the second phase count the bytes of the static row with the first row of
+     * partition 0 in each page of 1 KiB, so the first page ends there and each later page has one row, short read
+     * protection asks the replicas for no more rows, and replica filtering protection caches fewer rows than a fail
+     * threshold of 8.
+     */
+    @Test
+    public void testLargeStaticRowInPagesOfBytes()
+    {
+        String tableName = "large_static_row_in_pages_of_bytes";
+        String table = createTable(tableName, "(k int, c int, s text static, v int, PRIMARY KEY (k, c))");
+        String text = "s".repeat(1200);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (1, 0, 1)", ALL);
+        Object[][] rows = new Object[17][];
+        rows[0] = row(1, 0, null);
+        for (int c = 0; c < 16; c++)
+        {
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, s, v) VALUES (0, ?, ?, 1)", ALL, c, text);
+            rows[c + 1] = row(0, c, text);
+        }
+
+        String query = "SELECT k, c, s FROM " + table + " WHERE v = 1 ALLOW FILTERING";
+        long requests = shortReadProtectionRequestCount(cluster.get(1), tableName);
+        assertRows(cluster.coordinator(1).executeWithPagingInBytes(query, ALL, 1024), rows);
+        assertEquals(requests, shortReadProtectionRequestCount(cluster.get(1), tableName));
+
+        cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsFailThreshold(8));
+        assertRows(cluster.coordinator(1).executeWithPagingInBytes(query, ALL, 1024), rows);
+    }
+
+    /**
      * Agreeing replicas return one row of each partition of 16 rows to a query with a per-partition limit of 1, a filter
      * on a static column and a limit of 1, or a page of 256 bytes, so replica filtering protection caches fewer rows
      * than a fail threshold of 8.
