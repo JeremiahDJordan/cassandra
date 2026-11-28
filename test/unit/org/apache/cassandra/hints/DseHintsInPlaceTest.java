@@ -55,6 +55,8 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.exceptions.UnknownTableException;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -151,6 +153,7 @@ public class DseHintsInPlaceTest extends CQLTester
         HintsService.instance.deleteAllHints();
         HintsService.instance = new HintsService(HintsEndpointProvider.instance::isAlive);
         StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(peer));
         MessagingService.instance().versions.reset(peer);
         DatabaseDescriptor.getRawConfig().hints_request_timeout = timeoutBefore;
         DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
@@ -666,6 +669,14 @@ public class DseHintsInPlaceTest extends CQLTester
 
     private HintsStore startService()
     {
+        // a peer of this software gets hints only while it has this node's schema version, a DSE 6 peer whatever its own
+        Integer peerVersion = MessagingService.instance().versions.getRawIfKnown(peer);
+        if (peerVersion != null && peerVersion >= MessagingService.VERSION_40)
+        {
+            Gossiper.instance.initializeNodeUnsafe(peer, hostId, peerVersion, 1);
+            Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA,
+                                                     StorageService.instance.valueFactory.schema(Schema.instance.getVersion()));
+        }
         HintsService.instance = new HintsService(id -> true);
         HintsService.instance.resumeDispatch();
         HintsStore store = HintsService.instance.getCatalog().getNullable(hostId);
