@@ -49,7 +49,7 @@ public class BounceIndexRebuildTest extends TestBaseImpl
             String patternLegacyBuild = "Index build of idx complete";
             int preBounceLegacyBuilds = cluster.get(1).logs().grep(patternLegacyBuild).getResult().size();
 
-            final String patternSaiValidation = "Validating per-column index components for distributed_test_keyspace.idx";
+            final String patternSaiValidation = "distributed_test_keyspace.tbl.idx. Skipping initial build, as the index is already built for all SSTables";
             int preBounceSaiValidations = cluster.get(1).logs().grep(patternSaiValidation).getResult().size();
 
             cluster.get(1).shutdown().get();
