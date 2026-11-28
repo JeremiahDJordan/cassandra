@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -45,11 +46,13 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.ReadCallback;
@@ -57,6 +60,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -257,6 +261,32 @@ public class MultiRangeReadCommandTest
         MultiRangeReadCommand command = command(ranges(2), true);
         MultiRangeReadResponse response = (MultiRangeReadResponse)command.createResponse(command.executeLocally(command.executionController()), null);
         assertTrue(response.mayIncludeRepairedDigest());
+    }
+
+    /**
+     * A multi-range read isn't serialized for nodes on a version that doesn't know {@link Verb#MULTI_RANGE_REQ}, such as
+     * Apache Cassandra nodes; DataStax 4.0 and later read it.
+     */
+    @Test
+    public void testSerializationForVersionsWithoutMultiRangeReads() throws IOException
+    {
+        MultiRangeReadCommand command = command(ranges(2), true);
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60 })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                assertThatThrownBy(() -> ReadCommand.serializer.serialize(command, out, version))
+                .isInstanceOf(IncompatibleMessagingVersionException.class)
+                .hasMessageContaining("Cannot serialize a multi-range read command for messaging version " + version);
+            }
+        }
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21, MessagingService.current_version })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                ReadCommand.serializer.serialize(command, out, version);
+            }
+        }
     }
 
     @Test(expected = AssertionError.class)

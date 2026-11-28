@@ -92,6 +92,7 @@ import org.apache.cassandra.tcm.sequences.Move;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
 import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
+import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
@@ -362,6 +363,17 @@ public class ClusterMetadataTestHelper
         {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Gives a registered node the given version, such as the release of a node that runs an earlier release, which
+     * is in the cluster metadata at its own version until the metadata service is initialized.
+     */
+    public static void setNodeVersion(InetAddressAndPort endpoint, NodeVersion version)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Directory directory = metadata.directory.withNodeVersion(metadata.directory.peerId(endpoint), version);
+        ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
     }
 
     public static void join(int nodeIdx, long token)

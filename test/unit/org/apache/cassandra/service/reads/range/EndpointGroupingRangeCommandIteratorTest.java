@@ -112,14 +112,23 @@ public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
     public void testNoMultiRangeReadToNodesNotSupportingIt() throws Throwable
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName("127.0.0.250");
-        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DSE_68 })
+        // a node whose version isn't known yet may be on any version
+        MessagingService.instance().versions.reset(endpoint);
+        assertFalse(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
+
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_60, MessagingService.VERSION_DSE_68 })
         {
             MessagingService.instance().versions.set(endpoint, version);
             assertFalse(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
         }
 
-        MessagingService.instance().versions.set(endpoint, MessagingService.current_version);
-        assertTrue(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
+        // DataStax 4.0, DataStax 5.0 and this release
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.current_version })
+        {
+            MessagingService.instance().versions.set(endpoint, version);
+            assertTrue(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));
+        }
+        MessagingService.instance().versions.reset(endpoint);
     }
 
     private static List<Token> setTokens(int... values)

@@ -64,6 +64,8 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.AlterTopology;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -1238,6 +1240,71 @@ public class RowFilterPeerGateTest extends CQLTester
                          .build();
     }
 
+    /**
+     * LIKE is refused while a read can contact a node below DS 21, such as a DataStax 5.0 node before 5.0.10 or an
+     * Apache Cassandra 5.0 node, which may evaluate it with other semantics. Only the messaging version counts, not the
+     * release, and at the LOCAL_* consistency levels only the nodes of this datacenter count.
+     */
+    @Test
+    public void testLikeBelowDS21() throws Throwable
+    {
+        String keyspace = replicatedTable.substring(0, replicatedTable.indexOf('.'));
+        String table = keyspace + '.' + createTable(keyspace, "CREATE TABLE %s (k int PRIMARY KEY, t text)");
+        String like = "t LIKE 'a%'";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        try
+        {
+            Location local = DatabaseDescriptor.getLocator().local();
+            addToRing(peer, local, "5.0.7.0");
+            for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20 })
+            {
+                MessagingService.instance().versions.set(peer, version);
+                assertThatThrownBy(() -> rowFilter(table, like, ConsistencyLevel.ONE)).isInstanceOf(InvalidRequestException.class)
+                                                                                     .hasMessageContaining("below DS 21");
+            }
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            rowFilter(table, like, ConsistencyLevel.ONE);
+            removeFromRing(peer);
+
+            addToRing(peer, new Location("dc2", local.rack), "5.0.7.0");
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_20);
+            rowFilter(table, like, ConsistencyLevel.LOCAL_ONE);
+            rowFilter(table, like, ConsistencyLevel.LOCAL_QUORUM);
+            assertThatThrownBy(() -> rowFilter(table, like, ConsistencyLevel.QUORUM)).isInstanceOf(InvalidRequestException.class)
+                                                                                    .hasMessageContaining("below DS 21");
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * At the LOCAL_* consistency levels, a read refuses the DataStax-only parts of its filter only for a node below
+     * DS 10 in this datacenter, such as an Apache Cassandra 5.0 node during an upgrade done one datacenter at a time,
+     * and filters strictly only for such a node.
+     */
+    @Test
+    public void testOrWithNodeBelowDS10InOtherDatacenter() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        try
+        {
+            addToRing(peer, new Location("dc2", DatabaseDescriptor.getLocator().local().rack), "5.0.9");
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+            assertThat(validateOr(ConsistencyLevel.LOCAL_ONE)).isTrue();
+            assertThat(validateOr(ConsistencyLevel.LOCAL_QUORUM)).isTrue();
+            assertThat(validateOr(ConsistencyLevel.ONE)).isFalse();
+            assertThat(validateOr(ConsistencyLevel.QUORUM)).isFalse();
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
     /** Whether the nodes that a query at the given consistency level can contact accept an OR on the current table. */
     private boolean validateOr(ConsistencyLevel consistency)
     {
@@ -1318,6 +1385,18 @@ public class RowFilterPeerGateTest extends CQLTester
     private static void awaitPeerUpdates()
     {
         ClusterMetadataTestHelper.awaitLegacyStateListener();
+    }
+
+    /**
+     * Adds the given node to the ring at the given location, registered at the given release, as a node of an earlier
+     * release is until the metadata service is initialized.
+     */
+    private static void addToRing(InetAddressAndPort endpoint, Location location, String release) throws Exception
+    {
+        ClusterMetadataTestHelper.register(endpoint, location.datacenter, location.rack);
+        ClusterMetadataTestHelper.join(endpoint, DatabaseDescriptor.getPartitioner().getRandomToken());
+        ClusterMetadataTestHelper.setNodeVersion(endpoint, new NodeVersion(new CassandraVersion(release), Version.OLD));
+        awaitPeerUpdates();
     }
 
     /** Takes the given node out of the ring, by a forced leave, and out of the cluster metadata, if it's there. */
