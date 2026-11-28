@@ -110,9 +110,9 @@ public class FrozenCollectionIndexingTest extends SAITester
     public void testIndexOnVectorElementsRefused() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, l frozen<list<vector<float, 2>>>, m frozen<map<vector<float, 2>, int>>)");
-        assertInvalidMessage(String.format(CreateIndexStatement.CREATE_ON_VECTORS_OF_FROZEN_COLUMN, "values", "l"),
+        assertInvalidMessage("Cannot create values() index on column l, whose values are vectors",
                              "CREATE INDEX ON %s(VALUES(l)) USING 'sai'");
-        assertInvalidMessage(String.format(CreateIndexStatement.CREATE_ON_VECTORS_OF_FROZEN_COLUMN, "keys", "m"),
+        assertInvalidMessage("Cannot create keys() index on column m, whose keys are vectors",
                              "CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
     }
 
