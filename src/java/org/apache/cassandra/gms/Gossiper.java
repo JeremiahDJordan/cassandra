@@ -788,6 +788,11 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         GossiperDiagnostics.quarantinedEndpoint(this, endpoint, quarantineExpiration);
     }
 
+    public boolean isQuarantined(InetAddressAndPort endpoint)
+    {
+        return justRemovedEndpoints.containsKey(endpoint);
+    }
+
     public void clearQuarantinedEndpoints()
     {
         logger.info("Clearing quarantined endpoints");

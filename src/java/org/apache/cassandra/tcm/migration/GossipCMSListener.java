@@ -31,13 +31,10 @@ import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
-import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
-import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -47,6 +44,8 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
     @Override
     public void onJoin(InetAddressAndPort endpoint, EndpointState epState)
     {
+        // read before the metadata: a derivation that ends after this read has published before the metadata is read
+        boolean deriving = GossipMetadataPublisher.instance.isDeriving();
         ClusterMetadata metadata = ClusterMetadata.current();
 
         if (!metadata.epoch.is(Epoch.UPGRADE_GOSSIP))
@@ -63,64 +62,46 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
             {
                 UUID hostId = UUID.fromString(hostIdValue.value);
                 nodeId = metadata.directory.nodeIdFromHostId(hostId);
-                InetAddressAndPort oldEndpoint = metadata.directory.endpoint(nodeId);
-                if (Gossiper.instance.compareEndpointStartup(oldEndpoint, endpoint) > 0)
+                if (nodeId != null)
                 {
-                    // the state of an endpoint the node had before, learnt after the one it has now
-                    logger.warn("Host ID collision for {} between {} and {}; ignored {}", hostId, oldEndpoint, endpoint, endpoint);
-                    Gossiper.instance.removeEndpoint(endpoint);
-                    SystemKeyspace.removeEndpoint(endpoint);
-                    return;
+                    InetAddressAndPort oldEndpoint = metadata.directory.endpoint(nodeId);
+                    if (Gossiper.instance.compareEndpointStartup(oldEndpoint, endpoint) > 0)
+                    {
+                        // the state of an endpoint the node had before, learnt after the one it has now
+                        logger.warn("Host ID collision for {} between {} and {}; ignored {}", hostId, oldEndpoint, endpoint, endpoint);
+                        Gossiper.instance.removeEndpoint(endpoint);
+                        SystemKeyspace.removeEndpoint(endpoint);
+                        return;
+                    }
+                    logger.info("Node {} (hostId = {}) changing IP from {} to {}", nodeId, hostId, oldEndpoint, endpoint);
+                    Gossiper.instance.removeEndpoint(oldEndpoint);
+                    SystemKeyspace.removeEndpoint(oldEndpoint);
                 }
-                logger.info("Node {} (hostId = {}) changing IP from {} to {}", nodeId, hostId, oldEndpoint, endpoint);
-                Gossiper.instance.removeEndpoint(oldEndpoint);
-                SystemKeyspace.removeEndpoint(oldEndpoint);
+                GossipMetadataPublisher.instance.gossipChanged();
             }
             else
             {
                 logger.warn("Could not find NodeId for endpoint {}", endpoint);
-                return;
             }
+            return;
+        }
+        // a change back to the committed version or addresses while a derivation is running must be derived again
+        if (deriving)
+        {
+            GossipMetadataPublisher.instance.gossipChanged();
+            return;
         }
         // only thing that can change is the version and addresses
         CassandraVersion gossipVersion = epState.getReleaseVersion();
         boolean hasNetVersion = epState.getApplicationState(ApplicationState.NET_VERSION) != null;
-        NodeAddresses newAddresses = GossipHelper.getAddressesFromEndpointState(endpoint, epState);
-        while (true)
-        {
-            NodeVersion cmVersion = metadata.directory.versions.get(nodeId);
-            // until gossip has the release version, the messaging version updates the recorded release's node version
-            NodeVersion gossipNodeVersion = gossipVersion != null ? GossipHelper.getNodeVersion(gossipVersion, epState)
-                                          : hasNetVersion ? GossipHelper.getNodeVersion(cmVersion.cassandraVersion, epState)
-                                          : null;
-            if (cmVersion.equals(gossipNodeVersion) && newAddresses.equals(metadata.directory.getNodeAddresses(nodeId)))
-            {
-                return;
-            }
-            else
-            {
-                ClusterMetadata.Transformer transformer = metadata.transformer();
-                if (gossipNodeVersion != null && !cmVersion.equals(gossipNodeVersion))
-                    transformer = transformer.withVersion(nodeId, gossipNodeVersion);
-
-                if (!newAddresses.equals(metadata.directory.getNodeAddresses(nodeId)))
-                {
-                    transformer = transformer.withNewAddresses(nodeId, newAddresses);
-                    DataPlacements newPlacement = ClusterMetadataService.instance()
-                                                                        .placementProvider()
-                                                                        .calculatePlacements(Epoch.UPGRADE_GOSSIP,
-                                                                                             metadata.tokenMap.toRanges(),
-                                                                                             transformer.build().metadata,
-                                                                                             metadata.schema.getKeyspaces());
-                    transformer = transformer.with(newPlacement);
-                }
-
-                ClusterMetadata newCM = transformer.buildForGossipMode();
-                if (ClusterMetadataService.instance().applyFromGossip(metadata, newCM))
-                    return;
-                metadata = ClusterMetadata.current();
-            }
-        }
+        NodeVersion cmVersion = metadata.directory.versions.get(nodeId);
+        // until gossip has the release version, the messaging version updates the recorded release's node version
+        NodeVersion gossipNodeVersion = gossipVersion != null ? GossipHelper.getNodeVersion(gossipVersion, epState)
+                                      : hasNetVersion ? GossipHelper.getNodeVersion(cmVersion.cassandraVersion, epState)
+                                      : null;
+        if ((gossipNodeVersion != null && !cmVersion.equals(gossipNodeVersion))
+            || !GossipHelper.getAddressesFromEndpointState(endpoint, epState).equals(metadata.directory.getNodeAddresses(nodeId)))
+            GossipMetadataPublisher.instance.gossipChanged();
     }
 
     @Override

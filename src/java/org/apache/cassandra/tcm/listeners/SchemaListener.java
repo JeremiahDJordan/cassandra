@@ -45,7 +45,8 @@ public class SchemaListener implements ChangeListener
 
     protected void notifyInternal(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot, boolean loadSSTables)
     {
-        if (next.epoch.isAfter(Epoch.FIRST) && !fromSnapshot && next.schema.lastModified().equals(prev.schema.lastModified()))
+        if (isGossipMode(next) ? next.schema == prev.schema
+                               : next.epoch.isAfter(Epoch.FIRST) && !fromSnapshot && next.schema.lastModified().equals(prev.schema.lastModified()))
             return;
         next.schema.initializeKeyspaceInstances(prev.schema, loadSSTables);
     }
@@ -53,7 +54,8 @@ public class SchemaListener implements ChangeListener
     @Override
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
-        if (!fromSnapshot && next.schema.lastModified().equals(prev.schema.lastModified()))
+        if (isGossipMode(next) ? next.schema == prev.schema
+                               : !fromSnapshot && next.schema.lastModified().equals(prev.schema.lastModified()))
             return;
 
         next.schema.notifyPostCommit(prev.schema, loadSSTables);
@@ -61,5 +63,17 @@ public class SchemaListener implements ChangeListener
         SchemaDiagnostics.versionUpdated(Schema.instance);
         Gossiper.instance.addLocalApplicationState(ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(next.schema.getVersion()));
         SystemKeyspace.updateSchemaVersion(next.schema.getVersion());
+    }
+
+    @Override
+    public boolean followsGossipMode()
+    {
+        return true;
+    }
+
+    // a schema change before the first epoch keeps the schema's last modified epoch
+    private static boolean isGossipMode(ClusterMetadata metadata)
+    {
+        return metadata.epoch.isBefore(Epoch.EMPTY);
     }
 }

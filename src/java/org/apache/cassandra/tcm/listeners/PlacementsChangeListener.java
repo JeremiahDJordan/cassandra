@@ -23,6 +23,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 
 public class PlacementsChangeListener implements ChangeListener
 {
@@ -48,7 +49,8 @@ public class PlacementsChangeListener implements ChangeListener
 
     private boolean shouldInvalidate(ClusterMetadata prev, ClusterMetadata next)
     {
-        if (!prev.placements().lastModified().equals(next.placements().lastModified()) &&
+        // before the first epoch, placements derived from gossip keep their last modified epoch
+        if ((next.epoch.isBefore(Epoch.EMPTY) || !prev.placements().lastModified().equals(next.placements().lastModified())) &&
             !prev.placements().equivalentTo(next.placements())) // <- todo should we update lastModified if the result is the same?
             return true;
 
@@ -66,5 +68,11 @@ public class PlacementsChangeListener implements ChangeListener
                 return true;
         }
         return false;
+    }
+
+    @Override
+    public boolean followsGossipMode()
+    {
+        return true;
     }
 }

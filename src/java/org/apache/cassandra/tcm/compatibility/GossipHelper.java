@@ -62,6 +62,7 @@ import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.tcm.CMSMembership;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.extensions.ExtensionKey;
@@ -73,6 +74,7 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
+import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
@@ -284,11 +286,16 @@ public class GossipHelper
         }
     }
 
-    private static NodeVersion getVersionFromEndpointState(InetAddressAndPort endpoint, EndpointState epState)
+    private static NodeVersion getVersionFromEndpointState(InetAddressAndPort endpoint, EndpointState epState, UUID hostId, Directory previous)
     {
         if (endpoint.equals(getBroadcastAddressAndPort()))
             return nodeVersion(NodeVersion.CURRENT.cassandraVersion, MessagingService.current_version);
-        return getNodeVersion(epState.getReleaseVersion(), epState);
+        CassandraVersion releaseVersion = epState.getReleaseVersion();
+        NodeId previousId = previous.nodeIdFromHostId(hostId);
+        // until gossip has the release version, the messaging version updates the recorded release's node version
+        if (releaseVersion == null && previousId != null)
+            releaseVersion = previous.versions.get(previousId).cassandraVersion;
+        return getNodeVersion(releaseVersion, epState);
     }
 
     /**
@@ -414,14 +421,27 @@ public class GossipHelper
                                                      IPartitioner partitioner,
                                                      DistributedSchema schema)
     {
+        return fromEndpointStates(epStates, partitioner, schema, Directory.EMPTY);
+    }
+
+    /**
+     * The cluster metadata of a node in gossip mode, derived from the gossip states of the nodes. The release version
+     * of a node whose state doesn't have one comes from the {@code previous} directory.
+     */
+    public static ClusterMetadata fromEndpointStates(Map<InetAddressAndPort, EndpointState> epStates,
+                                                     IPartitioner partitioner,
+                                                     DistributedSchema schema,
+                                                     Directory previous)
+    {
         Directory directory = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP);
         TokenMap tokenMap = new TokenMap(partitioner).withLastModified(Epoch.UPGRADE_GOSSIP);
 
         // gossip can contain old hosts with duplicate host ids during upgrades from pre-TCM versions. We need to clean
         // those up during upgrades since TCM is more strict. Here we simply keep the host with the newest gossip
         // generation if there is a duplicate hostid.
+        epStates = withNodeStates(epStates);
         if (containsDuplicateHostIds(epStates))
-            epStates = cleanupDuplicateHostIds(epStates);
+            epStates = cleanupDuplicateHostIds(epStates, previous);
         List<InetAddressAndPort> sortedEps = sortEndpointsByHostId(epStates);
         Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions = new HashMap<>();
         for (InetAddressAndPort endpoint : sortedEps)
@@ -430,9 +450,9 @@ public class GossipHelper
             String dc = epState.getApplicationState(DC).value;
             String rack = epState.getApplicationState(RACK).value;
             String hostIdString = epState.getApplicationState(HOST_ID).value;
+            UUID hostId = UUID.fromString(hostIdString);
             NodeAddresses nodeAddresses = getAddressesFromEndpointState(endpoint, epState);
-            NodeVersion nodeVersion = getVersionFromEndpointState(endpoint, epState);
-            assert hostIdString != null;
+            NodeVersion nodeVersion = getVersionFromEndpointState(endpoint, epState, hostId, previous);
             // some clusters have old, removed hibernating endpoints in gossip, ignore these if they don't exist in our system.peers_v2 table
             if (!endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) && Gossiper.isHibernate(epState) && !SystemKeyspace.loadTokens().containsKey(endpoint))
             {
@@ -445,7 +465,7 @@ public class GossipHelper
                                                       new Location(dc, rack),
                                                       nodeVersion,
                                                       nodeState,
-                                                      UUID.fromString(hostIdString));
+                                                      hostId);
             if (nodeState == NodeState.JOINED)
             {
                 NodeId nodeId = directory.peerId(endpoint);
@@ -465,9 +485,10 @@ public class GossipHelper
                                                                       ConsensusMigrationState.EMPTY,
                                                                       extensions,
                                                                       CMSMembership.EMPTY);
-        DataPlacements placements = new UniformRangePlacement().calculatePlacements(Epoch.UPGRADE_GOSSIP,
-                                                                                    forPlacementCalculation,
-                                                                                    schema.getKeyspaces());
+        DataPlacements placements = placementProvider().calculatePlacements(Epoch.UPGRADE_GOSSIP,
+                                                                            tokenMap.toRanges(),
+                                                                            forPlacementCalculation,
+                                                                            schema.getKeyspaces());
         return new ClusterMetadata(Epoch.UPGRADE_GOSSIP,
                                    partitioner,
                                    schema,
@@ -480,6 +501,41 @@ public class GossipHelper
                                    ConsensusMigrationState.EMPTY,
                                    extensions,
                                    CMSMembership.EMPTY);
+    }
+
+    private static PlacementProvider placementProvider()
+    {
+        // tests derive the metadata before the service is set
+        ClusterMetadataService service = ClusterMetadataService.instance();
+        return service == null ? new UniformRangePlacement() : service.placementProvider();
+    }
+
+    /** Whether the state has what the metadata of a node is derived from: a host id, datacenter and rack. */
+    public static boolean hasNodeStates(EndpointState epState)
+    {
+        return epState.getApplicationState(HOST_ID) != null && epState.getApplicationState(DC) != null && epState.getApplicationState(RACK) != null;
+    }
+
+    @Nullable
+    private static InetAddressAndPort previousEndpoint(Directory previous, String hostId)
+    {
+        NodeId id = previous.nodeIdFromHostId(UUID.fromString(hostId));
+        return id == null ? null : previous.endpoint(id);
+    }
+
+    /** The endpoint states with a host id, datacenter and rack; gossip can hold nodes that haven't announced them yet. */
+    private static Map<InetAddressAndPort, EndpointState> withNodeStates(Map<InetAddressAndPort, EndpointState> epStates)
+    {
+        Map<InetAddressAndPort, EndpointState> withNodeStates = new HashMap<>();
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : epStates.entrySet())
+        {
+            EndpointState epState = entry.getValue();
+            if (hasNodeStates(epState))
+                withNodeStates.put(entry.getKey(), epState);
+            else
+                logger.debug("Ignoring endpoint {} without a host id, datacenter or rack: {}", entry.getKey(), epState);
+        }
+        return withNodeStates;
     }
 
     public static boolean isValidForClusterMetadata(Map<InetAddressAndPort, EndpointState> epstates)
@@ -516,7 +572,7 @@ public class GossipHelper
         return false;
     }
 
-    private static Map<InetAddressAndPort, EndpointState> cleanupDuplicateHostIds(Map<InetAddressAndPort, EndpointState> epstates)
+    private static Map<InetAddressAndPort, EndpointState> cleanupDuplicateHostIds(Map<InetAddressAndPort, EndpointState> epstates, Directory previous)
     {
         Map<InetAddressAndPort, EndpointState> cleanEpstates = new HashMap<>();
         Map<String, InetAddressAndPort> seenHostIds = new HashMap<>();
@@ -533,7 +589,9 @@ public class GossipHelper
                 int seenGeneration = epstates.get(seenHost).getHeartBeatState().getGeneration();
                 logger.warn("Duplicate host id {} found: {} with generation {} and {} with generation {}, keeping the one with the newest generation",
                             hostIdString, seenHost, seenGeneration, endpoint, thisGeneration);
-                if (thisGeneration > seenGeneration)
+                // with equal generations, the endpoint the node had
+                if (thisGeneration > seenGeneration
+                    || (thisGeneration == seenGeneration && endpoint.equals(previousEndpoint(previous, hostIdString))))
                 {
                     cleanEpstates.remove(seenHost);
                     cleanEpstates.put(endpoint, epstate);

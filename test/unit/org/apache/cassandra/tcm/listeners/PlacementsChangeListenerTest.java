@@ -79,17 +79,7 @@ public class PlacementsChangeListenerTest
     public void testPlacementChange()
     {
         DataPlacements before = OwnershipUtils.randomPlacements(dir, random).withLastModified(e);
-        DataPlacements.Builder builder = before.unbuild();
-        before.forEach((params, placement) -> {
-            Replica remove = placement.writes.byEndpoint().flattenValues().iterator().next();
-            // randomPlacements gives 127.0.0.{1-255} ip addresses, need to add a non-conflicting one here:
-            Replica add = Replica.fullReplica(InetAddressAndPort.getByNameUnchecked("127.0.1.99"), remove.range());
-            DataPlacement newPlacement = placement.unbuild()
-                                                  .withoutWriteReplica(e.nextEpoch(), remove)
-                                                  .withWriteReplica(e.nextEpoch(), add).build();
-            builder.with(params, newPlacement);
-        });
-        DataPlacements after = builder.build().withLastModified(e.nextEpoch());
+        DataPlacements after = withReplacedWriteReplicas(before);
 
         // only placements are different
         ClusterMetadata prev = metadata(e, before, Keyspaces.of(ks1), node1);
@@ -99,6 +89,21 @@ public class PlacementsChangeListenerTest
         assertEquals(prev.schema.getKeyspaces().size(), next.schema.getKeyspaces().size());
         assertEquals(prev.schema.getKeyspaceMetadata("ks1").params, next.schema.getKeyspaceMetadata("ks1").params);
         assertEquals(prev.cmsMembership, next.cmsMembership);
+
+        assertOnChangeEvent(prev, next);
+    }
+
+    @Test
+    public void testGossipModePlacementChange()
+    {
+        DataPlacements before = OwnershipUtils.randomPlacements(dir, random).withLastModified(e);
+        DataPlacements after = withReplacedWriteReplicas(before);
+
+        // placements derived from gossip keep their last modified epoch
+        ClusterMetadata prev = metadata(e, before, Keyspaces.of(ks1)).forceEpoch(Epoch.UPGRADE_GOSSIP);
+        ClusterMetadata next = metadata(e.nextEpoch(), after, Keyspaces.of(ks1)).forceEpoch(Epoch.UPGRADE_GOSSIP);
+        assertEquals(prev.placements().lastModified(), next.placements().lastModified());
+        assertFalse(prev.placements().equivalentTo(next.placements()));
 
         assertOnChangeEvent(prev, next);
     }
@@ -155,6 +160,21 @@ public class PlacementsChangeListenerTest
         assertNotEquals(prev.cmsMembership, next.cmsMembership);
 
         assertOnChangeEvent(prev, next);
+    }
+
+    private static DataPlacements withReplacedWriteReplicas(DataPlacements before)
+    {
+        DataPlacements.Builder builder = before.unbuild();
+        before.forEach((params, placement) -> {
+            Replica remove = placement.writes.byEndpoint().flattenValues().iterator().next();
+            // randomPlacements gives 127.0.0.{1-255} ip addresses, need to add a non-conflicting one here:
+            Replica add = Replica.fullReplica(InetAddressAndPort.getByNameUnchecked("127.0.1.99"), remove.range());
+            DataPlacement newPlacement = placement.unbuild()
+                                                  .withoutWriteReplica(e.nextEpoch(), remove)
+                                                  .withWriteReplica(e.nextEpoch(), add).build();
+            builder.with(params, newPlacement);
+        });
+        return builder.build().withLastModified(e.nextEpoch());
     }
 
     private static ClusterMetadata metadata(Epoch epoch,

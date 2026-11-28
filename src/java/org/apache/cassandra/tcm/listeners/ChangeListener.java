@@ -37,4 +37,12 @@ public interface ChangeListener
      */
     default void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot) {}
 
+    /**
+     * Whether the listener is also notified of the cluster metadata a node in gossip mode publishes before its first
+     * epoch, see {@link org.apache.cassandra.tcm.log.LocalLog#publishFromGossip}. Those changes all have the same epoch.
+     */
+    default boolean followsGossipMode()
+    {
+        return false;
+    }
 }
