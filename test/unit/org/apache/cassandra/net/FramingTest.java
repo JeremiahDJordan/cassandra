@@ -29,6 +29,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
@@ -54,6 +55,9 @@ import org.apache.cassandra.utils.memory.BufferPools;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
 
 import static java.lang.Math.min;
 import static org.apache.cassandra.net.ShareableBytes.wrap;
@@ -213,6 +217,80 @@ public class FramingTest
         frames.release();
         Assert.assertNull(decoder.stash);
         Assert.assertTrue(decoder.frames.isEmpty());
+    }
+
+    @Test
+    public void testCorruptHeaderSplitAcrossReads()
+    {
+        FrameDecoder decoder = FrameDecoderCrc.create(GlobalBufferPoolAllocator.instance);
+        AtomicBoolean inactive = new AtomicBoolean();
+        EmbeddedChannel channel = channel(decoder, inactive);
+        List<FrameDecoder.Frame> frames = new ArrayList<>();
+        decoder.activate(frames::add);
+
+        ByteBuf frame = crcFrame();
+        // flip a bit of the header CRC
+        frame.setByte(4, frame.getByte(4) ^ 1);
+        channel.writeInbound(copy(frame, 0, 3));
+        channel.writeInbound(copy(frame, 3, frame.readableBytes() - 3));
+        frame.release();
+
+        Assert.assertEquals(1, frames.size());
+        Assert.assertTrue(frames.get(0) instanceof FrameDecoder.CorruptFrame);
+        Assert.assertNull(decoder.stash);
+
+        channel.close();
+        Assert.assertTrue(inactive.get());
+    }
+
+    @Test
+    public void testReadAfterDiscard()
+    {
+        FrameDecoder decoder = FrameDecoderCrc.create(GlobalBufferPoolAllocator.instance);
+        AtomicBoolean inactive = new AtomicBoolean();
+        EmbeddedChannel channel = channel(decoder, inactive);
+        // consumes the first frame and stops, as a handler does after a fatal error in the frame's last message
+        decoder.activate(frame -> {
+            ((FrameDecoder.IntactFrame) frame).consume();
+            decoder.discard();
+            return false;
+        });
+
+        ByteBuf first = crcFrame();
+        ByteBuf second = crcFrame();
+        // two reads in one read loop
+        channel.writeInbound(copy(first, 0, first.readableBytes()), copy(second, 0, second.readableBytes()));
+        first.release();
+        second.release();
+
+        Assert.assertTrue(decoder.frames.isEmpty());
+        channel.close();
+        Assert.assertTrue(inactive.get());
+    }
+
+    private static EmbeddedChannel channel(FrameDecoder decoder, AtomicBoolean inactive)
+    {
+        return new EmbeddedChannel(decoder, new ChannelInboundHandlerAdapter()
+        {
+            @Override
+            public void channelInactive(ChannelHandlerContext ctx)
+            {
+                inactive.set(true);
+            }
+        });
+    }
+
+    private static ByteBuf crcFrame()
+    {
+        FrameEncoder.Payload payload = FrameEncoderCrc.instance.allocator().allocate(true, 32);
+        payload.buffer.put(new byte[32]);
+        payload.finish();
+        return FrameEncoderCrc.instance.encode(true, payload.buffer);
+    }
+
+    private static ByteBuf copy(ByteBuf from, int index, int length)
+    {
+        return GlobalBufferPoolAllocator.instance.directBuffer(length).writeBytes(from, index, length);
     }
 
     private static void verify(byte[] expect, ShareableBytes actual)
