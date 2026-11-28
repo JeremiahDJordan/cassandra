@@ -163,6 +163,13 @@ UPGRADING FROM HCD 2.0
 Reads paged in bytes (a page size in bytes, or the page weight guardrail) can miss rows while HCD 2.0 nodes older
 than 5.0.X and nodes of this release share the cluster. If reads are paged in bytes, first upgrade the HCD 2.0 nodes
 to 5.0.X or later, then upgrade them to this release.
+While HCD 2.0 nodes can be contacted (storage_compatibility_mode HCD_1 or HCD_2), an SAI query coordinated by a node
+of this release with `sai_options.non_strict_replica_filtering_enabled: true`, at a consistency level that needs
+reconciliation, with several restrictions on one non-frozen collection column (for example `s CONTAINS 1 AND s
+CONTAINS 2`, or two entries of one map) is filtered strictly by the HCD 2.0 replicas, as HCD 2.0 does. A row whose
+matching elements were written to different replicas can be missing when every replica that holds a part of it is an
+HCD 2.0 node, until those replicas are repaired or upgraded. Restrictions on several columns are relaxed by HCD 2.0
+replicas too.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
