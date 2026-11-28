@@ -24,10 +24,6 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-import net.bytebuddy.ByteBuddy;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
-import net.bytebuddy.implementation.MethodDelegation;
-
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
@@ -36,29 +32,23 @@ import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IFailureDetector;
-import org.apache.cassandra.gms.VersionGenerator;
-import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
-import static net.bytebuddy.matcher.ElementMatchers.named;
-import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.net.MessagingService.VERSION_50;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
- * Tests that LIKE restrictions, filtered (CASSANDRA-17198) or served by an index, are only accepted when every replica
- * runs a DataStax version with the same LIKE semantics. An Apache Cassandra 5.0 replica, whose SAI doesn't serve LIKE,
- * scans the rows and evaluates a wildcard-free pattern and the patterns with inner wildcards as a plain "contains":
- * the data below would make it return the wrong rows.
+ * Tests LIKE restrictions, filtered (CASSANDRA-17198) or served by an index. They are only accepted when every replica
+ * runs a DataStax version with the same LIKE semantics: an Apache Cassandra 5.0 replica, whose SAI doesn't serve LIKE,
+ * scans the rows and evaluates a wildcard-free pattern and the patterns with inner wildcards as a plain "contains",
+ * and the data below would make it return the wrong rows. {@code RowFilterPeerGateTest} checks that refusal, and
+ * {@code Apache50MixedVersionTest} and {@code DataStax50MixedVersionTest} check it with real nodes of those releases.
  */
 public class LikeFilteringDistributedTest extends TestBaseImpl
 {
@@ -95,54 +85,6 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
                     assertThat(keys(coordinator, QUERIES[q], "v", "")).containsExactly(EXPECTED[q]);
                 }
             }
-        }
-    }
-
-    @Test
-    public void testLikeWithApacheNode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_50, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            assertRejected(cluster, 1, 2);
-        }
-    }
-
-    /**
-     * A DataStax 5.0 node before 5.0.10, or a node of this release pinned to its messaging version, DS 20.
-     */
-    @Test
-    public void testLikeWithOlderDataStaxNode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_DS_20, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            assertRejected(cluster, 1, 2);
-        }
-    }
-
-    /**
-     * Only the messaging version tells what a node supports: a node on DS 21 that gossips the release version of an
-     * earlier DataStax 5.0 build doesn't block LIKE.
-     */
-    @Test
-    public void testLikeWithOlderReleaseVersion() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(OlderReleaseVersion::install)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            for (int i = 1; i <= cluster.size(); i++)
-                for (int q = 0; q < QUERIES.length; q++)
-                    assertThat(keys(cluster.coordinator(i), QUERIES[q], "v", "")).containsExactly(EXPECTED[q]);
         }
     }
 
@@ -198,19 +140,6 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
         }
     }
 
-    private static void assertRejected(Cluster cluster, int... coordinators)
-    {
-        for (int i : coordinators)
-        {
-            ICoordinator coordinator = cluster.coordinator(i);
-            for (String query : QUERIES)
-            {
-                assertThatThrownBy(() -> keys(coordinator, query, "u", " ALLOW FILTERING")).hasMessageContaining(REJECTION);
-                assertThatThrownBy(() -> keys(coordinator, query, "v", "")).hasMessageContaining(REJECTION);
-            }
-        }
-    }
-
     private static List<Integer> keys(ICoordinator coordinator, String query, String column, String suffix)
     {
         return keys(coordinator, query, column, suffix, ConsistencyLevel.ALL);
@@ -234,29 +163,5 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
         for (int k = 1; k <= values.length; k++)
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v, u, i) VALUES (?, ?, ?, ?)"), ConsistencyLevel.ALL,
                                            k, values[k - 1], values[k - 1], is[k - 1]);
-    }
-
-    /**
-     * Makes the first node gossip the release version of a DataStax 5.0 build older than LIKE filtering.
-     */
-    public static class OlderReleaseVersion
-    {
-        public static void install(ClassLoader classLoader, int node)
-        {
-            if (node == 1)
-            {
-                new ByteBuddy().rebase(VersionedValue.VersionedValueFactory.class)
-                               .method(named("releaseVersion").and(takesArguments(0)))
-                               .intercept(MethodDelegation.to(OlderReleaseVersion.class))
-                               .make()
-                               .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            }
-        }
-
-        @SuppressWarnings("unused")
-        public static VersionedValue releaseVersion()
-        {
-            return VersionedValue.unsafeMakeVersionedValue("5.0.7.0", VersionGenerator.getNextVersion());
-        }
     }
 }

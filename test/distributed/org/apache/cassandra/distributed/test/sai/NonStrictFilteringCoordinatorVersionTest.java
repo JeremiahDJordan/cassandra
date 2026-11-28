@@ -17,8 +17,6 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,7 +24,6 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import javax.annotation.Nullable;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -52,14 +49,10 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -71,29 +64,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Replicas relax the SAI filtering of reads that need reconciliation and intersect several mutable columns
- * (CASSANDRA-19018) only for coordinators that send the custom message parameter
- * {@link ReadCommand#NON_STRICT_FILTERING_PARAM}, which this version adds to its non-strict reads. Replicas filter the
- * reads of other coordinators strictly, whatever their versions: earlier DataStax releases send non-strict row filters
- * without the parameter, in single-partition reads that return a replica's rows unfiltered when the digests of the
- * replica responses match.
+ * (CASSANDRA-19018) for coordinators of this version only when they send the custom message parameter
+ * {@link ReadCommand#NON_STRICT_FILTERING_PARAM}, which this version adds to its non-strict reads. Without it they
+ * filter strictly: earlier DataStax releases send non-strict row filters without the parameter, in single-partition
+ * reads that return a replica's rows unfiltered when the digests of the replica responses match. Reads received at
+ * an Apache Cassandra messaging version follow that release's rules instead ({@code ReadCommandVerbHandlerTest},
+ * {@code Apache50MixedVersionTest}).
  * <p>
  * The coordinator of these tests isn't a replica of the queried partition, so all the replica reads are remote. The
- * tests emulate other coordinators by making the coordinator omit the parameter, and set the release and messaging
- * versions that the replicas see for it.
+ * tests send the messages of other coordinators by making the coordinator omit the parameter.
  */
 public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
 {
     private static final String RF2_KEYSPACE = "rf2_keyspace";
     private static final String TABLE = RF2_KEYSPACE + ".t";
-
-    /** Release versions of DataStax nodes before and after 5.0.10 */
-    private static final String[] DATASTAX_VERSIONS = { "5.0.7.0", "5.0.10.0-SNAPSHOT", "5.0.10.0" };
-
-    private static final String[] RELEASE_VERSIONS = { "5.0.7.0", "5.0.10.0-SNAPSHOT", "5.0.10.0", "5.0.4", "5.0-rc1",
-                                                       "5.1.0", null };
-
-    /** Messaging versions of DataStax 5.0 nodes, and of Apache Cassandra 5.0 nodes or DataStax nodes pinned to it */
-    private static final int[] MESSAGING_VERSIONS = { MessagingService.current_version, MessagingService.VERSION_50 };
 
     /**
      * A non-strict filter whose index restrictions are nested in a disjunction, which partition-restricted queries
@@ -161,63 +145,45 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     }
 
     /**
-     * Replicas relax their filtering for coordinators that send the parameter, whatever their versions, and the
-     * coordinator finds the split row.
+     * Replicas relax their filtering for coordinators that send the parameter, and the coordinator finds the split
+     * row.
      */
     @Test
     public void testCoordinatorsSendingTheParameter()
     {
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : RELEASE_VERSIONS)
-            {
-                setCoordinatorVersion(version);
-                assertRelaxed();
-            }
-        });
+        assertRelaxed();
     }
 
     /**
-     * Replicas filter strictly for coordinators that don't send the parameter, whatever their versions: DataStax
-     * releases before 5.0.10, and Apache Cassandra releases, which filter the reconciled rows but don't ask. Those
-     * coordinators can't find the split row.
+     * Replicas filter strictly for coordinators that don't send the parameter, as DataStax releases before 5.0.10 and
+     * Apache Cassandra releases, which filter the reconciled rows but don't ask. Those coordinators can't find the
+     * split row.
      */
     @Test
     public void testCoordinatorsOmittingTheParameter()
     {
         omitParameter(true);
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : RELEASE_VERSIONS)
-            {
-                setCoordinatorVersion(version);
-                assertStrict();
-            }
-        });
+        assertStrict();
     }
 
     /**
      * A coordinator with non-strict replica filtering disabled reads these queries as single-partition reads that
-     * compare digests, so its replicas must filter strictly whatever versions they see for it.
+     * compare digests, so its replicas must filter strictly.
      */
     @Test
     public void testStrictCoordinator()
     {
         SAIUtil.setNonStrictReplicaFiltering(CLUSTER.get(coordinator), false);
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : new String[]{ "5.0.4", "5.0.10", "5.0.10.0" })
-            {
-                setCoordinatorVersion(version);
-                for (String consistency : new String[]{ "QUORUM", "ALL" })
-                {
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency),
-                               row(0, 1));
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency),
-                               row(0, 1));
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k IN (0, " + splitKey + ") AND " + NESTED,
-                                       consistency),
-                               row(0, 1));
-                }
-            }
-        });
+        for (String consistency : new String[]{ "QUORUM", "ALL" })
+        {
+            assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency),
+                       row(0, 1));
+            assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency),
+                       row(0, 1));
+            assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k IN (0, " + splitKey + ") AND " + NESTED,
+                               consistency),
+                       row(0, 1));
+        }
     }
 
     /**
@@ -229,14 +195,10 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     public void testOlderDataStaxCoordinatorSinglePartitionRead()
     {
         omitParameter(true);
-        for (String version : DATASTAX_VERSIONS)
+        for (String consistency : new String[]{ "QUORUM", "ALL" })
         {
-            setCoordinatorVersion(version);
-            for (String consistency : new String[]{ "QUORUM", "ALL" })
-            {
-                assertThat(executeAsOlderCoordinator("SELECT * FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency)).containsExactly("0:1");
-                assertThat(executeAsOlderCoordinator("SELECT * FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency)).containsExactly("0:1");
-            }
+            assertThat(executeAsOlderCoordinator("SELECT * FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency)).containsExactly("0:1");
+            assertThat(executeAsOlderCoordinator("SELECT * FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency)).containsExactly("0:1");
         }
     }
 
@@ -299,68 +261,6 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     private static Object[][] execute(String query, String consistency)
     {
         return CLUSTER.coordinator(coordinator).execute(query, org.apache.cassandra.distributed.api.ConsistencyLevel.valueOf(consistency));
-    }
-
-    /** Runs the given assertions with each of {@link #MESSAGING_VERSIONS} as the coordinator's messaging version. */
-    private static void forEachCoordinatorMessagingVersion(Runnable assertions)
-    {
-        for (int messagingVersion : MESSAGING_VERSIONS)
-        {
-            setCoordinatorMessagingVersion(messagingVersion);
-            try
-            {
-                assertions.run();
-            }
-            finally
-            {
-                setCoordinatorMessagingVersion(MessagingService.current_version);
-            }
-        }
-    }
-
-    private static void setCoordinatorMessagingVersion(int version)
-    {
-        InetSocketAddress address = CLUSTER.get(coordinator).broadcastAddress();
-        String host = address.getAddress().getHostAddress();
-        int port = address.getPort();
-        for (int replica : replicas)
-        {
-            CLUSTER.get(replica).runOnInstance(() -> {
-                try
-                {
-                    MessagingService.instance().versions.set(InetAddressAndPort.getByNameOverrideDefaults(host, port), version);
-                }
-                catch (UnknownHostException e)
-                {
-                    throw new AssertionError(e);
-                }
-            });
-        }
-    }
-
-    /** Sets the release version the replicas see for the coordinator, or makes it unknown if it's {@code null}. */
-    private static void setCoordinatorVersion(@Nullable String version)
-    {
-        InetSocketAddress address = CLUSTER.get(coordinator).broadcastAddress();
-        String host = address.getAddress().getHostAddress();
-        int port = address.getPort();
-        for (int replica : replicas)
-        {
-            CLUSTER.get(replica).runOnInstance(() -> {
-                InetAddressAndPort peer;
-                try
-                {
-                    peer = InetAddressAndPort.getByNameOverrideDefaults(host, port);
-                }
-                catch (UnknownHostException e)
-                {
-                    throw new AssertionError(e);
-                }
-                CassandraVersion releaseVersion = version == null ? null : new CassandraVersion(version);
-                Nodes.peers().update(peer, p -> p.setReleaseVersion(releaseVersion), true);
-                assertThat(Nodes.getReleaseVersion(peer, null)).isEqualTo(releaseVersion);
-            });
-        }
     }
 
     /**

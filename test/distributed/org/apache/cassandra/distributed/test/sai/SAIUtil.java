@@ -29,13 +29,8 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-
-import net.bytebuddy.ByteBuddy;
-import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
-import net.bytebuddy.implementation.FixedValue;
 
 import org.assertj.core.util.Streams;
 import org.awaitility.core.ConditionTimeoutException;
@@ -60,10 +55,8 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.virtual.ColumnIndexesSystemView;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientState;
 
-import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.awaitility.Awaitility.await;
 
 public class SAIUtil
@@ -329,27 +322,6 @@ public class SAIUtil
             assert status == Index.Status.BUILD_FAILED
                 : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
         });
-    }
-
-    /**
-     * Returns an instance initializer that makes the given nodes speak the given messaging version.
-     */
-    public static BiConsumer<ClassLoader, Integer> pinMessagingVersion(int version, int... nodes)
-    {
-        MessagingService.Version pinned = Arrays.stream(MessagingService.Version.values())
-                                                .filter(v -> v.value == version)
-                                                .findFirst()
-                                                .orElseThrow(() -> new IllegalArgumentException("Unknown messaging version " + version));
-        return (classLoader, node) -> {
-            if (Arrays.stream(nodes).anyMatch(n -> n == node))
-            {
-                new ByteBuddy().rebase(MessagingService.class)
-                               .method(named("currentVersion"))
-                               .intercept(FixedValue.value(pinned))
-                               .make()
-                               .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            }
-        };
     }
 
     public static List<String> toStrings(Object[][] rows)

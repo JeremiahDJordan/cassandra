@@ -16,28 +16,16 @@
 
 package org.apache.cassandra.distributed.test;
 
-import java.net.InetSocketAddress;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
-import org.apache.cassandra.distributed.test.sai.SAIUtil;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.RangesAtEndpoint;
-import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.streaming.StreamOperation;
-import org.apache.cassandra.streaming.StreamPlan;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -85,43 +73,6 @@ public class BigSSTableVersionStreamingTest extends TestBaseImpl
             long mark = receiver.logs().mark();
             restart(receiver, StorageCompatibilityMode.HCD_2);
             assertThat(receiver.logs().grep(mark, NEWER_VERSIONS_WARNING).getResult()).isEmpty();
-            assertRows(receiver.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1));
-        }
-    }
-
-    /**
-     * A node in NONE streams a "pa" sstable by partitions to a peer of the Apache Cassandra 5.0 messaging version, which
-     * doesn't read it entire, here a node in CASSANDRA_5, which would refuse it entire.
-     */
-    @Test
-    public void testNewerSSTableToPeerBelowVersion60ByPartitions() throws Exception
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 2))
-                                           .withConfig(config -> config.with(GOSSIP, NETWORK)
-                                                                       .set("storage_compatibility_mode", config.num() == 1
-                                                                                                          ? StorageCompatibilityMode.NONE.toString()
-                                                                                                          : StorageCompatibilityMode.CASSANDRA_5.toString())
-                                                                       .set("sstable", Map.of("selected_format", "big")))
-                                           .start()))
-        {
-            IInvokableInstance sender = cluster.get(1);
-            IInvokableInstance receiver = cluster.get(2);
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
-
-            sender.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"));
-            sender.flush(KEYSPACE);
-            assertThat(liveVersions(sender)).containsExactly("big-pa");
-
-            InetSocketAddress to = receiver.broadcastAddress();
-            sender.runOnInstance(() -> {
-                Token min = DatabaseDescriptor.getPartitioner().getMinimumToken();
-                RangesAtEndpoint ranges = RangesAtEndpoint.toDummyList(Collections.singleton(new Range<>(min, min)));
-                FBUtilities.waitOnFuture(new StreamPlan(StreamOperation.OTHER).transferRanges(InetAddressAndPort.getByAddress(to), KEYSPACE, ranges, "tbl")
-                                                                              .execute());
-            });
-            assertThat(liveVersions(receiver)).containsExactly("big-oa");
             assertRows(receiver.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1));
         }
     }
