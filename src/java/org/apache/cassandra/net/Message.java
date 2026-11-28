@@ -1216,7 +1216,7 @@ public class Message<T> implements ResponseContext
 
         private void serializeParams(Map<ParamType, Object> params, DataOutputPlus out, int version) throws IOException
         {
-            out.writeUnsignedVInt32(sendableParamsCount(params, version));
+            out.writeUnsignedVInt32(ParamType.sendableCount(params, version));
 
             for (Map.Entry<ParamType, Object> kv : params.entrySet())
             {
@@ -1296,20 +1296,10 @@ public class Message<T> implements ResponseContext
             }
         }
 
-        private static int sendableParamsCount(Map<ParamType, Object> params, int version)
-        {
-            int count = 0;
-            for (ParamType type : params.keySet())
-            {
-                if (type.idFor(version) >= 0)
-                    count++;
-            }
-            return count;
-        }
-
         private long serializedParamsSize(Map<ParamType, Object> params, int version)
         {
-            long size = computeUnsignedVIntSize(sendableParamsCount(params, version));
+            long size = 0;
+            int count = 0;
 
             for (Map.Entry<ParamType, Object> kv : params.entrySet())
             {
@@ -1325,9 +1315,10 @@ public class Message<T> implements ResponseContext
                 size += sizeofUnsignedVInt(id) + sizeofUnsignedVInt(valueLength);
 
                 size += valueLength;
+                count++;
             }
 
-            return size;
+            return size + computeUnsignedVIntSize(count);
         }
 
         private int extractParamsSize(ByteBuffer buf, int readerIndex, int readerLimit)

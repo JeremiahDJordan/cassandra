@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -229,6 +230,26 @@ public class MessageTest
         assertEquals(19, ParamType.REQUEST_VERB_NAME.idFor(VERSION_DS_21));
         assertEquals(ParamType.TRACE_KEYSPACE.id, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_30));
         assertEquals(18, ParamType.WRITE_SIZE_WARN.idFor(VERSION_60));
+    }
+
+    /** The count written ahead of the params is the number of params that idFor sends to each version. */
+    @Test
+    public void testSendableParamsCount()
+    {
+        for (MessagingService.Version version : MessagingService.Version.values())
+        {
+            Map<ParamType, Object> all = new EnumMap<>(ParamType.class);
+            int sendable = 0;
+            for (ParamType type : ParamType.values())
+            {
+                int expected = type.idFor(version.value) >= 0 ? 1 : 0;
+                assertEquals(type + " at " + version, expected, ParamType.sendableCount(Collections.singletonMap(type, 1), version.value));
+                all.put(type, 1);
+                sendable += expected;
+            }
+            assertEquals(version.toString(), sendable, ParamType.sendableCount(all, version.value));
+            assertEquals(0, ParamType.sendableCount(Collections.emptyMap(), version.value));
+        }
     }
 
     @Test
