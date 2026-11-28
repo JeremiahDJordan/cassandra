@@ -29,6 +29,7 @@ import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.*;
 
@@ -516,6 +517,57 @@ public class CQLConnectionTest
     }
 
     @Test
+    public void testUnrecoverableEnvelopeDecodingErrorInLargeMessage()
+    {
+        // An error while decoding the Envelope header of a large message
+        // is fatal, as its subsequent frames can't be skipped. Little data
+        // follows the first frame, so the client reads the error before the
+        // server closes the connection.
+        int totalBytesPerEnvelope = MAX_FRAMED_PAYLOAD_SIZE + 1024;
+        IntFunction<Envelope> envelopeProvider = mutatedEnvelopeProvider(i -> i == 0, b -> b.put(4, (byte)99),
+                                                                         totalBytesPerEnvelope, totalBytesPerEnvelope);
+        Predicate<ErrorMessage> errorCheck = error -> error.error.getMessage().contains("Unknown opcode 99");
+        testFrameCorruption(1, Codec.crc(alloc), envelopeProvider, Function.identity(), 0, errorCheck);
+    }
+
+    @Test
+    public void testNoProcessingAfterCorruptFrame()
+    {
+        // Each message is in a frame of its own and both frames are written at once, so the server
+        // reads them together. The second isn't processed once the corrupt first frame has failed
+        // the connection.
+        IntFunction<Envelope> envelopeProvider = i -> i == 0 ? randomEnvelope(i, Message.Type.OPTIONS, 200, 200)
+                                                             : randomEnvelope(i, Message.Type.OPTIONS, 100, 100);
+        Function<ByteBuf, ByteBuf> corruptor = new Function<ByteBuf, ByteBuf>()
+        {
+            boolean corrupted = false;
+            public ByteBuf apply(ByteBuf msg)
+            {
+                if (!corrupted)
+                {
+                    flipBit(msg, msg.readerIndex() + 100);
+                    corrupted = true;
+                }
+                return msg;
+            }
+        };
+        AtomicInteger decoded = new AtomicInteger();
+        FixedDecoder decoder = new FixedDecoder()
+        {
+            @Override
+            Message.Request decode(Channel channel, Envelope source)
+            {
+                decoded.incrementAndGet();
+                return super.decode(channel, source);
+            }
+        };
+        Predicate<ErrorMessage> errorCheck =
+            error -> error.error.getMessage().contains("unrecoverable CRC mismatch detected in frame body");
+        testFrameCorruption(2, 1, Codec.crc(alloc), envelopeProvider, corruptor, 0, decoder, true, errorCheck);
+        assertEquals(0, decoded.get());
+    }
+
+    @Test
     public void testNegativeEnvelopeBodySize()
     {
         // A negative value for the body length of an envelope is essentially a
@@ -659,6 +711,19 @@ public class CQLConnectionTest
                                      FixedDecoder requestDecoder,
                                      Predicate<ErrorMessage> errorPredicate)
     {
+        testFrameCorruption(messageCount, messageCount, codec, envelopeProvider, transform, expectedBytesAllocated, requestDecoder, false, errorPredicate);
+    }
+
+    private void testFrameCorruption(int messageCount,
+                                     int expectedResponses,
+                                     Codec codec,
+                                     IntFunction<Envelope> envelopeProvider,
+                                     Function<ByteBuf, ByteBuf> transform,
+                                     long expectedBytesAllocated,
+                                     FixedDecoder requestDecoder,
+                                     boolean framePerEnvelopeInOneWrite,
+                                     Predicate<ErrorMessage> errorPredicate)
+    {
         AllocationObserver observer = new AllocationObserver(false);
         InboundProxyHandler.Controller controller = new InboundProxyHandler.Controller();
 
@@ -668,7 +733,7 @@ public class CQLConnectionTest
                                                             .withDecoder(requestDecoder)
                                                             .build();
         Server server = server(configurator);
-        Client client = new Client(codec, messageCount);
+        Client client = new Client(codec, expectedResponses);
         server.start();
         try
         {
@@ -678,9 +743,19 @@ public class CQLConnectionTest
             // Only install the transform after protocol negotiation is complete
             controller.withPayloadTransform(transform);
 
-            for (int i = 0; i < messageCount; i++)
-                client.send(envelopeProvider.apply(i));
-            client.awaitFlushed();
+            if (framePerEnvelopeInOneWrite)
+            {
+                List<Envelope> envelopes = new ArrayList<>();
+                for (int i = 0; i < messageCount; i++)
+                    envelopes.add(envelopeProvider.apply(i));
+                client.sendFramePerEnvelopeInOneWrite(envelopes);
+            }
+            else
+            {
+                for (int i = 0; i < messageCount; i++)
+                    client.send(envelopeProvider.apply(i));
+                client.awaitFlushed();
+            }
 
             client.awaitResponses();
             // Client has disconnected
@@ -693,6 +768,8 @@ public class CQLConnectionTest
             assertTrue(errorPredicate.test((ErrorMessage) response));
 
             observer.verifier().accept(expectedBytesAllocated);
+            // the server closed the connection and released its resources
+            assertTrue(observer.released.await(10, TimeUnit.SECONDS));
         }
         catch (Exception e)
         {
@@ -732,11 +809,16 @@ public class CQLConnectionTest
 
     private IntFunction<Envelope> mutatedEnvelopeProvider(IntPredicate streamIdMatcher, Consumer<ByteBuffer> headerMutator)
     {
+        return mutatedEnvelopeProvider(streamIdMatcher, headerMutator, 100, 1024);
+    }
+
+    private IntFunction<Envelope> mutatedEnvelopeProvider(IntPredicate streamIdMatcher, Consumer<ByteBuffer> headerMutator, int minSize, int maxSize)
+    {
         // enables tests to mutate Envelope headers as they're serialized into a Frame
         // payload. For instance, a test may modify the header length or set the opcode
         // to something invalid to simulate a buggy client. Frame level CRCs will remain
         // valid, so this can be used to exercise the CQL encoding layer.
-        return (i) -> new MutableEnvelope(randomEnvelope(i, Message.Type.OPTIONS))
+        return (i) -> new MutableEnvelope(randomEnvelope(i, Message.Type.OPTIONS, minSize, maxSize))
         {
             @Override
             Consumer<ByteBuffer> headerTransform()
@@ -1010,6 +1092,7 @@ public class CQLConnectionTest
                 public void release()
                 {
                     delegate.release();
+                    allocationObserver.released.signalAll();
                 }
             };
         }
@@ -1024,6 +1107,7 @@ public class CQLConnectionTest
     {
         volatile InstrumentedLimit endpoint;
         volatile InstrumentedLimit global;
+        final Condition released = newOneTimeCondition();
 
         final boolean strict;
 
@@ -1357,6 +1441,20 @@ public class CQLConnectionTest
         {
             flusher.enqueue(request);
             sendSize += request.header.bodySizeInBytes;
+        }
+
+        void sendFramePerEnvelopeInOneWrite(List<Envelope> requests)
+        {
+            for (Envelope request : requests)
+            {
+                FrameEncoder.Payload payload = codec.encoder.allocator().allocate(true, CQLMessageHandler.envelopeSize(request.header));
+                request.encodeInto(payload.buffer);
+                payload.finish();
+                request.release();
+                channel.write(payload);
+                sendSize += request.header.bodySizeInBytes;
+            }
+            channel.flush();
         }
 
         private void awaitResponses() throws InterruptedException
