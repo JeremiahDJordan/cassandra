@@ -86,12 +86,14 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.RowIterators;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -609,11 +611,18 @@ public final class SchemaKeyspace
      * 4.1's in CASSANDRA_4 (whose other schema tables are the same in 5.0), Cassandra 5.0's in CASSANDRA_5, DataStax
      * 5.0's in HCD_1 (CC4's, with allow_auto_snapshot and incremental_backups) and HCD_2, the 6.0 layouts otherwise.
      * CASSANDRA_4 also keeps the column_masks table, which Cassandra 4.1 doesn't have; new masks are refused there.
+     * A node with an UpgradeSourceRecord keeps the layouts of the recorded mode, whatever mode it starts in.
      */
+
+    private static StorageCompatibilityMode layoutMode()
+    {
+        StorageCompatibilityMode source = UpgradeSourceRecord.atStartup();
+        return source != null ? source : DatabaseDescriptor.getStorageCompatibilityMode();
+    }
 
     private static TableMetadata keyspacesTableMetadata()
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        StorageCompatibilityMode mode = layoutMode();
         if (isApacheCompatibilityMode(mode))
             return KeyspacesApache;
         return mode.isBefore(6) ? KeyspacesLegacy : Keyspaces;
@@ -621,7 +630,7 @@ public final class SchemaKeyspace
 
     private static TableMetadata tablesTableMetadata()
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        StorageCompatibilityMode mode = layoutMode();
         if (mode == StorageCompatibilityMode.CASSANDRA_4)
             return TablesCassandra4;
         if (mode == StorageCompatibilityMode.CASSANDRA_5)
@@ -633,12 +642,12 @@ public final class SchemaKeyspace
 
     private static TableMetadata columnsTableMetadata()
     {
-        return isApacheCompatibilityMode(DatabaseDescriptor.getStorageCompatibilityMode()) ? ColumnsApache : Columns;
+        return isApacheCompatibilityMode(layoutMode()) ? ColumnsApache : Columns;
     }
 
     private static TableMetadata viewsTableMetadata()
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        StorageCompatibilityMode mode = layoutMode();
         if (mode == StorageCompatibilityMode.CASSANDRA_4)
             return ViewsCassandra4;
         if (mode == StorageCompatibilityMode.CASSANDRA_5)
@@ -650,12 +659,12 @@ public final class SchemaKeyspace
 
     private static TableMetadata functionsTableMetadata()
     {
-        return isApacheCompatibilityMode(DatabaseDescriptor.getStorageCompatibilityMode()) ? FunctionsCassandra4 : Functions;
+        return isApacheCompatibilityMode(layoutMode()) ? FunctionsCassandra4 : Functions;
     }
 
     private static TableMetadata aggregatesTableMetadata()
     {
-        return isApacheCompatibilityMode(DatabaseDescriptor.getStorageCompatibilityMode()) ? AggregatesCassandra4 : Aggregates;
+        return isApacheCompatibilityMode(layoutMode()) ? AggregatesCassandra4 : Aggregates;
     }
 
     private static boolean isApacheCompatibilityMode(StorageCompatibilityMode mode)
@@ -664,8 +673,7 @@ public final class SchemaKeyspace
     }
 
     /**
-     * Whether the Functions and Aggregates schema tables of the current storage compatibility mode have the
-     * deterministic and monotonic columns.
+     * Whether the Functions and Aggregates schema tables have the deterministic and monotonic columns.
      */
     public static boolean hasDeterminismColumns()
     {
@@ -673,7 +681,7 @@ public final class SchemaKeyspace
     }
 
     /**
-     * Whether the Tables and Views schema tables of the current storage compatibility mode have the auto_repair column.
+     * Whether the Tables and Views schema tables have the auto_repair column.
      */
     public static boolean hasAutoRepairColumn()
     {
@@ -1084,13 +1092,29 @@ public final class SchemaKeyspace
 
         // As above, only add the memtable column if the table uses a non-default memtable configuration to avoid RTE
         // in mixed operation with pre-4.1 versioned node during upgrades.
-        // Write in CC4 format (map) in HCD_1 mode, CC5 format (text) otherwise
+        // Write in CC4 format (map) in the HCD_1 layout, CC5 format (text) otherwise
         if (params.memtable != MemtableParams.DEFAULT)
         {
-            if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1)
-                builder.add("memtable", params.memtable.asSchemaValueMap());
+            StorageCompatibilityMode layoutMode = layoutMode();
+            if (layoutMode != StorageCompatibilityMode.HCD_1)
+            {
+                builder.add("memtable", params.memtable.asSchemaValueText(layoutMode));
+            }
             else
-                builder.add("memtable", params.memtable.asSchemaValueText());
+            {
+                try
+                {
+                    builder.add("memtable", params.memtable.asSchemaValueMap(layoutMode));
+                }
+                catch (ConfigurationException e)
+                {
+                    // the rows then read back with the default memtable
+                    NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, "cc4 memtable " + params.memtable.configurationKey(),
+                                     1, TimeUnit.HOURS,
+                                     "Not writing memtable configuration '{}' to the schema tables: their HCD_1 layout has no form for it",
+                                     params.memtable.configurationKey());
+                }
+            }
         }
 
         // As above, only add the allow_auto_snapshot column if the value is not default (true) and
@@ -1109,7 +1133,7 @@ public final class SchemaKeyspace
         // In the 5.0 layouts, only add the auto_repair column if the scheduler is enabled, as 5.0 does, so that the
         // schema digests agree with 5.0 nodes
         if (isWritable(schemaTable, "auto_repair")
-            && (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6)
+            && (!layoutMode().isBefore(6)
                 || (DatabaseDescriptor.getRawConfig() != null && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())))
         {
             builder.add("auto_repair", params.autoRepair.asMap());

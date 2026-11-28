@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -60,9 +61,11 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -151,6 +154,8 @@ public class SchemaKeyspaceTest
     /**
      * Helper method to run a test with different storage compatibility modes.
      * This ensures schema mutations work correctly in both CC5 and CC4 modes.
+     * A mode a node upgrades from is also run in UPGRADING and NONE with an upgrade source record of it, whose layouts
+     * the schema tables keep.
      *
      * @param test The test logic to run for each mode
      * @param validateMetadata If true, validates that schema table metadata matches the expected format for each mode
@@ -167,21 +172,39 @@ public class SchemaKeyspaceTest
 
         for (StorageCompatibilityMode mode : modes)
         {
+            runInLayoutsOf(mode, layoutMode -> {
+                if (validateMetadata)
+                {
+                    validateSchemaTableMetadata(layoutMode);
+                }
+
+                test.run(layoutMode);
+            });
+        }
+    }
+
+    private static void runInLayoutsOf(StorageCompatibilityMode layoutMode, TestWithMode test) throws Exception
+    {
+        List<StorageCompatibilityMode> startModes = layoutMode.isBefore(6)
+                                                    ? Arrays.asList(layoutMode, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE)
+                                                    : Collections.singletonList(layoutMode);
+        for (StorageCompatibilityMode startMode : startModes)
+        {
             StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
             try
             {
-                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                DatabaseDescriptor.setStorageCompatibilityMode(startMode);
+                if (startMode != layoutMode)
+                    UpgradeSourceRecord.record(layoutMode);
+                UpgradeSourceRecord.resetForTesting();
 
-                if (validateMetadata)
-                {
-                    validateSchemaTableMetadata(mode);
-                }
-
-                test.run(mode);
+                test.run(layoutMode);
             }
             finally
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(original);
+                new File(DatabaseDescriptor.getMetadataDirectory(), UpgradeSourceRecord.FILE).tryDelete();
+                UpgradeSourceRecord.resetForTesting();
             }
         }
     }
@@ -384,7 +407,46 @@ public class SchemaKeyspaceTest
                 assertEquals(mode.toString(), "SkipListMemtable", ((Map<?, ?>) memtable).get("class"));
             else
                 assertEquals(mode.toString(), "skiplist", memtable);
+
+            // CC4 has no form for a sharded memtable
+            Mutation sharded = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, "skiplist_sharded"), FBUtilities.timestampMicros()).build();
+            if (mode == StorageCompatibilityMode.HCD_1)
+                assertFalse(mode.toString(), writesColumn(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
+            else
+                assertEquals(mode.toString(), "skiplist_sharded", writtenValue(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
         }, true);
+    }
+
+    @Test
+    public void testLayoutsKeptAfterRecordRemoved()
+    {
+        TableMetadata table = withMemtable(Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1), "skiplist");
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1);
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        File record = new File(DatabaseDescriptor.getMetadataDirectory(), UpgradeSourceRecord.FILE);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            UpgradeSourceRecord.record(StorageCompatibilityMode.HCD_1);
+            UpgradeSourceRecord.resetForTesting();
+            validateSchemaTableMetadata(StorageCompatibilityMode.HCD_1);
+
+            record.delete();
+            validateSchemaTableMetadata(StorageCompatibilityMode.HCD_1);
+            Mutation mutation = SchemaKeyspace.makeCreateTableMutation(keyspace, table, FBUtilities.timestampMicros()).build();
+            assertEquals("SkipListMemtable", ((Map<?, ?>) writtenValue(mutation, SchemaKeyspaceTables.TABLES, "memtable")).get("class"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+            record.tryDelete();
+            UpgradeSourceRecord.resetForTesting();
+        }
+    }
+
+    private static TableMetadata withMemtable(TableMetadata table, String memtable)
+    {
+        return table.unbuild().params(TableParams.builder(table.params).memtable(MemtableParams.get(memtable)).build()).build();
     }
 
     @Test
@@ -404,7 +466,7 @@ public class SchemaKeyspaceTest
     }
 
     @Test
-    public void testLayoutsOfUpgradeSources()
+    public void testLayoutsOfUpgradeSources() throws Exception
     {
         assertLayouts(StorageCompatibilityMode.CASSANDRA_4, APACHE_4_1);
         assertLayouts(StorageCompatibilityMode.CASSANDRA_5, withAutoRepairIfEnabled(APACHE_5_0));
@@ -422,25 +484,19 @@ public class SchemaKeyspaceTest
         return withAutoRepair;
     }
 
-    private static void assertLayouts(StorageCompatibilityMode mode, Map<String, String> layouts)
+    private static void assertLayouts(StorageCompatibilityMode mode, Map<String, String> layouts) throws Exception
     {
-        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        runInLayoutsOf(mode, layoutMode -> {
             KeyspaceMetadata ksm = SchemaKeyspace.metadata();
             for (Map.Entry<String, String> layout : layouts.entrySet())
             {
                 TableMetadata expected = CreateTableStatement.parse("CREATE TABLE " + layout.getKey() + " (" + layout.getValue(),
                                                                     SchemaConstants.SCHEMA_KEYSPACE_NAME)
                                                              .build();
-                assertEquals(mode + " " + layout.getKey(), columns(expected), columns(ksm.tables.getNullable(layout.getKey())));
+                assertEquals(mode + " layouts in " + DatabaseDescriptor.getStorageCompatibilityMode() + " " + layout.getKey(),
+                             columns(expected), columns(ksm.tables.getNullable(layout.getKey())));
             }
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(original);
-        }
+        });
     }
 
     private static Map<String, String> columns(TableMetadata table)
