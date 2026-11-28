@@ -22,6 +22,8 @@ import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import org.apache.cassandra.locator.InetAddressAndPort;
+
 import static org.apache.cassandra.Util.spinAssertEquals;
 
 public class ConnectionUtils
@@ -231,6 +233,16 @@ public class ConnectionUtils
                 testAndFailCheck.accept("scheduled bytes values don't match", scheduledBytes, connection::scheduledBytes);
             }
         }
+    }
+
+    /**
+     * Registers this node's outbound messaging connections to the given node without connecting them, as for a node
+     * this node has sent messages to. Until they connect, they count with the messaging version the node announced.
+     */
+    public static void registerOutbound(InetAddressAndPort to)
+    {
+        OutboundConnections.tryRegister(MessagingService.instance().channelManagers, to,
+                                        new OutboundConnectionSettings(to).withDefaults(ConnectionCategory.MESSAGING));
     }
 
     public static OutboundCountChecker check(OutboundConnection outbound)
