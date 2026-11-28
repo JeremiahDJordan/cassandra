@@ -466,6 +466,16 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
         {
             if (!currentBoundaries.isOutOfDate())
                 return;
+
+            // the strategies only depend on the directories and their positions
+            DiskBoundaries newBoundaries = boundariesSupplier.get();
+            if (newBoundaries.isEquivalentTo(currentBoundaries))
+            {
+                logger.debug("Not recreating compaction strategy for {}.{} - disk boundaries are equivalent",
+                             realm.getKeyspaceName(), realm.getTableName());
+                currentBoundaries = newBoundaries;
+                return;
+            }
             doReload(this, params, ReloadReason.DISK_BOUNDARIES_UPDATED);
         }
         finally
