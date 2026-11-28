@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Complete cqlsh user names that ALTER USER and DROP USER accept (CASSANDRA-XXXXX)
  * Return the static row of a partition without matching rows to filtering reads on a static and a regular column that need reconciliation (CASSANDRA-XXXXX)
  * Fix reads ignoring the cells older than an expired row marker when deciding whether a row exists (CASSANDRA-XXXXX)
  * Make an in-memory local data response return the cells and the table metadata that a serialized response returns (CASSANDRA-XXXXX)

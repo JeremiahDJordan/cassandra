@@ -1773,8 +1773,14 @@ def username_name_completer(ctxt, cass):
     if ctxt.matched[0][1].upper() == 'CREATE':
         return [Hint('<username>')]
 
+    # user names are identifiers, unreserved keywords or string literals, not quoted names
+    def maybe_quote(name):
+        if maybe_escape_name(name) == name and name not in ('true', 'false'):
+            return name
+        return "'%s'" % name.replace("'", "''")
+
     session = cass.session
-    return map(maybe_escape_name, [row['name'] for row in session.execute("LIST USERS")])
+    return [maybe_quote(row['name']) for row in session.execute("LIST USERS")]
 
 
 @completer_for('rolename', 'role')
