@@ -31,6 +31,7 @@ import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import net.bytebuddy.implementation.bind.annotation.This;
 
 import org.awaitility.Awaitility;
 import org.jboss.byteman.contrib.bmunit.BMRule;
@@ -40,10 +41,10 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
@@ -260,9 +261,9 @@ public class QueriesTableTest extends TestBaseImpl
 
         static void install(ClassLoader cl, int nodeNumber)
         {
-            checkState(Arrays.stream(Mutation.class.getDeclaredMethods()).anyMatch(method -> method.getName().equals("apply") && method.getParameterCount() == 3));
+            checkState(Arrays.stream(Mutation.class.getDeclaredMethods()).anyMatch(method -> method.getName().equals("apply") && Arrays.equals(method.getParameterTypes(), new Class<?>[]{ WriteOptions.class })));
             new ByteBuddy().rebase(Mutation.class)
-                           .method(named("apply").and(takesArguments(3)))
+                           .method(named("apply").and(takesArguments(WriteOptions.class)))
                            .intercept(MethodDelegation.to(QueryDelayHelper.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
@@ -276,11 +277,11 @@ public class QueriesTableTest extends TestBaseImpl
         }
 
         @SuppressWarnings("unused")
-        public static void apply(Keyspace keyspace, boolean durableWrites, boolean isDroppable, @SuperCall Callable<Void> zuper)
+        public static void apply(WriteOptions writeOptions, @This Mutation mutation, @SuperCall Callable<Void> zuper)
         {
             try
             {
-                if (keyspace.getName().contains(KEYSPACE))
+                if (mutation.getKeyspaceName().contains(KEYSPACE))
                     writeBarrier.await();
 
                 zuper.call();
