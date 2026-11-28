@@ -742,7 +742,10 @@ public class CMSOfflineTool implements Runnable
                 output.out.printf(format, "native_port", nodeAddresses.nativeAddress.getPort());
                 output.out.printf(format, "local_address", nodeAddresses.localAddress.getAddress().toString());
                 output.out.printf(format, "state", directory.peerState(nodeId));
-                output.out.printf(format, "serialization_version", directory.version(nodeId).serializationVersion());
+                Version serializationVersion = directory.version(nodeId).serializationVersion();
+                output.out.printf(format, "serialization_version", serializationVersion == Version.UNKNOWN
+                                                                   ? String.valueOf(directory.version(nodeId).serializationVersion)
+                                                                   : serializationVersion);
                 output.out.printf(format, "cassandra_version", directory.version(nodeId).cassandraVersion);
                 output.out.printf(format, "dc", location.datacenter);
                 output.out.printf(format, "is_cms_member", metadata.isCMSMember(nodeAddresses.broadcastAddress));

@@ -166,7 +166,7 @@ public class GossipHelperTest
     public void versionFromMessagingVersionTest() throws UnknownHostException
     {
         Object[][] expected = { { "5.0.4", MessagingService.VERSION_50, Version.OLD },
-                                { "6.0.0", MessagingService.VERSION_60, NodeVersion.CURRENT_METADATA_VERSION },
+                                { "6.0.0", MessagingService.VERSION_60, Version.V10 },
                                 { "5.0.10.1", MessagingService.VERSION_DS_21, Version.OLD },
                                 { "6.0.0.0", MessagingService.VERSION_DS_21, Version.OLD },
                                 { "6.0.0.0", MessagingService.VERSION_DS_30, NodeVersion.CURRENT_METADATA_VERSION },
@@ -186,6 +186,8 @@ public class GossipHelperTest
                                                           Murmur3Partitioner.instance,
                                                           new DistributedSchema(Keyspaces.NONE.with(KSM)));
             assertEquals(version, metadata.directory.versions.get(metadata.directory.peerId(endpoint)));
+            // nodes that don't read the metadata log, such as 5.0 nodes, leave the common version at the current one
+            assertEquals(Arrays.toString(row), row[2] == Version.OLD ? NodeVersion.CURRENT_METADATA_VERSION : row[2], metadata.directory.commonSerializationVersion);
         }
 
         // without a messaging version, a node isn't upgraded whatever its release version

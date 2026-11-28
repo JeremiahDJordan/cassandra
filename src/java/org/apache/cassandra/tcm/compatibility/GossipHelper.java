@@ -292,9 +292,10 @@ public class GossipHelper
     }
 
     /**
-     * The version of a node in gossip mode: its release version, and the current metadata serialization version if it
-     * announces a messaging version with cluster metadata (see {@link MessagingService#isVersion60OrLater}), or
-     * {@link Version#OLD} if it announces another one or none yet.
+     * The version of a node in gossip mode: its release version, and the metadata serialization version of the
+     * messaging version it announces: {@link Version#V10} for Apache Cassandra 6.0's, the current one for the
+     * DataStax versions with cluster metadata (see {@link MessagingService#isVersion60OrLater}), or
+     * {@link Version#OLD} for another one or none yet.
      */
     public static NodeVersion getNodeVersion(@Nullable CassandraVersion releaseVersion, EndpointState epState)
     {
@@ -315,6 +316,8 @@ public class GossipHelper
 
     private static NodeVersion nodeVersion(CassandraVersion cassandraVersion, int messagingVersion)
     {
+        if (messagingVersion == MessagingService.VERSION_60)
+            return new NodeVersion(cassandraVersion, Version.V10);
         return new NodeVersion(cassandraVersion, MessagingService.isVersion60OrLater(messagingVersion)
                                                  ? NodeVersion.CURRENT_METADATA_VERSION
                                                  : Version.OLD);

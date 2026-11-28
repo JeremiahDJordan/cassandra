@@ -103,7 +103,8 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
     @Override
     public boolean compatibleWith(ClusterMetadata metadata)
     {
-        return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
+        Version version = metadata.directory.commonSerializationVersion;
+        return version.isAtLeast(Version.V0) && (!hasDeterminism() || version.isAtLeast(Version.DS_1));
     }
 
     /**
@@ -114,9 +115,20 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
     public void validate(ClientState state)
     {
         super.validate(state);
-        if ((deterministic || monotonic || !monotonicOn.isEmpty()) && !SchemaKeyspace.hasDeterminismColumns())
+        if (hasDeterminism() && !SchemaKeyspace.hasDeterminismColumns())
             throw ire("DETERMINISTIC and MONOTONIC functions are not supported while storage_compatibility_mode is %s; " +
                       "set storage_compatibility_mode to UPGRADING or NONE", DatabaseDescriptor.getStorageCompatibilityMode());
+
+        // the cluster metadata of earlier versions, such as those of Apache Cassandra nodes, has no room for them
+        Version version = ClusterMetadata.current().directory.commonSerializationVersion;
+        if (hasDeterminism() && !version.isAtLeast(Version.DS_1))
+            throw ire("DETERMINISTIC and MONOTONIC functions are not supported while the metadata serialization version of the cluster is %s, " +
+                      "as it is while Apache Cassandra nodes are in the cluster", version);
+    }
+
+    private boolean hasDeterminism()
+    {
+        return deterministic || monotonic || !monotonicOn.isEmpty();
     }
 
     // TODO: replace affected aggregates !!

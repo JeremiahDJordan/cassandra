@@ -59,6 +59,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.MembershipUtils;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -81,6 +82,7 @@ import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
 import org.apache.cassandra.tcm.transformations.Register;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getStoragePort;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.prepareJoin;
@@ -1612,6 +1614,25 @@ public class CMSOfflineToolTest extends OfflineToolUtils
         "  is_cms_member         true\n"
         );
 
+        assertCorrectEnvPostTest();
+    }
+
+    @Test
+    public void testPrintDirectoryWithLaterApacheVersion() throws IOException
+    {
+        ClusterMetadata metadata = getThreeNodeClusterMetadata();
+        Directory directory = metadata.directory.withNodeVersion(new NodeId(2), new NodeVersion(new CassandraVersion("6.0.0"), Version.V10))
+                                                .withNodeVersion(new NodeId(3), MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+        String metadataFile = dumpMetadata(updateMetadata(metadata, directory));
+
+        ToolRunner.ToolResult result = ToolRunner.invokeClass(CMSOfflineTool.class,
+                                                              "printdirectory",
+                                                              "-f",
+                                                              metadataFile);
+
+        assertThat(result.getExitCode()).withFailMessage(result.getStderr()).isEqualTo(0);
+        assertThat(result.getStdout()).contains("  serialization_version V10\n")
+                                      .contains("  serialization_version 11\n");
         assertCorrectEnvPostTest();
     }
 

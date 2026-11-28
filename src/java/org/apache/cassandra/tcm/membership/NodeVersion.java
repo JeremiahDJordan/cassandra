@@ -36,7 +36,7 @@ import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
 public class NodeVersion implements Comparable<NodeVersion>
 {
     public static final Serializer serializer = new Serializer();
-    public static final Version CURRENT_METADATA_VERSION = Version.V10;
+    public static final Version CURRENT_METADATA_VERSION = Version.DS_1;
     public static final NodeVersion CURRENT = new NodeVersion(new CassandraVersion(FBUtilities.getReleaseVersionString()), CURRENT_METADATA_VERSION);
     private static final CassandraVersion SINCE_VERSION = CassandraVersion.CASSANDRA_5_1;
 
@@ -58,12 +58,12 @@ public class NodeVersion implements Comparable<NodeVersion>
         this.serializationVersion = serializationVersion;
     }
 
+    /**
+     * The advertised version, or {@link Version#UNKNOWN} if this node doesn't know it.
+     */
     public Version serializationVersion()
     {
-        if (serializationVersion <= CURRENT.serializationVersion)
-            return Version.fromInt(serializationVersion);
-
-        return Version.UNKNOWN;
+        return Version.fromIntOrUnknown(serializationVersion);
     }
 
     public boolean isUpgraded()

@@ -196,6 +196,34 @@ public class DirectoryTest
         assertEquals(NodeVersion.CURRENT_METADATA_VERSION.asInt() + 1, dir.minSerializationVersion());
     }
 
+    @Test
+    public void commonSerializationVersionApacheNodesTest()
+    {
+        Location DC1_R1 = new Location("datacenter1", "rack1");
+        NodeAddresses apache = addresses(2);
+        Directory dir = new Directory().with(addresses(1), DC1_R1, NodeVersion.CURRENT)
+                                       .with(apache, DC1_R1, withSerializationVersion(Version.V10));
+        assertEquals(Version.V10, dir.commonSerializationVersion);
+
+        dir = dir.withNodeVersion(dir.peerId(apache.broadcastAddress), NodeVersion.CURRENT);
+        assertEquals(Version.DS_1, dir.commonSerializationVersion);
+    }
+
+    @Test
+    public void commonSerializationVersionLaterApacheNodesTest() throws IOException
+    {
+        Location DC1_R1 = new Location("datacenter1", "rack1");
+        NodeAddresses apache60 = addresses(2);
+        Directory dir = new Directory().with(addresses(1), DC1_R1, NodeVersion.CURRENT)
+                                       .with(apache60, DC1_R1, withSerializationVersion(Version.V10))
+                                       .with(addresses(3), DC1_R1, MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+        assertEquals(Version.V10, dir.commonSerializationVersion);
+
+        // the Apache nodes of the later version read V10, and so do the nodes of this build
+        dir = dir.withNodeState(dir.peerId(apache60.broadcastAddress), NodeState.LEFT);
+        assertEquals(Version.V10, dir.commonSerializationVersion);
+    }
+
     private static NodeAddresses addresses(int i)
     {
         return new NodeAddresses(endpoint(i));
