@@ -26,6 +26,7 @@ import java.util.regex.Pattern;
 
 import org.junit.Assume;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -58,8 +59,16 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
      */
     protected static Version apacheVersion()
     {
-        String dir = TEST_APACHE_DTEST_JAR_DIR.getString();
-        Assume.assumeTrue("No Apache dtest jar directory set with -D" + TEST_APACHE_DTEST_JAR_DIR.getKey(), dir != null);
+        return dtestJarVersion(TEST_APACHE_DTEST_JAR_DIR);
+    }
+
+    /**
+     * The version of the single dtest jar in the directory named by {@code property}. Skips the test without it.
+     */
+    static Version dtestJarVersion(CassandraRelevantProperties property)
+    {
+        String dir = property.getString();
+        Assume.assumeTrue("No dtest jar directory set with -D" + property.getKey(), dir != null);
 
         File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
         if (jars == null || jars.length != 1)

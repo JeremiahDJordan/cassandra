@@ -63,6 +63,7 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexerFailures;
@@ -93,6 +94,7 @@ import org.apache.cassandra.notifications.MemtableDiscardedNotification;
 import org.apache.cassandra.notifications.MemtableRenewedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -126,6 +128,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private final ColumnFamilyStore baseCfs;
 
     private final SSTableContextManager contextManager;
+    // Held while the views are updated from contexts of the manager, and while removeIndex or unload releases them all.
+    // Not the group's monitor: removeIndex runs under the SecondaryIndexManager's, which onSSTableChanged takes under the
+    // group's.
+    private final Object contextsLock = new Object();
     private final Version version;
 
 
@@ -179,13 +185,18 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // and unsure there is not more reference to it. When that's done, we can safely remove the component files
             // on disk. Note that we copy the contexts list because we're going to clear the manager, and we need to
             // make sure this does not clear the `contexts` collection below (since it exists to be used after the clear).
-            Collection<SSTableContext> contexts = new ArrayList<>(contextManager.allContexts());
-            contexts.forEach(context -> {
-                var components = context.usedPerSSTableComponents();
-                context.sstable.unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
-            });
+            // The views aren't updated anymore once the group has no index (see onSSTableChanged).
+            Collection<SSTableContext> contexts;
+            synchronized (contextsLock)
+            {
+                contexts = new ArrayList<>(contextManager.allContexts());
+                contexts.forEach(context -> {
+                    var components = context.usedPerSSTableComponents();
+                    context.sstable.unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                });
 
-            contextManager.clear();
+                contextManager.clear();
+            }
 
             contexts.forEach(context -> {
                 SSTableWatcher.instance.onIndexDropped(baseCfs.metadata(), context.usedPerSSTableComponents().forWrite());
@@ -209,7 +220,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         baseCfs.getTracker().unsubscribe(this);
 
-        contextManager.clear();
+        synchronized (contextsLock)
+        {
+            contextManager.clear();
+        }
         queryMetrics.release();
         groupMetrics.release();
         stateMetrics.ifPresent(TableStateMetrics::release);
@@ -231,6 +245,86 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public boolean containsIndex(Index index)
     {
         return index instanceof StorageAttachedIndex && indices.contains(index);
+    }
+
+    @Override
+    public Index.Indexer indexerFor(Predicate<Index> indexSelector,
+                                    PartitionUpdate update,
+                                    long nowInSec,
+                                    WriteContext ctx,
+                                    IndexTransaction.Type transactionType,
+                                    Memtable memtable)
+    {
+        // Spares the partition lock of a skip-list memtable (see requiresAtomicUpdates) to an update that can't change
+        // a memtable index. Not for a trie memtable: it has no such lock, and reading the deletions of a trie update
+        // costs more than the indexer.
+        if (transactionType == IndexTransaction.Type.UPDATE
+            && memtable != null
+            && !memtable.appliesUpdatesAtomically()
+            && changesNoIndexEntry(indexSelector, update)
+            && initializeMemtableIndexes(indexSelector, update.columns(), memtable))
+            return null;
+
+        return indexerFor(indexSelector, update.partitionKey(), update.columns(), nowInSec, ctx, transactionType, memtable);
+    }
+
+    /**
+     * Whether the update only writes or deletes cells of regular and static columns that none of the selected indexes
+     * is on, with no partition, range, row or complex deletion, so no index entry can change.
+     */
+    private boolean changesNoIndexEntry(Predicate<Index> indexSelector, PartitionUpdate update)
+    {
+        if (!update.deletionInfo().isLive())
+            return false;
+
+        RegularAndStaticColumns columns = update.columns();
+        boolean selected = false;
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (mayIndex(index, columns))
+                return false;
+            selected = true;
+        }
+        if (!selected)
+            return false;
+
+        if (hasRowOrComplexDeletion(update.staticRow()))
+            return false;
+        for (Row row : update.rows())
+            if (hasRowOrComplexDeletion(row))
+                return false;
+        return true;
+    }
+
+    private static boolean hasRowOrComplexDeletion(Row row)
+    {
+        return !row.deletion().isLive() || row.hasComplexDeletion();
+    }
+
+    /**
+     * Gives the selected indexes a memtable index for the memtable, as queries only read the memtables of the indexes
+     * (see QueryView) and this one gets data of indexed rows. Returns false if one of them, created since
+     * {@link #changesNoIndexEntry}, is on a column of the update.
+     */
+    private boolean initializeMemtableIndexes(Predicate<Index> indexSelector, RegularAndStaticColumns columns, Memtable memtable)
+    {
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (mayIndex(index, columns))
+                return false;
+            index.getIndexContext().initializeMemtableIndex(memtable);
+        }
+        return true;
+    }
+
+    private static boolean mayIndex(StorageAttachedIndex index, RegularAndStaticColumns columns)
+    {
+        ColumnMetadata column = index.getIndexContext().getDefinition();
+        return column.isPrimaryKeyColumn() || columns.contains(column);
     }
 
     @Override
@@ -299,6 +393,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
             }
 
+            // every SAI index completes the work its events left, whatever happened to the update
+            @Override
+            public void afterPut()
+            {
+                forAll(Index.Indexer::afterPut);
+            }
+
             // On a memtable that applies updates atomically, delivers the event to every SAI index, then throws the
             // first failure; otherwise stops at the first failure, which fails the update before it is applied.
             private void forEach(Consumer<Index.Indexer> action)
@@ -308,7 +409,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     indexers.forEach(action::accept);
                     return;
                 }
+                forAll(action);
+            }
 
+            // delivers the event to every SAI index, then throws the first failure
+            private void forAll(Consumer<Index.Indexer> action)
+            {
                 IndexerFailures failures = null;
                 for (Index.Indexer indexer : indexers)
                 {
@@ -636,25 +742,31 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
 
         Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
-        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices, unloadable);
-        if (optValid.isEmpty())
-        {
-            // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
-            indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
-            return indexes;
-        }
-
         Set<StorageAttachedIndex> incomplete = new HashSet<>();
-
-        for (StorageAttachedIndex index : indexes)
+        synchronized (contextsLock)
         {
-            Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(removed, optValid.get(), validate);
+            // The last index was dropped, which released the contexts (see removeIndex): no view is updated
+            if (indices.isEmpty())
+                return indexes;
 
-            if (!invalid.isEmpty())
+            Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices, unloadable);
+            if (optValid.isEmpty())
             {
-                // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
-                index.makeIndexNonQueryable();
-                incomplete.add(index);
+                // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
+                indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
+                return indexes;
+            }
+
+            for (StorageAttachedIndex index : indexes)
+            {
+                Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(removed, optValid.get(), validate);
+
+                if (!invalid.isEmpty())
+                {
+                    // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
+                    index.makeIndexNonQueryable();
+                    incomplete.add(index);
+                }
             }
         }
 

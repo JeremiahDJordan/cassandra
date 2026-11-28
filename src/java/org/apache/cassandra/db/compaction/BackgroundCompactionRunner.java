@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -43,10 +44,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.WrappedExecutorPlus;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.exceptions.BloomFilterTooLargeException;
 import org.apache.cassandra.io.FSDiskFullWriteError;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSWriteError;
@@ -56,18 +59,26 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.CorruptFileException;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Promise;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 public class BackgroundCompactionRunner implements Runnable
 {
     private static final Logger logger = LoggerFactory.getLogger(BackgroundCompactionRunner.class);
 
     public static final String NO_SPACE_LEFT_MESSAGE = "No space left on device";
+
+    /**
+     * How long the compaction checks of a table wait after one of its compaction tasks failed
+     */
+    @VisibleForTesting
+    static final long FAILURE_BACKOFF_SECONDS = 10;
 
     public enum RequestResult
     {
@@ -93,6 +104,21 @@ public class BackgroundCompactionRunner implements Runnable
      * CFSs for which a compaction was requested mapped to the promise returned to the requesting code
      */
     private final ConcurrentMap<ColumnFamilyStore, FutureRequestResult> compactionRequests = new ConcurrentHashMap<>();
+
+    /**
+     * CFSs whose last background compaction failed in a way that is certain to repeat (see
+     * {@link #isDeterministicFailure}). {@link #run()} skips them until the flag is cleared, either by a request from
+     * outside the runner or by another task of the same CFS that completes successfully. The runner's own requests
+     * do not clear it, see {@link #markForCompactionCheckInternal}.
+     * <p>
+     * The flag is per CFS, not per task, so while it is set the runner starts no compaction at all for the CFS.
+     */
+    private final Set<ColumnFamilyStore> deterministicFailures = ConcurrentHashMap.newKeySet();
+
+    /**
+     * CFSs whose compaction checks wait after a failed compaction task, mapped to the time of that failure
+     */
+    private final ConcurrentMap<ColumnFamilyStore, Long> failureBackoffs = new ConcurrentHashMap<>();
 
     private final AtomicInteger ongoingUpgrades = new AtomicInteger(0);
 
@@ -162,6 +188,7 @@ public class BackgroundCompactionRunner implements Runnable
      */
     void markForCompactionCheck(Set<ColumnFamilyStore> cfss)
     {
+        deterministicFailures.removeAll(cfss);
         List<FutureRequestResult> results = cfss.stream()
                                                 .map(this::requestCompactionInternal)
                                                 .filter(Objects::nonNull)
@@ -177,11 +204,22 @@ public class BackgroundCompactionRunner implements Runnable
     /**
      * Marks a CFS for compaction. Since marked, it will become a possible candidate for compaction. The mark will be
      * cleared when we actually run the compaction for CFS.
+     * <p>
+     * This is for requests from outside the runner.
      *
      * @return a promise which will be completed when the mark is cleared. The returned future should not be cancelled or
      * completed by the caller.
      */
     Promise<RequestResult> markForCompactionCheck(ColumnFamilyStore cfs)
+    {
+        deterministicFailures.remove(cfs);
+        return markForCompactionCheckInternal(cfs);
+    }
+
+    /** Like {@link #markForCompactionCheck(ColumnFamilyStore)}, but for the runner's own requests: it does not clear
+     * {@link #deterministicFailures}. Such a request must not make the CFS eligible again after a deterministic failure.
+     */
+    Promise<RequestResult> markForCompactionCheckInternal(ColumnFamilyStore cfs)
     {
         FutureRequestResult p = requestCompactionInternal(cfs);
         if (p == null)
@@ -242,6 +280,9 @@ public class BackgroundCompactionRunner implements Runnable
     {
         logger.trace("Running background compactions check");
 
+        // drop flags of invalid CFSs; with no pending request, the invalid-CFS check below never clears them
+        deterministicFailures.removeIf(cfs -> !cfs.isValid());
+
         // When the executor is fully occupied, we delay acting on this request until a thread is available. This
         // helps make a better decision what exactly to compact (e.g. if we issue the request now we may select n
         // sstables, while by the time this request actually has a thread to execute on more may have accumulated,
@@ -265,6 +306,13 @@ public class BackgroundCompactionRunner implements Runnable
             {
                 logger.trace("Background compaction threads are busy; delaying new compactions check until there are free threads");
                 return;
+            }
+
+            // The request stays until the backoff ends, which schedules a new check
+            if (failureBackoffs.containsKey(cfs))
+            {
+                logger.trace("Delaying compactions check for {} after a failed compaction", cfs);
+                continue;
             }
 
             FutureRequestResult promise = compactionRequests.remove(cfs);
@@ -293,15 +341,33 @@ public class BackgroundCompactionRunner implements Runnable
             if (!cfs.isValid())
             {
                 logger.trace("Aborting compaction for dropped CF {}", cfs);
+                deterministicFailures.remove(cfs);
                 promise.completeInternal(RequestResult.ABORTED);
+                continue;
+            }
+
+            if (deterministicFailures.contains(cfs))
+            {
+                logger.trace("Skipping {}: its last background compaction failed in a way that is certain to repeat", cfs);
+                promise.completeInternal(RequestResult.NOT_NEEDED);
                 continue;
             }
 
             logger.trace("Running a background task check for {} with {}", cfs, cfs.getCompactionStrategy().getName());
 
-            CompletableFuture<Void> compactionTasks = startCompactionTasks(cfs);
-            if (compactionTasks == null)
-                compactionTasks = startUpgradeTasks(cfs);
+            CompletableFuture<Void> compactionTasks;
+            try
+            {
+                compactionTasks = startCompactionTasks(cfs);
+                if (compactionTasks == null)
+                    compactionTasks = startUpgradeTasks(cfs);
+            }
+            catch (Throwable t)
+            {
+                handleCompactionError(t, cfs);
+                promise.completeExceptionallyInternal(t);
+                continue;
+            }
 
             if (compactionTasks != null)
             {
@@ -322,8 +388,9 @@ public class BackgroundCompactionRunner implements Runnable
                 // The compaction strategy may return more subsequent tasks if we ask for them. Therefore, we request
                 // the compaction again on that CFS early (without waiting for the currently scheduled/started
                 // compaction tasks to finish). We can start them in the next check round if we have free slots
-                // in the compaction executor.
-                markForCompactionCheck(cfs);
+                // in the compaction executor. Must not clear deterministicFailures, if this task fails deterministically,
+                // the request is still pending, and the check that finds it skips the CFS.
+                markForCompactionCheckInternal(cfs);
             }
             else
             {
@@ -413,18 +480,51 @@ public class BackgroundCompactionRunner implements Runnable
             Executor executor = task.getCustomExecutor() == null ? compactionExecutor : task.getCustomExecutor();
             return CompletableFuture.runAsync(
             () -> {
+                boolean deterministicFailure = false;
+                boolean succeeded = false;
                 try
                 {
                     task.execute(activeOperations);
+                    succeeded = true;
+                }
+                catch (Throwable t)
+                {
+                    deterministicFailure = isDeterministicFailure(t);
+                    // the flag must be set before the finally block schedules the next check
+                    if (deterministicFailure)
+                        deterministicFailures.add(cfs);
+                    // a table flagged for a deterministic failure waits for a request from outside the runner instead
+                    if (!(t instanceof CompactionInterruptedException) && !deterministicFailures.contains(cfs))
+                        startFailureBackoff(cfs);
+                    throw t;
                 }
                 finally
                 {
                     ongoingCompactions.decrementAndGet();
 
-                    // Request a new round of checking for compactions. We do this for two reasons:
-                    //  - a task has completed and there may now be new compaction possibilities in this CFS,
-                    //  - a thread has freed up, and a new compaction task (from any CFS) can be scheduled on it
-                    markForCompactionCheck(cfs);
+                    if (deterministicFailure)
+                    {
+                        // The failed task has released its sstables, so the next check would select the same
+                        // task and fail in the same way, in a loop. Retries are left to the external triggers
+                        // (flush, the periodic check, changes of the compaction thresholds, etc.). A thread has
+                        // still freed up, so request a check without re-requesting this CFS.
+                        maybeScheduleNextCheck();
+                    }
+                    else
+                    {
+                        // Request a new round of checking for compactions. We do this for two reasons:
+                        //  - a task has completed and there may now be new compaction possibilities in this CFS,
+                        //  - a thread has freed up, and a new compaction task (from any CFS) can be scheduled on it
+                        //
+                        // A task that succeeded has changed the sstables of the CFS, so an earlier deterministic
+                        // failure of another task of this CFS is no longer certain to repeat, and the other
+                        // compactions of the CFS must not wait for an external trigger. If the failing task is
+                        // selected again it fails once more and sets the flag again. This cannot loop: each such
+                        // retry needs another task of the CFS to complete successfully.
+                        if (succeeded)
+                            deterministicFailures.remove(cfs);
+                        markForCompactionCheckInternal(cfs);
+                    }
                 }
             }, executor);
         }
@@ -433,6 +533,33 @@ public class BackgroundCompactionRunner implements Runnable
             ongoingCompactions.decrementAndGet();
             logger.debug("Background compaction task for {} was rejected", cfs);
             return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /**
+     * Whether a failure of a background compaction task is certain to repeat when the task is retried on the same
+     * sstables. To treat another failure like this, add it here.
+     */
+    private static boolean isDeterministicFailure(Throwable t)
+    {
+        return Throwables.anyCauseMatches(t, err -> err instanceof BloomFilterTooLargeException);
+    }
+
+    private void startFailureBackoff(ColumnFamilyStore cfs)
+    {
+        Long failedAt = nanoTime();
+        failureBackoffs.put(cfs, failedAt);
+        try
+        {
+            ScheduledExecutors.optionalTasks.schedule(() -> {
+                if (failureBackoffs.remove(cfs, failedAt))
+                    maybeScheduleNextCheck();
+            }, FAILURE_BACKOFF_SECONDS, TimeUnit.SECONDS);
+        }
+        catch (RejectedExecutionException ex)
+        {
+            failureBackoffs.remove(cfs, failedAt);
+            logger.debug("Background compactions check for {} after a failed compaction was rejected", cfs);
         }
     }
 
@@ -471,15 +598,26 @@ public class BackgroundCompactionRunner implements Runnable
 
         if (ongoingUpgrades.incrementAndGet() <= DatabaseDescriptor.maxConcurrentAutoUpgradeTasks())
         {
-            List<SSTableReader> potentialUpgrade = cfs.getCandidatesForUpgrade();
-            for (SSTableReader sstable : potentialUpgrade)
+            LifecycleTransaction txn = null;
+            try
             {
-                LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.UPGRADE_SSTABLES);
-                if (txn != null)
+                List<SSTableReader> potentialUpgrade = cfs.getCandidatesForUpgrade();
+                for (SSTableReader sstable : potentialUpgrade)
                 {
-                    logger.debug("Found tasks for automatic sstable upgrade of {}", sstable);
-                    return cfs.getCompactionStrategy().createCompactionTask(txn, Integer.MIN_VALUE, Long.MAX_VALUE);
+                    txn = cfs.getTracker().tryModify(sstable, OperationType.UPGRADE_SSTABLES);
+                    if (txn != null)
+                    {
+                        logger.debug("Found tasks for automatic sstable upgrade of {}", sstable);
+                        return cfs.getCompactionStrategy().createCompactionTask(txn, Integer.MIN_VALUE, Long.MAX_VALUE);
+                    }
                 }
+            }
+            catch (Throwable t)
+            {
+                ongoingUpgrades.decrementAndGet();
+                if (txn != null)
+                    txn.abort(t);
+                throw t;
             }
         }
         else
@@ -539,6 +677,18 @@ public class BackgroundCompactionRunner implements Runnable
         {
             logger.warn(String.format("Aborting background compaction of %s due to interruption", cfs), Throwables.unwrapped(t));
             CompactionManager.instance.incrementAborted();
+        }
+        else if (Throwables.isCausedBy(t, BloomFilterTooLargeException.class))
+        {
+            // Deterministic, and attempted again by every external trigger, so don't log it as an ERROR with a
+            // stack trace each time.
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, cfs.getKeyspaceName() + '.' + cfs.getTableName(),
+                             1, TimeUnit.MINUTES,
+                             "Background compaction of table {} failed: {}. It will be attempted again on the next " +
+                             "flush, sstable addition, change of compaction thresholds or periodic background check, " +
+                             "and will keep failing until bloom_filter_fp_chance is increased.",
+                             cfs, Throwables.getCauseOfType(t, BloomFilterTooLargeException.class).get().getMessage());
+            CompactionManager.instance.incrementFailed();
         }
         else
         {

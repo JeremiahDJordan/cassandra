@@ -400,6 +400,7 @@ public class BTreeRow extends AbstractRow
         Columns columns = nonNullFilter.fetchedColumns().columns(isStatic());
         Predicate<ColumnMetadata> inclusionTester = columns.inOrderInclusionTester();
         Predicate<ColumnMetadata> queriedByUserTester = nonNullFilter.queriedColumns().columns(isStatic()).inOrderInclusionTester();
+        final LivenessInfo rowLiveness = newInfo;
         return transformAndFilterColumns(newInfo, newDeletion, (cd) -> {
 
             ColumnMetadata column = cd.column();
@@ -409,17 +410,17 @@ public class BTreeRow extends AbstractRow
             // we check isEmpty here to avoid bytes.hashCode calculation if it is not needed
             DroppedColumn dropped = droppedColumns.isEmpty() ? null : droppedColumns.get(column.name.bytes);
             if (column.isComplex())
-                return ((BTreeComplexColumn) cd).filter(nonNullFilter, mayHaveShadowed ? activeDeletion : DeletionTime.LIVE, dropped);
+                return ((BTreeComplexColumn) cd).filter(nonNullFilter, mayHaveShadowed ? activeDeletion : DeletionTime.LIVE, dropped, rowLiveness);
 
             Cell<?> cell = (Cell<?>) cd;
-            // We include the cell unless it is 1) shadowed or 2) for a dropped column. The cell of a column that is
-            // not queried by the user is kept even if it is older than the row timestamp, as it may be what keeps the
-            // row alive (see DeserializationHelper.includes() for details).
+            // We include the cell unless it is 1) shadowed, 2) for a dropped column or 3) skippable.
+            // And a cell is skippable if it is for a column that is not queried by the user and its timestamp
+            // is lower than the row timestamp (see #10657 or SerializationHelper.includes() for details).
             boolean isForDropped = dropped != null && cell.timestamp() <= dropped.droppedTime;
             boolean isShadowed = mayHaveShadowed && activeDeletion.deletes(cell);
             boolean isSkippable = !queriedByUserTester.test(column);
 
-            if (isForDropped || isShadowed)
+            if (isForDropped || isShadowed || (isSkippable && DeserializationHelper.dropsOlderNotQueriedCells(rowLiveness) && cell.timestamp() < rowLiveness.timestamp()))
                 return null;
 
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances
@@ -921,6 +922,14 @@ public class BTreeRow extends AbstractRow
                         long structureAfter = result == null ? 0 : BTreeComplexColumn.EMPTY_SIZE
                                                                    + DeletionTime.LIVE.unsharedHeapSize()
                                                                    + BTree.sizeOnHeapOf(cells);
+                        if (result == null)
+                        {
+                            // The column's data size counts its complex deletion even when live, so release the
+                            // dropped column's deletion (and wrapper) through delete.
+                            BTreeComplexColumn dropped = new BTreeComplexColumn(existingComplex.column, BTree.empty(), existingComplex.complexDeletion());
+                            recordDeletion.delete(dropped);
+                            structureBefore -= dropped.unsharedHeapSizeExcludingData();
+                        }
                         recordDeletion.onAllocatedOnHeap(structureAfter - structureBefore);
                     }
                     return result;

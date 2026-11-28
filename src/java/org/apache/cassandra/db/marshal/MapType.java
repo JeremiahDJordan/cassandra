@@ -144,7 +144,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             offsetL += CollectionSerializer.sizeOfValue(k1, accessorL);
             TR k2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(k2, accessorR);
-            int cmp = keysComparator.compare(k1, accessorL, k2, accessorR);
+            int cmp = compareElements(keysComparator, k1, accessorL, k2, accessorR);
             if (cmp != 0)
                 return cmp;
 
@@ -152,7 +152,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             offsetL += CollectionSerializer.sizeOfValue(v1, accessorL);
             TR v2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(v2, accessorR);
-            cmp = valuesComparator.compare(v1, accessorL, v2, accessorR);
+            cmp = compareElements(valuesComparator, v1, accessorL, v2, accessorR);
             if (cmp != 0)
                 return cmp;
         }
@@ -198,12 +198,13 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
         int separator = comparableBytes.next();
         while (separator != ByteSource.TERMINATOR)
         {
+            // Maps hold no nulls: a null component is an empty key or value of a type that encodes it as null.
             buffers.add(ByteSourceInverse.nextComponentNull(separator)
-                        ? null
+                        ? accessor.empty()
                         : keys.fromComparableBytes(accessor, comparableBytes, version));
             separator = comparableBytes.next();
             buffers.add(ByteSourceInverse.nextComponentNull(separator)
-                        ? null
+                        ? accessor.empty()
                         : values.fromComparableBytes(accessor, comparableBytes, version));
             separator = comparableBytes.next();
         }

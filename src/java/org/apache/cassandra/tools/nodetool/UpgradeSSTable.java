@@ -25,6 +25,7 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.tools.NodeProbe;
+import org.apache.cassandra.tools.StandaloneScrubber;
 import org.apache.cassandra.tools.nodetool.layout.CassandraUsage;
 
 import picocli.CommandLine.Command;
@@ -57,6 +58,11 @@ public class UpgradeSSTable extends AbstractCommand
             description = "Use -t to compact only SSTables that have local creation time _older_ than the given timestamp")
     private long maxSSTableTimestamp = Long.MAX_VALUE;
 
+    @Option(paramLabel = "rewrite_trie_form",
+            names = { "--rewrite-trie-form" },
+            description = StandaloneScrubber.REWRITE_TRIE_FORM_OPTION_DESCRIPTION + " Includes the sstables already on the current version of the tables whose keys can change.")
+    private boolean rewriteTrieForm = false;
+
     @Option(paramLabel = "jobs",
             names = { "-j", "--jobs" },
             description = "Number of sstables to upgrade simultanously, set to 0 to use all available compaction threads")
@@ -77,13 +83,13 @@ public class UpgradeSSTable extends AbstractCommand
                 {
                     if (retries > 0)
                         Thread.sleep(500);
-                    probe.upgradeSSTables(probe.output().out, keyspace, !includeAll, maxSSTableTimestamp, jobs, tableNames);
+                    probe.upgradeSSTables(probe.output().out, keyspace, !includeAll, maxSSTableTimestamp, rewriteTrieForm, jobs, tableNames);
                     break;
                 }
                 catch (RuntimeException cie)
                 {
                     // Spin retry. See CASSANDRA-18635
-                    if (ExceptionUtils.indexOfThrowable(cie, CompactionInterruptedException.class) != -1 && retries == 4)
+                    if (ExceptionUtils.indexOfThrowable(cie, CompactionInterruptedException.class) == -1 || retries == 4)
                         throw (cie);
                 }
                 catch (Exception e)

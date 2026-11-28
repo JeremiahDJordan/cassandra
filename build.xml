@@ -350,7 +350,6 @@
         <string>--add-opens java.base/java.lang=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.nio=ALL-UNNAMED</string>
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
         <string>--add-opens java.rmi/sun.rmi.transport.tcp=ALL-UNNAMED</string>
 
         <!-- Needed for in-jvm dtests straddling 6.0+ -->
@@ -410,7 +409,6 @@
         <string>--add-opens java.base/java.math=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.net=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.nio=ALL-UNNAMED</string>
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util.concurrent=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util.concurrent.atomic=ALL-UNNAMED</string>
@@ -433,6 +431,8 @@
     <resources id="_jvm22_arg_items">
         <string>-XX:+UnlockDiagnosticVMOptions</string>
         <string>-Djdk.attach.allowAttachSelf=true</string>
+        <!-- zstd-jni uses the FFM API on JDK 22+, which warns unless native access is enabled -->
+        <string>--enable-native-access=ALL-UNNAMED</string>
         <string>-XX:+UseG1GC</string>
         <string>-XX:+ParallelRefProcEnabled</string>
         <!-- Below two are used in Cassandra, not in CNDB-->
@@ -489,8 +489,6 @@
         <string>--add-opens jdk.management.jfr/jdk.management.jfr=ALL-UNNAMED</string>
         <string>--add-opens jdk.management/com.sun.management.internal=ALL-UNNAMED</string>
         <string>--add-opens jdk.naming.dns/com.sun.jndi.dns=ALL-UNNAMED</string>
-        <!-- required for org.apache.cassandra.Util.getSupportedMTimeGranularity-->
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
 
         <!-- below 2 were added to support jamm and fix BatchCommitLogTest -->
         <string>--add-opens java.base/java.util.concurrent=ALL-UNNAMED</string>

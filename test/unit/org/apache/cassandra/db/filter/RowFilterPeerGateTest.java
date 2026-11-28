@@ -47,6 +47,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.PeerCheckCache;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
@@ -1161,6 +1162,29 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * A query whose restrictions match no row, such as a contradictory range, reads nothing, so it isn't rejected while
+     * a node it can contact is below DS 10.
+     */
+    @Test
+    public void testUnsatisfiableFilterBelowDS10() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+        try
+        {
+            assertRejected();
+            assertEmpty(execute("SELECT k FROM %s WHERE a > 2 AND a < 1 ALLOW FILTERING"));
+            assertEmpty(execute("SELECT k FROM %s WHERE (a > 2 AND a < 1) OR (b > 3 AND b < 2) ALLOW FILTERING"));
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
      * Asserts that the given change makes the next queries check the nodes again, once for every node and once for the
      * local datacenter.
      */
@@ -1221,6 +1245,48 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             return false;
         }
+    }
+
+    /**
+     * While a node that a read can contact is below DS 10, the read of a row with an analyzed restriction names the
+     * index of the analyzer, and an analyzed CONTAINS doesn't prefer another index, as that node would compare the raw
+     * values without it.
+     */
+    @Test
+    public void testAnalyzedRestrictionsBelowDS10() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s set<text>, t text, v int)");
+        createIndex("CREATE CUSTOM INDEX s_idx ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX t_idx ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE INDEX v_idx ON %s(v) USING 'legacy_local_table'");
+        String rowRead = "SELECT k FROM %s WHERE k = 1 AND t = 'apple'";
+        String containsRead = "SELECT k FROM %s WHERE v = 1 AND s CONTAINS 'apple' ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            assertThat(parseReadCommand(rowRead).indexQueryPlan()).isNull();
+            assertThat(indexNames(containsRead)).containsExactly("v_idx");
+
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+            assertThat(indexNames(rowRead)).containsExactly("t_idx");
+            assertThat(indexNames(containsRead)).containsExactly("s_idx");
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    private List<String> indexNames(String query)
+    {
+        Index.QueryPlan plan = parseReadCommand(query).indexQueryPlan();
+        assertThat(plan).as(query).isNotNull();
+        List<String> names = new ArrayList<>();
+        for (Index index : plan.getIndexes())
+            names.add(index.getIndexMetadata().name);
+        return names;
     }
 
     /** Removes the given peer from the known peers and from gossip. */

@@ -935,9 +935,19 @@ public interface Index
 
         /**
          * Notification of the end of the partition update.
-         * This event always occurs after all others for the particular update.
+         * This event always occurs after all others for the particular update, except {@link #afterPut}.
          */
         default void finish() {}
+
+        /**
+         * Notification that the Memtable is done with the update, after {@link #finish}: its put returned or failed,
+         * and it holds none of the locks it applied the update under. The write has not returned yet and still holds
+         * its {@link org.apache.cassandra.utils.concurrent.OpOrder.Group}, so an Indexer can do here the work of the
+         * update that must not hold up the other writes of the partition but must be done before the write returns.
+         * A failure fails the write, after the update was applied if it was. An Indexer that delegates must forward
+         * this call.
+         */
+        default void afterPut() {}
     }
 
     /*
@@ -1124,6 +1134,21 @@ public interface Index
                            WriteContext ctx,
                            IndexTransaction.Type transactionType,
                            Memtable memtable);
+
+        /**
+         * Creates a new {@code Indexer} object for a partition update on the regular write path. By default, the one
+         * {@link #indexerFor(Predicate, DecoratedKey, RegularAndStaticColumns, long, WriteContext, IndexTransaction.Type, Memtable)}
+         * creates for the key and columns of the update; a group may use the update to tell that it needs none.
+         */
+        default Indexer indexerFor(Predicate<Index> indexSelector,
+                                   PartitionUpdate update,
+                                   long nowInSec,
+                                   WriteContext ctx,
+                                   IndexTransaction.Type transactionType,
+                                   Memtable memtable)
+        {
+            return indexerFor(indexSelector, update.partitionKey(), update.columns(), nowInSec, ctx, transactionType, memtable);
+        }
 
         /**
          * Returns a new {@link QueryPlan} for the specified {@link RowFilter}, or {@code null} if none of the indexes in

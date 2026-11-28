@@ -86,6 +86,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
@@ -376,7 +377,11 @@ public class IndexContext
         return liveMemtables.computeIfAbsent(memtable, mt -> MemtableIndex.createIndex(this, mt));
     }
 
-    public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup)
+    /**
+     * @param graphInserts where a vector index leaves its graph inserts for the caller, see
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     */
+    public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
         MemtableIndex target = initializeMemtableIndex(mt);
 
@@ -393,7 +398,7 @@ public class IndexContext
         {
             Cell<?> cell = vectorCell(row);
             if (cell != null)
-                ((VectorMemtableIndex) target).update(key, row.clustering(), withoutOversizedVector(key, cell), mt, opGroup);
+                ((VectorMemtableIndex) target).update(key, row.clustering(), withoutOversizedVector(key, cell), mt, opGroup, graphInserts);
         }
         else if (isNonFrozenCollection())
         {
@@ -607,10 +612,24 @@ public class IndexContext
         // TypeUtil#asIndexBytes), whatever the size of the value, so only the guardrail applies to them.
         long maxTermSize = maxTermSize();
         boolean hasMaxTermSize = (isLiteral() || isVector()) && (state == null || state.isOrdinaryUser());
-        boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize);
-        // an analyzer can make a term larger than the value, so its terms are checked whatever the size of the value
-        if (!isAnalyzed && !overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
-            return;
+        if (isAnalyzed)
+        {
+            // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
+            // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
+            // its size.
+            long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
+            long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
+            if (maxTermsBound >= 0 && maxTermsBound < MAX_ANALYZED_SIZE
+                && (!hasMaxTermSize || maxTermBound <= maxTermSize)
+                && !termSizeGuardrail.triggersOn(maxTermBound, state))
+                return;
+        }
+        else
+        {
+            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize);
+            if (!overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
+                return;
+        }
 
         AbstractAnalyzer analyzer = getAnalyzerFactory().create();
         analyzer.reset(cellBuffer.duplicate());
@@ -652,8 +671,8 @@ public class IndexContext
 
     /**
      * Whether the given value of the row, which the memtable index gets whether it's live or not (see
-     * {@link #index(DecoratedKey, Row, Memtable, OpOrder.Group)}), is live now: the value of a primary key column
-     * is in every row of the key, so it's live if the row has live data.
+     * {@link #index(DecoratedKey, Row, Memtable, OpOrder.Group, CassandraOnHeapGraph.PendingInserts)}), is live now:
+     * the value of a primary key column is in every row of the key, so it's live if the row has live data.
      */
     public boolean isLiveValue(Row row, ByteBuffer value)
     {
@@ -796,12 +815,16 @@ public class IndexContext
         return true;
     }
 
-    public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup)
+    /**
+     * @param graphInserts where a vector index leaves its graph inserts for the caller, see
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     */
+    public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
         if (version.equals(Version.AA))
         {
             // AA cannot handle updates because it indexes partition keys instead of fully qualified primary keys.
-            index(key, newRow, memtable, opGroup);
+            index(key, newRow, memtable, opGroup, graphInserts);
             return;
         }
 
@@ -815,7 +838,7 @@ public class IndexContext
             // write and reconciles it itself, see VectorMemtableIndex#update(..., Cell, ...).
             Cell<?> cell = vectorCell(newRow);
             if (cell != null)
-                ((VectorMemtableIndex) target).update(key, newRow.clustering(), withoutOversizedVector(key, cell), memtable, opGroup);
+                ((VectorMemtableIndex) target).update(key, newRow.clustering(), withoutOversizedVector(key, cell), memtable, opGroup, graphInserts);
             return;
         }
 
@@ -1518,18 +1541,30 @@ public class IndexContext
     }
 
     /**
+     * The legacy {@code cassandra.sai.validate_max_term_size_at_coordinator} property, or null if it isn't set, for
+     * {@link #validate(DecoratedKey, Row, ClientState, Boolean)}.
+     */
+    @Nullable
+    public static Boolean validateMaxTermSizeAtCoordinator()
+    {
+        return SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.isPresent() ? SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.getBoolean() : null;
+    }
+
+    /**
      * Validates the given row of a mutation at the coordinator: its terms are checked with the term size guardrail,
      * unless the legacy {@code cassandra.sai.validate_max_term_size_at_coordinator} property is set: {@code true}
      * rejects any term over {@link #maxTermSize()} whoever writes it, {@code false} checks nothing.
+     *
+     * @param validateMaxTermSize the value of the legacy property, see {@link #validateMaxTermSizeAtCoordinator()}
      */
-    public void validate(DecoratedKey key, Row row, @Nullable ClientState state)
+    public void validate(DecoratedKey key, Row row, @Nullable ClientState state, @Nullable Boolean validateMaxTermSize)
     {
         validateIndexableMapEntries(row);
 
         // Validate the size of the inserted term.
-        if (!SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.isPresent())
+        if (validateMaxTermSize == null)
             guardTermSizeForRow(key, row, state);
-        else if (SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.getBoolean())
+        else if (validateMaxTermSize)
             validateMaxTermSizeForRow(key, row);
 
         // Verify vector is valid.

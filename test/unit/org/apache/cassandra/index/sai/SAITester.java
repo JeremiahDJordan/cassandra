@@ -39,6 +39,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -81,6 +82,7 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.Index;
@@ -404,10 +406,20 @@ public class SAITester extends CQLTester
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
         cfs.indexManager.listIndexes().forEach(index -> ((StorageAttachedIndexGroup)cfs.indexManager.getIndexGroup(index)).reset());
+        // as a node starts, its indexes are building from before their initial builds (SecondaryIndexManager#createIndex)
+        Set<Index> notBuilding = cfs.indexManager.listIndexes()
+                                                 .stream()
+                                                 .filter(index -> !cfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))
+                                                 .collect(Collectors.toSet());
+        cfs.indexManager.markIndexesBuilding(notBuilding, true, true);
         cfs.indexManager.listIndexes().forEach(cfs.indexManager::buildIndex);
         cfs.indexManager.executePreJoinTasksBlocking(true);
         if (wait)
         {
+            // the pre-join task can make an index queryable before its initial build is over
+            waitForAssert(() -> assertTrue(cfs.indexManager.listIndexes()
+                                                           .stream()
+                                                           .noneMatch(index -> cfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))));
             waitForTableIndexesQueryable();
         }
     }
@@ -466,7 +478,7 @@ public class SAITester extends CQLTester
                 IndexDescriptor indexDescriptor = loadDescriptor(sstable, cfs);
                 if (indexDescriptor.isIndexEmpty(context))
                     continue;
-                
+
                 // Checksum validation is now handled internally by the OnDiskFormat's validateIndexComponent method
                 if (!indexDescriptor.perSSTableComponents().validateComponents(sstable, cfs.getTracker(), true, false)
                     || !indexDescriptor.perIndexComponents(context).validateComponents(sstable, cfs.getTracker(), true, false))
@@ -1293,6 +1305,7 @@ public class SAITester extends CQLTester
             }
         }
     }
+
     protected PlanSelectionAssertion assertThatPlanFor(String query, Object[]... expectedRows)
     {
         return assertThatPlanFor(query, rs -> assertRowsIgnoringOrder(rs, expectedRows));
@@ -1331,35 +1344,21 @@ public class SAITester extends CQLTester
         }
     }
 
-    protected void assertQueryHasSubplan(String select, Class<? extends Plan> planClass, Object[]... rows)
+    protected void assertQueryHasSubplan(String select, Class<? extends Plan.AnyIndexScan> indexScan, Object[]... rows)
     {
-        assertRows(execute(select), rows);
-
-        ReadCommand command = parseReadCommand(select);
-
-        StorageAttachedIndexQueryPlan indexPlan = (StorageAttachedIndexQueryPlan) command.indexQueryPlan();
-        Assertions.assertThat(indexPlan).isNotNull();
-
-        StorageAttachedIndexSearcher searcher = indexPlan.searcherFor(command);
-        Plan.RowsIteration saiPlan = searcher.buildPlan();
-
-        Assertions.assertThat(containsPlan(saiPlan, planClass)).isTrue();
-    }
-
-    private static boolean containsPlan(Plan plan, Class<? extends Plan> planClass)
-    {
-        return plan.getClass().equals(planClass) ||
-               plan.subplans().stream().anyMatch(subplan -> containsPlan(subplan, planClass));
+        assertThatPlanFor(select, rows).uses(indexScan);
     }
 
     protected static class PlanSelectionAssertion
     {
+        private final Plan.RowsIteration plan;
         private final double expectedRows;
         private final Set<String> selectedIndexes;
         private final List<String> warnings;
 
         public PlanSelectionAssertion(@Nullable Plan.RowsIteration plan, @Nullable List<String> warnings)
         {
+            this.plan = plan;
             this.expectedRows = plan != null ? plan.expectedRows() : -1.0;
             this.selectedIndexes = plan != null ? plannedIndexes(plan) : Set.of();
             this.warnings = warnings;
@@ -1434,6 +1433,34 @@ public class SAITester extends CQLTester
             Assert.assertNotNull(warnings);
             Assert.assertEquals(1, warnings.size());
             Assert.assertEquals(expectedWarning, warnings.get(0));
+        }
+
+        public void matches(Predicate<Plan.RowsIteration> predicate)
+        {
+            Assertions.assertThat(plan)
+                      .withFailMessage("Plan didn't match:\n%s", plan.toStringRecursive(Redaction.NONE))
+                      .matches(predicate);
+        }
+
+        /**
+         * Asserts that the plan contains index scans of exactly the specified types, and no other type of index scan.
+         */
+        @SafeVarargs
+        public final void uses(Class<? extends Plan.AnyIndexScan>... planClasses)
+        {
+            Set<Class<?>> actual = new HashSet<>();
+            collectIndexScanClasses(plan, actual);
+            Assertions.assertThat(actual)
+                      .withFailMessage("Expected plan to have only index scans of types %s but found %s in:\n%s",
+                                       Arrays.asList(planClasses), actual, plan.toStringRecursive(Redaction.NONE))
+                      .isEqualTo(new HashSet<Class<?>>(Arrays.asList(planClasses)));
+        }
+
+        private static void collectIndexScanClasses(Plan plan, Set<Class<?>> classes)
+        {
+            if (plan instanceof Plan.AnyIndexScan)
+                classes.add(plan.getClass());
+            plan.subplans().forEach(subplan -> collectIndexScanClasses(subplan, classes));
         }
     }
 

@@ -113,6 +113,9 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
 
     private final int hashCode;
 
+    // computed on first use, see containsSetOrMap()
+    private volatile Boolean containsSetOrMap;
+
     protected AbstractType(ComparisonType comparisonType)
     {
         this(comparisonType, VARIABLE_LENGTH);
@@ -861,6 +864,23 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
     }
 
     /**
+     * Whether this type, unwrapped, is or contains a set or a map, at any depth.
+     */
+    public final boolean containsSetOrMap()
+    {
+        Boolean contains = containsSetOrMap;
+        if (contains == null)
+        {
+            AbstractType<?> type = unwrap();
+            contains = type instanceof SetType
+                       || type instanceof MapType
+                       || type.subTypes().stream().anyMatch(AbstractType::containsSetOrMap);
+            containsSetOrMap = contains;
+        }
+        return contains;
+    }
+
+    /**
      * Whether this type is or contains any UDT.
      */
     public final boolean referencesUserTypes()
@@ -933,11 +953,24 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
      */
     public boolean hasSortedDuration(boolean isPrimaryKeyColumn)
     {
+        return sortedDurations(isPrimaryKeyColumn) > 0;
+    }
+
+    /**
+     * The number of durations where values are sorted in a column of this type, see {@link #hasSortedDuration}.
+     */
+    public int sortedDurations(boolean isPrimaryKeyColumn)
+    {
         if (isPrimaryKeyColumn)
-            return referencesDuration();
-        return isMultiCell()
-               && this instanceof MultiCellCapableType
-               && ((MultiCellCapableType<?>) this).nameComparator().referencesDuration();
+            return durations();
+        return isMultiCell() && this instanceof MultiCellCapableType
+               ? ((MultiCellCapableType<?>) this).nameComparator().durations()
+               : 0;
+    }
+
+    private int durations()
+    {
+        return this instanceof DurationType ? 1 : subTypes().stream().mapToInt(AbstractType::durations).sum();
     }
 
     public final boolean referencesCounter()
@@ -1193,27 +1226,6 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
     public final ByteBuffer fromComparableBytes(ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
         return fromComparableBytes(ByteBufferAccessor.instance, comparableBytes, version);
-    }
-
-    /**
-     * Whether {@link #fromComparableBytes} gives back every value of this type byte for byte. It does not for types
-     * whose values have several equal forms with a single byte-comparable representation (e.g. decimals that differ
-     * only in scale), as it can only return one of them.
-     */
-    public boolean decodesComparableBytesExactly()
-    {
-        for (AbstractType<?> subType : subTypes)
-            if (!subType.decodesComparableBytesExactly())
-                return false;
-        return true;
-    }
-
-    /**
-     * Whether {@link #fromComparableBytes} gives back the given value of this type byte for byte.
-     */
-    public <V> boolean decodesComparableBytesExactly(V value, ValueAccessor<V> accessor)
-    {
-        return decodesComparableBytesExactly();
     }
 
     /**

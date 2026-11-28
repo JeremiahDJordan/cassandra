@@ -156,6 +156,7 @@ public class ReadCommandVerbHandlerTest
         assertFalse(ReadCommandVerbHandler.coordinatorAsksForNonStrictFiltering(withoutParam));
         Message<ReadCommand> withParam = ReadCommand.withNonStrictFilteringParam(withoutParam);
         assertTrue(ReadCommandVerbHandler.coordinatorAsksForNonStrictFiltering(withParam));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForNonStrictFiltering(serializeRoundTrip(withParam)));
 
         // the parameter goes along with other custom parameters, and survives serialization
         Message<ReadCommand> withOtherParam = Message.builder(READ_REQ, command).from(peer()).withId(messageId()).withCustomParam("other", new byte[]{ 2 }).build();
@@ -186,6 +187,24 @@ public class ReadCommandVerbHandlerTest
         {
             MessagingService.instance().versions.reset(peer());
         }
+    }
+
+    /**
+     * Replicas return static candidates only to coordinators that ask for them with the custom message parameter.
+     */
+    @Test
+    public void coordinatorAsksForStaticCandidatesOnlyWithTheParameter() throws IOException
+    {
+        ReadCommand command = new TrackingSinglePartitionReadCommand(metadata);
+
+        Message<ReadCommand> withoutParam = Message.builder(READ_REQ, command).from(peer()).withId(messageId()).build();
+        assertFalse(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(withoutParam));
+        Message<ReadCommand> withParam = ReadCommand.withStaticCandidatesParam(ReadCommand.withNonStrictFilteringParam(withoutParam));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(withParam));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForNonStrictFiltering(withParam));
+        assertFalse(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(ReadCommand.withNonStrictFilteringParam(withoutParam)));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(serializeRoundTrip(withParam)));
+        assertTrue(ReadCommandVerbHandler.coordinatorAsksForStaticCandidates(serializeRoundTrip(ReadCommand.withStaticCandidatesParam(withoutParam))));
     }
 
     private static Message<ReadCommand> serializeRoundTrip(Message<ReadCommand> message) throws IOException

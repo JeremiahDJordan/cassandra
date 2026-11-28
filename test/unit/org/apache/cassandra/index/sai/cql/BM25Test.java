@@ -34,16 +34,24 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Plan;
 
 import static java.lang.String.format;
@@ -1334,58 +1342,51 @@ public class BM25Test extends SAITester
 
         // Verify BM25-only queries
 
-        assertQueryHasSubplan("SELECT c FROM %s ORDER BY s BM25 OF 'apple' LIMIT 5",
-                              Plan.Bm25IndexScan.class,
-                              row(0), row(1), row(2));
-        assertQueryHasSubplan("SELECT c FROM %s ORDER BY s BM25 OF 'orange' LIMIT 5",
-                              Plan.Bm25IndexScan.class,
-                              row(3), row(4), row(5), row(6), row(7));
-        assertQueryHasSubplan("SELECT c FROM %s ORDER BY s BM25 OF 'banana' LIMIT 5",
-                              Plan.Bm25IndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s ORDER BY s BM25 OF 'apple' LIMIT 5", row(0), row(1), row(2))
+                .uses(Plan.Bm25IndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s ORDER BY s BM25 OF 'orange' LIMIT 5", row(3), row(4), row(5), row(6), row(7))
+                .uses(Plan.Bm25IndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s ORDER BY s BM25 OF 'banana' LIMIT 5")
+                .uses(Plan.Bm25IndexScan.class);
 
         // Verify numeric-only queries
 
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 LIMIT 5",
-                              Plan.NumericIndexScan.class,
-                              row(0), row(1), row(2), row(3), row(4));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 LIMIT 5",
-                              Plan.NumericIndexScan.class,
-                              row(8), row(9));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = -1 LIMIT 5",
-                              Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 LIMIT 5", row(0), row(1), row(2), row(3), row(4))
+                .uses(Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 LIMIT 5", row(8), row(9))
+                .uses(Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = -1 LIMIT 5")
+                .uses(Plan.NumericIndexScan.class);
 
         // Verify hybrid queries
 
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5",
-                              Plan.Bm25IndexScan.class,
-                              row(0), row(1), row(2));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'orange' LIMIT 5",
-                              Plan.Bm25IndexScan.class,
-                              row(3), row(4), row(5), row(6), row(7));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'banana' LIMIT 5",
-                              Plan.Bm25IndexScan.class);
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'apple' LIMIT 5",
-                              Plan.NumericIndexScan.class);
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5",
-                              Plan.NumericIndexScan.class,
-                              row(8), row(9));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'banana' LIMIT 5",
-                              Plan.Bm25IndexScan.class);
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'apple' LIMIT 5",
-                              Plan.NumericIndexScan.class);
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'orange' LIMIT 5",
-                              Plan.NumericIndexScan.class);
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'banana' LIMIT 5",
-                              Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5", row(0), row(1), row(2))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'orange' LIMIT 5", row(3), row(4), row(5), row(6), row(7))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'banana' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'apple' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5", row(8), row(9))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'banana' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'apple' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'orange' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'banana' LIMIT 5")
+                .uses(Plan.NumericIndexScan.class);
 
-        // Verify index hints with a hybrid query that would use the sort-then-filter index without hints
+        // Verify index hints with a hybrid query that would use filter-then-sort with the BM25 term scan without hints
 
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
-                              Plan.NumericIndexScan.class,
-                              row(0), row(1), row(2));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + literalIndex + '}',
-                              Plan.Bm25IndexScan.class,
-                              row(0), row(1), row(2));
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
+                          row(0), row(1), row(2))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + literalIndex + '}',
+                          row(0), row(1), row(2))
+                .uses(Plan.Bm25IndexScan.class);
         assertInvalidMessage(IndexContext.MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE,
                              "SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + ',' + literalIndex + '}');
         assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
@@ -1397,12 +1398,10 @@ public class BM25Test extends SAITester
 
         // Verify index hints with a hybrid query that would use filter-then-sort without hints
 
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
-                              Plan.NumericIndexScan.class,
-                              row(8), row(9));
-        assertQueryHasSubplan("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH included_indexes = {" + literalIndex + '}',
-                              Plan.Bm25IndexScan.class,
-                              row(8), row(9));
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH included_indexes = {" + numericIndex + '}', row(8), row(9))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        assertThatPlanFor("SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH included_indexes = {" + literalIndex + '}', row(8), row(9))
+                .uses(Plan.Bm25IndexScan.class);
         assertInvalidMessage(IndexContext.MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE,
                              "SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH included_indexes = {" + numericIndex + ',' + literalIndex + '}');
         assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
@@ -1411,6 +1410,134 @@ public class BM25Test extends SAITester
                              "SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH excluded_indexes = {" + literalIndex + '}');
         assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, 's'),
                              "SELECT c FROM %s WHERE n = 0 ORDER BY s BM25 OF 'orange' LIMIT 5 WITH excluded_indexes = {" + numericIndex + ',' + literalIndex + '}');
+    }
+
+    @Test
+    public void testPlanningOnHybridQueriesWithIntersection()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int, s text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        execute("INSERT INTO %s (k, a, b, s) VALUES (0, 0, 0, 'apple')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (1, 0, 1, 'apple')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (2, 1, 0, 'apple')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (3, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (4, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (5, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (6, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (7, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (8, 1, 1, 'orange')");
+        execute("INSERT INTO %s (k, a, b, s) VALUES (9, 1, 1, 'orange')");
+
+        // The BM25 term scan narrows a WHERE intersection that doesn't match every row, so filter-then-sort is chosen even
+        // when the BM25 orderer is more selective
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 1 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1")
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // When the WHERE filters combined with the BM25 term are more selective than the BM25 orderer alone,
+        // filter-then-sort is chosen and the BM25 term scan is included in the intersection.
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 0 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1", row(1))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // When the WHERE intersection is very selective, filter-then-sort is chosen over sort-then-filter
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 0 AND b = 0 ORDER BY s BM25 OF 'orange' LIMIT 1")
+                .uses(Plan.NumericIndexScan.class);
+
+        // When the BM25 term is already explicitly present in the WHERE clause, filter-then-sort is chosen without duplicate scans
+        assertThatPlanFor("SELECT k FROM %s WHERE s : 'apple' AND a = 0 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1", row(1))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // Single selective filter vs non-selective BM25 orderer chooses filter-then-sort
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 0 ORDER BY s BM25 OF 'orange' LIMIT 1")
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // Single non-selective filter vs selective BM25 orderer: the BM25 term scan narrows the filter, so filter-then-sort
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 1 ORDER BY s BM25 OF 'apple' LIMIT 1", row(2))
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // Single filter vs identical BM25 orderer chooses sort-then-filter
+        assertThatPlanFor("SELECT k FROM %s WHERE s : 'apple' ORDER BY s BM25 OF 'apple' LIMIT 1", row(1))
+                .uses(Plan.Bm25IndexScan.class);
+
+        // BM25 orderer alone chooses sort (it's not added as a filter)
+        assertThatPlanFor("SELECT k FROM %s ORDER BY s BM25 OF 'apple' LIMIT 1", row(1))
+                .uses(Plan.Bm25IndexScan.class);
+    }
+
+    @Test
+    public void testPlanningOnHybridQueriesWithIntersectionFlushing()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int, s text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // insert enough rows to stablilize index openining cost and stats
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (k, a, b, s) VALUES (?, ?, ?, ?)", i, i, i, String.valueOf(i % 10));
+
+        flush();
+
+        // BM25 with better selectivity than the intersection; we use sort-then-filter
+        assertThatPlanFor("SELECT k FROM %s WHERE a < 500 AND b < 500 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                .uses(Plan.Bm25IndexScan.class);
+
+        // Intersection is better than BM25 but the individual intersected filters are not better;
+        // we use filter-then-sort including BM25 as a filter
+        assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+
+        // Intersection and its components are better than BM25;
+        // we use filter-then-sort without including BM25 as a filter
+        assertThatPlanFor("SELECT k FROM %s WHERE a < 1 AND b < 1 ORDER BY s BM25 OF '0' LIMIT 10", 1)
+                .uses(Plan.NumericIndexScan.class);
+    }
+
+    @Test
+    public void testMemtableDocumentFrequenciesWithUnevenShards()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // apple is in 100 of the 400 rows of the first shard and in the 1500 rows of the third, banana in 50 rows of
+        // the first shard and in the 100 rows of the second
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ShardBoundaries boundaries = cfs.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
+        int[] shardRows = { 400, 100, 1500 };
+        int[] written = new int[shardRows.length];
+        int moreBananas = -1;
+        for (int k = 0; !Arrays.equals(written, shardRows); k++)
+        {
+            int shard = boundaries.getShardForKey(cfs.decorateKey(Int32Type.instance.decompose(k)));
+            if (shard >= shardRows.length || written[shard] == shardRows[shard])
+                continue;
+            int row = written[shard]++;
+            String s;
+            if (shard == 0 && row == 0)
+                s = "apple apple banana";
+            else if (shard == 0 && row == 1)
+            {
+                moreBananas = k;
+                s = "apple banana banana";
+            }
+            else if (shard == 0)
+                s = row < 100 ? "apple filler filler" : row < 148 ? "banana filler filler" : "filler filler filler";
+            else
+                s = shard == 1 ? "banana filler filler" : "apple filler filler";
+            execute("INSERT INTO %s (k, s) VALUES (?, ?)", k, s);
+        }
+
+        IndexContext context = getIndexContext(index);
+        MemtableIndex memtableIndex = context.getLiveMemtables().get(cfs.getCurrentMemtable());
+        assertEquals(1600, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("apple"))));
+        assertEquals(150, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("banana"))));
+
+        // banana is the rarer term
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+        flush();
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)

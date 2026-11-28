@@ -90,6 +90,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
@@ -113,6 +114,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -138,6 +140,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -164,6 +167,14 @@ public class StorageAttachedIndex implements Index
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index on the blob values of column %s while there are nodes before Apache " +
     "Cassandra 6.0 or DataStax 5.0.10 (messaging version DS 21): nodes %s don't support it";
+    public static final String EMPTY_CLUSTERING_FIELD_ERROR =
+    "Cannot write a row whose clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of a " +
+    "type that orders it like a null value, to a table with storage-attached index %s: use null instead, or a range " +
+    "deletion to delete such a row";
+    public static final String EMPTY_CLUSTERING_FIELD_ROW_ERROR =
+    "Cannot index the row %s: its clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of " +
+    "a type that orders it like a null value, and storage-attached indexes cannot order it with the rows that have " +
+    "a null value there";
     /**
      * Apache Cassandra's option for the number of shards of an index's memtable index: a positive number up to
      * {@link #MAX_SHARD_COUNT}, or {@code auto}. It's validated as Apache Cassandra 6.0 does, so that the nodes of both
@@ -352,17 +363,43 @@ public class StorageAttachedIndex implements Index
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
 
+    // the locks of sameNameFilesLock, by SSTable
+    private static final Object[] SAME_NAME_FILES_LOCKS = new Object[64];
+    static
+    {
+        for (int i = 0; i < SAME_NAME_FILES_LOCKS.length; i++)
+            SAME_NAME_FILES_LOCKS[i] = new Object();
+    }
+
     /**
-     * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
-     * of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}), with the
-     * completion of the components an index builds ({@link SSTableIndexWriter#complete}), and with the builds and writers
-     * that own the files of an index on an SSTable ({@link PerIndexFilesOwner}): all go by file names, which an index
-     * created again with the same name reuses.
+     * @return the lock that serializes, for the provided SSTable, the discarding of the components of an index name
+     * ({@link #onAddedToExistingTable}, which goes over the SSTables of a table and takes the locks of all of them) with
+     * the deletion of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}), with
+     * the completion of the components an index builds ({@link SSTableIndexWriter#complete}), and with the builds and
+     * writers that own the files of an index on an SSTable ({@link PerIndexFilesOwner}): all go by file names, which an
+     * index created again with the same name reuses.
      */
-    public static final Object SAME_NAME_FILES_LOCK = new Object();
+    public static Object sameNameFilesLock(Descriptor descriptor)
+    {
+        return SAME_NAME_FILES_LOCKS[Math.floorMod(descriptor.hashCode(), SAME_NAME_FILES_LOCKS.length)];
+    }
+
+    private static void withAllSameNameFilesLocks(int from, Runnable task)
+    {
+        if (from == SAME_NAME_FILES_LOCKS.length)
+        {
+            task.run();
+            return;
+        }
+        synchronized (SAME_NAME_FILES_LOCKS[from])
+        {
+            withAllSameNameFilesLocks(from + 1, task);
+        }
+    }
 
     /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
-    private static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
+    @VisibleForTesting
+    static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
 
     /**
      * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
@@ -705,6 +742,21 @@ public class StorageAttachedIndex implements Index
         return false;
     }
 
+    public static boolean isStorageAttachedIndexClass(String className)
+    {
+        // Subclasses are storage-attached indexes too, e.g. they run StorageAttachedIndex#onAddedToExistingTable. A
+        // class that can't be found isn't taken for one.
+        try
+        {
+            FBUtilities.classForNameWithoutInitialization(className, "Index", StorageAttachedIndex.class);
+            return true;
+        }
+        catch (ConfigurationException | LinkageError e)
+        {
+            return false;
+        }
+    }
+
     /**
      * Discards the per-index components named after this index that are already on disk for the table's SSTables and
      * weren't built for its definition, so that it is built from the data: in particular, components written before
@@ -720,8 +772,7 @@ public class StorageAttachedIndex implements Index
     @Override
     public void onAddedToExistingTable()
     {
-        synchronized (SAME_NAME_FILES_LOCK)
-        {
+        withAllSameNameFilesLocks(0, () -> {
             // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
             // if it is stopped. The instances of the canonical set first, as those are the ones it restores.
             Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
@@ -758,7 +809,7 @@ public class StorageAttachedIndex implements Index
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
             if (group != null)
                 group.forgetCachedComponentsOfName(indexContext.getIndexName());
-        }
+        });
     }
 
     /**
@@ -1147,8 +1198,11 @@ public class StorageAttachedIndex implements Index
         if (group == null || !group.containsIndex(this))
             return;
 
-        for (int attempt = 0; attempt < MAX_BUILDS_OF_MISSED_SSTABLES; attempt++)
+        for (int builds = 0; ; builds++)
         {
+            // What the index lost so far (e.g. components found invalid as the build loaded them) is missing from its
+            // view, and built below: only what it loses from now on fails the initial build.
+            baseCfs.indexManager.forgetRunningBuildInvalidations(this);
             // Usually, every sstable is in the view: don't reload the index on all of them to find that out.
             View view = indexContext.getView();
             boolean anyMissing = false;
@@ -1156,6 +1210,8 @@ public class StorageAttachedIndex implements Index
                 anyMissing |= !view.containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted();
             if (!anyMissing)
                 return;
+            if (builds == MAX_BUILDS_OF_MISSED_SSTABLES)
+                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
 
             List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
             if (nonIndexed.isEmpty() || !group.containsIndex(this))
@@ -1165,7 +1221,6 @@ public class StorageAttachedIndex implements Index
                         nonIndexed.size(), nonIndexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
             buildSSTables(group, nonIndexed);
         }
-        throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
     }
 
     /**
@@ -1790,29 +1845,44 @@ public class StorageAttachedIndex implements Index
     @Override
     public void validate(PartitionUpdate update, ClientState state) throws InvalidRequestException
     {
+        if (update.metadata().comparator.size() > 0)
+        {
+            for (Row row : update.rows())
+            {
+                if (TypeUtil.hasEmptyFieldEncodedAsNull(update.metadata().comparator, row.clustering()))
+                    throw new InvalidRequestException(String.format(EMPTY_CLUSTERING_FIELD_ERROR, indexContext.getIndexName()));
+            }
+        }
+
         if (!VALIDATE_TERMS_AT_COORDINATOR)
             return;
 
+        ColumnMetadata column = indexContext.getDefinition();
+        // the rows of the update have no cells of the regular and static columns it doesn't have
+        if (!column.isPrimaryKeyColumn() && !update.columns().contains(column))
+            return;
+
         DecoratedKey key = update.partitionKey();
-        if (indexContext.getDefinition().isPartitionKey())
+        Boolean validateMaxTermSize = IndexContext.validateMaxTermSizeAtCoordinator();
+        if (column.isPartitionKey())
         {
             // the same term for every row, and indexed with the static row too, if it has live data
             Row row = Iterables.getFirst(update.rows(), null);
             if (row == null && update.staticRow().hasLiveData(FBUtilities.nowInSeconds(), false))
                 row = update.staticRow();
             if (row != null)
-                indexContext.validate(key, row, state);
+                indexContext.validate(key, row, state, validateMaxTermSize);
         }
-        else if (indexContext.getDefinition().isStatic())
+        else if (column.isStatic())
         {
             Row staticRow = update.staticRow();
             if (!staticRow.isEmpty())
-                indexContext.validate(key, staticRow, state);
+                indexContext.validate(key, staticRow, state, validateMaxTermSize);
         }
         else
         {
             for (Row row : update.rows())
-                indexContext.validate(key, row, state);
+                indexContext.validate(key, row, state, validateMaxTermSize);
         }
     }
 
@@ -1906,24 +1976,38 @@ public class StorageAttachedIndex implements Index
         private final DecoratedKey key;
         private final Memtable mt;
         private final WriteContext writeContext;
+        // the vector graph inserts of the update, done once the memtable no longer holds the partition's locks
+        @Nullable
+        private final CassandraOnHeapGraph.PendingInserts graphInserts;
 
         UpdateIndexer(DecoratedKey key, Memtable mt, WriteContext writeContext)
         {
             this.key = key;
             this.mt = mt;
             this.writeContext = writeContext;
+            this.graphInserts = indexContext.isVector() ? new CassandraOnHeapGraph.PendingInserts() : null;
         }
 
         @Override
         public void insertRow(Row row)
         {
-            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
         }
 
         @Override
         public void updateRow(Row oldRow, Row newRow)
         {
-            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
+        }
+
+        @Override
+        public void afterPut()
+        {
+            if (graphInserts != null)
+            {
+                OpOrder.Group opGroup = CassandraWriteContext.fromContext(writeContext).getGroup();
+                graphInserts.complete(bytes -> mt.markExtraOnHeapUsed(bytes, opGroup));
+            }
         }
 
         @Override
@@ -2023,6 +2107,8 @@ public class StorageAttachedIndex implements Index
      */
     public void makeIndexNonQueryable()
     {
+        // a build of the index that is running may have built data the index no longer serves
+        baseCfs.indexManager.invalidateRunningBuilds(this);
         baseCfs.indexManager.makeIndexNonQueryable(this, Status.BUILD_FAILED);
         logger.warn(indexContext.logMessage("Storage-attached index is no longer queryable. See the error logged with this for " +
                                             "its cause: unless it says otherwise, restarting this node, which builds the index " +

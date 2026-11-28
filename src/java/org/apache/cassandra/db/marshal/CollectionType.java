@@ -242,7 +242,7 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
             offsetL += CollectionSerializer.sizeOfValue(v1, accessorL);
             VR v2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(v2, accessorR);
-            int cmp = elementsComparator.compare(v1, accessorL, v2, accessorR);
+            int cmp = compareElements(elementsComparator, v1, accessorL, v2, accessorR);
             if (cmp != 0)
                 return cmp;
         }
@@ -250,29 +250,15 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
         return Integer.compare(sizeL, sizeR);
     }
 
-    @Override
-    public boolean decodesComparableBytesExactly()
+    /**
+     * Compares two elements, keys or values of frozen collections, ordering a null first. A collection built in the
+     * selection, like {@code {v1, v2}}, has a null element for a null value.
+     */
+    static <VL, VR> int compareElements(AbstractType<?> comparator, VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
     {
-        // A frozen collection can hold empty values, which some types encode as nulls.
-        return isMultiCell() && super.decodesComparableBytesExactly();
-    }
-
-    @Override
-    public <V> boolean decodesComparableBytesExactly(V value, ValueAccessor<V> accessor)
-    {
-        if (isMultiCell() || accessor.isEmpty(value))
-            return decodesComparableBytesExactly();
-
-        int size = CollectionSerializer.readCollectionSize(value, accessor);
-        int offset = CollectionSerializer.sizeOfCollectionSize();
-        for (int i = 0; i < size * subTypes.size(); i++)
-        {
-            V element = CollectionSerializer.readValue(value, accessor, offset);
-            if (element == null || accessor.isEmpty(element) || !subTypes.get(i % subTypes.size()).decodesComparableBytesExactly(element, accessor))
-                return false;
-            offset += CollectionSerializer.sizeOfValue(element, accessor);
-        }
-        return true;
+        if (left == null || right == null)
+            return Boolean.compare(right == null, left == null);
+        return comparator.compare(left, accessorL, right, accessorR);
     }
 
     <V> ByteSource asComparableBytesListOrSet(AbstractType<?> elementsComparator,
@@ -313,10 +299,11 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
         int separator = comparableBytes.next();
         while (separator != ByteSource.TERMINATOR)
         {
+            // Collections hold no nulls: a null component is an empty element of a type that encodes it as null.
             if (!ByteSourceInverse.nextComponentNull(separator))
                 buffers.add(elementType.fromComparableBytes(accessor, comparableBytes, version));
             else
-                buffers.add(null);
+                buffers.add(accessor.empty());
             separator = comparableBytes.next();
         }
         return getSerializer().pack(buffers, accessor);

@@ -259,6 +259,13 @@ public enum CassandraRelevantProperties
     COMPACTION_RATE_LIMIT_GRANULARITY_IN_KB("compaction_rate_limit_granularity_in_kb"),
 
     /**
+     * If this is true, compaction of a table that uses a trie memtable rewrites the clustering keys, range tombstone
+     * bounds and cell paths of its input sstables into the form that memtable reads them back in, see
+     * {@link org.apache.cassandra.db.memtable.TrieDecodedForm}.
+     */
+    COMPACTION_REWRITE_TRIE_FORM("cassandra.compaction.rewrite_trie_form", "false"),
+
+    /**
      * If this is true, compaction will not verify that sstables selected for compaction are marked compacted.
      */
     COMPACTION_SKIP_COMPACTING_STATE_CHECKING("cassandra.compaction.skip_compacting_state_checking", "false"),
@@ -280,7 +287,7 @@ public enum CassandraRelevantProperties
 
     /**
      * Cache size for compression chunk offsets if BLOCK_CACHE is configured. By default, it uses 15% of max direct
-     * memory.
+     * memory. Note that the cache is allocated in native memory and doesn't count towards {@code -XX:MaxDirectMemorySize}.
      *
      * Alternatively, an absolute cache size can be configured, e.g. "10GiB".
      */
@@ -1259,6 +1266,8 @@ public enum CassandraRelevantProperties
     TEST_CASSANDRA_TESTTAG("cassandra.testtag", "cassandra.testtag_IS_UNDEFINED"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
+    /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
+    TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DEBUG_REF_EVENTS("cassandra.debug.refevents"),
     /**

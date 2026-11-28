@@ -62,16 +62,13 @@ import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.Threshold;
 import org.apache.cassandra.db.marshal.Redaction;
-import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PurgeFunction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
-import org.apache.cassandra.db.rows.BTreeComplexColumn;
-import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.ColumnData;
-import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
@@ -108,7 +105,6 @@ import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -130,7 +126,6 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.TimeUUID;
-import org.apache.cassandra.utils.btree.BTree;
 
 import io.netty.util.concurrent.FastThreadLocal;
 
@@ -185,6 +180,19 @@ public abstract class ReadCommand extends AbstractReadQuery
      */
     public static final String NON_STRICT_FILTERING_PARAM = "ds.sai.nonstrict";
     private static final byte[] NON_STRICT_FILTERING_PARAM_VALUE = { 1 };
+    private static final Map<String, byte[]> NON_STRICT_FILTERING_PARAMS =
+        Collections.singletonMap(NON_STRICT_FILTERING_PARAM, NON_STRICT_FILTERING_PARAM_VALUE);
+
+    /**
+     * The key of the custom message parameter that coordinators add to the reads that return static candidates (see
+     * {@link #returnsStaticCandidates()}), to tell the replicas that the coordinator filters the reconciled rows and
+     * counts those partitions as the replicas do, so that the replicas can return them (see
+     * {@link ReadCommandVerbHandler#coordinatorAsksForStaticCandidates}). Nodes that don't know it ignore it.
+     */
+    public static final String STATIC_CANDIDATES_PARAM = "ds.static.candidates";
+    private static final byte[] STATIC_CANDIDATES_PARAM_VALUE = { 1 };
+    private static final Map<String, byte[]> STATIC_CANDIDATES_PARAMS =
+        Collections.singletonMap(STATIC_CANDIDATES_PARAM, STATIC_CANDIDATES_PARAM_VALUE);
 
     // Expose the active command running so transitive calls can lookup this command.
     // This is useful for a few reasons, but mainly because the CQL query is here.
@@ -209,6 +217,13 @@ public abstract class ReadCommand extends AbstractReadQuery
      * coordinator asks for non-strict filtering.
      */
     private boolean strictFilteringRequired;
+
+    /**
+     * Whether this replica must not return static candidates (see {@link #returnsStaticCandidates()}), because the
+     * coordinator doesn't ask for them. This isn't serialized: commands received from other nodes have it until
+     * {@link ReadCommandVerbHandler} finds that their coordinator asks for them.
+     */
+    private boolean staticCandidatesWithheld;
 
     /**
      * Whether this node is missing an index that this command was built with: the index the command names, an index its
@@ -424,6 +439,46 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * Stops this replica from returning static candidates, because the coordinator that sent the command doesn't ask
+     * for them.
+     */
+    public void withholdStaticCandidates()
+    {
+        staticCandidatesWithheld = true;
+    }
+
+    /**
+     * Lets this replica return static candidates, because the coordinator that sent the command asks for them.
+     */
+    public void allowStaticCandidates()
+    {
+        staticCandidatesWithheld = false;
+    }
+
+    /**
+     * Returns whether this read returns, from each replica, the partitions without matching rows whose static row
+     * satisfies a static expression, as their static row alone, and counts them as rows in its limits (see
+     * {@link RowFilter#canReturnStaticCandidates()}). Reads with an index query plan don't. The coordinator of such a
+     * read asks the replicas for them with {@link #STATIC_CANDIDATES_PARAM}, filters the reconciled rows, counts those
+     * partitions in each replica's response as the replica does, and asks a replica that stopped at its limit for more,
+     * also when it reads a single replica; replicas that don't know the parameter filter strictly, and return none.
+     * Those partitions have no rows, so the responses of single-partition reads can be compared by digest.
+     */
+    public boolean returnsStaticCandidates()
+    {
+        return indexQueryPlan == null && !staticCandidatesWithheld && rowFilter().canReturnStaticCandidates();
+    }
+
+    /**
+     * Whether the limits of this read count a partition with only a static row as a row: if the read selects full
+     * partitions, or if it returns static candidates.
+     */
+    public boolean countsPartitionsWithOnlyStaticData()
+    {
+        return selectsFullPartition() || returnsStaticCandidates();
+    }
+
+    /**
      * Index query plan chosen for this query. Can be null.
      *
      * @return index query plan chosen for this query
@@ -632,7 +687,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     
     public DataLimits.Counter createLimitedCounter(boolean assumeLiveData)
     {
-        return limits().newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().enforceStrictLiveness()).onlyCount();
+        return limits().newCounter(nowInSec(), assumeLiveData, countsPartitionsWithOnlyStaticData(), metadata().enforceStrictLiveness()).onlyCount();
     }
 
     public DataLimits.Counter createUnlimitedCounter(boolean assumeLiveData)
@@ -740,12 +795,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             var storageTarget = (null == searcher) ? queryStorage(cfs, executionController)
                                                    : searchStorage(searcher, executionController);
 
-            // The commands of a SinglePartitionReadQuery.Group share the controller.
-            boolean mayNeedSkippedCells = executionController.takeMayNeedSkippedCells();
-
-            // Skippable cells are not returned, so they are not counted as read bytes.
-            UnfilteredPartitionIterator iterator = Transformation.apply(withoutSkippableCells(storageTarget, cfs, executionController, mayNeedSkippedCells),
-                                                                        new TrackingRowIterator(context));
+            UnfilteredPartitionIterator iterator = Transformation.apply(storageTarget, new TrackingRowIterator(context));
             iterator = RTBoundValidator.validate(iterator, Stage.MERGED, false);
 
             try
@@ -770,7 +820,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                  * would be more efficient (the sooner we discard stuff we know we don't care, the less useless
                  * processing we do on it).
                  */
-                iterator = filter.filter(iterator, nowInSec());
+                iterator = filter.filter(iterator, nowInSec(), returnsStaticCandidates());
 
                 // GROUP BY limits can read a row that they don't return, RTBoundCloser needs to know about it
                 RTBoundCloser.LastReadRow lastReadRow = null;
@@ -787,7 +837,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 if (executionController.isTrackingRepairedStatus())
                 {
                     DataLimits.Counter limit =
-                    limits().newCounter(nowInSec(), false, selectsFullPartition(), metadata().enforceStrictLiveness());
+                    limits().newCounter(nowInSec(), false, countsPartitionsWithOnlyStaticData(), metadata().enforceStrictLiveness());
                     iterator = limit.applyTo(iterator);
                     // ensure that a consistent amount of repaired data is read on each replica. This causes silent
                     // overreading from the repaired data set, up to limits(). The extra data is not visible to
@@ -796,7 +846,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
                 else
                 {
-                    iterator = limits().filter(iterator, nowInSec(), selectsFullPartition());
+                    iterator = limits().filter(iterator, nowInSec(), countsPartitionsWithOnlyStaticData());
                 }
 
                 // because of the above, we need to append an artifical end bound if the source iterator was stopped short by a counter.
@@ -1333,7 +1383,11 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                             this,
                                                             requestTime,
                                                             flags);
-        return rowFilter().isStrict() ? message : withNonStrictFilteringParam(message);
+        if (!rowFilter().isStrict())
+            message = withNonStrictFilteringParam(message);
+        if (returnsStaticCandidates())
+            message = withStaticCandidatesParam(message);
+        return message;
     }
 
     /**
@@ -1344,9 +1398,27 @@ public abstract class ReadCommand extends AbstractReadQuery
     @VisibleForTesting
     static Message<ReadCommand> withNonStrictFilteringParam(Message<ReadCommand> message)
     {
+        return withCustomParam(message, NON_STRICT_FILTERING_PARAMS);
+    }
+
+    /**
+     * Adds {@link #STATIC_CANDIDATES_PARAM} to the custom parameters of the given message, to ask the replicas for the
+     * static candidates of the read (see {@link ReadCommandVerbHandler#coordinatorAsksForStaticCandidates}).
+     */
+    @VisibleForTesting
+    static Message<ReadCommand> withStaticCandidatesParam(Message<ReadCommand> message)
+    {
+        return withCustomParam(message, STATIC_CANDIDATES_PARAMS);
+    }
+
+    private static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
+    {
         Map<String, byte[]> existing = message.header.customParams();
-        Map<String, byte[]> customParams = existing == null ? new HashMap<>() : new HashMap<>(existing);
-        customParams.put(NON_STRICT_FILTERING_PARAM, NON_STRICT_FILTERING_PARAM_VALUE);
+        if (existing == null || existing.isEmpty())
+            return message.withParam(ParamType.CUSTOM_MAP, params);
+
+        Map<String, byte[]> customParams = new HashMap<>(existing);
+        customParams.putAll(params);
         return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 
@@ -1366,197 +1438,132 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract Verb verb();
 
     /**
-     * The filter of the sstables of a read. When none of the sstables can hold a primary key liveness info that is not
-     * live (no TTL, or nothing expired or deleted at {@code nowInSec}), the primary key liveness info of each row
-     * merged from them is live, or is shadowed by a deletion that also shadows the cells older than it.
-     * {@link #withoutSkippableCells} then removes from the merged rows the fetched but not queried simple cells older
-     * than the primary key liveness info of their row in any source, so the sstables can skip them.
+     * Whether a source can drop cells that this read needs to tell whether a row exists. A source drops the cells of
+     * the fetched but not queried columns that are older than its row's liveness info when that info can't expire (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}). When a newer liveness info of another source supersedes
+     * it and isn't live, whether the row exists depends on those cells (see {@link #readAgain}). That doesn't apply to
+     * a table that enforces strict liveness, whose rows are dead without a live liveness info.
      * <p>
-     * Memtable data can bring a liveness info that is not live, so the sstables of a read with memtable data only
-     * skip those cells if the caller reads again each merged row that has one, as {@link #withoutSkippableCells}
-     * does for {@link #queryStorage}. They don't when a memtable holds expired or deleted data, as many rows could
-     * then be read again.
-     *
-     * @param memtables the memtables whose data the read merges with the sstables
+     * A replica only knows its own data: when its liveness info without TTL, superseded or not by a live one with a
+     * TTL, made a source drop cells, or a read by name stopped at its live liveness info without reading older sources,
+     * and another replica has a newer liveness info with a TTL that has expired, the coordinator reconciles the row
+     * without those cells, as in Apache Cassandra. A read that tracks repaired data merges the repaired sstables before
+     * the other sources, so it doesn't see a liveness info without TTL of one repaired sstable superseded by one that
+     * isn't live in another.
      */
-    ColumnFilter sstableColumnFilter(List<SSTableReader> sstables, Iterable<Memtable> memtables, ReadExecutionController controller)
+    boolean mayNeedRowsReadAgain()
     {
-        ColumnFilter filter = columnFilter();
-        if (filter.allFetchedColumnsAreQueried() || controller.isTrackingRepairedStatus())
-            return filter;
-
-        for (SSTableReader sstable : sstables)
-        {
-            int maxTTL = sstable.getMaxTTL();
-            // a view's expired liveness info is never live, whatever its local expiration time
-            if (maxTTL == LivenessInfo.EXPIRED_LIVENESS_TTL
-                || (maxTTL != LivenessInfo.NO_TTL && sstable.getMinLocalDeletionTime() <= nowInSec()))
-                return filter;
-        }
-
-        boolean withMemtableData = false;
-        for (Memtable memtable : memtables)
-        {
-            if (memtable.getMinLocalDeletionTime() <= nowInSec())
-                return filter;
-            withMemtableData = true;
-        }
-
-        if (withMemtableData)
-            controller.setMayNeedSkippedCells();
-        return filter.withNotQueriedCellsOlderThanRowDropped();
+        return !columnFilter().allFetchedColumnsAreQueried() && !metadata().enforceStrictLiveness();
     }
 
     /**
-     * Removes the cells of fetched but not queried columns (see {@link ColumnFilter}) that are older than the primary
-     * key liveness info of their row: live cells only if that info is live (CASSANDRA-10657), other cells in any case.
-     * A complex column that isn't queried at all only loses its cells that are not live. It runs on the merged rows,
-     * as an expired liveness info of one source must not hide older live cells of another.
-     * <p>
-     * A merged row whose primary key liveness info is not live is first read again from all its sources when the
-     * sstables of the read skipped cells that it may need (see {@link #sstableColumnFilter}). That read updates the
-     * table's single partition read metrics like any other.
+     * Whether a merged row may lack cells that its sources dropped (see {@link #mayNeedRowsReadAgain}), if one of its
+     * versions had a liveness info that drops cells: its liveness info isn't live.
      */
-    @VisibleForTesting
-    UnfilteredPartitionIterator withoutSkippableCells(UnfilteredPartitionIterator iterator)
+    boolean mayNeedReadAgain(Row merged)
     {
-        return withoutSkippableCells(iterator, null, null, false);
+        LivenessInfo liveness = merged.primaryKeyLivenessInfo();
+        return !merged.isStatic() && !liveness.isEmpty() && !liveness.isLive(nowInSec());
     }
 
-    private UnfilteredPartitionIterator withoutSkippableCells(UnfilteredPartitionIterator iterator,
-                                                              @Nullable ColumnFamilyStore cfs,
-                                                              @Nullable ReadExecutionController executionController,
-                                                              boolean mayNeedSkippedCells)
+    /**
+     * Merges the given sources of a partition, reading again the merged rows that need it (see
+     * {@link #mayNeedReadAgain}).
+     *
+     * @param view the sources of the read, or null to select them again
+     * @param rowTransformer the transformation of each source's rows, if any
+     */
+    UnfilteredRowIterator mergeReadingAgain(List<UnfilteredRowIterator> iterators,
+                                            ColumnFamilyStore cfs,
+                                            @Nullable ColumnFamilyStore.ViewFragment view,
+                                            @Nullable Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> rowTransformer,
+                                            ReadExecutionController controller)
     {
-        ColumnFilter columnFilter = columnFilter();
-        if (columnFilter.allFetchedColumnsAreQueried())
-            return iterator;
+        if (iterators.size() == 1 || !mayNeedRowsReadAgain())
+            return UnfilteredRowIterators.merge(iterators);
 
-        long nowInSec = nowInSec();
-        boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
-        boolean rereadsRows = mayNeedSkippedCells && !enforceStrictLiveness;
-
-        class WithoutSkippableCells extends Transformation<UnfilteredRowIterator>
+        DecoratedKey partitionKey = iterators.get(0).partitionKey();
+        // The listener sees the versions of each merged row before the merge returns it to the transformation
+        class ReadAgain extends Transformation<UnfilteredRowIterator> implements UnfilteredRowIterators.MergeListener
         {
-            DecoratedKey partitionKey;
+            private Row toReadAgain;
 
             @Override
-            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            public void onMergedPartitionLevelDeletion(DeletionTime mergedDeletion, DeletionTime[] versions)
             {
-                partitionKey = partition.partitionKey();
-                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            public void onMergedRows(Row merged, Row[] versions)
+            {
+                if (!mayNeedReadAgain(merged))
+                    return;
+
+                for (Row version : versions)
+                {
+                    if (version != null && DeserializationHelper.dropsOlderNotQueriedCells(version.primaryKeyLivenessInfo()))
+                    {
+                        toReadAgain = merged;
+                        return;
+                    }
+                }
+            }
+
+            @Override
+            public void onMergedRangeTombstoneMarkers(RangeTombstoneMarker merged, RangeTombstoneMarker[] versions)
+            {
+            }
+
+            @Override
+            public void close()
+            {
             }
 
             @Override
             protected Row applyToRow(Row row)
             {
-                LivenessInfo liveness = row.primaryKeyLivenessInfo();
-                if (liveness.isEmpty())
+                if (row != toReadAgain)
                     return row;
 
-                if (rereadsRows && !liveness.isLive(nowInSec))
-                {
-                    row = reread(row);
-                    liveness = row.primaryKeyLivenessInfo();
-                    if (liveness.isEmpty())
-                        return row;
-                }
-
-                long timestamp = liveness.timestamp();
-                boolean isBTreeRow = row instanceof BTreeRow;
-                // Only the cells older than the primary key liveness info are removed.
-                if (isBTreeRow && !hasCellOlderThan(row, timestamp))
-                    return row;
-
-                boolean isLive = enforceStrictLiveness || liveness.isLive(nowInSec);
-                // Row#transformAndFilter gives the cell function of a TrieBackedRow CellData without column or path,
-                // so other rows are converted to a BTreeRow, only when they have a cell to remove.
-                if (!isBTreeRow && !hasSkippableCell(row, timestamp, isLive))
-                    return row;
-
-                BTreeRow btreeRow = BTreeRow.asBTreeRow(row);
-                Row filtered = btreeRow.transformAndFilterColumns(btreeRow.primaryKeyLivenessInfo(), btreeRow.deletion(), cd -> {
-                    ColumnMetadata column = cd.column();
-                    if (column.isComplex())
-                    {
-                        BTreeComplexColumn complex = (BTreeComplexColumn) cd;
-                        if (!columnFilter.fetchedColumnIsQueried(column))
-                            return complex.transformAndFilter(complex.complexDeletion(), cell -> isSkippable(cell, timestamp, false) ? null : cell);
-
-                        ColumnFilter.Tester tester = columnFilter.newTester(column);
-                        if (tester == null)
-                            return cd;
-
-                        return complex.transformAndFilter(complex.complexDeletion(),
-                                                          cell -> isSkippable(cell, timestamp, isLive) && !tester.fetchedCellIsQueried(cell.path())
-                                                                  ? null : cell);
-                    }
-
-                    return isSkippable((Cell<?>) cd, timestamp, isLive) && !columnFilter.fetchedColumnIsQueried(column) ? null : cd;
-                });
-                return filtered == btreeRow ? row : filtered;
-            }
-
-            // The row read again from all its sources, by name, so that the sstables keep the cells this row may need.
-            private Row reread(Row row)
-            {
-                ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(row.clustering(), metadata().comparator), false);
-                SinglePartitionReadCommand command = SinglePartitionReadCommand.create(metadata(), nowInSec, partitionKey, columnFilter, filter);
-                try (UnfilteredRowIterator partition = command.queryMemtableAndDisk(cfs, executionController))
-                {
-                    while (partition.hasNext())
-                    {
-                        Unfiltered unfiltered = partition.next();
-                        if (unfiltered.isRow())
-                            return (Row) unfiltered;
-                    }
-                }
-                return row;
-            }
-
-            private boolean hasSkippableCell(Row row, long rowTimestamp, boolean isRowLivenessLive)
-            {
-                for (Cell<?> cell : row.cells())
-                {
-                    ColumnMetadata column = cell.column();
-                    boolean isQueried = columnFilter.fetchedColumnIsQueried(column);
-                    if (column.isComplex() && !isQueried)
-                    {
-                        if (isSkippable(cell, rowTimestamp, false))
-                            return true;
-                    }
-                    else if (isSkippable(cell, rowTimestamp, isRowLivenessLive)
-                             && !(column.isComplex() ? columnFilter.fetchedCellIsQueried(column, cell.path()) : isQueried))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            private boolean isSkippable(Cell<?> cell, long rowTimestamp, boolean isRowLivenessLive)
-            {
-                return cell.timestamp() < rowTimestamp && (isRowLivenessLive || !cell.isLive(nowInSec));
+                toReadAgain = null;
+                return readAgain(cfs, view, rowTransformer, controller, partitionKey, row);
             }
         }
-        return Transformation.apply(iterator, new WithoutSkippableCells());
+        ReadAgain readAgain = new ReadAgain();
+        return Transformation.apply(UnfilteredRowIterators.merge(iterators, readAgain), readAgain);
     }
 
-    private static boolean hasCellOlderThan(Row row, long timestamp)
+    /**
+     * Reads the given merged row again from all its sources with every column queried, so that no source drops any of
+     * its cells, and returns it with this read's column filter applied. The read doesn't add to this read's repaired
+     * data digest.
+     */
+    Row readAgain(ColumnFamilyStore cfs,
+                  @Nullable ColumnFamilyStore.ViewFragment view,
+                  @Nullable Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> rowTransformer,
+                  ReadExecutionController controller,
+                  DecoratedKey partitionKey,
+                  Row merged)
     {
-        return row.accumulate(ReadCommand::stopAtColumnDataOlderThan, timestamp) == BTree.STOP_SENTINEL_VALUE;
-    }
-
-    private static long stopAtColumnDataOlderThan(ColumnData data, long timestamp)
-    {
-        if (data.column().isSimple())
-            return stopAtCellOlderThan((Cell<?>) data, timestamp);
-        return ((ComplexColumnData) data).accumulate(ReadCommand::stopAtCellOlderThan, timestamp);
-    }
-
-    private static long stopAtCellOlderThan(Cell<?> cell, long timestamp)
-    {
-        return cell.timestamp() < timestamp ? BTree.STOP_SENTINEL_VALUE : timestamp;
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(merged.clustering(), metadata().comparator), false);
+        SinglePartitionReadCommand command = SinglePartitionReadCommand.create(metadata(), nowInSec(), partitionKey, ColumnFilter.all(metadata()), filter);
+        ReadExecutionController readAgainController = controller.withoutRepairedDataTracking();
+        try (UnfilteredRowIterator partition = view == null
+                                               ? command.queryMemtableAndDisk(cfs, readAgainController)
+                                               : command.queryMemtableAndDisk(cfs, view, rowTransformer, readAgainController))
+        {
+            while (partition.hasNext())
+            {
+                Unfiltered unfiltered = partition.next();
+                if (unfiltered.isRow())
+                    return ((Row) unfiltered).filter(columnFilter(), metadata());
+            }
+        }
+        finally
+        {
+            controller.updateMinOldestUnrepairedTombstone(readAgainController.oldestUnrepairedTombstone());
+        }
+        return merged;
     }
 
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
@@ -2089,14 +2096,15 @@ public abstract class ReadCommand extends AbstractReadQuery
                 Index.Group indexGroup = index == null ? null : indexManager.getIndexGroup(index);
                 // a plan without the index of an expression that only an index can evaluate would drop the expression,
                 // or fail to order by it
-                if (indexGroup == null || !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup))
+                boolean hasIndexOnlyOperator = rowFilter.hasIndexOnlyOperator();
+                if (indexGroup == null || (hasIndexOnlyOperator && !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup)))
                 {
                     missingIndex = true;
                 }
                 else
                 {
                     indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
-                    if (indexQueryPlan != null && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup))
+                    if (indexQueryPlan != null && hasIndexOnlyOperator && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup))
                     {
                         indexQueryPlan = null;
                         missingIndex = true;
@@ -2109,6 +2117,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                            columnFilter, rowFilter, limits, indexQueryPlan);
             // the filter can't say whether its coordinator lets replicas relax it, see ReadCommandVerbHandler
             command.requireStrictFiltering();
+            command.withholdStaticCandidates();
             command.missingIndex = missingIndex;
             return command;
         }

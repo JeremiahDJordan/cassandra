@@ -122,6 +122,9 @@ otherwise the node does not start ("Invalid yaml. Please remove properties [...]
       `memtable.configurations` and its `default` entry instead.
     - `commitlog_sync_batch_window_in_ms`, `commitlog_periodic_queue_size`, `concurrent_replicates` and
       `native_transport_max_negotiable_protocol_version`, removed in 5.0.
+Reads paged in bytes (a page size in bytes, or the page weight guardrail) can miss rows while HCD 1.2 nodes older
+than 4.0.X and 5.0 nodes share the cluster. If reads are paged in bytes, first upgrade the HCD 1.2 nodes to 4.0.X or
+later, then upgrade them to this release.
 Behaviour that differs from HCD 1.2:
     - Existing tables with a duration where values are sorted (in a primary key column, or in the keys or elements of
       a non-frozen map or set) now always load, from `system_schema`, from a peer's schema and from sstable headers,
@@ -401,6 +404,11 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
     return the same value as the address column. This avoids the risk of client connections overwhelming
     DNS. (CASSANDRA-21539)
+    - The shipped cassandra.yaml selects the trie memtable (TrieMemtable) as the default memtable configuration, which
+      the tables without a memtable property use, as the server does when cassandra.yaml has no memtable section. It
+      selected the skip-list memtable (SkipListMemtable) before. A node that keeps its earlier cassandra.yaml keeps
+      the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
+      configuration to `inherits: skiplist`.
 
     - This release speaks messaging version DS 21 (111), which tells the other nodes that it supports LIKE and blob
       indexes, and serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes,
@@ -515,8 +523,8 @@ Upgrading
       have as many groups, or doesn't have all the rows of the replica's last group: such a replica may have more
       groups, and it used to be taken for a replica without more data, so groups were lost. This applies to queries
       over several partitions, and to queries restricted to one partition when the replicas' digests don't match. When
-      the replicas return the same groups, no such request is made, except for queries with a PER PARTITION LIMIT or a
-      filter on a static column. (CASSANDRA-XXXXX)
+      the replicas return the same groups, no such request is made, except for queries with a PER PARTITION LIMIT.
+      (CASSANDRA-XXXXX)
     - Replica filtering protection now caches whole partitions for GROUP BY queries with a filter that are restricted
       to one partition, as it already did for queries over several partitions, and the rows of the short read
       protection requests above add to the rows it caches, so GROUP BY queries with a filter can now reach the
@@ -673,6 +681,20 @@ Upgrading
       queries with a limit, a page size or a per-partition limit read their partition in steps instead. Replica
       filtering protection can also read a whole partition from a replica whose static row is older than the other
       replicas', even when that replica's index already returned the matching rows.
+    - Filtering queries at consistency levels that need reconciliation that restrict a static column and a
+      clustering or regular column, without an index, no longer miss the rows whose match needs the static row of
+      one replica and the rows of another, such as the rows after a page that ends with the last matching row of the
+      replica that has the static value. Coordinators of this release ask the replicas, with the
+      "ds.static.candidates" message parameter, for the static row of each partition whose static row matches a
+      static restriction but none of whose rows do; the replicas count these partitions as rows in their limits, and
+      the coordinator asks for more rows where a replica stopped at its limit, also when it reads a single replica.
+      Pages over many partitions that match only the static restriction take more round trips, and these queries run
+      short read protection more often: about 4 times slower in a test over 80,000 such partitions with 800 matching
+      rows. Replicas of earlier releases, and coordinators of earlier releases or of Apache Cassandra, read these
+      queries as before. SAI queries and queries served by a legacy index are unchanged. SERIAL and LOCAL_SERIAL
+      reads with paxos_variant v2 are unchanged. With repaired_data_tracking_for_range_reads_enabled, these queries
+      can report repaired data mismatches between replicas of this release and of earlier releases during an
+      upgrade.
     - To take fewer round trips, short read protection asks the replicas of filtering queries for twice as many rows
       as the previous time, up to 4096 rows per request whatever their size, and each request also stops at the byte
       limit of the read, if it has one (a page size in bytes, or the page weight guardrail). This applies to the
@@ -688,15 +710,15 @@ Upgrading
       read data from all the replicas they contact, so that the coordinator filters the reconciled rows. Other
       partition-restricted queries are single-partition reads, with digest reads and speculative retry, which run
       Paxos at SERIAL and LOCAL_SERIAL. Queries of full primary keys of that kind use the index instead of skipping it.
-    - On the skip-list memtables (SkipListMemtable, the default in the shipped cassandra.yaml, and
-      ShardedSkipListMemtable), the writes to one partition of a table with a storage-attached index (SAI) are now
-      applied one at a time, under a lock of the partition, as the trie memtables apply the writes of a shard: writes
-      racing on a partition could make SAI's in-memory index lose rows that hold a value, also after flush. Writes to
-      different partitions, and tables without SAI, are unaffected. Concurrent inserts into a single partition can be
-      slower: about half the throughput with many writers, and several times slower with a vector index (one partition
-      per tenant or per document ingests on one thread per partition). A legacy or custom index on such a table also
-      runs under the lock. An SAI index that fails on a write now leaves the write applied and fails it, as on the
-      trie memtables; the failing index misses the row until it is rebuilt with nodetool rebuild_index.
+    - On the skip-list memtables (SkipListMemtable and ShardedSkipListMemtable), the writes to one partition of a
+      table with a storage-attached index (SAI) are now applied one at a time, under a lock of the partition, as the
+      trie memtables apply the writes of a shard: writes racing on a partition could make SAI's in-memory index lose
+      rows that hold a value, also after flush. Writes to different partitions, and tables without SAI, are
+      unaffected. Concurrent inserts into a single partition can be slower: about half the throughput with many
+      writers, and several times slower with a vector index (one partition per tenant or per document ingests on one
+      thread per partition). A legacy or custom index on such a table also runs under the lock. An SAI index that
+      fails on a write now leaves the write applied and fails it, as on the trie memtables; the failing index misses
+      the row until it is rebuilt with nodetool rebuild_index.
     - nodetool rebuild_index flushes the table before it rebuilds the indexes, also when they were already writable,
       so that the rebuild repairs an index that missed a write still in the memtable: an SAI index that failed on a
       write, on any memtable, or another index that failed on a write after it was applied (on the trie memtables, or
@@ -805,6 +827,48 @@ Upgrading
       -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
       other values fail startup.
       Snapshots and backups taken outside of the mode aren't rewritten.
+    - Trie memtables read clustering keys, range tombstone bounds, set elements and map keys back from their
+      byte-comparable form, which can differ from the form written by a skip-list memtable. An empty value of a
+      fixed-length type (such as an int written as an empty blob) in a tuple or user type comes back as a null
+      component, which sorts differently: on a table that switched from a skip-list memtable to a trie memtable, a
+      DELETE or UPDATE of such a key doesn't match its copy in the older sstables, so a DELETE leaves the row visible
+      and an UPDATE leaves two rows. SAI refuses such writes to indexed tables, but with an SAI index created after
+      them, compaction of the older sstables with newer ones fails with "Cannot index the row ...: its clustering has
+      an empty value". Other values come back in another form of an equal value (a decimal with another scale, a
+      varint without redundant sign bytes), which replicas holding different forms see as different data in digests
+      and repair.
+      To rewrite the older sstables into the form of the table's trie memtable, once every node uses the trie memtable
+      for the table: run nodetool disableautocompaction for the table on every node and let the compactions of the
+      table that are already running or queued finish (the command only stops new automatic compactions), then run
+      nodetool upgradesstables --rewrite-trie-form on every node (it includes the sstables already on the current
+      version of the tables whose keys can change), or nodetool scrub --rewrite-trie-form, and then nodetool
+      enableautocompaction; sstableupgrade and sstablescrub take --rewrite-trie-form too. Then run nodetool
+      rebuild_index for the legacy secondary indexes on such columns, whose index tables keep the written form, and
+      then repair. Alternatively, -Dcassandra.compaction.rewrite_trie_form=true makes compactions other than
+      garbagecollect (background, major, user-defined, upgradesstables, recompresssstables, relocatesstables,
+      automatic sstable upgrades and sstablesplit) rewrite their input sstables, merging the rows of different
+      sstables whose keys become equal; set it only for a nodetool upgradesstables -a run and remove it afterwards, as
+      every compaction of such tables decodes all keys while it is set, and a refused partition makes the table's
+      background compactions fail on every attempt. A compaction that rewrites keys doesn't collect garbage against
+      overlapping sstables (provide_overlapping_tombstones), which are read in their written form. Without the option
+      or property, scrub and compaction don't change keys.
+      After the rewrite, rows, set elements and map keys match deletions in other sstables as they would through the
+      table's trie memtable once those writes are flushed to separate sstables: a row that a range or point deletion
+      of the other form didn't cover can become hidden, and a covered one visible. With trie_stage3 this can differ
+      from what the memtable returns for the same writes while they are in one memtable or one flushed sstable.
+      The rewrite of an sstable fails, leaving that sstable in place, on a partition it can't rewrite, such as one
+      that holds a key in both forms, written while the table used a skip-list memtable (a row and a deletion of the
+      other form of its key), or one with a range tombstone whose bound ends with such an empty value; the error names
+      the reason, the table, sstable and partition. Other sstables of the same run may already be rewritten, and
+      running the rewrite again leaves them as they are. Until every sstable of the table is rewritten, as during the
+      run or after a refused or stopped one, rows of the rewritten sstables meet the deletions of the others as
+      written, so such a row can be hidden or shown, and a compaction without the rewrite in that state, including the
+      table-wide garbagecollect below, can make that change permanent, also in partitions other than the refused one.
+      To rewrite a refused partition of the live table, delete it, run nodetool flush and nodetool garbagecollect on
+      the table (on a table with only_purge_repaired_tombstones, garbagecollect only collects repaired sstables),
+      write its rows again, and run the rewrite again. For a refused sstable of a snapshot given to sstableupgrade,
+      leave the live table as it is and upgrade the snapshot without --rewrite-trie-form; rewrite the table after
+      restoring the snapshot.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may

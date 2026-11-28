@@ -114,6 +114,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -464,6 +465,60 @@ public class CQLConnectionTest
         assertEquals(Message.Type.READY, failing.written.get(0));
         assertFalse(channel.isOpen());
         assertEquals(0, allocator.endpointUsing());
+    }
+
+    @Test
+    public void releasesStartupAllocationWhenStartupFails() throws Exception
+    {
+        // no other test connects from this address
+        InetAddress peer = InetAddress.getByName("127.0.0.3");
+        EmbeddedChannel channel = initialChannel(peer);
+
+        // held across the STARTUP, so the connection allocates from this instance
+        ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        Map<String, String> options = new HashMap<>();
+        options.put(StartupMessage.CQL_VERSION, QueryProcessor.CQL_VERSION.toString());
+        options.put(StartupMessage.COMPRESSION, "unknown");
+        writeStartup(channel, options);
+
+        assertFalse(channel.isOpen());
+        assertReleased(peer, allocator);
+    }
+
+    private static EmbeddedChannel initialChannel(InetAddress peer, ChannelHandler... outbound)
+    {
+        // handling the STARTUP records client metrics
+        ClientMetrics.instance.init(Collections.emptyList());
+        EmbeddedChannel channel = new EmbeddedChannel()
+        {
+            @Override
+            protected SocketAddress remoteAddress0()
+            {
+                return new InetSocketAddress(peer, 9042);
+            }
+        };
+        channel.pipeline().addLast(outbound);
+        channel.pipeline().addLast(new InitialConnectionHandler(new Envelope.Decoder(),
+                                                                (ch, version) -> new ServerConnection(ch, version, new NoOpTracker()),
+                                                                ServerConfigurator.builder().build()));
+        channel.pipeline().addLast(PreV5Handlers.ExceptionHandler.instance);
+        return channel;
+    }
+
+    private static void writeStartup(EmbeddedChannel channel, Map<String, String> options)
+    {
+        Envelope startup = new StartupMessage(options).encode(ProtocolVersion.V5, 0);
+        channel.writeInbound(Unpooled.wrappedBuffer(startup.encodeHeader(), startup.body));
+    }
+
+    private static void assertReleased(InetAddress peer, ClientResourceLimits.Allocator allocator)
+    {
+        assertEquals(0, allocator.endpointUsing());
+
+        // the test's own reference keeps the allocator
+        ClientResourceLimits.Allocator same = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        same.release();
+        assertSame(allocator, same);
 
         // releasing the last reference removes the allocator, so the next lookup creates a new one
         allocator.release();

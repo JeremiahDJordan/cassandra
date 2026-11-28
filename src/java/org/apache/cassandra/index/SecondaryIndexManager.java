@@ -118,6 +118,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index.IndexBuildingSupport;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.transactions.CleanupTransaction;
 import org.apache.cassandra.index.transactions.CompactionTransaction;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -244,6 +245,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private final Map<String, AtomicInteger> inProgressBuilds = Maps.newConcurrentMap();
 
     /**
+     * The index instances whose running build must not make them queryable, see {@link #invalidateRunningBuilds}: not by
+     * name, so that the late invalidation of a dropped index doesn't fail the build of another index of its name.
+     */
+    private final Set<Index> invalidatedBuilds = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+
+    /**
      * The index instances that were removed and unregistered, whose builds no longer count under their name.
      */
     private final Set<Index> removedIndexes = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
@@ -355,8 +362,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // This is because Keyspace.open("system") can transitively attempt to open Keyspace.open("system")
         initialBuildTask.addCallback(
             success -> {
-                if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
-                    markIndexBuilt(index, true);
+                if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs) && !markIndexBuilt(index, true))
+                {
+                    IllegalStateException failure = failedDuringBuild(Collections.singleton(index));
+                    try
+                    {
+                        logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
+                    }
+                    finally
+                    {
+                        initialization.tryFailure(failure);
+                    }
+                    return;
+                }
                 initialization.trySuccess(null);
             },
             failure -> {
@@ -1048,16 +1066,33 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                {
                                    try
                                    {
+                                       Set<Index> failed = new HashSet<>();
                                        for (Index index : groupedIndexes)
                                        {
-                                           markIndexBuilt(index, isFullRebuild);
-                                           builtIndexes.add(index);
+                                           if (markIndexBuilt(index, isFullRebuild))
+                                               builtIndexes.add(index);
+                                           else
+                                               failed.add(index);
                                        }
                                        // the SSTables are in the views of these indexes now
                                        if (sstableBuild != null)
                                            sstableBuild.removeIndexes(groupedIndexes);
-                                       logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
-                                       build.set(o);
+                                       if (failed.isEmpty())
+                                       {
+                                           logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
+                                           build.set(o);
+                                           return;
+                                       }
+                                       IllegalStateException failure = failedDuringBuild(failed);
+                                       try
+                                       {
+                                           logAndMarkIndexesFailed(failed, failure, false);
+                                       }
+                                       finally
+                                       {
+                                           unbuiltIndexes.addAll(failed);
+                                           build.setException(failure);
+                                       }
                                    }
                                    catch (Throwable t)
                                    {
@@ -1196,6 +1231,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                             if (isFullRebuild)
                             {
                                 needsFullRebuild.remove(indexName);
+                                invalidatedBuilds.remove(index);
                                 makeIndexNonQueryable(index, Index.Status.FULL_REBUILD_STARTED);
                             }
 
@@ -1211,15 +1247,27 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      *
      * @param index the index to be marked as built
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
+     * @return {@code false}, without marking it built, if it is a full rebuild that was invalidated while it ran (see
+     * {@link #invalidateRunningBuilds}): the caller marks it failed
      */
-    public synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
+    public synchronized boolean markIndexBuilt(Index index, boolean isFullRebuild)
     {
         String indexName = index.getIndexMetadata().name;
         if (isReplaced(index) || removedIndexes.contains(index))
-            return;
+            return true;
+        if (isFullRebuild && invalidatedBuilds.remove(index))
+            return false;
 
         if (isFullRebuild)
+        {
             makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
+            // invalidated meanwhile, maybe after the index was made non-queryable (see invalidateRunningBuilds)
+            if (invalidatedBuilds.remove(index))
+            {
+                makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
+                return false;
+            }
+        }
 
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
@@ -1232,6 +1280,35 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     SystemKeyspace.setIndexBuilt(baseCfs.getKeyspaceName(), indexName);
             }
         }
+        return true;
+    }
+
+    /**
+     * Fails the full build of the specified index that is running, if a build of it is in progress, when it completes:
+     * the index lost data that build may have built already, so the build must not make it queryable. Not
+     * synchronized, as {@link #makeIndexNonQueryable}: indexes call it under their own locks.
+     */
+    public void invalidateRunningBuilds(Index index)
+    {
+        String indexName = index.getIndexMetadata().name;
+        AtomicInteger builds = inProgressBuilds.get(indexName);
+        if (builds != null && builds.get() > 0 && !isReplaced(index) && !removedIndexes.contains(index))
+            invalidatedBuilds.add(index);
+    }
+
+    /**
+     * Forgets what invalidated the running build of the specified index so far (see {@link #invalidateRunningBuilds}),
+     * when that build looks for what it still has to build: it builds what the index lost before then.
+     */
+    public void forgetRunningBuildInvalidations(Index index)
+    {
+        invalidatedBuilds.remove(index);
+    }
+
+    private static IllegalStateException failedDuringBuild(Collection<Index> indexes)
+    {
+        return new IllegalStateException(String.format("Index %s lost data while it was being built, and needs a full rebuild",
+                                                       Index.joinNames(indexes)));
     }
 
     /**
@@ -1309,6 +1386,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         writableIndexes.remove(indexName);
         needsFullRebuild.remove(indexName);
         inProgressBuilds.remove(indexName);
+        invalidatedBuilds.remove(index);
         if (indexes.get(indexName) != index)
             removedIndexes.add(index);
         // remove existing indexing status
@@ -1749,8 +1827,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // We let pass plans that don't satisfy the index hints so we can provide a better error message later,
         // at the validation at the end of this method. That validation will be done over the plan that is closest to
         // satisfying the index hints, so the error message will only complain about the missing parts.
+        // Nodes below DS 10 only apply an analyzer with the index it comes from (see RowFilter#requiresIndexBelowDS10),
+        // so while the read may contact them, analyzed indexes aren't put after the others for CONTAINS. The SAI plan
+        // then comes first unless sai_options.prioritize_over_legacy_index is off.
+        boolean analyzedIndexRequired = queryPlans.size() > 1 && rowFilter.requiresIndexBelowDS10(baseCfs.getKeyspaceName());
         Comparator<Index.QueryPlan> planComparator = rowFilter.indexHints.comparator()
-                                                              .thenComparing((Index.QueryPlan plan) -> !hasAnalyzerOnContains(plan, rowFilter))
+                                                              .thenComparing((Index.QueryPlan plan) -> analyzedIndexRequired || !hasAnalyzerOnContains(plan, rowFilter))
                                                               .thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
 
         // find the best plan
@@ -1810,6 +1892,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
     {
         return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+    }
+
+    public boolean isSaiIndexed(RowFilter.Expression expression, IndexHints hints)
+    {
+        return getBestIndexFor(expression, hints, StorageAttachedIndex.class).isPresent();
     }
 
     public <T extends Index> Optional<T> getBestIndexFor(RowFilter.Expression expression, IndexHints hints, Class<T> indexType)
@@ -2052,8 +2139,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         for (Index.Group g : indexGroups.values())
         {
             Index.Indexer indexer = g.indexerFor(writableIndexSelector(),
-                                                 update.partitionKey(),
-                                                 update.columns(),
+                                                 update,
                                                  nowInSec,
                                                  ctx,
                                                  IndexTransaction.Type.UPDATE,
@@ -2203,6 +2289,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     count++;
             if (count == indexers.length)
                 return indexers;
+            if (count == 0)
+                return NO_INDEXERS;
             Index.Indexer[] selected = new Index.Indexer[count];
             int i = 0;
             for (Index.Indexer indexer : indexers)
@@ -2246,17 +2334,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 return;
             // The memtable has applied the update, so an indexer that fails on one event must not cost the other
             // events, or the other indexers: deliver everything, and report the failures in commit().
-            IndexerFailures failures = new IndexerFailures(table);
+            IndexerFailures failures = null;
             try
             {
                 maybeCompleteRow();
             }
             catch (Throwable t)
             {
-                failures.add(t);
+                failures = addFailure(failures, t);
             }
-            deliverPendingEvents(failures);
-            appliedFailures = failures;
+            appliedFailures = deliverPendingEvents(failures);
         }
 
         public void onPartitionDeletion(DeletionTime deletionTime)
@@ -2320,7 +2407,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         /// Delivers the held events to every held indexer, even if some fail, and records the failures.
-        private void deliverPendingEvents(IndexerFailures failures)
+        @Nullable
+        private IndexerFailures deliverPendingEvents(@Nullable IndexerFailures failures)
         {
             for (Consumer<Index.Indexer> event : pendingEvents)
             {
@@ -2332,11 +2420,21 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     }
                     catch (Throwable t)
                     {
-                        failures.add(t);
+                        failures = addFailure(failures, t);
                     }
                 }
             }
             pendingEvents.clear();
+            return failures;
+        }
+
+        /// Records a failure in the given failures, created on the first one.
+        private IndexerFailures addFailure(@Nullable IndexerFailures failures, Throwable t)
+        {
+            if (failures == null)
+                failures = new IndexerFailures(table);
+            failures.add(t);
+            return failures;
         }
 
         private void maybeCompleteRow()
@@ -2405,14 +2503,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         public void commit()
         {
-            IndexerFailures failures = appliedFailures != null ? appliedFailures : new IndexerFailures(table);
+            IndexerFailures failures = appliedFailures;
             try
             {
                 maybeCompleteRow();
             }
             catch (Throwable t)
             {
-                failures.add(t);
+                failures = addFailure(failures, t);
             }
 
             if (pendingEvents != null)
@@ -2421,7 +2519,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 {
                     // The memtable has already applied the update, so an indexer that fails on one event must not cost
                     // the other events, or the other indexers: deliver everything, then report the first failure.
-                    deliverPendingEvents(failures);
+                    failures = deliverPendingEvents(failures);
                 }
                 else
                 {
@@ -2431,8 +2529,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 }
             }
 
-            finish(failures);
-            failures.maybeFail();
+            failures = finish(failures);
+            if (failures != null)
+                failures.maybeFail();
         }
 
         @Override
@@ -2450,13 +2549,35 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             // update with no events.
             rowUpdated = false;
             pendingEvents.clear();
-            IndexerFailures failures = new IndexerFailures(table);
-            finish(failures);
-            failures.maybeFail();
+            IndexerFailures failures = finish(null);
+            if (failures != null)
+                failures.maybeFail();
+        }
+
+        @Override
+        public void afterPut()
+        {
+            IndexerFailures failures = null;
+            for (Index.Indexer indexer : indexers)
+            {
+                try
+                {
+                    indexer.afterPut();
+                }
+                catch (Throwable t)
+                {
+                    if (failures == null)
+                        failures = new IndexerFailures(table);
+                    failures.add(t);
+                }
+            }
+            if (failures != null)
+                failures.maybeFail();
         }
 
         /// Calls finish() on every indexer, even if some fail, and records their failures.
-        private void finish(IndexerFailures failures)
+        @Nullable
+        private IndexerFailures finish(@Nullable IndexerFailures failures)
         {
             for (Index.Indexer indexer : indexers)
             {
@@ -2466,9 +2587,10 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 }
                 catch (Throwable t)
                 {
-                    failures.add(t);
+                    failures = addFailure(failures, t);
                 }
             }
+            return failures;
         }
 
         private <V1, V2> boolean shouldCleanupOldValue(Cell<V1> oldCell, Cell<V2> newCell)

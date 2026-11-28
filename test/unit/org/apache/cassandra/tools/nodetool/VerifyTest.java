@@ -19,7 +19,9 @@
 package org.apache.cassandra.tools.nodetool;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.Collections;
 import java.util.Set;
 
 import com.google.common.collect.Iterables;
@@ -29,8 +31,14 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.tools.ToolRunner;
@@ -165,5 +173,45 @@ public class VerifyTest extends CQLTester
         invokeNodetool("verify", "--force", keyspace(), currentTable()).asserts().success();
         invokeNodetool("verify", "--force", "--sai-only", keyspace(), currentTable()).asserts().failure().errorContains("file truncated");
         invokeNodetool("verify", "--force", "--include-sai", keyspace(), currentTable()).asserts().failure().errorContains("file truncated");
+    }
+
+    @Test
+    public void testVerifyCorruptSSTableWithDiskFailurePolicy() throws IOException
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH compression = {'enabled': false}");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, "value" + i);
+        flush();
+
+        SSTableReader sstable = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        try (RandomAccessFile file = new RandomAccessFile(sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toJavaIOFile(), "rw"))
+        {
+            file.seek(file.length() / 2);
+            file.write(new byte[64]);
+        }
+
+        ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("verify", "--force", "--dfp", keyspace(), currentTable());
+        assertThat(tool.getExitCode()).isNotZero();
+        assertThat(tool.getStderr()).contains("error: Corrupted file: integrity check (digest) failed for " + sstable.getFilename());
+    }
+
+    @Test
+    public void testVerifyCorruptSAIComponent() throws IOException
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, i);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        IndexContext context = ((StorageAttachedIndex) cfs.indexManager.getIndexByName(indexName)).getIndexContext();
+        File meta = IndexDescriptor.load(sstable, Collections.singleton(context)).perIndexComponents(context).get(IndexComponentType.META).file();
+        SAITester.CorruptionType.TRUNCATED_HEADER.corrupt(meta);
+
+        ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("verify", "--force", keyspace(), currentTable());
+        assertThat(tool.getExitCode()).isNotZero();
+        assertThat(tool.getStderr()).contains("error: Invalid SAI components for ");
     }
 }

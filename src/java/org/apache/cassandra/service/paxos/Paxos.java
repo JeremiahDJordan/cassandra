@@ -1103,6 +1103,8 @@ public class Paxos
         SinglePartitionReadCommand read = group.queries.get(0);
         // Allow potential txn conflicts since Paxos will manage them
         read = read.withTransactionalSettings(false, read.nowInSec());
+        // the reads piggybacked on prepare messages don't ask the replicas for static candidates, so none return them
+        read.withholdStaticCandidates();
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(read.metadata().keyspace);
         try (PaxosOperationLock lock = PaxosState.lock(read.partitionKey(), read.metadata(), deadline, consistencyForConsensus, false))
         {

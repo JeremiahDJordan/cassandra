@@ -1088,10 +1088,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         if (connections == null)
             return false;
 
+        Integer announced = versions.getRawIfKnown(node);
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
-            if (connection != null && !accepted.test(connectionVersion(node, connection)))
+            if (connection != null && !accepted.test(connectionVersion(announced, connection)))
                 return true;
         }
 
@@ -1112,21 +1113,21 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         if (connections == null)
             return;
 
+        Integer announced = versions.getRawIfKnown(node);
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
             if (connection != null)
-                consumer.accept(connectionVersion(node, connection));
+                consumer.accept(connectionVersion(announced, connection));
         }
     }
 
     /**
-     * The version a connection to the given node counts with: the one it negotiated if it is connected, else the one
-     * the node announced, if we know it, capped to ours, which it negotiates when it connects again.
+     * The version a connection to a node counts with: the one it negotiated if it is connected, else the one the node
+     * announced, if we know it, capped to ours, which it negotiates when it connects again.
      */
-    private int connectionVersion(InetAddressAndPort node, OutboundConnection connection)
+    private static int connectionVersion(Integer announced, OutboundConnection connection)
     {
-        Integer announced = versions.getRawIfKnown(node);
         return connection.isConnected() || announced == null ? connection.messagingVersion() : Math.min(announced, current_version);
     }
 

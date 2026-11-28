@@ -451,9 +451,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // the enabled check avoids the EnumSet allocation
         if (SchemaConstants.isUserKeyspace(table.keyspace) && Guardrails.readConsistencyLevels.enabled(queryState.getClientState()))
             Guardrails.readConsistencyLevels.guard(EnumSet.of(options.getConsistency()), queryState.getClientState());
-
-        PageSize pageSize = options.getPageSize();
-        pageSize.guard(table(), queryState.getClientState());
     }
 
     /**
@@ -695,7 +692,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
-        ReadQuery query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
+        // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
+        // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
+        RowFilter queryFilter = rowFilter.hasOrdering()
+                                && rowFilter.needsReconciliation()
+                                && rowFilter.isStrict()
+                                && !options.getConsistency().isSerialConsistency()
+                                ? rowFilter.withoutReconciliation()
+                                : rowFilter;
+        ReadQuery query = getReadQuery(options, state, columnFilter, queryFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
 
         // Whether the read uses an index is decided from its index query plan rather than from the restrictions, which
         // don't say whether an index serves the restrictions nested in disjunctions: it doesn't serve those with a
@@ -706,7 +711,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         checkOrderingWithoutIndex(query);
 
         // Handle additional validation for topK queries
-        if (query.isTopK())
+        if (restrictions.hasIndexBasedOrdering())
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -724,10 +729,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
 
                 // The row filter was built for the requested consistency level, which needs reconciliation, so it
-                // would ask the replicas to relax their filtering (see RowFilter#isStrict). Build the query again
-                // with the filter of the downgraded consistency level, which doesn't need reconciliation. The
-                // filter is derived from the one we have, so that its validations and guardrails don't run twice.
-                if (rowFilter.needsReconciliation())
+                // would ask the replicas to relax their filtering (see RowFilter#isStrict). The query reads with the
+                // filter of the downgraded consistency level, which doesn't need reconciliation: it was built with it
+                // if the filter is strict, and is built again otherwise. The filter is derived from the one we have,
+                // so that its validations and guardrails don't run twice.
+                if (queryFilter != rowFilter)
+                {
+                    rowFilter = queryFilter;
+                }
+                else if (rowFilter.needsReconciliation())
                 {
                     rowFilter = rowFilter.withoutReconciliation();
                     query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
@@ -739,6 +749,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
             // We don't support aggregation for top-k queries because we don't support paging.
             checkFalse(aggregationSpec != null, TOPK_AGGREGATION_ERROR);
+        }
+        else if (queryFilter != rowFilter && !query.isEmpty())
+        {
+            // an ordering that no index serves isn't top-K, so the read keeps the filter of its consistency level
+            query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
         }
 
         // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
@@ -1137,6 +1152,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                    RowFilter rowFilter, DataLimits limit, long nowInSec,
                                    IndexRegistry indexRegistry, PotentialTxnConflicts potentialTxnConflicts)
     {
+        if (rowFilter.isUnsatisfiable())
+            return ReadQuery.empty(table, limit);
+
         if (restrictions.isKeyRange())
             return getRangeCommand(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
 
@@ -1231,7 +1249,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         List<ByteBuffer> keys = restrictions.getPartitionKeys(options, state);
         if (keys.isEmpty())
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         if (restrictions.keyIsInRelation())
         {
@@ -1240,7 +1258,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         if (filter == null || filter.isEmpty(table.comparator))
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         List<DecoratedKey> decoratedKeys;
         if (keys.size() == 1) // reduce allocations in collections for keys
@@ -1334,7 +1352,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         ClusteringIndexFilter clusteringIndexFilter = makeClusteringIndexFilter(options, state, columnFilter);
         if (clusteringIndexFilter == null)
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         return getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter, potentialTxnConflicts);
     }
@@ -1347,7 +1365,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // We want to have getRangeSlice to count the number of columns, not the number of keys.
         AbstractBounds<PartitionPosition> keyBounds = restrictions.getPartitionKeyBounds(options);
         if (keyBounds == null)
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         return PartitionRangeReadQuery.create(table, nowInSec, columnFilter, rowFilter, limit, new DataRange(keyBounds, clusteringIndexFilter), potentialTxnConflicts);
     }
@@ -2342,7 +2360,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         /** If ALLOW FILTERING was not specified, this verifies that it is not needed */
         private void checkNeedsFiltering(TableMetadata table, StatementRestrictions restrictions, ClientState state) throws InvalidRequestException
         {
-            if (parameters.allowFiltering && restrictions.hasIndxBasedOrdering())
+            if (parameters.allowFiltering && restrictions.hasIndexBasedOrdering())
             {
                 // ANN queries do not currently work correctly when filtering is required, so
                 // we fail even though ALLOW FILTERING was passed
@@ -2360,7 +2378,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                         restrictions.throwRequiresAllowFilteringError(table, state);
 
                     if (restrictions.hasClusteringColumnsRestrictions()
-                        && restrictions.hasIndxBasedOrdering()
+                        && restrictions.hasIndexBasedOrdering()
                         && restrictions.hasClusterColumnRestrictionWithoutSupportingIndex(table))
                         restrictions.throwRequiresAllowFilteringError(table, state);
                 }

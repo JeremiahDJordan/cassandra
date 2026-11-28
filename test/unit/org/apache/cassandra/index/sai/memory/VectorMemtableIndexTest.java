@@ -62,6 +62,8 @@ import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -70,14 +72,19 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.range.TokenUpdater;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
+import io.github.jbellis.jvector.graph.SearchResult;
+import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -310,6 +317,79 @@ public class VectorMemtableIndexTest extends SAITester
         }
     }
 
+    /**
+     * A row is in the postings of the vector it is indexed under only, and once, whatever its cells and the order they
+     * arrive in. Rows with the same vector share its postings.
+     */
+    @Test
+    public void testUpdateKeepsRowInPostingsOfItsVectorOnce()
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        ColumnMetadata column = indexContext.getDefinition();
+        long nowInSec = FBUtilities.nowInSeconds();
+        ByteBuffer shared = randomVectorSerialized();
+        ByteBuffer other = randomVectorSerialized();
+        for (int pk = 0; pk < 5; pk++)
+            update(pk, BufferCell.live(column, 10, shared));
+        assertPostings(shared, 0, 1, 2, 3, 4);
+
+        // the same vector again, and the same cell again
+        update(0, BufferCell.live(column, 20, shared));
+        update(0, BufferCell.live(column, 20, shared));
+        // another vector, then back
+        update(1, BufferCell.live(column, 20, other));
+        assertPostings(shared, 0, 2, 3, 4);
+        assertPostings(other, 1);
+        update(1, BufferCell.live(column, 30, shared));
+        // deleted, then written again
+        update(2, BufferCell.tombstone(column, 20, nowInSec));
+        assertPostings(shared, 0, 1, 3, 4);
+        update(2, BufferCell.live(column, 30, shared));
+        // expired, then written again
+        update(3, BufferCell.expiring(column, 20, 1, nowInSec - 10, shared));
+        assertPostings(shared, 0, 1, 2, 4);
+        update(3, BufferCell.live(column, 30, shared));
+        // removed, then written again, and an older cell after that
+        memtableIndex.remove(makeKey(cfs.metadata(), 4), Clustering.EMPTY, shared, cfs.getCurrentMemtable(), new OpOrder().start());
+        assertPostings(shared, 0, 1, 2, 3);
+        update(4, BufferCell.live(column, 30, shared));
+        update(4, BufferCell.live(column, 25, other));
+
+        assertPostings(shared, 0, 1, 2, 3, 4);
+        assertPostings(other);
+        for (int pk = 0; pk < 5; pk++)
+            assertIndexedUnder(pk, shared);
+
+        // concurrent writes of different rows with the same vectors
+        IntStream.range(5, 1000).parallel().forEach(pk -> update(pk, BufferCell.live(column, 10, pk % 2 == 0 ? shared : other)));
+        assertPostings(shared, IntStream.range(0, 1000).filter(pk -> pk < 5 || pk % 2 == 0).boxed().toArray(Integer[]::new));
+        assertPostings(other, IntStream.range(5, 1000).filter(pk -> pk % 2 != 0).boxed().toArray(Integer[]::new));
+    }
+
+    /**
+     * Without a cell to reconcile, as for a vector in a primary key column, a key indexed again under the same vector
+     * is in its postings once.
+     */
+    @Test
+    public void testIndexAddsKeyToPostingsOnce()
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        ByteBuffer vector = randomVectorSerialized();
+        addRow(0, vector);
+        addRow(1, vector);
+        addRow(0, vector);
+        assertPostings(vector, 0, 1);
+    }
+
+    private void assertPostings(ByteBuffer vector, Integer... pks)
+    {
+        List<Integer> keys = memtableIndex.getGraph().keysOf(vector).stream()
+                                          .map(key -> Int32Type.instance.compose(key.partitionKey().getKey()))
+                                          .sorted()
+                                          .collect(Collectors.toList());
+        assertEquals(List.of(pks), keys);
+    }
+
     @Test
     public void preFlushWithRowIdClaimedByTwoVectorsTest()
     {
@@ -327,6 +407,40 @@ public class VectorMemtableIndexTest extends SAITester
         assertEquals(List.of(1), graph.rowIdsOf(stale));
         assertEquals(List.of(0), graph.rowIdsOf(current));
         assertEquals(List.of(2), graph.rowIdsOf(other));
+    }
+
+    /**
+     * The flush does a graph insert that its write left undone, and fails if that insert fails, leaving the vector to
+     * the searches that score pending vectors.
+     */
+    @Test
+    public void preFlushDoesGraphInsertsLeftToItTest() throws Throwable
+    {
+        CassandraOnHeapGraph<Integer> graph = new CassandraOnHeapGraph<>(indexContext, false, null);
+        graph.add(randomVectorSerialized(), 0, new CassandraOnHeapGraph.PendingInserts());
+        assertEquals(0, graph.graphSize());
+        assertTrue(graph.preFlush(key -> key));
+        assertEquals(1, graph.graphSize());
+
+        Injection failure = Injections.newCustom("graph_insert_fails_at_flush")
+                                      .add(InvokePointBuilder.newInvokePoint()
+                                                             .onClass(CassandraOnHeapGraph.class)
+                                                             .onMethod("insertIntoGraph"))
+                                      .add(ActionBuilder.newActionBuilder().actions().doThrow(RuntimeException.class, "\"Injected graph insert failure\""))
+                                      .build();
+        Injections.inject(failure);
+        CassandraOnHeapGraph<Integer> failing = new CassandraOnHeapGraph<>(indexContext, false, null);
+        ByteBuffer vector = randomVectorSerialized();
+        failing.add(vector, 0, new CassandraOnHeapGraph.PendingInserts());
+        assertThatThrownBy(() -> failing.preFlush(key -> key)).hasMessageContaining("Injected graph insert failure");
+
+        VectorFloat<?> query = vts.createFloatVector(((VectorType.VectorSerializer) indexContext.getValidator().getSerializer()).deserializeFloatArray(vector));
+        List<Integer> nodes = new ArrayList<>();
+        try (CloseableIterator<SearchResult.NodeScore> scores = failing.search(new QueryContext(), query, 1, 0, 0, false, Bits.ALL))
+        {
+            scores.forEachRemaining(score -> nodes.add(score.node));
+        }
+        assertEquals(List.of(0), nodes);
     }
 
     /**

@@ -84,6 +84,11 @@ public class Scrub extends AbstractCommand
                           "made at exactly timestamp + 1. (default false)")
     private boolean bumpTTLTimestamp = false;
 
+    @Option(paramLabel = "rewrite_trie_form",
+            names = { "--rewrite-trie-form" },
+            description = StandaloneScrubber.REWRITE_TRIE_FORM_OPTION_DESCRIPTION)
+    private boolean rewriteTrieForm = false;
+
     @Option(paramLabel = "jobs",
             names = { "-j", "--jobs" },
             description = "Number of sstables to scrub simultanously, set to 0 to use all available compaction threads")
@@ -108,7 +113,7 @@ public class Scrub extends AbstractCommand
             {
                 probe.scrub(probe.output().out, disableSnapshot, skipCorrupted, !noValidation,
                             reinsertOverflowedTTL ? IScrubber.OverwriteTTLMode.REINSERT_OVERFLOWED_TTL : overwriteTTLMode,
-                            bumpTTLTimestamp, jobs, keyspace, tableNames);
+                            bumpTTLTimestamp, rewriteTrieForm, jobs, keyspace, tableNames);
             }
             catch (IllegalArgumentException e)
             {

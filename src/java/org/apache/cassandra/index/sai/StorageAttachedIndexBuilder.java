@@ -345,7 +345,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 // the group is notified of it, as one added after this check is.
                 View view = index.getIndexContext().getView();
                 missing.removeIf(sstable -> sstable.isMarkedCompacted() || view.containsSSTableIndex(sstable.descriptor));
-                if (missing.isEmpty())
+                // a drop empties the view once the index is out of the group
+                if (missing.isEmpty() || !group.containsIndex(index))
                     continue;
                 throw new IllegalStateException(index.getIndexContext().logMessage(
                     String.format("The full rebuild of the index is over, but %d live SSTable(s) aren't in its view, so it " +
@@ -767,25 +768,34 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 // The index is only affected if the SSTable is live: for one that isn't yet, the failure fails the
                 // operation that was going to add it (a stream or import), and the index is fine without it. The
                 // writer then neither makes the index non-queryable nor rethrows, and the failure is handled below.
-                indexWriter.abort(t, updateViews);
+                // A stop by a truncate that removed the SSTable isn't a failure of the index either (see build).
+                // Once our components are registered, every index we built uses them, maybe instead of Apache Cassandra
+                // ones (see completeSSTable), and the abort deletes them: all those indexes are affected.
+                boolean affected = updateViews && !(t instanceof CompactionInterruptedException && removedByTruncate(Collections.singleton(sstable)));
+                Collection<StorageAttachedIndex> nonQueryable = registered && affected ? makeNonQueryable(indexes, t)
+                                                                                       : nonQueryableOnAbort;
+                try
+                {
+                    indexWriter.abort(t, affected);
+                }
+                finally
+                {
+                    // once the abort has deleted what the writer wrote
+                    if (affected)
+                        removeFromViews(sstable, nonQueryable, t);
+                }
             }
             else if (replacingApache == null && updateViews)
             {
                 // Before the widening, nonQueryableOnAbort holds the requested indexes, and after it those the build
                 // rebuilds and owns the files of (ownFilesOfOtherIndexes runs before any file is deleted)
+                Set<StorageAttachedIndex> lostFiles = new HashSet<>();
                 for (StorageAttachedIndex index : nonQueryableOnAbort)
                 {
-                    if (!lostPerSSTable && !lostPerIndex.contains(index))
-                        continue;
-                    try
-                    {
-                        index.makeIndexNonQueryable();
-                    }
-                    catch (Throwable e)
-                    {
-                        t.addSuppressed(e);
-                    }
+                    if (lostPerSSTable || lostPerIndex.contains(index))
+                        lostFiles.add(index);
                 }
+                removeFromViews(sstable, makeNonQueryable(lostFiles, t), t);
             }
 
             if (t instanceof InterruptedException)
@@ -852,6 +862,51 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         }
     }
 
+    /** @return the provided indexes that this has made non-queryable */
+    private static Set<StorageAttachedIndex> makeNonQueryable(Collection<StorageAttachedIndex> indexes, Throwable failure)
+    {
+        Set<StorageAttachedIndex> nonQueryable = new HashSet<>();
+        for (StorageAttachedIndex index : indexes)
+        {
+            try
+            {
+                index.makeIndexNonQueryable();
+                nonQueryable.add(index);
+            }
+            catch (Throwable e)
+            {
+                failure.addSuppressed(e);
+            }
+        }
+        return nonQueryable;
+    }
+
+    /**
+     * Removes the SSTable from the views of the provided indexes, which its failed build has made non-queryable, as it
+     * may have deleted their files on it, and makes them non-queryable again: a build of one of them that looks at
+     * its view after the removal builds the SSTable, and one that looked before (and so forgot that the index was made
+     * non-queryable, see StorageAttachedIndex#buildSSTablesMissedByInitialBuild) fails, or leaves the index
+     * non-queryable if it is over. Not for an index dropped meanwhile, whose drop cleans up the files of the SSTables
+     * in its view.
+     */
+    private void removeFromViews(SSTableReader sstable, Collection<StorageAttachedIndex> indexes, Throwable failure)
+    {
+        for (StorageAttachedIndex index : indexes)
+        {
+            if (!group.containsIndex(index))
+                continue;
+            try
+            {
+                index.getIndexContext().prepareSSTablesForRebuild(Collections.singleton(sstable));
+                index.makeIndexNonQueryable();
+            }
+            catch (Throwable e)
+            {
+                failure.addSuppressed(e);
+            }
+        }
+    }
+
     /**
      * Takes, for each of the provided indexes, the ownership of its per-index files on the SSTable, once no build or
      * writer of a dropped index of the same name owns them, before any of them is deleted or written. The indexes
@@ -862,7 +917,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         Set<StorageAttachedIndex> dropped = new HashSet<>();
         // the files of every index are owned at once, and none while waiting, so that two builds of the SSTable taking
         // the indexes in different orders can't wait for each other
-        synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+        synchronized (StorageAttachedIndex.sameNameFilesLock(sstable.descriptor))
         {
             boolean waits = false;
             try
@@ -925,7 +980,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
      */
     private void ownFilesOfOtherIndexes(SSTableReader sstable, Set<StorageAttachedIndex> indexes, Map<StorageAttachedIndex, PerIndexFilesOwner> owners)
     {
-        synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+        synchronized (StorageAttachedIndex.sameNameFilesLock(sstable.descriptor))
         {
             for (StorageAttachedIndex index : Set.copyOf(indexes))
             {
@@ -1021,6 +1076,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // The size of an SSTable that isn't live yet isn't tracked (see completeSSTable).
             components.invalidate(sstable, updateViews ? tracker : null);
             index.makeIndexNonQueryable();
+            if (updateViews)
+            {
+                index.getIndexContext().prepareSSTablesForRebuild(Collections.singleton(sstable));
+                // as for a failed build, see removeFromViews
+                index.makeIndexNonQueryable();
+            }
         }
     }
 
@@ -1499,7 +1560,21 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // Whatever the descriptor: an index we built must now have the SSTable in its view, or the build failed
             for (StorageAttachedIndex index : existing)
             {
-                if (!sstable.isMarkedCompacted() && !index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor))
+                // the view before the group: a drop empties the view once the index is out of the group
+                boolean inView = index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor);
+                // dropped meanwhile: we drop what we built for it, as above, unless its view has it (the drop cleans
+                // that up)
+                if (!group.containsIndex(index))
+                {
+                    if (incomplete.remove(index))
+                    {
+                        IndexComponents.ForWrite built = indexDescriptor.perIndexComponents(index.getIndexContext()).forWrite();
+                        sstable.unregisterComponents(built.allAsCustomComponents(), componentsTracker);
+                        built.forceDeleteAllComponents();
+                    }
+                    continue;
+                }
+                if (!inView && !sstable.isMarkedCompacted())
                 {
                     logger.warn(index.getIndexContext().logMessage("The index was built on {}, but the SSTable isn't in its view " +
                                                                    "after the build (e.g. it was loaded again while it was being built)"),
