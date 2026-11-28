@@ -52,9 +52,12 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.compaction.CompactionStrategy;
 import org.apache.cassandra.db.compaction.ExpirationTask;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -893,6 +896,135 @@ public class CustomIndexTest extends CQLTester
     }
 
     @Test
+    public void cancelledCompactionStopsNotifyingIndexes()
+    {
+        createTable("CREATE TABLE %s (id int primary key, col1 int) " +
+                    "WITH compaction = {'class': 'TimeWindowCompactionStrategy', " +
+                    "                   'compaction_window_size': 1," +
+                    "                   'compaction_window_unit': 'MINUTES'} " +
+                    "AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX cancelling_expired_index ON %%s(col1) USING '%s'", CancellingStubIndex.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StubIndex index = (StubIndex) cfs.indexManager.getIndexByName("cancelling_expired_index");
+
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 0, 0);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 1, 1);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 2, 2);
+
+        flush();
+        Set<SSTableReader> expired = new HashSet<>(cfs.getLiveSSTables());
+        awaitFullyExpired(cfs);
+
+        // The index cancels the table's compaction tasks when it is notified about the first row
+        index.reset();
+        try
+        {
+            Util.compact(cfs, expired);
+            fail("Expected the compaction task to be interrupted");
+        }
+        catch (CompactionInterruptedException e)
+        {
+            // expected
+        }
+
+        Assert.assertEquals(1, index.rowsDeleted.size());
+        Assert.assertEquals(expired, cfs.getLiveSSTables());
+        Assert.assertTrue(cfs.getCompactingSSTables().isEmpty());
+    }
+
+    @Test
+    public void cancelledUCSExpirationStopsNotifyingIndexes()
+    {
+        createTable("CREATE TABLE %s (id int primary key, col1 int) " +
+                    "WITH compaction = " + UCS_WITH_FAST_EXPIRATION_CHECK + " AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_cancelling_expired_index ON %%s(col1) USING '%s'", CancellingStubIndex.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StubIndex index = (StubIndex) cfs.indexManager.getIndexByName("ucs_cancelling_expired_index");
+
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 0, 0);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 1, 1);
+        execute("INSERT INTO %s (id, col1) VALUES (?, ?) USING TTL 2", 2, 2);
+
+        flush();
+        Set<SSTableReader> expired = new HashSet<>(cfs.getLiveSSTables());
+        awaitFullyExpired(cfs);
+
+        // The index cancels the table's compaction tasks when it is notified about the first row
+        index.reset();
+        try
+        {
+            runUCSExpirationTasks(cfs);
+            fail("Expected the expiration task to be interrupted");
+        }
+        catch (CompactionInterruptedException e)
+        {
+            // expected
+        }
+
+        Assert.assertEquals(1, index.rowsDeleted.size());
+        Assert.assertEquals(expired, cfs.getLiveSSTables());
+        Assert.assertTrue(cfs.getCompactingSSTables().isEmpty());
+    }
+
+    @Test
+    public void cancelledParallelUCSShardClosesSharedOperation()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH compaction = {'class': 'UnifiedCompactionStrategy', 'num_shards': 4, 'min_sstable_size': '1KiB'} " +
+                    "AND gc_grace_seconds = 0");
+        disableCompaction();
+
+        createIndex(String.format("CREATE CUSTOM INDEX ucs_parallel_cancelling_index ON %%s(v) USING '%s'", CancellingStubIndex.class.getName()));
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        CancellingStubIndex index = (CancellingStubIndex) cfs.indexManager.getIndexByName("ucs_parallel_cancelling_index");
+
+        int rows = 1000;
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, ?) USING TTL 1", i, i);
+        flush();
+        awaitFullyExpired(cfs);
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 1, ?)", i, i);
+        flush();
+        Set<SSTableReader> originals = new HashSet<>(cfs.getLiveSSTables());
+
+        CompactionStrategy strategy = cfs.getCompactionStrategyContainer().getStrategies().get(0);
+        List<AbstractCompactionTask> tasks = new ArrayList<>(strategy.getMaximalTasks(FBUtilities.nowInSeconds(), false, 2));
+        Assert.assertEquals(2, tasks.size());
+
+        // The first shard registers the shared operation; the index cancels the second while it is notified
+        index.cancel = false;
+        tasks.get(0).execute(CompactionManager.instance.active);
+        TableOperation sharedOperation = CompactionManager.instance.active.getTableOperations().stream()
+                                                                         .filter(op -> cfs.metadata().equals(op.getProgress().metadata()))
+                                                                         .findFirst()
+                                                                         .orElseThrow(AssertionError::new);
+        index.cancel = true;
+        index.reset();
+        try
+        {
+            tasks.get(1).execute(CompactionManager.instance.active);
+            fail("Expected the second shard to be interrupted");
+        }
+        catch (CompactionInterruptedException e)
+        {
+            // expected
+        }
+
+        Assert.assertEquals(1, index.rowsDeleted.size());
+        Assert.assertFalse(CompactionManager.instance.active.isActive(sharedOperation));
+        Assert.assertEquals(originals, cfs.getLiveSSTables());
+        Assert.assertTrue(cfs.getCompactingSSTables().isEmpty());
+    }
+
+    @Test
     public void notifyIndexesOfFullyExpiredSSTablesDuringParallelUCSMajorCompaction()
     {
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
@@ -1269,6 +1401,51 @@ public class CustomIndexTest extends CQLTester
                     throw new RuntimeException("simulated indexer failure during fully-expired SSTable notification");
                 }
                 public void finish() { }
+            };
+        }
+    }
+
+    // A stub index that cancels the compaction tasks of its table, as TRUNCATE does, each time it removes a row.
+    public static class CancellingStubIndex extends StubIndex
+    {
+        private final ColumnFamilyStore baseCfs;
+        private volatile boolean cancel = true;
+
+        public CancellingStubIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+            this.baseCfs = baseCfs;
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  long nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            Indexer indexer = super.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable);
+            return new Indexer()
+            {
+                public void begin()
+                {
+                    indexer.begin();
+                }
+
+                public void removeRow(Row row)
+                {
+                    indexer.removeRow(row);
+                    if (cancel)
+                        CompactionManager.instance.active.cancelScheduledTasksAffecting(Collections.singleton(baseCfs),
+                                                                                        sstable -> true,
+                                                                                        TableOperation.StopTrigger.TRUNCATE);
+                }
+
+                public void finish()
+                {
+                    indexer.finish();
+                }
             };
         }
     }
