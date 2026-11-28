@@ -424,7 +424,7 @@ public class V5VectorPostingsWriter<T>
                       ? Structure.ONE_TO_ONE
                       : Structure.ONE_TO_MANY;
             // override one-to-many to generic if there are too many holes
-            if (structure == Structure.ONE_TO_MANY && tooManyOrdinalMappingHoles(postingsMap.size(), maxRow))
+            if (structure == Structure.ONE_TO_MANY && tooManyOrdinalMappingHoles(postingsMap.size(), totalRowsAssigned))
                 structure = Structure.ZERO_OR_ONE_TO_MANY;
             logger.debug("Remapped postings include {} unique vectors and {} 'extra' rows sharing them. Structure is {}",
                          ordinalMap.size(), extraPostings.size(), structure);
