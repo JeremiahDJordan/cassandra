@@ -1139,6 +1139,8 @@ public enum CassandraRelevantProperties
      */
     SKIP_INDEXES_ON_FULL_PRIMARY_KEYS("cassandra.index.skip_on_full_primary_keys", "true"),
     SKIP_MUTATING_STATS_AFTER_ZCS("cassandra.skip_mutating_stats_after_zcs"),
+    /** Start this time even though nodes of an earlier release are in the cluster; read at startup only. */
+    SKIP_OLDER_PEERS_CHECK("cassandra.skip_older_peers_check"),
     /**
      * Do not try to calculate optimal streaming candidates. This can take a lot of time in some configs specially
      * with vnodes.

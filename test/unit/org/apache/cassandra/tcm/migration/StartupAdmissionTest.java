@@ -1,0 +1,650 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.tcm.migration;
+
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.migration.StartupAdmission.Decision;
+import org.apache.cassandra.tcm.migration.StartupAdmission.Evidence;
+import org.apache.cassandra.tcm.migration.StartupAdmission.LocalLog;
+import org.apache.cassandra.tcm.migration.StartupAdmission.LocalState;
+import org.apache.cassandra.tcm.migration.StartupAdmission.Outcome;
+import org.apache.cassandra.tcm.migration.StartupAdmission.PeerKind;
+import org.apache.cassandra.tcm.migration.StartupAdmission.Refusal;
+import org.apache.cassandra.tcm.migration.StartupAdmission.StoredPeer;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+public class StartupAdmissionTest
+{
+    private static final StorageCompatibilityMode[] SOURCE_MODES = { HCD_2, HCD_1, CASSANDRA_5, CASSANDRA_4 };
+    private static final StorageCompatibilityMode[] TARGET_MODES = { UPGRADING, NONE };
+    private static final UUID DIGEST = UUID.nameUUIDFromBytes(new byte[]{ 1 });
+    private static final UUID LOCAL_HOST_ID = UUID.randomUUID();
+
+    private static VersionedValue.VersionedValueFactory vvf;
+    private static InetAddressAndPort self;
+    private static InetAddressAndPort seed1;
+    private static InetAddressAndPort seed2;
+    private static InetAddressAndPort peer;
+
+    @BeforeClass
+    public static void setUpClass() throws UnknownHostException
+    {
+        DatabaseDescriptor.daemonInitialization();
+        vvf = new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+        self = InetAddressAndPort.getByName("127.0.0.1");
+        seed1 = InetAddressAndPort.getByName("127.0.0.2");
+        seed2 = InetAddressAndPort.getByName("127.0.0.3");
+        peer = InetAddressAndPort.getByName("127.0.0.4");
+    }
+
+    @Test
+    public void testIncompleteLogRefused()
+    {
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            assertRefused(Refusal.INCOMPLETE_LOG, admission(mode).checkLocal(local(LocalLog.INCOMPLETE, LOCAL_HOST_ID, null)));
+            assertRefused(Refusal.INCOMPLETE_LOG, admission(mode).checkLocal(local(LocalLog.INCOMPLETE, null, null)));
+        }
+    }
+
+    @Test
+    public void testLog()
+    {
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+            assertEquals(Outcome.NORMAL, admission(mode).checkLocal(local(LocalLog.COMPLETE, LOCAL_HOST_ID, null)).outcome);
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+        {
+            Decision decision = admission(mode).checkLocal(local(LocalLog.COMPLETE, LOCAL_HOST_ID, mode));
+            assertRefused(Refusal.PRE_6_MODE_WITH_LOG, decision);
+            assertContains(decision, "set it to NONE");
+        }
+    }
+
+    @Test
+    public void testBootedWithoutSourceRecord()
+    {
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).checkLocal(booted(null));
+            assertRefused(Refusal.NO_SOURCE_RECORD, decision);
+            assertContains(decision, "CASSANDRA_5 from Apache Cassandra 5.0");
+            assertContains(decision, "CASSANDRA_4 from Apache Cassandra 4.0");
+        }
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+            assertNull(admission(mode).checkLocal(booted(null)));
+    }
+
+    @Test
+    public void testSourceRecord()
+    {
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+            assertNull(admission(mode).checkLocal(booted(HCD_1)));
+        assertNull(admission(HCD_1).checkLocal(booted(HCD_1)));
+        Decision decision = admission(HCD_2).checkLocal(booted(HCD_1));
+        assertRefused(Refusal.OTHER_SOURCE_MODE, decision);
+        assertContains(decision, "start it in HCD_1, UPGRADING or NONE");
+        // the local refusals come before any evidence
+        assertRefused(Refusal.OTHER_SOURCE_MODE, admission(HCD_2).decide(booted(HCD_1), evidence().state(seed1, ring50()).build()));
+    }
+
+    @Test
+    public void testBootedInGossipRing()
+    {
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+            assertEquals(Outcome.UPGRADE, admission(mode).decide(booted(null), evidence().state(seed1, ring50()).build()).outcome);
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).build());
+            assertEquals(Outcome.UPGRADE, decision.outcome);
+            assertTrue(decision.skippedOlderPeers.isEmpty());
+            assertFalse(decision.fromStoredPeers);
+        }
+    }
+
+    @Test
+    public void testBootstrapInProgressInGossipRing()
+    {
+        LocalState bootstrapping = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, HCD_2);
+        assertEquals(Outcome.RESUME_BOOTSTRAP, admission(HCD_2).decide(bootstrapping, evidence().state(seed1, ring50()).build()).outcome);
+        assertEquals(Outcome.RESUME_BOOTSTRAP, admission(NONE).decide(bootstrapping, evidence().state(seed1, ring60()).build()).outcome);
+        assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(bootstrapping, evidence().state(seed1, ring50()).build()));
+    }
+
+    @Test
+    public void testBootstrapInProgressFromStoredPeers()
+    {
+        LocalState bootstrapping = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, HCD_2);
+        Decision decision = admission(HCD_2).decide(bootstrapping, evidence().seed(seed1).exhausted().build());
+        assertEquals(Outcome.RESUME_BOOTSTRAP, decision.outcome);
+        assertTrue(decision.fromStoredPeers);
+    }
+
+    @Test
+    public void testOlderPeers()
+    {
+        Evidence withOlder = evidence().state(seed1, ring60()).state(peer, ring50()).build();
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(HCD_2), withOlder);
+            assertRefused(Refusal.OLDER_PEERS, decision);
+            assertContains(decision, peer.toString());
+            assertContains(decision, "cassandra.skip_older_peers_check");
+
+            decision = new StartupAdmission(mode, self, false, false, true).decide(booted(HCD_2), withOlder);
+            assertEquals(Outcome.UPGRADE, decision.outcome);
+            assertEquals(1, decision.skippedOlderPeers.size());
+            assertTrue(decision.skippedOlderPeers.get(0).contains(peer.toString()));
+        }
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+            assertEquals(Outcome.UPGRADE, admission(mode).decide(booted(null), withOlder).outcome);
+    }
+
+    @Test
+    public void testOlderPeerByReleaseVersion()
+    {
+        EndpointState noMessagingVersion = ring(DIGEST, null, "5.0.4");
+        assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, noMessagingVersion).build()));
+        // the messaging version comes first: a 6.0 node whose new release version hasn't arrived yet
+        EndpointState staleRelease = ring(DIGEST, MessagingService.VERSION_DS_30, "5.0.4");
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, staleRelease).build()).outcome);
+    }
+
+    @Test
+    public void testOlderStoredPeer()
+    {
+        StoredPeer old = new StoredPeer(peer, UUID.randomUUID(), "5.0.4");
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).stored(old).build());
+            assertRefused(Refusal.OLDER_PEERS, decision);
+            assertContains(decision, peer.toString());
+        }
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, ring60()).stored(old).build()).outcome);
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).stored(new StoredPeer(peer, UUID.randomUUID(), "6.0.0")).build()).outcome);
+    }
+
+    @Test
+    public void testStoredPeerSupersededByGossip()
+    {
+        UUID hostId = UUID.randomUUID();
+        InetAddressAndPort newAddress = seed2;
+        StoredPeer stale = new StoredPeer(peer, hostId, "5.0.4");
+        Evidence upgraded = evidence().state(seed1, ring60()).state(newAddress, ring60(hostId)).stored(stale).build();
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), upgraded).outcome);
+
+        EndpointState left = ring60(hostId);
+        left.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.left(Collections.singleton(token()), 0));
+        Evidence leftRing = evidence().state(seed1, ring60()).state(peer, left).stored(stale).build();
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), leftRing).outcome);
+
+        EndpointState removed = withStatus(ring60(hostId), vvf.removedNonlocal(hostId, 0));
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, removed).stored(stale).build()).outcome);
+
+        // a removal notice that names the host id only in its status
+        for (ApplicationState status : new ApplicationState[]{ ApplicationState.STATUS_WITH_PORT, ApplicationState.STATUS })
+        {
+            EndpointState removalNotice = new EndpointState(new HeartBeatState(1, 0));
+            removalNotice.addApplicationState(status, vvf.removedNonlocal(hostId, 0));
+            assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, removalNotice).stored(stale).build()).outcome);
+        }
+
+        EndpointState noMessagingVersion = without(ring60(hostId), ApplicationState.NET_VERSION);
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, noMessagingVersion).stored(stale).build()).outcome);
+    }
+
+    @Test
+    public void testStoredPeerKeptWithoutGossipedVersion()
+    {
+        UUID hostId = UUID.randomUUID();
+        StoredPeer stored = new StoredPeer(peer, hostId, "5.0.4");
+        EndpointState noVersions = without(withHostId(ring50(), hostId), ApplicationState.NET_VERSION, ApplicationState.RELEASE_VERSION);
+        Decision decision = admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, noVersions).stored(stored).build());
+        assertRefused(Refusal.OLDER_PEERS, decision);
+        assertContains(decision, "release 5.0.4, stored");
+    }
+
+    @Test
+    public void testBootedFromStoredPeers()
+    {
+        Evidence emptyAcks = evidence().seed(seed1).answered(seed1).stored(new StoredPeer(peer, UUID.randomUUID(), "6.0.0")).build();
+        Decision decision = admission(NONE).decide(booted(HCD_2), emptyAcks);
+        assertEquals(Outcome.UPGRADE, decision.outcome);
+        assertTrue(decision.fromStoredPeers);
+
+        Evidence silent = evidence().seed(seed1).exhausted().build();
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), silent).outcome);
+
+        Evidence olderStored = evidence().seed(seed1).exhausted().stored(new StoredPeer(peer, UUID.randomUUID(), "5.0.4")).build();
+        assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(booted(HCD_2), olderStored));
+
+        Evidence waiting = evidence().seed(seed1).seed(seed2).answered(seed1).build();
+        assertEquals(Outcome.WAIT, admission(HCD_2).decide(booted(null), waiting).outcome);
+    }
+
+    @Test
+    public void testBootedNextToUnknown()
+    {
+        EndpointState noVersions = ring(null, MessagingService.VERSION_DS_30, "6.0.0");
+        Decision decision = admission(HCD_2).decide(booted(null), evidence().seed(seed1).answered(seed1).state(seed1, noVersions).build());
+        assertRefused(Refusal.UNKNOWN_EVIDENCE, decision);
+        assertContains(decision, seed1.toString());
+        assertEquals(Outcome.WAIT, admission(HCD_2).decide(booted(null), evidence().seed(seed1).seed(seed2).answered(seed1).state(seed1, noVersions).build()).outcome);
+        // a gossip-mode ring is recognised next to an unclassifiable member
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, noVersions).state(peer, ring50()).build()).outcome);
+    }
+
+    @Test
+    public void testNoRingMember()
+    {
+        EndpointState joining = withStatus(ring50(), vvf.bootstrapping(Collections.singleton(token())));
+        assertRefused(Refusal.UNKNOWN_EVIDENCE, admission(HCD_2).decide(booted(null), evidence().seed(seed1).answered(seed1).state(peer, joining).build()));
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, joining).build()).outcome);
+        EndpointState shutdown = withStatus(ring50(), vvf.shutdown(true));
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, shutdown).build()).outcome);
+        EndpointState noTokens = without(ring50(), ApplicationState.TOKENS);
+        assertRefused(Refusal.UNKNOWN_EVIDENCE, admission(HCD_2).decide(booted(null), evidence().seed(seed1).answered(seed1).state(peer, noTokens).build()));
+    }
+
+    @Test
+    public void testLeavingAndMovingRingMembers()
+    {
+        EndpointState leaving = withStatus(ring50(), vvf.leaving(Collections.singleton(token())));
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().seed(seed1).answered(seed1).state(peer, leaving).build()).outcome);
+        EndpointState moving = withStatus(ring50(), vvf.moving(token()));
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().seed(seed1).answered(seed1).state(peer, moving).build()).outcome);
+    }
+
+    @Test
+    public void testNotMembers()
+    {
+        // states without a host id or without a status aren't members: the node starts from its stored peers
+        EndpointState noHostId = without(ring50(), ApplicationState.HOST_ID);
+        EndpointState noStatus = without(ring50(), ApplicationState.STATUS_WITH_PORT);
+        EndpointState removed = withStatus(ring50(), vvf.removedNonlocal(UUID.randomUUID(), 0));
+        // a removal in progress whose notice is all that is known of the node
+        EndpointState removing = new EndpointState(new HeartBeatState(1, 0));
+        removing.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.removingNonlocal(UUID.randomUUID()));
+        for (EndpointState state : new EndpointState[]{ noHostId, noStatus, removed, removing })
+        {
+            Decision decision = admission(NONE).decide(booted(HCD_2), evidence().seed(seed1).answered(seed1).state(peer, state).build());
+            assertEquals(decision.toString(), Outcome.UPGRADE, decision.outcome);
+            assertTrue(decision.fromStoredPeers);
+        }
+    }
+
+    @Test
+    public void testBootedNextToCms()
+    {
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+            assertEquals(Outcome.CATCH_UP, admission(mode).decide(booted(HCD_2), evidence().state(seed1, cms(5)).build()).outcome);
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(null), evidence().state(seed1, cms(5)).build());
+            assertRefused(Refusal.PRE_6_MODE_WITH_CMS, decision);
+            assertContains(decision, "set it to NONE");
+        }
+    }
+
+    @Test
+    public void testApacheGossipMode()
+    {
+        Evidence apache = evidence().seed(seed1).answered(seed1).state(seed1, apache60()).build();
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(mode).decide(booted(mode.isBefore(6) ? null : HCD_2), apache));
+            assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(mode).decide(fresh(), apache));
+        }
+        // before a gossip-mode ring
+        assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(HCD_2).decide(booted(null), evidence().state(seed1, apache60()).state(peer, ring50()).build()));
+        // Apache Cassandra 6.0 in its CASSANDRA_4 mode announces the 4.0 messaging version
+        EndpointState apache4Mode = ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), MessagingService.VERSION_40, "6.0-alpha3");
+        EndpointState apache40 = ring(DIGEST, MessagingService.VERSION_40, "4.0.11");
+        Evidence apache4ModeRing = evidence().state(seed1, apache4Mode).state(peer, apache40).build();
+        assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(CASSANDRA_4).decide(booted(null), apache4ModeRing));
+        assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(CASSANDRA_4).decide(fresh(), apache4ModeRing));
+        assertContains(admission(CASSANDRA_4).decide(fresh(), apache4ModeRing), "nodetool cms initialize");
+        // cluster metadata evidence comes first
+        assertEquals(Outcome.JOIN_CMS, admission(NONE).decide(fresh(), evidence().state(seed1, apache60()).state(peer, cms(5)).build()).outcome);
+        // an Apache Cassandra 6.0 node with a metadata service is cluster metadata evidence
+        EndpointState apacheCms = ring(new UUID(0, 7), MessagingService.VERSION_60, "6.0-alpha3");
+        assertEquals(Outcome.JOIN_CMS, admission(NONE).decide(fresh(), evidence().state(seed1, apacheCms).build()).outcome);
+    }
+
+    @Test
+    public void testInitializationInProgress()
+    {
+        Evidence initializing = evidence().seed(seed1).answered(seed1).state(seed1, cms(1)).build();
+        Evidence initializingExhausted = evidence().seed(seed1).answered(seed1).state(seed1, cms(1)).exhausted().build();
+        for (LocalState local : new LocalState[]{ booted(HCD_2), fresh() })
+        {
+            assertEquals(Outcome.WAIT, admission(NONE).decide(local, initializing).outcome);
+            Decision decision = admission(NONE).decide(local, initializingExhausted);
+            assertRefused(Refusal.INITIALIZATION_IN_PROGRESS, decision);
+            assertContains(decision, "in progress on [" + seed1 + "]; retry");
+        }
+        // ahead of cluster metadata evidence
+        assertEquals(Outcome.WAIT, admission(NONE).decide(fresh(), evidence().state(seed1, cms(1)).state(peer, cms(5)).build()).outcome);
+    }
+
+    @Test
+    public void testFreshNextToCms()
+    {
+        Evidence gossip = evidence().state(seed1, cms(5)).build();
+        Evidence discovery = evidence().seed(seed1).seed(seed2).cmsAnswer(seed2).build();
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            assertEquals(Outcome.JOIN_CMS, admission(mode).decide(fresh(), gossip).outcome);
+            assertEquals(Outcome.JOIN_CMS, admission(mode).decide(fresh(), discovery).outcome);
+        }
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+        {
+            assertRefused(Refusal.PRE_6_MODE_WITH_CMS, admission(mode).decide(fresh(), gossip));
+            assertRefused(Refusal.PRE_6_MODE_WITH_CMS, admission(mode).decide(fresh(), discovery));
+        }
+    }
+
+    @Test
+    public void testFreshNextToGossipRing()
+    {
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+            assertEquals(Outcome.GOSSIP_JOIN, admission(mode).decide(fresh(), evidence().state(seed1, ring50()).build()).outcome);
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(fresh(), evidence().state(seed1, ring60()).build());
+            assertRefused(Refusal.FRESH_INTO_GOSSIP_RING, decision);
+            assertContains(decision, "start it in HCD_2");
+        }
+    }
+
+    @Test
+    public void testFreshNone()
+    {
+        // fresh nodes answer each other's shadow round with empty acknowledgements and are only discovery candidates
+        Evidence emptyAcks = evidence().seed(seed1).seed(seed2).answered(seed1).answered(seed2).build();
+        assertEquals(Outcome.VOTE, new StartupAdmission(NONE, self, true, false, false).decide(fresh(), emptyAcks).outcome);
+        assertEquals(Outcome.VOTE, admission(NONE).decide(fresh(), emptyAcks).outcome);
+        assertEquals(Outcome.VOTE, admission(NONE).decide(fresh(), evidence().seed(seed1).seed(seed2).exhausted().build()).outcome);
+        assertEquals(Outcome.FIRST_CMS, new StartupAdmission(NONE, self, true, true, false).decide(fresh(), evidence().build()).outcome);
+    }
+
+    @Test
+    public void testFreshNoneWaitsForEverySeed()
+    {
+        // one seed's empty acknowledgement doesn't end the round while another seed hasn't answered
+        Evidence oneEmptyAck = evidence().seed(seed1).seed(seed2).answered(seed1).build();
+        assertEquals(Outcome.WAIT, admission(NONE).decide(fresh(), oneEmptyAck).outcome);
+        Evidence secondAnswers = evidence().seed(seed1).seed(seed2).answered(seed1).answered(seed2).state(seed2, ring60()).build();
+        assertRefused(Refusal.FRESH_INTO_GOSSIP_RING, admission(NONE).decide(fresh(), secondAnswers));
+    }
+
+    @Test
+    public void testFreshUpgradingAlone()
+    {
+        Decision decision = admission(UPGRADING).decide(fresh(), evidence().seed(seed1).answered(seed1).build());
+        assertRefused(Refusal.FRESH_UPGRADING_CLUSTER, decision);
+        assertContains(decision, "start a new cluster in NONE, or in HCD_2");
+        assertRefused(Refusal.FRESH_UPGRADING_CLUSTER, new StartupAdmission(UPGRADING, self, true, true, false).decide(fresh(), evidence().build()));
+    }
+
+    @Test
+    public void testFreshSourceModeAlone()
+    {
+        Evidence emptyAck = evidence().seed(seed1).answered(seed1).build();
+        Evidence exhausted = evidence().seed(seed1).answered(seed1).exhausted().build();
+        for (StorageCompatibilityMode mode : SOURCE_MODES)
+        {
+            StartupAdmission seed = new StartupAdmission(mode, self, true, false, false);
+            assertEquals(Outcome.GOSSIP_FOUND, seed.decide(fresh(), emptyAck).outcome);
+            assertEquals(Outcome.WAIT, seed.decide(fresh(), evidence().seed(seed1).build()).outcome);
+            assertEquals(Outcome.GOSSIP_FOUND, seed.decide(fresh(), evidence().build()).outcome);
+            assertEquals(Outcome.GOSSIP_FOUND, new StartupAdmission(mode, self, true, true, false).decide(fresh(), evidence().build()).outcome);
+
+            assertEquals(Outcome.WAIT, admission(mode).decide(fresh(), emptyAck).outcome);
+            Decision decision = admission(mode).decide(fresh(), exhausted);
+            assertRefused(Refusal.NO_SEEDS, decision);
+            assertContains(decision, "Unable to contact any seeds");
+        }
+    }
+
+    @Test
+    public void testFreshNextToUnknown()
+    {
+        EndpointState noVersions = ring(null, MessagingService.VERSION_DS_30, "6.0.0");
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, NONE })
+        {
+            assertEquals(Outcome.WAIT, admission(mode).decide(fresh(), evidence().seed(seed1).answered(seed1).state(seed1, noVersions).build()).outcome);
+            Decision decision = admission(mode).decide(fresh(), evidence().seed(seed1).answered(seed1).state(seed1, noVersions).exhausted().build());
+            assertRefused(Refusal.UNKNOWN_EVIDENCE, decision);
+            assertContains(decision, seed1.toString());
+        }
+    }
+
+    @Test
+    public void testOwnStateIgnored()
+    {
+        Evidence ownOldState = evidence().seed(seed1).answered(seed1).state(self, cms(5)).state(peer, withHostId(cms(5), LOCAL_HOST_ID)).build();
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), ownOldState).outcome);
+        Evidence ownStored = evidence().seed(seed1).answered(seed1).stored(new StoredPeer(peer, LOCAL_HOST_ID, "5.0.4")).build();
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), ownStored).outcome);
+    }
+
+    @Test
+    public void testClassify()
+    {
+        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring50()));
+        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring60()));
+        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring(null, MessagingService.VERSION_50, "5.0.4")));
+        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring(UUID.randomUUID(), MessagingService.VERSION_DS_21, "5.0.4")));
+        assertEquals(PeerKind.CMS, StartupAdmission.classify(cms(2)));
+        assertEquals(PeerKind.INITIALIZING, StartupAdmission.classify(cms(1)));
+        assertEquals(PeerKind.APACHE_GOSSIP_MODE, StartupAdmission.classify(apache60()));
+        assertEquals(PeerKind.APACHE_GOSSIP_MODE, StartupAdmission.classify(ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), MessagingService.VERSION_40, "6.0-alpha3")));
+        assertEquals(PeerKind.APACHE_GOSSIP_MODE, StartupAdmission.classify(ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), null, "6.0-alpha3")));
+        assertEquals(PeerKind.UNKNOWN, StartupAdmission.classify(ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), MessagingService.VERSION_DS_30, "6.0.0")));
+        assertEquals(PeerKind.UNKNOWN, StartupAdmission.classify(ring(DIGEST, MessagingService.VERSION_60, "6.0-alpha3")));
+        assertEquals(PeerKind.UNKNOWN, StartupAdmission.classify(ring(new UUID(0, 0), MessagingService.VERSION_DS_30, "6.0.0")));
+        assertEquals(PeerKind.UNKNOWN, StartupAdmission.classify(ring(UUID.randomUUID(), MessagingService.VERSION_DS_30, "6.0.0")));
+    }
+
+    private static StartupAdmission admission(StorageCompatibilityMode mode)
+    {
+        return new StartupAdmission(mode, self, false, false, false);
+    }
+
+    private static LocalState local(LocalLog log, UUID hostId, StorageCompatibilityMode sourceMode)
+    {
+        return new LocalState(log, hostId, false, sourceMode);
+    }
+
+    private static LocalState booted(StorageCompatibilityMode sourceMode)
+    {
+        return local(LocalLog.NONE, LOCAL_HOST_ID, sourceMode);
+    }
+
+    private static LocalState fresh()
+    {
+        return local(LocalLog.NONE, null, null);
+    }
+
+    private static EndpointState ring50()
+    {
+        return ring(DIGEST, MessagingService.VERSION_DS_21, "5.0.4");
+    }
+
+    private static EndpointState ring60()
+    {
+        return ring60(UUID.randomUUID());
+    }
+
+    private static EndpointState ring60(UUID hostId)
+    {
+        return withHostId(ring(DIGEST, MessagingService.VERSION_DS_30, "6.0.0"), hostId);
+    }
+
+    private static EndpointState cms(long epoch)
+    {
+        return ring(new UUID(0, epoch), MessagingService.VERSION_DS_30, "6.0.0");
+    }
+
+    private static EndpointState apache60()
+    {
+        return ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), MessagingService.VERSION_60, "6.0-alpha3");
+    }
+
+    private static EndpointState ring(UUID schemaVersion, Integer messagingVersion, String releaseVersion)
+    {
+        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
+        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(UUID.randomUUID()));
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(Collections.singleton(token())));
+        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(token())));
+        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion(releaseVersion));
+        if (schemaVersion != null)
+            state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(schemaVersion));
+        if (messagingVersion != null)
+            state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(messagingVersion));
+        return state;
+    }
+
+    private static EndpointState withHostId(EndpointState state, UUID hostId)
+    {
+        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
+        return state;
+    }
+
+    private static EndpointState without(EndpointState state, ApplicationState... missing)
+    {
+        EndpointState copy = new EndpointState(new HeartBeatState(1, 0));
+        Set<ApplicationState> skipped = EnumSet.copyOf(Arrays.asList(missing));
+        for (Map.Entry<ApplicationState, VersionedValue> entry : state.states())
+        {
+            if (!skipped.contains(entry.getKey()))
+                copy.addApplicationState(entry.getKey(), entry.getValue());
+        }
+        return copy;
+    }
+
+    private static EndpointState withStatus(EndpointState state, VersionedValue status)
+    {
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, status);
+        return state;
+    }
+
+    private static Token token()
+    {
+        return DatabaseDescriptor.getPartitioner().getRandomToken();
+    }
+
+    private static void assertRefused(Refusal refusal, Decision decision)
+    {
+        assertEquals(decision.toString(), Outcome.REFUSED, decision.outcome);
+        assertEquals(decision.toString(), refusal, decision.refusal);
+    }
+
+    private static void assertContains(Decision decision, String text)
+    {
+        assertTrue(decision.message, decision.message.contains(text));
+    }
+
+    private static EvidenceBuilder evidence()
+    {
+        return new EvidenceBuilder();
+    }
+
+    private static class EvidenceBuilder
+    {
+        private final Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
+        private final Set<InetAddressAndPort> seeds = new HashSet<>();
+        private final Set<InetAddressAndPort> answered = new HashSet<>();
+        private final Set<InetAddressAndPort> cmsAnswers = new HashSet<>();
+        private final List<StoredPeer> stored = new ArrayList<>();
+        private boolean exhausted;
+
+        EvidenceBuilder state(InetAddressAndPort endpoint, EndpointState state)
+        {
+            states.put(endpoint, state);
+            return this;
+        }
+
+        EvidenceBuilder seed(InetAddressAndPort seed)
+        {
+            seeds.add(seed);
+            return this;
+        }
+
+        EvidenceBuilder answered(InetAddressAndPort seed)
+        {
+            answered.add(seed);
+            return this;
+        }
+
+        EvidenceBuilder cmsAnswer(InetAddressAndPort endpoint)
+        {
+            cmsAnswers.add(endpoint);
+            return this;
+        }
+
+        EvidenceBuilder stored(StoredPeer peer)
+        {
+            stored.add(peer);
+            return this;
+        }
+
+        EvidenceBuilder exhausted()
+        {
+            exhausted = true;
+            return this;
+        }
+
+        Evidence build()
+        {
+            return new Evidence(states, seeds, answered, cmsAnswers, stored, exhausted);
+        }
+    }
+}
