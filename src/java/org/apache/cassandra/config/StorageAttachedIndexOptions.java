@@ -40,9 +40,10 @@ public class StorageAttachedIndexOptions
 
     /**
      * Whether the reads this node coordinates that need reconciliation and intersect several mutable columns let the
-     * replicas relax their filtering, and filter the reconciled rows instead (CASSANDRA-19018).
+     * replicas relax their filtering, and filter the reconciled rows instead (CASSANDRA-19018). If not set, it is on
+     * in storage compatibility mode NONE, as in Apache Cassandra 6.0, and off in the other modes, as in DataStax 5.0.
      */
-    public volatile boolean non_strict_replica_filtering_enabled = false;
+    public volatile Boolean non_strict_replica_filtering_enabled = null;
 
     public void validate()
     {
