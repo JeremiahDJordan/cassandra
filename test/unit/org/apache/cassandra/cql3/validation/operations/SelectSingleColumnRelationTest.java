@@ -39,6 +39,37 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testInvalidCollectionElementRelationOperators() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<int, int>, l list<int>)");
+
+        assertInvalidSyntaxMessage("no viable alternative at input 'IN'",
+                                   "SELECT * FROM %s WHERE m[1] IN (1, 2) ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'IN'",
+                                   "SELECT * FROM %s WHERE m[1] IN ? ALLOW FILTERING", list(1));
+        assertInvalidSyntaxMessage("no viable alternative at input 'NOT'",
+                                   "SELECT * FROM %s WHERE m[1] NOT IN (1, 2) ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'BETWEEN'",
+                                   "SELECT * FROM %s WHERE m[1] BETWEEN 1 AND 3 ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'NOT'",
+                                   "SELECT * FROM %s WHERE m[1] NOT BETWEEN 1 AND 3 ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'CONTAINS'",
+                                   "SELECT * FROM %s WHERE m[1] CONTAINS 1 ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'CONTAINS'",
+                                   "SELECT * FROM %s WHERE m[1] CONTAINS KEY 1 ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'NOT'",
+                                   "SELECT * FROM %s WHERE m[1] NOT CONTAINS 1 ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'LIKE'",
+                                   "SELECT * FROM %s WHERE m[1] LIKE 'a' ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'IS'",
+                                   "SELECT * FROM %s WHERE m[1] IS NOT NULL ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'NOT'",
+                                   "SELECT * FROM %s WHERE l[0] NOT IN (1, 2) ALLOW FILTERING");
+        assertInvalidSyntaxMessage("no viable alternative at input 'NOT'",
+                                   "DELETE FROM %s WHERE m[1] NOT IN (1, 2)");
+    }
+
+    @Test
     public void testInvalidCollectionEqualityRelation() throws Throwable
     {
         createTable("CREATE TABLE %s (a int PRIMARY KEY, b set<int>, c list<int>, d map<int, int>)");
