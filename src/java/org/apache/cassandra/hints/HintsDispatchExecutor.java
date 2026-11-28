@@ -482,6 +482,16 @@ final class HintsDispatchExecutor
                 return false;
             }
 
+            // A node may acknowledge a hint whose table it doesn't know as one for a dropped table while it is only
+            // behind on the table's creation, as Apache nodes and DataStax nodes without the schema check of
+            // HintVerbHandler do, so hints wait until the node has the schema of this node.
+            if (!isTransfer && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
+            {
+                store.offerFirst(descriptor);
+                logger.debug("Not delivering hints to endpoint {} until it has the schema version of this node", address);
+                return false;
+            }
+
             // Use the minimum of peer's messaging version and storage compatibility mode's version.
             // This ensures hints written with the storage-compatible version can be dispatched using the
             // encoded path without deserialization, as long as the peer supports that version.
