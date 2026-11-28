@@ -205,6 +205,15 @@ public class TableMetricsTest
 
         checkWriteCounts(keyspace, TABLE, numRows * 2, numRows);
         checkWriteCounts(keyspace, TABLE_WITH_HISTOS_AGGR, numRows * 2, numRows * 2);
+
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(TABLE);
+        String table = keyspaceName + '.' + TABLE;
+        assertRowsContains(cluster, session.execute("SELECT * FROM system_metrics.table_group"),
+                row("org.apache.cassandra.metrics.Table.CoordinatorWriteLatency." + table, table, "timer",
+                        String.valueOf(cfs.metric.coordinatorWriteLatency.tableOrKeyspaceTimer().getCount())));
+        assertRowsContains(cluster, session.execute("SELECT * FROM system_metrics.column_family_group"),
+                row("org.apache.cassandra.metrics.ColumnFamily.CoordinatorWriteLatency." + table, table, "timer",
+                        String.valueOf(cfs.metric.coordinatorWriteLatency.tableOrKeyspaceTimer().getCount())));
     }
 
     @Test
