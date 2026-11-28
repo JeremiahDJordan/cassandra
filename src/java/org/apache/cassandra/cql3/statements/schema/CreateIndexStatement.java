@@ -94,6 +94,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public static final String NON_COLLECTION_SIMPLE_INDEX = "Cannot create %s() index on %s. Non-collection columns only support simple indexes";
     public static final String CREATE_WITH_NON_MAP_TYPE = "Cannot create index on %s of column %s with non-map type";
     public static final String CREATE_ON_NON_FROZEN_UDT = "Cannot create index on non-frozen UDT column %s";
+    public static final String CREATE_ON_VECTOR_ELEMENTS = "Cannot create %s() index on column %s, whose %s are vectors";
     public static final String INDEX_ALREADY_EXISTS = "Index '%s' already exists";
     public static final String INDEX_DUPLICATE_OF_EXISTING = "Index %s is a duplicate of existing index %s";
     public static final String KEYSPACE_DOES_NOT_MATCH_TABLE = "Keyspace name '%s' doesn't match table name '%s'";
@@ -260,10 +261,19 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             throw ire(INDEX_DUPLICATE_OF_EXISTING, index.name, equalIndex.name);
         }
 
-        // SAI ANN indexes are only created on vectors of floats. That's checked before the table is validated, which
-        // would reject a single-dimension vector with cosine similarity first.
+        // SAI can't search the vectors that are the elements of a collection, and SAI ANN indexes are only created on
+        // vectors of floats. Both are checked before the table is validated, which would reject a single-dimension
+        // vector with cosine similarity first.
         if (guardRails == IndexGuardrails.SAI)
+        {
+            for (IndexTarget target : indexTargets)
+            {
+                ColumnMetadata column = table.getColumn(target.column);
+                if (StorageAttachedIndex.indexesVectorElements(column, target.type))
+                    throw ire(CREATE_ON_VECTOR_ELEMENTS, target.type, column, target.type);
+            }
             StorageAttachedIndex.validateVectorElementType(table, index);
+        }
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);

@@ -475,6 +475,14 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
+     * Whether the target is the elements, keys or values of a collection of vectors, which SAI can't search.
+     */
+    public static boolean indexesVectorElements(ColumnMetadata column, IndexTarget.Type target)
+    {
+        return column.type.unwrap().isCollection() && TypeUtil.cellValueType(column, target).isVector();
+    }
+
+    /**
      * Rejects the creation of an index on vectors whose elements aren't floats ({@link #VECTOR_NON_FLOAT_ERROR}). Such
      * columns only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked when the index is created, so
      * that an index created on such a column by an earlier version keeps working and doesn't block schema changes.
