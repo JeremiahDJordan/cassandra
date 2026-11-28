@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +56,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Ref;
@@ -197,7 +199,7 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
                 if (txnFile.contains(Type.REMOVE, reader, logRecord))
                     throw new IllegalArgumentException();
 
-                return new SSTableTidier(reader, true, this);
+                return new SSTableTidier(reader, logRecord.files, true, this);
             }
 
             txnFile.addRecord(logRecord);
@@ -205,7 +207,7 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
             if (tracker != null)
                 tracker.notifyDeleting(reader);
 
-            return new SSTableTidier(reader, false, this);
+            return new SSTableTidier(reader, logRecord.files, false, this);
         }
     }
 
@@ -374,15 +376,17 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
     {
         // must not retain a reference to the SSTableReader, else leak detection cannot kick in
         private final Descriptor desc;
+        private final List<File> files;
         private final long sizeOnDisk;
         private final boolean wasNew;
         private final Object lock;
         private final Ref<LogTransaction> parentRef;
         private final Counter totalDiskSpaceUsed;
 
-        public SSTableTidier(SSTableReader referent, boolean wasNew, LogTransaction parent)
+        public SSTableTidier(SSTableReader referent, List<File> files, boolean wasNew, LogTransaction parent)
         {
             this.desc = referent.descriptor;
+            this.files = files;
             this.sizeOnDisk = referent.bytesOnDisk();
             this.wasNew = wasNew;
             this.lock = parent.lock;
@@ -417,12 +421,15 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
                     if (!desc.fileFor(Components.DATA).exists() && !wasNew)
                         logger.error("SSTableTidier ran with no existing data file for an sstable that was not new");
 
+                    // the REMOVE record covers all these files, custom components such as index files included
+                    deleteOldestFirst(files);
                     desc.getFormat().delete(desc);
                 }
                 catch (Throwable t)
                 {
-                    logger.error("Failed deletion for {}, we'll retry after GC and on server restart", desc);
+                    logger.error("Failed deletion for {}, we'll retry after GC and on server restart", desc, t);
                     failedDeletions.add(this);
+                    JVMStabilityInspector.inspectThrowable(t);
                     return;
                 }
 
@@ -446,6 +453,20 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
         }
     }
 
+
+    // oldest first, so after a partial delete the newest remaining file still matches the REMOVE record
+    @VisibleForTesting
+    static void deleteOldestFirst(List<File> files)
+    {
+        Map<File, Long> lastModified = new HashMap<>();
+        for (File file : files)
+            lastModified.put(file, file.lastModified());
+        List<File> oldestFirst = new ArrayList<>(files);
+        oldestFirst.sort(Comparator.comparingLong(lastModified::get));
+
+        for (File file : oldestFirst)
+            file.deleteIfExists();
+    }
 
     static void rescheduleFailedDeletions()
     {
