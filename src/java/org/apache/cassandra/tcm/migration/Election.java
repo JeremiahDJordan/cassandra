@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
@@ -56,6 +57,7 @@ import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import static org.apache.cassandra.tcm.membership.NodeState.JOINED;
 import static org.apache.cassandra.tcm.membership.NodeState.LEFT;
 
 /**
@@ -195,6 +197,33 @@ public class Election
         return initiator != null && initiator != MIGRATED;
     }
 
+    /**
+     * Whether the metadata is a gossip mode one in which the endpoint isn't a joined node: such an endpoint can't
+     * initialize the metadata service of the gossip mode cluster.
+     */
+    public static boolean isGossipModeNonMember(ClusterMetadata metadata, InetAddressAndPort endpoint)
+    {
+        if (ClusterMetadataService.state(metadata) != ClusterMetadataService.State.GOSSIP)
+            return false;
+        NodeId nodeId = metadata.directory.peerId(endpoint);
+        return nodeId == null || metadata.directory.peerState(nodeId) != JOINED;
+    }
+
+    /**
+     * Whether the metadata is a gossip mode one in which the endpoint isn't a joined node, or the endpoint's own
+     * directory doesn't list it with the host id that the metadata has for it, as for a new node at a joined node's
+     * address.
+     */
+    private static boolean isGossipModeNonMember(ClusterMetadata metadata, InetAddressAndPort endpoint, Directory endpointDirectory)
+    {
+        if (ClusterMetadataService.state(metadata) != ClusterMetadataService.State.GOSSIP)
+            return false;
+        if (isGossipModeNonMember(metadata, endpoint))
+            return true;
+        NodeId endpointId = endpointDirectory.peerId(endpoint);
+        return endpointId == null || !metadata.directory.hostId(metadata.directory.peerId(endpoint)).equals(endpointDirectory.hostId(endpointId));
+    }
+
     public void abortInitialization(String initiatorEp)
     {
         InetAddressAndPort expectedInitiator = InetAddressAndPort.getByNameUnchecked(initiatorEp);
@@ -222,6 +251,13 @@ public class Election
         public void doVerb(Message<CMSInitializationRequest> message) throws IOException
         {
             logger.info("Received election initiation message {} from {}", message.payload, message.from());
+            if (isGossipModeNonMember(ClusterMetadata.current(), message.from(), message.payload.directory))
+            {
+                logger.warn("Refusing election initiation message from {}, which is not a joined node of this cluster's directory " +
+                            "with the same host id", message.from());
+                messaging.respondWithFailure(RequestFailureReason.UNKNOWN, message);
+                return;
+            }
             if (!updateInitiator(null, message.payload.initiator))
                 throw new IllegalStateException(String.format("Got duplicate initiate migration message from %s, migration is already started by %s", message.from(), initiator()));
 
