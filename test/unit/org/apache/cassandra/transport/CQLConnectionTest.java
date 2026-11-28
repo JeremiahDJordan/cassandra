@@ -464,7 +464,7 @@ public class CQLConnectionTest
 
         assertEquals(Message.Type.READY, failing.written.get(0));
         assertFalse(channel.isOpen());
-        assertEquals(0, allocator.endpointUsing());
+        assertReleased(peer, allocator);
     }
 
     @Test
