@@ -241,56 +241,65 @@ public class CollectionIndexingTest extends SAITester.Versioned
     }
 
     @Test
-    public void indexFrozenList()
+    public void indexFrozenList() throws Throwable
     {
         createPopulatedFrozenList();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertEquals(2, execute("SELECT * FROM %s WHERE value = ?", Arrays.asList(1, 2, 3)).size());
+        beforeAndAfterFlush(() -> {
+            assertEquals(2, execute("SELECT * FROM %s WHERE value = ?", Arrays.asList(1, 2, 3)).size());
+        });
     }
 
     @Test
-    public void indexFrozenMap()
+    public void indexFrozenMap() throws Throwable
     {
         createPopulatedFrozenMap();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertEquals(1, execute("SELECT * FROM %s WHERE value = ?", new HashMap<Integer, String>() {{
-            put(1, "v1");
-            put(2, "v2");
-        }}).size());
-
+        beforeAndAfterFlush(() -> {
+            assertEquals(1, execute("SELECT * FROM %s WHERE value = ?", new HashMap<Integer, String>() {{
+                put(1, "v1");
+                put(2, "v2");
+            }}).size());
+        });
     }
 
     @Test
-    public void indexFrozenMapQueryKeys()
+    public void indexFrozenMapQueryKeys() throws Throwable
     {
         createPopulatedFrozenMap();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value contains key 1");
-        assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value not contains key 1");
-        assertEquals(2, execute("SELECT * FROM %s WHERE value contains key 1 ALLOW FILTERING").size());
+        beforeAndAfterFlush(() -> {
+            assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value contains key 1");
+            assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value not contains key 1");
+            assertEquals(2, execute("SELECT * FROM %s WHERE value contains key 1 ALLOW FILTERING").size());
+        });
     }
 
     @Test
-    public void indexFrozenMapQueryValues()
+    public void indexFrozenMapQueryValues() throws Throwable
     {
         createPopulatedFrozenMap();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value contains 'v1'");
-        assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value not contains 'v1'");
-        assertEquals(2, execute("SELECT * FROM %s WHERE value contains 'v1' ALLOW FILTERING").size());
-        assertEquals(0, execute("SELECT * FROM %s WHERE value not contains 'v1' ALLOW FILTERING").size());
+        beforeAndAfterFlush(() -> {
+            assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value contains 'v1'");
+            assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value not contains 'v1'");
+            assertEquals(2, execute("SELECT * FROM %s WHERE value contains 'v1' ALLOW FILTERING").size());
+            assertEquals(0, execute("SELECT * FROM %s WHERE value not contains 'v1' ALLOW FILTERING").size());
+        });
     }
 
     @Test
-    public void indexFrozenMapQueryEntries()
+    public void indexFrozenMapQueryEntries() throws Throwable
     {
         createPopulatedFrozenMap();
         createIndex("CREATE CUSTOM INDEX ON %s(FULL(value)) USING 'StorageAttachedIndex'");
-        assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value[1] = 'v1'");
-        assertEquals(2, execute("SELECT * FROM %s WHERE value[1] = 'v1' ALLOW FILTERING").size());
-        assertEquals(1, execute("SELECT * FROM %s WHERE value[1] = 'v1' AND value[2] = 'v2' ALLOW FILTERING").size());
-        assertEquals(0, execute("SELECT * FROM %s WHERE value[1] != 'v1' ALLOW FILTERING").size());
-        assertEquals(1, execute("SELECT * FROM %s WHERE value[1] = 'v1' AND value[2] > 'v2' ALLOW FILTERING").size());
+        beforeAndAfterFlush(() -> {
+            assertUnsupportedIndexOperator("SELECT * FROM %s WHERE value[1] = 'v1'");
+            assertEquals(2, execute("SELECT * FROM %s WHERE value[1] = 'v1' ALLOW FILTERING").size());
+            assertEquals(1, execute("SELECT * FROM %s WHERE value[1] = 'v1' AND value[2] = 'v2' ALLOW FILTERING").size());
+            assertEquals(0, execute("SELECT * FROM %s WHERE value[1] != 'v1' ALLOW FILTERING").size());
+            assertEquals(1, execute("SELECT * FROM %s WHERE value[1] = 'v1' AND value[2] > 'v2' ALLOW FILTERING").size());
+        });
     }
 
     @Test

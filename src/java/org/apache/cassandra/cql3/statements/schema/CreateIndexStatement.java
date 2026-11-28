@@ -47,6 +47,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -62,6 +63,7 @@ import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static com.google.common.collect.Iterables.transform;
 import static com.google.common.collect.Iterables.tryFind;
@@ -92,6 +94,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public static final String CREATE_ON_FROZEN_COLUMN = "Cannot create %s() index on frozen column %s. Frozen collections are immutable and must be fully " +
                                                          "indexed by using the 'full(%s)' modifier";
     public static final String FULL_ON_FROZEN_COLLECTIONS = "full() non-SAI indexes can only be created on frozen collections";
+    public static final String CREATE_ON_FROZEN_COLUMN_IN_COMPATIBILITY_MODE = "Cannot create %s() index on frozen column %s while storage_compatibility_mode is %s; " +
+                                                                              "set storage_compatibility_mode to UPGRADING or NONE";
+    public static final String CREATE_ON_VECTORS_OF_FROZEN_COLUMN = "Cannot create %s() index on frozen column %s, whose %<s are vectors";
     public static final String NON_COLLECTION_SIMPLE_INDEX = "Cannot create %s() index on %s. Non-collection columns only support simple indexes";
     public static final String CREATE_WITH_NON_MAP_TYPE = "Cannot create index on %s of column %s with non-map type";
     public static final String CREATE_ON_NON_FROZEN_UDT = "Cannot create index on non-frozen UDT column %s";
@@ -398,15 +403,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1)
             throw ire(ONLY_PARTITION_KEY, column);
 
-        // DataStax's restrictions, which Apache Cassandra applies to non-SAI indexes only (see AlterSchema#isExecuting)
-        if (!AlterSchema.isExecuting())
-        {
-            if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)
-                throw ire(CREATE_ON_FROZEN_COLUMN, target.type, column, column.name.toCQLString());
-
-            if ((!baseType.isCollection() || baseType.isMultiCell) && target.type == Type.FULL)
-                throw ire(FULL_ON_FROZEN_COLLECTIONS);
-        }
+        // DataStax's restrictions, which Apache Cassandra doesn't apply to SAI indexes (see AlterSchema#isExecuting)
+        if (!AlterSchema.isExecuting() && (!baseType.isCollection() || baseType.isMultiCell) && target.type == Type.FULL)
+            throw ire(FULL_ON_FROZEN_COLLECTIONS);
 
         if (!baseType.isCollection() && target.type != Type.SIMPLE)
             throw ire(NON_COLLECTION_SIMPLE_INDEX, target.type, column);
@@ -430,6 +429,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         if (column.type.isUDT() && column.type.isMultiCell())
             throw ire(CREATE_ON_NON_FROZEN_UDT, column);
+
+        // The releases that the compatibility modes before 6.0 roll back to can't load an SAI index on the elements of a
+        // frozen collection, and SAI can't search vector elements. Only checked where the statement is submitted, as above.
+        if (!AlterSchema.isExecuting() && !isNonSAIIndex && baseType.isCollection() && !baseType.isMultiCell() && target.type.hasElementTarget())
+        {
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            if (mode.isBefore(6))
+                throw ire(CREATE_ON_FROZEN_COLUMN_IN_COMPATIBILITY_MODE, target.type, column, mode);
+            if (TypeUtil.cellValueType(column, target.type).isVector())
+                throw ire(CREATE_ON_VECTORS_OF_FROZEN_COLUMN, target.type, column);
+        }
     }
 
     /**

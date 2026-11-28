@@ -69,7 +69,6 @@ public class AnalyzerTest extends SAITester
 
         for (String column : Arrays.asList("l", "s", "m"))
         {
-            assertRejectsNonFullIndexCreationOnFrozenCollection(column);
             column = String.format("full(%s)", column);
 
             // non-tokenizing options that produce an analyzer should be rejected
@@ -97,21 +96,6 @@ public class AnalyzerTest extends SAITester
             assertAcceptsIndexOptions(column, null);
             assertAcceptsIndexOptions(column, "{}");
         }
-    }
-
-    private void assertRejectsNonFullIndexCreationOnFrozenCollection(String column)
-    {
-        Assertions.assertThatThrownBy(() -> createSAIIndex(column, null))
-                  .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining("Cannot create values() index on frozen column " + column);
-
-        Assertions.assertThatThrownBy(() -> createSAIIndex("KEYS(" + column + ')', null))
-                  .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining("Cannot create keys() index on frozen column " + column);
-
-        Assertions.assertThatThrownBy(() -> createSAIIndex("VALUES(" + column + ')', null))
-                  .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining("Cannot create values() index on frozen column " + column);
     }
 
     private void assertAcceptsIndexOptions(String column, @Nullable String options)
