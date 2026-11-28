@@ -33,7 +33,6 @@ import com.google.common.base.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
@@ -48,8 +47,6 @@ import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.IFailureDetector;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -57,17 +54,12 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.Nodes;
-import org.apache.cassandra.nodes.PeerInfo;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.QueryState;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.SloppyMath;
@@ -91,12 +83,12 @@ public class RowFilter
     public static final Serializer serializer = new Serializer();
     public static final RowFilter NONE = new RowFilter(FilterElement.NONE, IndexHints.NONE);
 
-    /** The results of {@link #computeMayHavePeersBelowDS10} per keyspace and scope. */
-    private static final PeerCheckCache<Boolean> peerChecks = new PeerCheckCache<>(RowFilter::computeMayHavePeersBelowDS10);
-
     public static final String DATASTAX_ONLY_FEATURE_ERROR =
-    "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
-    "Cassandra nodes";
+    "%s is not supported while Apache Cassandra 4.0 nodes may be in the cluster";
+
+    private static final String INCOMPATIBLE_VERSION_ERROR =
+    "Cannot serialize a row filter for messaging version %d: %s is not supported by nodes on a messaging version " +
+    "below DS 10, such as Apache Cassandra nodes";
 
     public final FilterElement root;
     public final IndexHints indexHints;
@@ -136,19 +128,15 @@ public class RowFilter
 
     /**
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
-     * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
-     * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. This doesn't know
-     * whether the query is sent to other nodes, so queries that only run locally are rejected too.
+     * #dataStaxOnlyFeature()}) while Apache Cassandra 4.0 nodes can be in the cluster (see
+     * {@link ApacheUpgradePath#checksSchemaChanges()}). This doesn't know whether the query is sent to other nodes, so
+     * queries that only run locally are rejected too.
      *
-     * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
+     * @throws InvalidRequestException if this filter uses a DataStax-only feature and Apache nodes can be in the cluster
      */
-    public void validateForPeers(String keyspace, ConsistencyLevel consistency)
+    public void validateForPeers()
     {
-        if (root.isAlwaysTrue())
-            return;
-
-        // checking the peers is usually cheaper than going through the filter
-        if (!mayHavePeersBelowDS10(keyspace, consistency))
+        if (root.isAlwaysTrue() || !ApacheUpgradePath.checksSchemaChanges())
             return;
 
         String feature = dataStaxOnlyFeature();
@@ -157,68 +145,12 @@ public class RowFilter
     }
 
     /**
-     * Whether this node, or a node of the given keyspace that a read at the given consistency level can contact (those
-     * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node in the ring otherwise), is or
-     * may be below DS 10. The endpoints are checked again after a change of the nodes (see {@link PeerCheckCache}).
-     */
-    private static boolean mayHavePeersBelowDS10(String keyspace, ConsistencyLevel consistency)
-    {
-        if (MessagingService.current_version < MessagingService.VERSION_DS_10)
-            return true;
-
-        return peerChecks.get(keyspace, consistency);
-    }
-
-    /**
-     * Whether the given node is a known peer (see {@link Nodes}) that the failure detector considers alive. The failure
-     * detector is only asked about known peers, as it reports an error for unknown endpoints.
-     */
-    private static boolean isAlive(InetAddressAndPort endpoint)
-    {
-        PeerInfo peer = Nodes.peers().get(endpoint);
-        return peer != null && IFailureDetector.instance.isAlive(endpoint);
-    }
-
-    private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
-    {
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
-        {
-            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(snitch.getDatacenter(endpoint))))
-                continue;
-
-            if (messaging.hasConnectionWithVersionNotMatching(endpoint,
-                                                              version -> version >= MessagingService.VERSION_DS_10))
-                return true;
-
-            Integer version = messaging.versions.getRawIfKnown(endpoint);
-            if (version != null)
-            {
-                if (version < MessagingService.VERSION_DS_10)
-                    return true;
-            }
-            else if (isAlive(endpoint))
-            {
-                // A live node of unknown version may be an Apache node: count it as one, which is the safe side for
-                // this check (there's no opt-out); a down one can't be sent a read anyway.
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * The exception a serializer throws when the filter has the given DataStax-only feature, which a node on the given
      * messaging version can't read (see {@link #validateForPeers}).
      */
     private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
     {
-        String error = String.format(DATASTAX_ONLY_FEATURE_ERROR, feature);
-        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, error);
-        return new IncompatibleMessagingVersionException(message);
+        return new IncompatibleMessagingVersionException(String.format(INCOMPATIBLE_VERSION_ERROR, version, feature));
     }
 
     /**

@@ -728,7 +728,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         checkProperThreadForStateMutation();
         inflightEcho.remove(endpoint);
         unreachableEndpoints.remove(endpoint);
-        removeEndpointState(endpoint);
+        endpointStateMap.remove(endpoint);
         expireTimeEndpointMap.remove(endpoint);
         IFailureDetector.instance.remove(endpoint);
         quarantineEndpoint(endpoint);
@@ -883,7 +883,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         states.put(ApplicationState.STATUS, StorageService.instance.valueFactory.removingNonlocal(hostId));
         states.put(ApplicationState.REMOVAL_COORDINATOR, StorageService.instance.valueFactory.removalCoordinator(localHostId));
         epState.addApplicationStates(states);
-        putEndpointState(endpoint, epState);
+        endpointStateMap.put(endpoint, epState);
     }
 
     /**
@@ -903,7 +903,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         epState.addApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.removedNonlocal(hostId, expireTime));
         logger.info("Completing removal of {}", endpoint);
         addExpireTimeForEndpoint(endpoint, expireTime);
-        putEndpointState(endpoint, epState);
+        endpointStateMap.put(endpoint, epState);
         // ensure at least one gossip round occurs before returning
         Uninterruptibles.sleepUninterruptibly(intervalInMillis * 2, TimeUnit.MILLISECONDS);
     }
@@ -1661,7 +1661,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         }
         if (logger.isTraceEnabled())
             logger.trace("Adding endpoint state for {}", ep);
-        putEndpointState(ep, epState);
+        endpointStateMap.put(ep, epState);
 
         if (localEpState != null)
         {   // the node restarted: it is up to the subscriber to take whatever action is necessary
@@ -1728,7 +1728,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         return isAdministrativelyInactiveState(epState);
     }
 
-    private static String getGossipStatus(EndpointState epState)
+    public static String getGossipStatus(EndpointState epState)
     {
         if (epState == null)
         {
@@ -2224,7 +2224,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         HeartBeatState hbState = new HeartBeatState(generationNbr);
         EndpointState localState = new EndpointState(hbState);
         localState.markAlive();
-        putEndpointStateIfAbsent(FBUtilities.getBroadcastAddressAndPort(), localState);
+        endpointStateMap.putIfAbsent(FBUtilities.getBroadcastAddressAndPort(), localState);
     }
 
     public void forceNewerGeneration()
@@ -2260,7 +2260,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         }
 
         epState.markDead();
-        putEndpointState(ep, epState);
+        endpointStateMap.put(ep, epState);
         silentlyMarkDead(ep, epState);
         if (logger.isTraceEnabled())
             logger.trace("Adding saved endpoint {} {}", ep, epState.getHeartBeatState().getGeneration());
@@ -2408,7 +2408,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
     {
         EndpointState state = new EndpointState(HeartBeatState.empty());
         state.markDead();
-        EndpointState oldState = putEndpointStateIfAbsent(addr, state);
+        EndpointState oldState = endpointStateMap.putIfAbsent(addr, state);
         if (null != oldState)
         {
             throw new RuntimeException("Attempted to initialize endpoint state for unreachable node, " +
@@ -2428,7 +2428,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         HeartBeatState hbState = new HeartBeatState(generationNbr);
         EndpointState newState = new EndpointState(hbState);
         newState.markAlive();
-        EndpointState oldState = putEndpointStateIfAbsent(addr, newState);
+        EndpointState oldState = endpointStateMap.putIfAbsent(addr, newState);
         EndpointState localState = oldState == null ? newState : oldState;
 
         // always add the version state
@@ -2655,27 +2655,4 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         ExecutorUtils.shutdownAndWait(timeout, unit, executor);
     }
 
-    private EndpointState putEndpointState(InetAddressAndPort endpoint, EndpointState state)
-    {
-        EndpointState prev = endpointStateMap.put(endpoint, state);
-        if (prev != state)
-            PeerCheckCache.peersChanged();
-        return prev;
-    }
-
-    private EndpointState putEndpointStateIfAbsent(InetAddressAndPort endpoint, EndpointState state)
-    {
-        EndpointState prev = endpointStateMap.putIfAbsent(endpoint, state);
-        if (prev == null)
-            PeerCheckCache.peersChanged();
-        return prev;
-    }
-
-    private EndpointState removeEndpointState(InetAddressAndPort endpoint)
-    {
-        EndpointState removedState = endpointStateMap.remove(endpoint);
-        if (removedState != null)
-            PeerCheckCache.peersChanged();
-        return removedState;
-    }
 }

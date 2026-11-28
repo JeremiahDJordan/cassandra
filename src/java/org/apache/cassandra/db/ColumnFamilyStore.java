@@ -164,6 +164,7 @@ import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -174,6 +175,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.TableStreamManager;
@@ -548,6 +550,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             CompressionParams params = CompressionParams.fromMap(opts);
             params.validate();
+            if (ApacheUpgradePath.checksSchemaChanges())
+            {
+                List<String> incompatibilities = SchemaCompatibility.compressionIncompatibilities(metadata().toString(), params);
+                if (!incompatibilities.isEmpty())
+                    throw new IllegalArgumentException(String.format("Compression Apache Cassandra 4.0 can't read isn't allowed while Apache Cassandra 4.0 nodes may be in the cluster: %s",
+                                                                     String.join("; ", incompatibilities)));
+            }
             metadata.setLocalOverrides(metadata().unbuild().compression(params).build());
         }
         catch (ConfigurationException e)
@@ -1113,7 +1122,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public Descriptor newSSTableDescriptor(File directory)
     {
-        return newSSTableDescriptor(directory, SSTableFormat.Type.current().info.getLatestVersion(), SSTableFormat.Type.current());
+        return newSSTableDescriptor(directory, SSTableFormat.Type.current());
     }
 
     public Descriptor newSSTableDescriptor(File directory, SSTableFormat.Type format)

@@ -363,6 +363,12 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
         return new Builder(this, rowCount()).updateAllTimestamp(timestamp).build();
     }
 
+    @Override
+    public BTreePartitionUpdate withOnlyPresentColumns()
+    {
+        return new BTreePartitionUpdate(metadata, partitionKey, holder.withColumns(PartitionUpdate.presentColumns(this)), deletionInfo.mutableCopy(), false);
+    }
+
 
     /**
      * Builder for PartitionUpdates

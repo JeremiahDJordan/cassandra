@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -38,12 +39,15 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.RowCacheKey;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.BootStrapper;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -52,6 +56,7 @@ import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
@@ -95,6 +100,42 @@ public class ImportTest extends CQLTester
         importSSTables(SSTableImporter.Options.options(backupDir.toString()).copyData(true).build(), 10);
         // files are left there as they were just copied
         assertNotEquals(0, countFiles(backupDir));
+    }
+
+    @Test
+    public void testImportRefusesWhatApacheCassandra40CannotReadInCassandra4Mode() throws Throwable
+    {
+        createTable("create table %s (id int primary key, d int)");
+        execute("insert into %s (id, d) values (1, 1)");
+        try (WithProperties properties = new WithProperties(SSTableFormat.FORMAT_DEFAULT_PROP, SSTableFormat.Type.BIG.name))
+        {
+            flush();
+        }
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        Descriptor descriptor = sstables.iterator().next().descriptor;
+        assertEquals(SSTableFormat.Type.BIG, descriptor.formatType);
+        getCurrentColumnFamilyStore().clearUnsafe();
+        File backupDir = moveToBackupDir(sstables);
+
+        // a big sstable with a CRC32C digest
+        File digest = new File(backupDir, descriptor.fileFor(Component.DIGEST).name());
+        Files.move(digest.toPath(), new File(backupDir, descriptor.fileFor(Component.DIGEST_CRC32C).name()).toPath());
+        Path toc = new File(backupDir, descriptor.fileFor(Component.TOC).name()).toPath();
+        Files.write(toc, Files.readAllLines(toc).stream()
+                              .map(line -> line.equals(Component.DIGEST.name) ? Component.DIGEST_CRC32C.name : line)
+                              .collect(Collectors.toList()));
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            List<String> failedDirectories = importSSTables(SSTableImporter.Options.options(backupDir.toString()).build(), 0);
+            assertEquals(Collections.singletonList(backupDir.toString()), failedDirectories);
+            assertNotEquals(0, countFiles(backupDir));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     private File prepareBasicImporting() throws Throwable

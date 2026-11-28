@@ -32,6 +32,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
@@ -40,6 +41,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.io.sstable.Descriptor.TMP_EXT;
 
@@ -170,7 +172,7 @@ final class LogRecord
 
     public static LogRecord make(Type type, SSTable table)
     {
-        String absoluteTablePath = table.descriptor.baseFileUri() + Component.SEPARATOR;
+        String absoluteTablePath = recordPath(table.descriptor);
         return make(type, getExistingFiles(absoluteTablePath), table.getComponentSize(), absoluteTablePath);
     }
 
@@ -179,7 +181,7 @@ final class LogRecord
         // contains a mapping from sstable absolute path (everything up until the 'Data'/'Index'/etc part of the filename) to the sstable
         Map<String, SSTable> absolutePaths = new HashMap<>();
         for (SSTableReader table : tables)
-            absolutePaths.put(table.descriptor.baseFileUri() + Component.SEPARATOR, table);
+            absolutePaths.put(recordPath(table.descriptor), table);
 
         // maps sstable base file name to the actual files on disk
         Map<String, List<File>> existingFiles = getExistingFiles(absolutePaths.keySet());
@@ -192,6 +194,14 @@ final class LogRecord
             records.put(sstable, make(type, filesOnDisk, sstable.getComponentSize(), baseFileName));
         }
         return records;
+    }
+
+    private static String recordPath(Descriptor descriptor)
+    {
+        // Apache Cassandra 4.0 resolves only plain paths
+        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4)
+            return descriptor.baseFilename() + Component.SEPARATOR;
+        return descriptor.baseFileUri() + Component.SEPARATOR;
     }
 
     public LogRecord withExistingFiles(List<File> existingFiles)
@@ -360,32 +370,30 @@ final class LogRecord
      *
      * This method finds all files on disk beginning with any of the paths in absoluteFilePaths
      *
-     * @return a map from absoluteFilePath to actual file on disk.
+     * @return a map from absoluteFilePath, as given, to actual file on disk.
      */
     public static Map<String, List<File>> getExistingFiles(Set<String> absoluteFilePaths)
     {
         Map<String, List<File>> fileMap = new HashMap<>();
-        Map<File, TreeSet<String>> dirToFileNamePrefix = new HashMap<>();
+        // maps each directory's file name prefixes to the absoluteFilePath they come from, a path or a URI
+        Map<File, TreeMap<String, String>> dirToFileNamePrefix = new HashMap<>();
         for (String absolutePath : absoluteFilePaths)
         {
             File file = new File(PathUtils.getPath(absolutePath));
             File parent = file.parent();
             if (parent != null)
-                dirToFileNamePrefix.computeIfAbsent(parent, (k) -> new TreeSet<>()).add(file.name());
+                dirToFileNamePrefix.computeIfAbsent(parent, (k) -> new TreeMap<>()).put(file.name(), absolutePath);
         }
 
         BiPredicate<File, String> ff = (dir, name) -> {
-            TreeSet<String> dirSet = dirToFileNamePrefix.get(dir);
+            TreeMap<String, String> dirSet = dirToFileNamePrefix.get(dir);
             // if the set contains a prefix of the current file name, the file name we have here should sort directly
             // after the prefix in the tree set, which means we can use 'floor' to get the prefix (returns the largest
             // of the smaller strings in the set). Also note that the prefixes always end with '-' which means we won't
             // have "xy-1111-Data.db".startsWith("xy-11") below (we'd get "xy-1111-Data.db".startsWith("xy-11-"))
-            String baseName = dirSet.floor(name);
-            if (baseName != null && name.startsWith(baseName))
-            {
-                String absolutePath = dir.resolve(baseName).toUri().toString();
-                fileMap.computeIfAbsent(absolutePath, k -> new ArrayList<>()).add(dir.resolve(name));
-            }
+            Map.Entry<String, String> baseName = dirSet.floorEntry(name);
+            if (baseName != null && name.startsWith(baseName.getKey()))
+                fileMap.computeIfAbsent(baseName.getValue(), k -> new ArrayList<>()).add(dir.resolve(name));
             return false;
         };
 

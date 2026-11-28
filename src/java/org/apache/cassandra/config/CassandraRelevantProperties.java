@@ -852,6 +852,8 @@ public enum CassandraRelevantProperties
      */
     SYSTEM_KEY_DIRECTORY("cassandra.system_key_directory", "/etc/cassandra/conf"),
 
+    /** Directory with the Apache Cassandra dtest jar that mixed-cluster tests run their Apache nodes from. */
+    TEST_APACHE_DTEST_JAR_DIR("cassandra.test.apache_dtest_jar_dir"),
     TEST_INTERVAL_TREE_EXPENSIVE_CHECKS("cassandra.test.interval_tree_expensive_checks"),
     /**
      * Cache size for compression chunk offsets if BLOCK_CACHE is configured. By default, it uses 15% of max direct

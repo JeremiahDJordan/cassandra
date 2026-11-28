@@ -51,6 +51,75 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
+UPGRADING FROM APACHE CASSANDRA 4.0: STORAGE COMPATIBILITY MODE CASSANDRA_4
+===========================================================================
+
+In storage_compatibility_mode CASSANDRA_4 a node writes only what Apache Cassandra 4.0 reads (big `nb` sstables with
+integer generations, commit logs, hints, batches, Paxos state, schema, and its host ID, tokens and peers in
+system.local and the peers tables) and talks to its peers at messaging version 12, so Apache Cassandra 4.0 nodes can
+run in the cluster and every node can go back to Apache Cassandra 4.0.21 or later. It is tested against Apache
+Cassandra 4.0.21.
+    - Before the first DataStax node joins, the cluster must run Apache Cassandra 4.0.21 or later with its upgrade from
+      3.x finished, no SASI index, the same cdc_enabled on every node, and no DataStax node in it. Keep
+      enable_sasi_indexes: false (4.0.21's default) on the Apache nodes until the roll is done: a node checks the schema
+      it loads at startup and doesn't start in CASSANDRA_4 with a SASI index in it, but a SASI index created on an
+      Apache node later reaches a running node by a schema pull. A DataStax node that didn't start in CASSANDRA_4 first,
+      or that has run in NONE, doesn't start in CASSANDRA_4. Clusters that already mix Apache nodes with DataStax nodes
+      outside the mode aren't supported: finish their move to NONE.
+    - The path: roll the Apache nodes to DataStax in CASSANDRA_4, then to UPGRADING, then to NONE. While any node still
+      runs Apache or CASSANDRA_4, start new and replacement nodes in CASSANDRA_4 and don't start a node in NONE. On a
+      node that hasn't run in CASSANDRA_4, UPGRADING acts as NONE.
+    - The path ends when no node runs Apache or CASSANDRA_4 any more and every member's version is known.
+      DataStax-only features, DDL and schema columns then turn on cluster-wide, new sstables take the format of
+      -Dcassandra.sstable.format.default (BTI by default), tables created without a compaction take default_compaction
+      (UnifiedCompactionStrategy by default), existing tables keep theirs, and a node no longer starts in CASSANDRA_4. A
+      node in CASSANDRA_4 also doesn't start beside a DataStax peer above messaging version 12 that isn't in UPGRADING
+      after CASSANDRA_4. Finish streams and remove dead nodes before the last node at 12 moves.
+    - On the path, DDL that Apache 4.0 can't apply is refused, and coordinators in UPGRADING refuse all DDL while an
+      Apache node is in the cluster, or a member's mode isn't known yet: run it on a node in CASSANDRA_4 or an Apache
+      node. DataStax-only query features are unavailable. Java UDFs run under DataStax's sandbox, JavaScript UDFs fail
+      on DataStax coordinators, trigger classes must be on every node, and an ALTER of a table with a third-party
+      custom index runs only on an Apache node.
+    - A node in CASSANDRA_4 refuses settings that write what Apache can't read: sstable formats other than big,
+      checksums other than CRC32, flush_compression: adaptive, a custom compression selector, default_compaction, the
+      system_distributed replication overrides, enable_uuid_sstable_identifiers: true, commit log and hints
+      compressors Apache lacks, memtables other than skip-list and trie, and a -Dds.current_messaging_version other
+      than 12. In UPGRADING while the path is active, sstables are big `nb` and the default compaction is STCS whatever
+      -Dcassandra.sstable.format.default and default_compaction say, but the other settings apply and aren't refused:
+      keep -Dcassandra.sstable.checksums.type and -Dcassandra.sstable.compression.selector.class at their defaults, don't
+      set flush_compression to adaptive, and use only compressors Apache has, since a stream of the files the
+      other settings write is refused when it goes to a node at messaging version 12; and leave the DataStax-only
+      -Dcassandra.system_distributed_replication_per_dc and -Dcassandra.system_distributed_replication_dc_names unset.
+      While the path is active, `nodetool import` and `refresh` refuse sstables of a format other than big, with a
+      checksum other than CRC32 or no digest that names it, or with a compressor Apache lacks; the files they take get
+      new identifiers of the node's kind (UUIDs in UPGRADING unless enable_uuid_sstable_identifiers is false), and a
+      return to CASSANDRA_4 warns of UUID ones. CQLSSTableWriter doesn't read the mode: load its files with
+      sstableloader. CNDB extensions aren't for the mode.
+    - Don't start nodes on the path with -Dcassandra.start_gossip=false: `nodetool enablegossip` then doesn't
+      advertise the node's mode.
+    - Going back in place: a node that has run in UPGRADING first restarts in CASSANDRA_4, which warns at startup of
+      what keeps it from going back: sstables Apache can't read or without integer generations (run `nodetool
+      upgradesstables -a`), and hints, batches or Paxos state of DataStax versions not yet delivered, replayed or
+      purged (`nodetool truncatehints <peer>` deletes every hint for that peer, possibly the only copy of an ANY
+      write). Once a restart shows none, or for a node that has only run in CASSANDRA_4, `nodetool drain`, stop, and
+      install Apache 4.0.21 or later. Start from Apache's cassandra.yaml, keeping the cluster name, directories,
+      tokens and topology, encryption and cdc_enabled. Delete the saved caches directory, and start. Commit log
+      segments in DataStax's format (written outside CASSANDRA_4) that were kept after replay, archived or left in
+      cdc_raw, and snapshots and backups with UUID-named or BTI files can't be read by Apache. A node that has run in
+      NONE, or after the path ended, can't go back.
+    - When going back, make no schema changes while a node that is the only one at messaging version 12 (no other
+      live node in CASSANDRA_4 and no Apache node in the cluster) is restarted on Apache Cassandra 4.0: wait for
+      schema agreement before stopping it, and make no schema changes until it is back in the ring and schema
+      agreement is reached again. A schema change made while it is down is not sent to it when it restarts.
+      Restarting another node in CASSANDRA_4 first avoids this.
+    - Going back by replacement: bootstrap an Apache node, then decommission the DataStax node with hint transfer
+      enabled and schema changes paused, stopping writes first where a write may be on one replica only, and repair
+      afterwards. A decommission also sends the hints held for a node without our schema. Bootstrapping, replacing or
+      resetting the schema of an Apache node needs a live Apache or CASSANDRA_4 node with the current schema, so keep
+      one running throughout.
+    - Move every node to NONE before upgrading to DataStax 5.0. cassandra.yaml leaves storage_compatibility_mode
+      unset; if it sets NONE, set HCD_1 for the first start on DataStax 5.0.
+
 4.0.22
 ======
 
@@ -205,15 +274,14 @@ Upgrading
       IN as before.
     - SELECT queries using the parts of the WHERE and ORDER BY clauses that only DataStax supports, or that nodes on a
       messaging version below DS 10, such as Apache Cassandra 4.0 and 4.1 nodes, would evaluate differently or fail
-      to evaluate, are rejected with an InvalidRequestException while the query can contact such a node: the OR
-      operator (nested restrictions), NOT CONTAINS, NOT CONTAINS KEY and NOT LIKE, IN on a filtered or indexed
-      column, map entry comparisons other than = (e.g. m['a'] > 1), the : operator, restrictions that an analyzed index
-      evaluates (= on an analyzed index, CONTAINS and CONTAINS KEY on an analyzed collection index), ANN,
-      GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns. NOT IN and != are accepted, unless an analyzed
-      index evaluates them. A query can contact the nodes of the local datacenter at LOCAL_ONE, LOCAL_QUORUM and
-      LOCAL_SERIAL, and every node in the ring at the other consistency levels. Nodes known to be below DS 10 count,
-      and so do live nodes whose version isn't known yet. A read that still reaches such a node fails for that node.
-      Queries that only run locally, such as internal queries on non-system keyspaces, are rejected too.
+      to evaluate, are rejected with an InvalidRequestException while the node is on the upgrade path from Apache
+      Cassandra 4.0, or an Apache Cassandra 4.0 node or a node in storage_compatibility_mode CASSANDRA_4 is in the ring
+      (see above): the OR operator (nested restrictions), NOT CONTAINS, NOT CONTAINS KEY and NOT LIKE, IN on a filtered
+      or indexed column, map entry comparisons other than = (e.g. m['a'] > 1), the : operator, restrictions that an
+      analyzed index evaluates (= on an analyzed index, CONTAINS and CONTAINS KEY on an analyzed collection index),
+      ANN, GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns. NOT IN and != are accepted, unless an
+      analyzed index evaluates them. A read that still reaches a node below DS 10 fails for that node. Queries that
+      only run locally, such as internal queries on non-system keyspaces, are rejected too.
     - Existing tables with a duration where values are sorted (in a primary key column, or in the keys or elements of
       a non-frozen map or set) now always load, from `system_schema`, from a peer's schema and from sstable headers,
       and can be altered. Apache Cassandra creates such tables (e.g. `s set<frozen<tuple<duration, int>>>`), and so did

@@ -164,7 +164,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                     RowFilter.serializer.serializedSize(filter, APACHE_40);
                     assertThatThrownBy(() -> serialize(filter, APACHE_40)).as(query)
                                                                           .isInstanceOf(InvalidRequestException.class)
-                                                                          .hasMessageContaining(feature);
+                                                                          .hasMessageContaining(feature)
+                                                                          .hasMessageContaining("below DS 10");
                 }
             }
             catch (AssertionError e)

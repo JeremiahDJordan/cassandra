@@ -25,6 +25,7 @@ import java.util.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -48,6 +49,7 @@ import org.apache.cassandra.repair.messages.ValidationRequest;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.service.StorageService;
 
@@ -104,6 +106,12 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                 {
                     // error is logged in verifyCompactionsPendingThreshold
                     sendFailureResponse(message);
+                    return;
+                }
+                String refusal = CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean() ? null : ApacheUpgradePath.repairRefusal(message.from());
+                if (refusal != null)
+                {
+                    logErrorAndSendFailureResponse(String.format("Rejecting repair %s: %s", prepareMessage.parentRepairSession, refusal), message);
                     return;
                 }
 

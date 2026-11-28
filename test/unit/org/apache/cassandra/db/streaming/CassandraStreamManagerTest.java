@@ -49,7 +49,9 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -62,11 +64,13 @@ import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamConnectionFactory;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.UUIDGen;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
 import static org.apache.cassandra.service.ActiveRepairService.NO_PENDING_REPAIR;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class CassandraStreamManagerTest
 {
@@ -95,10 +99,15 @@ public class CassandraStreamManagerTest
 
     private static StreamSession session(UUID pendingRepair)
     {
+        return session("127.0.0.1", pendingRepair);
+    }
+
+    private static StreamSession session(String peer, UUID pendingRepair)
+    {
         try
         {
             return new StreamSession(StreamOperation.REPAIR,
-                                     InetAddressAndPort.getByName("127.0.0.1"),
+                                     InetAddressAndPort.getByName(peer),
                                      connectionFactory,
                                      false,
                                      0,
@@ -185,6 +194,36 @@ public class CassandraStreamManagerTest
 
         // a pending repair arg should only return sstables with the same pending repair id
         Assert.assertEquals(Sets.newHashSet(sstable2), selectReaders(pendingRepair));
+    }
+
+    @Test
+    public void testSSTablesApacheCannotReadNotStreamedOnApacheUpgradePath() throws Exception
+    {
+        cfs.disableAutoCompaction();
+        SSTableReader bti;
+        try (WithProperties properties = new WithProperties(SSTableFormat.FORMAT_DEFAULT_PROP, "bti"))
+        {
+            bti = createSSTable(() -> QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (k, v) VALUES (1, 1)", keyspace, table)));
+        }
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RangesAtEndpoint ranges = RangesAtEndpoint.toDummyList(Collections.singleton(new Range<>(partitioner.getMinimumToken(), partitioner.getMinimumToken())));
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            // a peer of unknown messaging version may run Apache Cassandra 4.0
+            assertThatThrownBy(() -> cfs.getStreamManager().createOutgoingStreams(session("127.0.0.2", NO_PENDING_REPAIR), ranges, NO_PENDING_REPAIR, PreviewKind.NONE))
+            .hasMessageContaining("Not streaming to /127.0.0.2:7012, which may run Apache Cassandra 4.0, sstables it can't read: " + bti.descriptor + " (format bti");
+
+            cfs.truncateBlocking();
+            SSTableReader big = createSSTable(() -> QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (k, v) VALUES (2, 2)", keyspace, table)));
+            Assert.assertEquals(Collections.singleton(big),
+                                sstablesFromStreams(cfs.getStreamManager().createOutgoingStreams(session("127.0.0.2", NO_PENDING_REPAIR), ranges, NO_PENDING_REPAIR, PreviewKind.NONE)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     @Test

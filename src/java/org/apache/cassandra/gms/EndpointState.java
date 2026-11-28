@@ -238,22 +238,14 @@ public class EndpointState
         return isAlive;
     }
 
-    @VisibleForTesting
-    public void markAlive()
+    void markAlive()
     {
-        boolean wasAlive = isAlive;
         isAlive = true;
-        if (!wasAlive)
-            PeerCheckCache.peersChanged();
     }
 
-    @VisibleForTesting
-    public void markDead()
+    void markDead()
     {
-        boolean wasAlive = isAlive;
         isAlive = false;
-        if (wasAlive)
-            PeerCheckCache.peersChanged();
     }
 
     public boolean isStateEmpty()
