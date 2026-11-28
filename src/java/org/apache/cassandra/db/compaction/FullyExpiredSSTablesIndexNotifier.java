@@ -19,6 +19,7 @@ package org.apache.cassandra.db.compaction;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -70,11 +71,13 @@ public final class FullyExpiredSSTablesIndexNotifier
      * @param fullyExpiredSSTables the fully expired SSTables that are about to be dropped
      * @param range the token range of the operation, or null for the whole SSTables
      * @param operationId the id of the operation that drops the SSTables, for logging
+     * @param isStopRequested checked before each partition; the SSTables are no longer read once it returns true
      */
     public static void notifyIndexes(CompactionRealm realm,
                                      Collection<? extends CompactionSSTable> fullyExpiredSSTables,
                                      @Nullable Range<Token> range,
-                                     TimeUUID operationId)
+                                     TimeUUID operationId,
+                                     BooleanSupplier isStopRequested)
     {
         if (fullyExpiredSSTables.isEmpty())
             return;
@@ -118,6 +121,9 @@ public final class FullyExpiredSSTablesIndexNotifier
                 {
                     while (scanner.hasNext())
                     {
+                        if (isStopRequested.getAsBoolean())
+                            return;
+
                         try (UnfilteredRowIterator partition = scanner.next();
                              WriteContext ctx = Keyspace.open(realm.metadata().keyspace).getWriteHandler().createContextForIndexing())
                         {

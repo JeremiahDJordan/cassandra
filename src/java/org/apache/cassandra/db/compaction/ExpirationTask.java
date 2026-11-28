@@ -37,7 +37,9 @@ public class ExpirationTask extends AbstractCompactionTask
     @Override
     protected void runMayThrow() throws Exception
     {
-        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, transaction.originals(), null, transaction.opId());
+        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, transaction.originals(), null, transaction.opId(), this::isAborted);
+        if (isAborted())
+            throw new CompactionInterruptedException(transaction.opId(), TableOperation.StopTrigger.NONE);
         transaction.obsoleteOriginals();
         transaction.prepareToCommit();
         transaction.commit();
