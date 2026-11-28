@@ -24,6 +24,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
@@ -70,7 +71,7 @@ public class ApacheTermType
         // Same as Apache's IndexTermType#calculateCapabilities
         this.composite = baseType instanceof CompositeType;
         this.frozen = !composite && !baseType.subTypes().isEmpty() && !baseType.isMultiCell();
-        this.literal = baseType instanceof StringType || baseType instanceof BooleanType || frozen || composite;
+        this.literal = baseType instanceof StringType || baseType instanceof BooleanType || baseType instanceof BytesType || frozen || composite;
         // Apache doesn't treat these as reversed (CASSANDRA-20100), and doesn't store them reversed either.
         boolean notReversed = baseType instanceof InetAddressType
                               || baseType instanceof IntegerType
