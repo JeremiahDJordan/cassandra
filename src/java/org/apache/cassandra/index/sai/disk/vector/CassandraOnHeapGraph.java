@@ -166,6 +166,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private final ExplicitThreadLocal<GraphSearcherAccessManager> searchers;
 
     private final boolean writeNvq;
+    // the version whose graph options and jvector file format the graph is built and written with
+    private final Version version;
 
     /**
      * @param forSearching if true, vectorsByKey will be initialized and populated with vectors as they are added
@@ -197,12 +199,13 @@ public class CassandraOnHeapGraph<T> implements Accountable
         vectorsByKey = forSearching ? new NonBlockingHashMap<>() : null;
         invalidVectorBehavior = forSearching ? InvalidVectorBehavior.FAIL : InvalidVectorBehavior.IGNORE;
 
-        int jvectorVersion = context.version().onDiskFormat().jvectorFileFormatVersion();
+        version = context.version();
+        int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         // Assume true until we observe otherwise.
         allVectorsAreUnitLength = true;
 
         // NVQ is only written during compaction to save on compute costs
-        writeNvq = JVectorVersionUtil.shouldWriteNVQ(dimension, context.version()) && !forSearching;
+        writeNvq = JVectorVersionUtil.shouldWriteNVQ(dimension, version) && !forSearching;
 
         // This is only a warning since it's not a fatal error to write without hierarchy
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
@@ -738,7 +741,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             SAICodecUtils.writeHeader(postingsOutput);
 
             // Write fused unless we don't meet some criteria (will be determined in the writePQ method)
-            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(perIndexComponents.version());
+            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
 
             // compute and write PQ
             long pqOffset = pqOutput.getFilePointer();
@@ -796,11 +799,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
     {
         var indexWriterBuilder = new OnDiskGraphIndexWriter.Builder(builder.getGraph(), indexFile.toPath())
             .withStartOffset(termsOffset)
-            .withVersion(context.version().onDiskFormat().jvectorFileFormatVersion())
+            .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
             .withMapper(ordinalMapper)
             .with(nvq != null ? new NVQ(nvq) : new InlineVectors(vectorValues.dimension()));
 
-        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(context.version()))
+        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(version))
             indexWriterBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
 
         return indexWriterBuilder.build();
@@ -921,18 +924,18 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
 
         var actualType = compressor == null ? CompressionType.NONE : preferredCompression.type;
-        writePqHeader(writer, allVectorsAreUnitLength, actualType, indexContext.version());
+        writePqHeader(writer, allVectorsAreUnitLength, actualType, version);
         if (actualType == CompressionType.NONE)
             return null;
 
         if (writeFusedPQ)
         {
-            compressor.write(writer, indexContext.version().onDiskFormat().jvectorFileFormatVersion());
+            compressor.write(writer, version.onDiskFormat().jvectorFileFormatVersion());
             return compressor;
         }
 
         // save (outside the synchronized block, this is io-bound not CPU)
-        cv.write(writer, indexContext.version().onDiskFormat().jvectorFileFormatVersion());
+        cv.write(writer, version.onDiskFormat().jvectorFileFormatVersion());
         return null; // Don't need compressor in this case
     }
 
