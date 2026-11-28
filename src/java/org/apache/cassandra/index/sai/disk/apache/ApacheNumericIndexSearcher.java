@@ -71,7 +71,7 @@ public class ApacheNumericIndexSearcher extends IndexSearcher
                                IndexContext indexContext) throws IOException
     {
         super(sstableContext.primaryKeyMapFactory(), perIndexFiles, segmentMetadata, indexContext);
-        this.termType = ApacheTermType.of(indexContext.getValidator());
+        this.termType = ApacheTermType.of(indexContext);
         this.perColumnEventListener = (QueryEventListener.BKDIndexEventListener) indexContext.getColumnQueryMetrics();
 
         long treePosition = segmentMetadata.componentMetadatas.get(IndexComponentType.BALANCED_TREE).root;

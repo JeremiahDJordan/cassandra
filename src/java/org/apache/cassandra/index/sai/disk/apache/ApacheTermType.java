@@ -32,6 +32,7 @@ import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -42,7 +43,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 /**
  * How Apache Cassandra 5.0 encodes the terms of an index (its {@code IndexTermType}), for the type of the indexed
  * values: the validator of our {@code IndexContext}, which is the same type Apache indexes (the column type, or the
- * type of the collection elements, keys, or entries for a non-frozen collection).
+ * type of the collection elements, keys, or entries). Apache Cassandra 6.0 indexes the elements, keys and entries of a
+ * frozen collection (CASSANDRA-18492) as frozen values, so as literals whatever their type.
  */
 public class ApacheTermType
 {
@@ -63,14 +65,17 @@ public class ApacheTermType
     private final boolean composite;
     private final boolean reversed;
 
-    private ApacheTermType(AbstractType<?> indexType)
+    private final boolean frozenCollectionElements;
+
+    private ApacheTermType(AbstractType<?> indexType, boolean frozenCollectionElements)
     {
         this.indexType = indexType;
+        this.frozenCollectionElements = frozenCollectionElements;
         AbstractType<?> baseType = indexType.unwrap();
 
         // Same as Apache's IndexTermType#calculateCapabilities
         this.composite = baseType instanceof CompositeType;
-        this.frozen = !composite && !baseType.subTypes().isEmpty() && !baseType.isMultiCell();
+        this.frozen = frozenCollectionElements || (!composite && !baseType.subTypes().isEmpty() && !baseType.isMultiCell());
         this.literal = baseType instanceof StringType || baseType instanceof BooleanType || baseType instanceof BytesType || frozen || composite;
         // Apache doesn't treat these as reversed (CASSANDRA-20100), and doesn't store them reversed either.
         boolean notReversed = baseType instanceof InetAddressType
@@ -82,7 +87,12 @@ public class ApacheTermType
 
     public static ApacheTermType of(AbstractType<?> indexType)
     {
-        return new ApacheTermType(indexType);
+        return new ApacheTermType(indexType, false);
+    }
+
+    public static ApacheTermType of(IndexContext context)
+    {
+        return new ApacheTermType(context.getValidator(), context.isFrozenCollectionElements());
     }
 
     public AbstractType<?> indexType()
@@ -131,6 +141,17 @@ public class ApacheTermType
         else if (frozen)
             return ByteSource.of(value, version);
         return indexType.asComparableBytes(value, version);
+    }
+
+    /**
+     * The term of a query value in a terms dictionary: that of the value as our indexes encode it (canonical, or as
+     * written, see Expression#withUncanonicalizedBounds), which Apache's terms are made of, except for the decimal
+     * elements of a frozen collection, which Apache encodes in its own way (see {@link #asIndexBytes}).
+     */
+    public ByteComparable asLiteralTerm(Expression.Value value)
+    {
+        boolean apacheEncoded = frozenCollectionElements && indexType.unwrap() instanceof DecimalType;
+        return asComparableBytes(apacheEncoded ? asIndexBytes(value.raw) : value.encoded);
     }
 
     /**

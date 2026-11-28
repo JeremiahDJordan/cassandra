@@ -23,6 +23,7 @@ Cassandra's `cassandra-5.0` branch at fb7f1b7aee (`blobs`: by its `cassandra-6.0
 | `collisions-skinny`, `collisions-skinny-spread` | `(pk blob PRIMARY KEY, a int, b int)` | `collisions_skinny_a`, `collisions_skinny_b`; three groups of six partition keys that share a token (Murmur3 collisions) and keys of other tokens between the groups: in one sstable, or spread over six with one key of each group in each |
 | `collisions-wide`, `collisions-wide-spread` | `(pk blob, ck int, s int static, a int, b int, PRIMARY KEY (pk, ck))` | `collisions_wide_s`, `collisions_wide_a`, `collisions_wide_b`; the keys of `collisions-skinny`, laid out the same way |
 | `blobs`    | `(pk int PRIMARY KEY, b blob, v int)` | `blobs_b`; three rows of each value, among them an empty blob and values with zero bytes, and a row without a value. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big), as Apache 5.0 has no indexes on blob columns |
+| `frozen-elements` | `(pk int, pl frozen<list<int>>, ck frozen<set<bigint>>, li frozen<list<int>>, sv frozen<set<varint>>, ld frozen<list<decimal>>, si frozen<set<inet>>, lu frozen<list<uuid>>, lt frozen<list<text>>, m frozen<map<int, text>>, fl frozen<list<int>>, v int, PRIMARY KEY ((pk, pl), ck)) WITH CLUSTERING ORDER BY (ck DESC)` | `fe_<column>`: values of the lists and sets, keys (`fe_mk`), values (`fe_mv`) and entries (`fe_me`) of `m`, full `fl` (CASSANDRA-18492). Apache writes all of them as terms dictionaries. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big), as Apache 5.0 has no such indexes |
 
 The several segments come from lowering `V1OnDiskFormat.SEGMENT_BUILD_MEMORY_LIMITER` while building the indexes of an
 existing sstable.
@@ -36,6 +37,7 @@ The `generator` directory has the source of the tests that wrote them, at the sa
 - `GenerateApacheSAITokenCollisionDataTest`: the `collisions-*` directories (the `-spread` sstables, then the one that
   compacts them);
 - `GenerateApacheSAIDataBlobsTest`: `blobs`, with Apache Cassandra 6.0;
+- `GenerateApacheSAIDataFrozenElementsTest`: `frozen-elements`, with Apache Cassandra 6.0;
 - `GenerateApacheSAIDataExtendedTest`: the others.
 
 To regenerate, copy them to `test/unit/org/apache/cassandra/index/sai/` of an Apache Cassandra 5.0 checkout (with the
@@ -50,3 +52,7 @@ isn't an independent check, since Apache still uses the `vi` index for those que
 `GenerateApacheSAIDataBlobsTest` runs the same way on an Apache Cassandra 6.0 checkout, with `/tmp/apache-blob-gen/`
 as its directory: the sstable goes to `<DIR>/apache-gen/blobs`, and what Apache returns for equality queries to
 `<DIR>/out/apachefixture-apache-6.0.txt`, committed as `generator/GenerateApacheSAIDataBlobsTest.apache-6.0-results.txt`.
+`GenerateApacheSAIDataFrozenElementsTest` runs the same way on an Apache Cassandra 6.0 checkout, with `-Dsai.out=<dir>`
+(an `out` subdirectory must exist): the sstable goes to `<dir>/apache-gen/frozen-elements`, and what Apache returns for
+its queries to `<dir>/out/apachefixture-apache-6.0.txt`, committed as
+`generator/GenerateApacheSAIDataFrozenElementsTest.apache-6.0-results.txt`.

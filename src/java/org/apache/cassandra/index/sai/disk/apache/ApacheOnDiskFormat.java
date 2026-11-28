@@ -227,7 +227,7 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
         // through its compatibility paths, and their postings have the CA layout.
         if (indexContext.isVector())
             return new V3VectorIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
-        return TypeUtil.isLiteral(indexContext.getValidator())
+        return ApacheTermType.of(indexContext).isLiteral()
                ? new ApacheLiteralIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext)
                : new ApacheNumericIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
     }
@@ -249,6 +249,14 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
     {
         // Apache writes a PartitionToSize component for skinny tables too, but doesn't list it in the TOC nor uses it.
         return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS : SKINNY_PER_SSTABLE_COMPONENTS;
+    }
+
+    @Override
+    public Set<IndexComponentType> perIndexComponentTypes(IndexContext indexContext)
+    {
+        if (indexContext.isVector())
+            return VECTOR_COMPONENTS;
+        return ApacheTermType.of(indexContext).isLiteral() ? LITERAL_COMPONENTS : NUMERIC_COMPONENTS;
     }
 
     @Override

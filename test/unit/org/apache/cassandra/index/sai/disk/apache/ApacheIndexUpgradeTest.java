@@ -39,6 +39,7 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -70,6 +71,7 @@ import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -85,6 +87,29 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
     private static final String BLOBS = "CREATE TABLE %s (pk int PRIMARY KEY, b blob, v int)";
     private static final String[] BLOB_VALUES = { "0x", "0x00", "0x0000", "0x00ff00", "0x01", "0x0100", "0x7437", "0xff",
                                                   "0xff00ff", "0x00000001", "0xfffe" };
+    private static final String FROZEN_ELEMENTS = "CREATE TABLE %s (pk int, pl frozen<list<int>>, ck frozen<set<bigint>>, " +
+                                                  "li frozen<list<int>>, sv frozen<set<varint>>, ld frozen<list<decimal>>, " +
+                                                  "si frozen<set<inet>>, lu frozen<list<uuid>>, lt frozen<list<text>>, " +
+                                                  "m frozen<map<int, text>>, fl frozen<list<int>>, v int, " +
+                                                  "PRIMARY KEY ((pk, pl), ck)) WITH CLUSTERING ORDER BY (ck DESC)";
+    private static final String[][] FROZEN_ELEMENTS_INDEXES = { { "fe_pl", "VALUES(pl)" }, { "fe_ck", "VALUES(ck)" },
+                                                                { "fe_li", "VALUES(li)" }, { "fe_sv", "VALUES(sv)" },
+                                                                { "fe_ld", "VALUES(ld)" }, { "fe_si", "VALUES(si)" },
+                                                                { "fe_lu", "VALUES(lu)" }, { "fe_lt", "VALUES(lt)" },
+                                                                { "fe_mk", "KEYS(m)" }, { "fe_mv", "VALUES(m)" },
+                                                                { "fe_me", "ENTRIES(m)" }, { "fe_fl", "FULL(fl)" } };
+    private static final String[] FROZEN_ELEMENTS_RESTRICTIONS = {
+        "pl CONTAINS -1", "pl CONTAINS 2", "ck CONTAINS -7", "ck CONTAINS 30", "ck CONTAINS 7",
+        "li CONTAINS -6", "li CONTAINS 0", "li CONTAINS 5", "li CONTAINS -2147483648", "li NOT CONTAINS 0",
+        "sv CONTAINS -6", "sv CONTAINS 3", "sv CONTAINS blobAsVarint(0x0003)", "sv CONTAINS 100000000000000000000",
+        "ld CONTAINS -2", "ld CONTAINS 1.0", "ld CONTAINS 1.00", "ld CONTAINS 0.5",
+        "si CONTAINS '127.0.0.3'", "si CONTAINS '::3'", "si CONTAINS '::ffff:127.0.0.4'",
+        "lu CONTAINS 00000000-0000-0000-0000-000000000001", "lu CONTAINS ffffffff-0000-0000-0000-000000000000",
+        "lt CONTAINS 't1'", "lt CONTAINS 'common'",
+        "m CONTAINS KEY -1", "m CONTAINS KEY 2", "m NOT CONTAINS KEY 2", "m CONTAINS 'v1'", "m CONTAINS 'neg'",
+        "m[-1] = 'neg'", "m[1] = 'v0'", "m[1] = 'v1'", "m[1] != 'v0'", "m[1] > 'v0'",
+        "fl = [-1, -5]", "fl = [1, -5]", "fl = [0, -5]"
+    };
 
     /**
      * Every type of index, checked against our rebuilt indexes, and against filtering the same data without indexes
@@ -600,6 +625,39 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
             ByteComparable term = ApacheOnDiskFormat.instance.encodeForTrie(bytes, BytesType.instance);
             assertThat(ApacheOnDiskFormat.instance.decodeFromTrie(term, BytesType.instance)).as(value).isEqualTo(bytes);
         }
+    }
+
+    /**
+     * Indexes on the values, keys and entries of frozen collections and a full index of a frozen list, written by Apache
+     * Cassandra 6.0 (CASSANDRA-18492), which writes all of them as terms dictionaries whatever the type of the elements:
+     * checked against our rebuilt indexes, and against filtering the same data without indexes.
+     */
+    @Test
+    public void testFrozenCollectionElements() throws Throwable
+    {
+        createTable(FROZEN_ELEMENTS);
+        disableCompaction();
+        // indexes on the elements of frozen collections are refused in the compatibility modes before 6.0
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            for (String[] index : FROZEN_ELEMENTS_INDEXES)
+                createIndex("CREATE INDEX " + index[0] + " ON %s(" + index[1] + ") USING 'sai'");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("frozen-elements");
+
+        List<String> queries = Arrays.stream(FROZEN_ELEMENTS_RESTRICTIONS)
+                                     .map(restriction -> "SELECT pk, v FROM %s WHERE " + restriction)
+                                     .collect(Collectors.toList());
+        String[] indexes = Arrays.stream(FROZEN_ELEMENTS_INDEXES).map(index -> index[0]).toArray(String[]::new);
+        Map<String, Object> results = assertSameResultsAfterRebuild(queries, indexes);
+        assertSameResultsAsUnindexed("frozen-elements", FROZEN_ELEMENTS, results);
     }
 
     /**
