@@ -1009,9 +1009,13 @@ public class IndexTermType
      * <p>
      *  For {@link BigInteger} values whose underlying byte array is less than
      *  16 bytes, the encoded value is sign extended.
+     * <p>
+     *  The byte array is the minimal one, without the redundant sign bytes the value may be
+     *  written with, so that all the serializations of a value have the same encoding.
      */
     public static ByteBuffer encodeBigInteger(ByteBuffer value)
     {
+        value = withoutRedundantSignBytes(value);
         int size = value.remaining();
         int position = value.hasArray() ? value.arrayOffset() + value.position() : value.position();
         byte[] bytes = new byte[BIG_INTEGER_APPROXIMATION_BYTES];
@@ -1037,6 +1041,29 @@ public class IndexTermType
         bytes[3] = (byte)(size & 0xff);
         bytes[0] ^= 0x80;
         return ByteBuffer.wrap(bytes);
+    }
+
+    /**
+     * Returns the given varint without its redundant leading sign bytes (0x0001 is 1, 0xFF80 is -128).
+     * A varint written minimally, as CQL literals and drivers do, is returned as it is.
+     */
+    private static ByteBuffer withoutRedundantSignBytes(ByteBuffer value)
+    {
+        int first = value.position();
+        while (value.limit() - first > 1)
+        {
+            byte b = value.get(first);
+            boolean nextIsNegative = (value.get(first + 1) & 0x80) != 0;
+            if ((b == 0 && !nextIsNegative) || (b == (byte) 0xFF && nextIsNegative))
+                first++;
+            else
+                break;
+        }
+        if (first == value.position())
+            return value;
+        ByteBuffer minimal = value.duplicate();
+        minimal.position(first);
+        return minimal;
     }
 
     public static ByteBuffer encodeDecimal(ByteBuffer value)
