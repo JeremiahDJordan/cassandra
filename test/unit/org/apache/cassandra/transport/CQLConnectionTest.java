@@ -481,7 +481,8 @@ public class CQLConnectionTest
         options.put(StartupMessage.COMPRESSION, "unknown");
         writeStartup(channel, options);
 
-        assertFalse(channel.isOpen());
+        // a rejected STARTUP leaves the connection open for another STARTUP
+        assertTrue(channel.isOpen());
         assertReleased(peer, allocator);
     }
 
