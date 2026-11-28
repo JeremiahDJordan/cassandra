@@ -1,4 +1,5 @@
 5.0.10
+ * Fix IllegalStateException "complete already" when a repair prepare message times out or is answered after the prepare phase has failed (CASSANDRA-XXXXX)
  * Assorted fixes for SAI replica reconciliation with multi-cell collections and range tombstones (CASSANDRA-21897)
  * Harden client STARTUP options (CASSANDRA-21755)
  * Assorted fixes for post-filtering on collection elements and inet columns (CASSANDRA-21863)
