@@ -135,10 +135,7 @@ public class CQLSSTableWriterConcurrencyTest extends CQLTester
         }
 
         pool.shutdown();
-        if (!pool.awaitTermination(1, TimeUnit.MINUTES))
-        {
-            LOGGER.warn("Unable to close executor pool after 1 minute");
-        }
+        assertThat(pool.awaitTermination(1, TimeUnit.MINUTES)).as("all schema changes finished").isTrue();
         assertThat(errorCount.get()).isEqualTo(0);
     }
 
