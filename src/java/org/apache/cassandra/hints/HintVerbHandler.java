@@ -88,7 +88,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             }
 
             NoSpamLogger.log(logger,
-                             NoSpamLogger.Level.WARN,
+                             NoSpamLogger.Level.INFO,
                              1,
                              TimeUnit.SECONDS,
                              "Failed to decode and apply a hint for {}: {} - table with id {} is unknown; the hint's updates of other tables, if any, are lost",

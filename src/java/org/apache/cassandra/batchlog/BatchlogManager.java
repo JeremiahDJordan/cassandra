@@ -619,10 +619,11 @@ public class BatchlogManager implements BatchlogManagerMBean
             }
 
             if (skipped > 0)
-                logger.warn("Skipped {} mutation(s) of batch {} for unknown tables, such as the table with id {}; their updates of other tables, if any, are lost",
-                            skipped,
-                            id,
-                            unknownTableId);
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Skipped {} mutation(s) of batch {} for unknown tables, such as the table with id {}; their updates of other tables, if any, are lost",
+                                 skipped,
+                                 id,
+                                 unknownTableId);
 
             return ret;
         }
