@@ -488,7 +488,7 @@ public class CQLConnectionTest
     private static EmbeddedChannel initialChannel(InetAddress peer, ChannelHandler... outbound)
     {
         // handling the STARTUP records client metrics
-        ClientMetrics.instance.init(Collections.emptyList());
+        ClientMetrics.instance.init(null);
         EmbeddedChannel channel = new EmbeddedChannel()
         {
             @Override
