@@ -61,6 +61,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.MockMessagingService;
+import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -69,6 +71,7 @@ import org.apache.cassandra.utils.CassandraGenerators;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
+import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -244,6 +247,128 @@ public class GossiperTest
             Gossiper.instance.endpointStateMap.clear();
             if (stateChangeListener != null)
                 Gossiper.instance.unregister(stateChangeListener);
+        }
+    }
+
+    @Test
+    public void testShutdownStateNotMarkedAliveByEcho() throws Exception
+    {
+        VersionedValue.VersionedValueFactory valueFactory =
+            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
+        InetAddressAndPort remoteHostAddress = hosts.get(1);
+        int generation = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress).getHeartBeatState().getGeneration();
+
+        // the endpoint shuts down while the echo to its newer generation is in flight
+        MockMessagingSpy echoes = MockMessagingService.when(verb(Verb.ECHO_REQ)).respond((request, to) -> {
+            EndpointState proposedRemoteState = new EndpointState(new HeartBeatState(generation + 1));
+            proposedRemoteState.addApplicationState(ApplicationState.STATUS_WITH_PORT, valueFactory.shutdown(true));
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, proposedRemoteState)));
+            return request.emptyResponse();
+        });
+        try
+        {
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, new EndpointState(new HeartBeatState(generation + 1))));
+
+            Util.spinAssertEquals(1, echoes::mockedMessageResponses);
+            assertFalse(FailureDetector.instance.isAlive(remoteHostAddress));
+        }
+        finally
+        {
+            MockMessagingService.cleanup();
+            Gossiper.instance.clearUnsafe();
+        }
+    }
+
+    @Test
+    public void testShutdownStateFromPeerMarksDead() throws Exception
+    {
+        VersionedValue.VersionedValueFactory valueFactory =
+            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            int generation = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress).getHeartBeatState().getGeneration();
+            assertTrue(FailureDetector.instance.isAlive(remoteHostAddress));
+
+            // the endpoint's shutdown in its current generation, gossiped by another node
+            EndpointState proposedRemoteState = new EndpointState(new HeartBeatState(generation));
+            proposedRemoteState.addApplicationState(ApplicationState.STATUS_WITH_PORT, valueFactory.shutdown(true));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, proposedRemoteState));
+
+            assertFalse(FailureDetector.instance.isAlive(remoteHostAddress));
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+        }
+    }
+
+    @Test
+    public void testNewerGenerationShutdownStateMarksDead() throws Exception
+    {
+        VersionedValue.VersionedValueFactory valueFactory =
+            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            EndpointState localState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            Gossiper.instance.realMarkAlive(remoteHostAddress, localState);
+
+            EndpointState proposedRemoteState = new EndpointState(new HeartBeatState(localState.getHeartBeatState().getGeneration() + 1));
+            proposedRemoteState.addApplicationState(ApplicationState.STATUS_WITH_PORT, valueFactory.shutdown(true));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, proposedRemoteState));
+
+            assertFalse(Gossiper.instance.getLiveMembers().contains(remoteHostAddress));
+            assertTrue(Gossiper.instance.getUnreachableMembers().contains(remoteHostAddress));
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+        }
+    }
+
+    @Test
+    public void testShutdownStateWhileEchoPendingMarksDead() throws Exception
+    {
+        VersionedValue.VersionedValueFactory valueFactory =
+            new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        for (InetAddressAndPort host : hosts)
+            ClusterMetadataTestHelper.register(host);
+        MockMessagingService.when(verb(Verb.ECHO_REQ)).dontReply();
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            EndpointState localState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+            Gossiper.instance.realMarkAlive(remoteHostAddress, localState);
+            int generation = localState.getHeartBeatState().getGeneration() + 1;
+
+            // a newer generation whose echo isn't answered yet, then its shutdown
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, new EndpointState(new HeartBeatState(generation))));
+            EndpointState proposedRemoteState = new EndpointState(new HeartBeatState(generation));
+            proposedRemoteState.addApplicationState(ApplicationState.STATUS_WITH_PORT, valueFactory.shutdown(true));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(remoteHostAddress, proposedRemoteState));
+
+            assertFalse(Gossiper.instance.getLiveMembers().contains(remoteHostAddress));
+            assertTrue(Gossiper.instance.getUnreachableMembers().contains(remoteHostAddress));
+        }
+        finally
+        {
+            MockMessagingService.cleanup();
+            Gossiper.instance.clearUnsafe();
         }
     }
 
