@@ -25,7 +25,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -39,8 +38,6 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.cql3.QueryOptions;
-import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -617,18 +614,6 @@ public interface Index
      *         the index was used to narrow the initial result set
      */
     RowFilter getPostIndexQueryFilter(RowFilter filter);
-
-    /**
-     * Return a comparator that reorders query result before sending to client
-     *
-     * @param restriction restriction that requires current index
-     * @param options query options
-     * @return a comparator for post-query ordering; or null if not supported
-     */
-    default Comparator<ByteBuffer> getPostQueryOrdering(Restriction restriction, QueryOptions options)
-    {
-        return null;
-    }
 
     /**
      * Return an estimate of the number of results this index is expected to return for any given
