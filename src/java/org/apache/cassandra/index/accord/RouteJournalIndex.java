@@ -200,7 +200,9 @@ public class RouteJournalIndex implements Index, INotificationConsumer
     @Override
     public Set<Component> getComponents()
     {
-        return Collections.singleton(type.getSingleton());
+        // the AccordRoute component names no file: the files of the index are registered on the sstable when they are
+        // complete (see RouteIndexFormat)
+        return Collections.emptySet();
     }
 
     @Override

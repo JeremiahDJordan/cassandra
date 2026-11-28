@@ -132,8 +132,7 @@ public class SingletonIndexGroup implements Index.Group
     @Override
     public Set<Component> componentsForNewSSTable()
     {
-        // A non-SAI index registers the components it writes on the sstable itself (see RouteIndexFormat)
-        return Collections.emptySet();
+        return delegate.getComponents();
     }
 
     @Override

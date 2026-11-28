@@ -20,6 +20,9 @@
  */
 package org.apache.cassandra.index;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -41,6 +44,7 @@ import java.util.stream.Collectors;
 import com.datastax.driver.core.exceptions.QueryValidationException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
@@ -92,10 +96,15 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.snapshot.SnapshotOptions;
+import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -1655,6 +1664,90 @@ public class CustomIndexTest extends CQLTester
                 public void complete(SSTable sstable)
                 {
                     completeFlushCalls.incrementAndGet();
+                }
+            };
+        }
+    }
+
+    /**
+     * The components an index that has no group of its own declares are components of the sstables it writes them for:
+     * listed in their TOC, and in their snapshots.
+     */
+    @Test
+    public void testIndexComponents() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v) USING '%s'", IndexWithComponent.class.getName()));
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertTrue(sstable.descriptor.fileFor(IndexWithComponent.COMPONENT).exists());
+        assertTrue(TOCComponent.loadTOC(sstable.descriptor).contains(IndexWithComponent.COMPONENT));
+        assertTrue(sstable.components().contains(IndexWithComponent.COMPONENT));
+
+        TableSnapshot snapshot = SnapshotManager.instance.takeSnapshot(SnapshotOptions.userSnapshot("components", cfs.getKeyspaceTableName())).iterator().next();
+        Set<String> snapshotFiles = new HashSet<>();
+        for (File directory : snapshot.getDirectories())
+            Arrays.stream(directory.tryList()).map(File::name).forEach(snapshotFiles::add);
+        assertTrue(snapshotFiles.contains(sstable.descriptor.fileFor(IndexWithComponent.COMPONENT).name()));
+    }
+
+    /**
+     * A {@link StubIndex} that writes a file of its own for each sstable.
+     */
+    public static final class IndexWithComponent extends StubIndex
+    {
+        static final Component COMPONENT = Component.Type.createSingleton("TestIndexComponent", "TestIndexComponent.db", true, null).getSingleton();
+
+        public IndexWithComponent(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Set<Component> getComponents()
+        {
+            return Collections.singleton(COMPONENT);
+        }
+
+        @Override
+        public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn)
+        {
+            return new SSTableFlushObserver()
+            {
+                @Override
+                public void begin()
+                {
+                }
+
+                @Override
+                public void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI)
+                {
+                }
+
+                @Override
+                public void staticRow(Row staticRow)
+                {
+                }
+
+                @Override
+                public void nextUnfilteredCluster(Unfiltered unfiltered)
+                {
+                }
+
+                @Override
+                public void complete(SSTable sstable)
+                {
+                    try
+                    {
+                        Files.write(descriptor.fileFor(COMPONENT).toPath(), new byte[]{ 1 });
+                    }
+                    catch (IOException e)
+                    {
+                        throw new UncheckedIOException(e);
+                    }
                 }
             };
         }
