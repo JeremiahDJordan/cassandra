@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import org.junit.Test;
 
@@ -34,6 +35,8 @@ import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.FunctionResolver;
 import org.apache.cassandra.cql3.functions.ScalarFunction;
+import org.apache.cassandra.cql3.functions.UDAggregate;
+import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -45,7 +48,9 @@ import org.apache.cassandra.tcm.serialization.Version;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests serialization and deserialization of schema metadata (keyspace, table, type, field)
@@ -290,7 +295,47 @@ public class SchemaMetadataSerializationTest
         assertEquals("", deserializedType.securityLabel);
     }
 
+    @Test
+    public void testUserFunctionsSerialization() throws IOException
+    {
+        UserFunctions original = functionsWithDeterminism();
+        UserFunctions deserialized = serializeAndDeserializeFunctions(original, Version.DS_1);
+
+        assertEquals(original, deserialized);
+        UDFunction monotonicOn = (UDFunction) deserialized.get(new FunctionName(KEYSPACE, "f_monotonic_on")).iterator().next();
+        assertEquals(Collections.singletonList(ColumnIdentifier.getInterned("input", true)), monotonicOn.monotonicOn());
+        assertTrue(((UDAggregate) deserialized.get(new FunctionName(KEYSPACE, "a_sum")).iterator().next()).isDeterministic());
+    }
+
+    @Test
+    public void testUserFunctionsSerializationV10() throws IOException
+    {
+        UserFunctions deserialized = serializeAndDeserializeFunctions(functionsWithDeterminism(), Version.V10);
+
+        for (UDFunction function : deserialized.udfs().collect(Collectors.toList()))
+        {
+            assertFalse(function.isDeterministic());
+            assertFalse(function.isMonotonic());
+            assertTrue(function.monotonicOn().isEmpty());
+        }
+        assertFalse(((UDAggregate) deserialized.get(new FunctionName(KEYSPACE, "a_sum")).iterator().next()).isDeterministic());
+    }
+
     // Helper methods for creating test objects
+
+    private static UserFunctions functionsWithDeterminism()
+    {
+        List<ColumnIdentifier> arguments = Arrays.asList(ColumnIdentifier.getInterned("state", true), ColumnIdentifier.getInterned("input", true));
+        List<AbstractType<?>> argumentTypes = Arrays.asList(Int32Type.instance, Int32Type.instance);
+        UDFunction monotonic = UDFunction.create(new FunctionName(KEYSPACE, "f_monotonic"), arguments, argumentTypes, Int32Type.instance,
+                                                 true, "java", "return input;", true, true, Collections.emptyList());
+        UDFunction monotonicOn = UDFunction.create(new FunctionName(KEYSPACE, "f_monotonic_on"), arguments, argumentTypes, Int32Type.instance,
+                                                   true, "java", "return input;", false, false, Collections.singletonList(arguments.get(1)));
+        UDAggregate aggregate = UDAggregate.create(Collections.singletonList(monotonic), new FunctionName(KEYSPACE, "a_sum"),
+                                                   Collections.singletonList(Int32Type.instance), Int32Type.instance,
+                                                   monotonic.name(), null, Int32Type.instance, Int32Type.instance.decompose(0), true);
+        return UserFunctions.builder().add(monotonic, monotonicOn, aggregate).build();
+    }
 
     private TableMetadata createSimpleTable(String name, String comment, String securityLabel)
     {
@@ -367,6 +412,16 @@ public class SchemaMetadataSerializationTest
 
         DataInputBuffer in = new DataInputBuffer(out.toByteArray());
         return KeyspaceMetadata.serializer.deserialize(in, Version.V8);
+    }
+
+    private static UserFunctions serializeAndDeserializeFunctions(UserFunctions original, Version version) throws IOException
+    {
+        DataOutputBuffer out = new DataOutputBuffer();
+        UserFunctions.serializer.serialize(original, out, version);
+        assertEquals(out.getLength(), UserFunctions.serializer.serializedSize(original, version));
+
+        DataInputBuffer in = new DataInputBuffer(out.toByteArray());
+        return UserFunctions.serializer.deserialize(in, Types.none(), version);
     }
 
     private ColumnMetadata serializeAndDeserializeColumn(ColumnMetadata original) throws IOException

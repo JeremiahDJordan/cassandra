@@ -846,6 +846,15 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             out.writeInt(t.argumentsList().size());
             for (String type : t.argumentsList())
                 out.writeUTF(type);
+
+            if (version.isAtLeast(Version.DS_1))
+            {
+                out.writeBoolean(t.isDeterministic());
+                out.writeBoolean(t.isMonotonic());
+                out.writeInt(t.monotonicOn().size());
+                for (ColumnIdentifier argument : t.monotonicOn())
+                    out.writeUTF(bbToString(argument.bytes));
+            }
         }
 
         public UDFunction deserialize(DataInputPlus in, Types types, Version version) throws IOException
@@ -867,7 +876,20 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             for (int i = 0; i < argumentTypeCount; i++)
                 argTypes.add(CQLTypeParser.parse(keyspace, in.readUTF(), types).udfType());
 
-            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body, false, false, Collections.emptyList());
+            boolean deterministic = false;
+            boolean monotonic = false;
+            List<ColumnIdentifier> monotonicOn = Collections.emptyList();
+            if (version.isAtLeast(Version.DS_1))
+            {
+                deterministic = in.readBoolean();
+                monotonic = in.readBoolean();
+                int monotonicOnCount = in.readInt();
+                monotonicOn = new ArrayList<>(monotonicOnCount);
+                for (int i = 0; i < monotonicOnCount; i++)
+                    monotonicOn.add(new ColumnIdentifier(in.readUTF(), true));
+            }
+
+            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body, deterministic, monotonic, monotonicOn);
         }
 
         public long serializedSize(UDFunction t, Version version)
@@ -886,6 +908,15 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             size += sizeof(t.argumentsList().size());
             for (String type : t.argumentsList())
                 size += sizeof(type);
+
+            if (version.isAtLeast(Version.DS_1))
+            {
+                size += sizeof(t.isDeterministic());
+                size += sizeof(t.isMonotonic());
+                size += sizeof(t.monotonicOn().size());
+                for (ColumnIdentifier argument : t.monotonicOn())
+                    size += sizeof(bbToString(argument.bytes));
+            }
             return size;
         }
     }
