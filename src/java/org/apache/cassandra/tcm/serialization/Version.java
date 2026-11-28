@@ -89,6 +89,14 @@ public enum Version
      */
     V10(10),
 
+    /**
+     * V10's layout and DataStax-only fields, written only when every node is DataStax. DataStax versions are
+     * {@code 1000 * level + baseline}: the baseline is the Apache version whose layout they extend, and their fields
+     * follow every Apache field of the same record.
+     *  - DETERMINISTIC and MONOTONIC of functions and aggregates
+     */
+    DS_1(1010),
+
     UNKNOWN(Integer.MAX_VALUE);
 
     /**
@@ -132,24 +140,65 @@ public enum Version
         return version == other.version;
     }
 
-    public boolean isAtLeast(Version other)
+    /**
+     * The Apache version whose layout the given version extends.
+     */
+    public static int apacheBaseline(int version)
     {
-        return version >= other.version;
+        return version % 1000;
     }
 
+    /**
+     * The DataStax level of the given version, 0 for Apache versions.
+     */
+    public static int dataStaxLevel(int version)
+    {
+        return version / 1000;
+    }
+
+    /**
+     * Whether {@code version} has the layout and features of {@code required}. Following the axis of
+     * {@code required}: against an Apache version the Apache baselines are compared, against a DataStax version the
+     * DataStax levels, never the raw versions. So {@link #DS_1} has those of {@link #V10}, but not those of a later
+     * Apache version, and an Apache version never has those of a DataStax one. This is not an ordering: a version
+     * can lack the features of another that lacks its own.
+     */
+    public static boolean isAtLeast(int version, int required)
+    {
+        return dataStaxLevel(required) == 0
+               ? apacheBaseline(version) >= apacheBaseline(required)
+               : dataStaxLevel(version) >= dataStaxLevel(required);
+    }
+
+    /**
+     * @see #isAtLeast(int, int)
+     */
+    public boolean isAtLeast(Version other)
+    {
+        return isAtLeast(version, other.version);
+    }
+
+    /**
+     * Whether {@code version} has the layout and features of this version.
+     */
     public boolean isEqualOrBefore(Version version)
     {
-        return this.version <= version.version;
+        return version.isAtLeast(this);
     }
 
     public boolean isBefore(Version other)
     {
-        return version < other.version;
+        return !isAtLeast(other);
     }
 
+    /**
+     * Whether this version is later than {@code other} on the axis of {@code other} (see {@link #isAtLeast(int, int)}).
+     */
     public boolean isAfter(Version other)
     {
-        return version > other.version;
+        return dataStaxLevel(other.version) == 0
+               ? apacheBaseline(version) > apacheBaseline(other.version)
+               : dataStaxLevel(version) > dataStaxLevel(other.version);
     }
 
     public static Version fromInt(int i)

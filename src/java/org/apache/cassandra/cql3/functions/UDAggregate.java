@@ -446,6 +446,8 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             out.writeBoolean(t.initialCondition() != null);
             if (t.initialCondition() != null)
                 ByteBufferUtil.writeWithShortLength(t.initialCondition(), out);
+            if (version.isAtLeast(Version.DS_1))
+                out.writeBoolean(t.isDeterministic());
         }
 
         public UDAggregate deserialize(DataInputPlus in, Types types, Collection<UDFunction> functions, Version version) throws IOException
@@ -468,7 +470,8 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             ByteBuffer initCond = null;
             if (hasInitialCondition)
                 initCond = ByteBufferUtil.readWithShortLength(in);
-            return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond, false);
+            boolean deterministic = version.isAtLeast(Version.DS_1) && in.readBoolean();
+            return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond, deterministic);
         }
 
         public long serializedSize(UDAggregate t, Version version)
@@ -488,6 +491,8 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             size += sizeof(t.initialCondition() != null);
             if (t.initialCondition() != null)
                 size += ByteBufferUtil.serializedSizeWithShortLength(t.initialCondition());
+            if (version.isAtLeast(Version.DS_1))
+                size += sizeof(t.isDeterministic());
             return size;
         }
     }
