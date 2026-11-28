@@ -540,6 +540,106 @@ public class LogTransactionTest extends AbstractTransactionalTest
     }
 
     @Test
+    public void testRemoveUnfinishedLeftovers_commit_indexComponentOlderThanTOC() throws Throwable
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+        SSTableReader sstableOld1 = sstable(dataFolder, cfs, 0, 128);
+        SSTableReader sstableOld2 = sstable(dataFolder, cfs, 1, 128);
+        SSTableReader sstableNew = sstable(dataFolder, cfs, 2, 128);
+
+        // an index component older than the TOC, as after an index build or after one of several indexes is dropped
+        Descriptor desc = sstableOld1.descriptor;
+        File indexFile = desc.fileFor(Component.parse("SAI+aa+GroupComplete.db", desc.getFormat()));
+        assertTrue(indexFile.createFileIfNotExists());
+        long now = System.currentTimeMillis();
+        for (String path : sstableOld1.getAllFilePaths())
+            assertTrue(new File(path).trySetLastModified(now - 20000));
+        assertTrue(indexFile.trySetLastModified(now - 10000));
+        assertTrue(desc.fileFor(Components.TOC).trySetLastModified(now - 5000));
+
+        LogTransaction log = new LogTransaction(OperationType.COMPACTION);
+        assertNotNull(log);
+
+        log.trackNew(sstableNew);
+        LogTransaction.SSTableTidier tidier1 = log.obsoleted(sstableOld1);
+        LogTransaction.SSTableTidier tidier2 = log.obsoleted(sstableOld2);
+        log.txnFile().commit();
+
+        // the first old sstable is released and deleted, the second one is still referenced
+        tidier1.run();
+
+        sstableNew.selfRef().release();
+        sstableOld1.selfRef().release();
+        sstableOld2.selfRef().release();
+
+        // normally called at startup
+        assertTrue(LogTransaction.removeUnfinishedLeftovers(cfs.metadata()));
+        assertFiles(dataFolder.path(), new HashSet<>(sstableNew.getAllFilePaths()));
+
+        // complete the transaction to avoid LEAK errors
+        tidier2.run();
+        assertNull(log.complete(null));
+    }
+
+    @Test
+    public void testPartialDeletesWithIndexComponentLeaveRemoveRecordValid() throws Throwable
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+        int deletesBeforeCrash = 0;
+        int numFiles;
+
+        // simulate a crash after each possible number of deleted files, including none and all of them
+        do
+        {
+            SSTableReader sstable = sstable(dataFolder, cfs, deletesBeforeCrash, 128);
+            Descriptor desc = sstable.descriptor;
+            File indexFile = desc.fileFor(Component.parse("SAI+aa+GroupComplete.db", desc.getFormat()));
+            assertTrue(indexFile.createFileIfNotExists());
+            long now = System.currentTimeMillis();
+            for (String path : sstable.getAllFilePaths())
+                assertTrue(new File(path).trySetLastModified(now - 20000));
+            assertTrue(indexFile.trySetLastModified(now - 10000));
+            assertTrue(desc.fileFor(Components.TOC).trySetLastModified(now - 5000));
+
+            LogRecord record = LogRecord.make(LogRecord.Type.REMOVE, sstable);
+            numFiles = record.files.size();
+            AtomicInteger remainingDeletes = new AtomicInteger(deletesBeforeCrash);
+            List<File> crashingFiles = record.files.stream().map(file -> new File(file.toPath())
+            {
+                @Override
+                public void deleteIfExists()
+                {
+                    if (remainingDeletes.getAndDecrement() <= 0)
+                        throw new RuntimeException("simulated crash while deleting " + file);
+                    file.deleteIfExists();
+                }
+            }).collect(Collectors.toList());
+            boolean crashed = false;
+            try
+            {
+                LogTransaction.deleteOldestFirst(crashingFiles);
+            }
+            catch (RuntimeException e)
+            {
+                crashed = true;
+            }
+            assertEquals(deletesBeforeCrash < numFiles, crashed);
+
+            List<File> remaining = LogRecord.getExistingFiles(record.absolutePath.get());
+            assertEquals(numFiles - deletesBeforeCrash, remaining.size());
+            LogFile.verifyRecord(record, remaining);
+            assertFalse("record is corrupt after deleting " + deletesBeforeCrash + " of " + numFiles + " files: " + record.status.error,
+                        record.status.hasError());
+
+            sstable.selfRef().release();
+            LogTransaction.deleteOldestFirst(remaining);
+        }
+        while (++deletesBeforeCrash <= numFiles);
+    }
+
+    @Test
     public void testRemoveUnfinishedLeftovers_commit_multipleFolders() throws Throwable
     {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
