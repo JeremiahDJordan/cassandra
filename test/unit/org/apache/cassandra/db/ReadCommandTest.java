@@ -61,9 +61,13 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
@@ -84,6 +88,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.consistent.LocalSessionAccessor;
 import org.apache.cassandra.schema.CachingParams;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
@@ -292,6 +297,46 @@ public class ReadCommandTest
                                     metadata14);
 
         LocalSessionAccessor.startup();
+    }
+
+    /**
+     * A read counts a tombstone for each cell of a row that isn't live, or one for a row without such cells or live data
+     * whose primary key liveness isn't live and that has a deletion, in B-tree and trie rows.
+     */
+    @Test
+    public void testCountedTombstones()
+    {
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, CF2);
+        ColumnMetadata a = metadata.getColumn(ByteBufferUtil.bytes("a"));
+        ColumnMetadata b = metadata.getColumn(ByteBufferUtil.bytes("b"));
+        long now = FBUtilities.nowInSeconds();
+        long timestamp = now * 1000000;
+        ByteBuffer value = ByteBufferUtil.bytes("v");
+        Cell<?> live = BufferCell.live(a, timestamp, value);
+        Cell<?> tombstone = BufferCell.tombstone(b, timestamp, now);
+        Cell<?> expired = BufferCell.expiring(b, timestamp, 10, now - 20, value);
+        Cell<?> expiring = BufferCell.expiring(b, timestamp, 100, now, value);
+
+        assertCountedTombstones(0, metadata, now, LivenessInfo.create(timestamp), DeletionTime.LIVE, live, expiring);
+        assertCountedTombstones(1, metadata, now, LivenessInfo.create(timestamp), DeletionTime.LIVE, live, tombstone);
+        assertCountedTombstones(1, metadata, now, LivenessInfo.EMPTY, DeletionTime.LIVE, live, expired);
+        assertCountedTombstones(1, metadata, now, LivenessInfo.EMPTY, DeletionTime.build(timestamp, now));
+        assertCountedTombstones(1, metadata, now, LivenessInfo.expiring(timestamp, 10, now - 20), DeletionTime.LIVE);
+        assertCountedTombstones(0, metadata, now, LivenessInfo.expiring(timestamp, 10, now - 20), DeletionTime.LIVE, live);
+        assertCountedTombstones(0, metadata, now, LivenessInfo.expiring(timestamp, 100, now), DeletionTime.LIVE);
+    }
+
+    private static void assertCountedTombstones(int expected, TableMetadata metadata, long now, LivenessInfo liveness, DeletionTime deletion, Cell<?>... cells)
+    {
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.make(ByteBufferUtil.bytes("c")));
+        builder.addPrimaryKeyLivenessInfo(liveness);
+        builder.addRowDeletion(Row.Deletion.regular(deletion));
+        for (Cell<?> cell : cells)
+            builder.addCell(cell);
+        Row row = builder.build();
+        assertEquals(expected, ReadCommand.countedTombstones(row, now, false));
+        assertEquals(expected, ReadCommand.countedTombstones(TrieBackedRow.from(metadata, row), now, false));
     }
 
     @Test
