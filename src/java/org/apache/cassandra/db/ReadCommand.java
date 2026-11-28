@@ -2080,7 +2080,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             ColumnFilter columnFilter = ColumnFilter.serializer.deserialize(in, version, tableMetadata);
 
             // add synthetic columns to the tablemetadata so we can serialize them in our response
-            var tmb = tableMetadata.unbuild();
+            TableMetadata.Builder tmb = null;
             for (var it = columnFilter.fetchedColumns().regulars.simpleColumns(); it.hasNext(); )
             {
                 var c = it.next();
@@ -2088,9 +2088,11 @@ public abstract class ReadCommand extends AbstractReadQuery
                 if (!c.isSynthetic())
                     break;
                 assert c.sythenticSourceColumn != null;
+                if (tmb == null)
+                    tmb = tableMetadata.unbuild();
                 tmb.addColumn(c);
             }
-            TableMetadata metadata = tmb.build();
+            TableMetadata metadata = tmb == null ? tableMetadata : tmb.build();
 
             RowFilter rowFilter = RowFilter.serializer.deserialize(in, version, metadata, needsReconciliation);
             DataLimits limits = DataLimits.serializer.deserialize(in, version,  metadata);
