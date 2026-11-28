@@ -100,6 +100,22 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
 
     private static final String tag = System.getProperty("cassandra.testtag");
 
+    // the prefix of the runner argument that names a file of tests, as JUnitTestRunner gets it for several suites
+    private static final String TESTSFILE = "testsfile=";
+
+    /*
+     * Set the property for the test suite name so that log configuration can pick it up
+     * and log to a file specific to this test suite. A JVM that runs several suites gets the file that lists them
+     * instead of a suite name; startTestSuite sets the name of each.
+     */
+    static
+    {
+        String command = System.getProperty("sun.java.command");
+        String args[] = command.split(" ");
+        if (!args[1].startsWith(TESTSFILE))
+            System.setProperty("suitename", args[1]);
+    }
+
     /**
      * The XML document.
      */
@@ -218,6 +234,7 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     @Override
     public void startTestSuite(final JUnitTest suite)
     {
+        System.setProperty("suitename", suite.getName());
         forbiddenLogEntriesFilter = ForbiddenLogEntriesFilter.getInstanceIfUsed();
         if (FAIL_ON_FORBIDDEN_LOG_ENTRIES && forbiddenLogEntriesFilter != null)
             forbiddenLogEntriesFilter.setListener(this::onForbiddenLogEvent);
