@@ -37,6 +37,14 @@ public interface IncomingStream
      */
     void read(DataInputPlus inputPlus, int version) throws Throwable;
 
+    /**
+     * Abort what {@link #read} wrote, for a stream that its session won't receive.
+     */
+    default Throwable abort(Throwable t)
+    {
+        return t;
+    }
+
     String getName();
     long getSize();
     int getNumFiles();
