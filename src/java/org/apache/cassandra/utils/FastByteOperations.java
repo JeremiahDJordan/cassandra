@@ -506,11 +506,8 @@ public class FastByteOperations
             if (buffer1.hasArray())
                 return compare(buffer1.array(), buffer1.arrayOffset() + position1, length1, buffer2, offset2, length2);
 
-            if (position1 != buffer1.position())
-            {
-                buffer1 = buffer1.duplicate();
-                buffer1.position(position1);
-            }
+            buffer1 = buffer1.duplicate();
+            buffer1.limit(position1 + length1).position(position1);
 
             return compare(buffer1, ByteBuffer.wrap(buffer2, offset2, length2));
         }
@@ -573,7 +570,7 @@ public class FastByteOperations
                 return;
             }
             src = src.duplicate();
-            src.position(srcPosition);
+            src.limit(srcPosition + length).position(srcPosition);
             src.get(trg, trgPosition, length);
         }
 
@@ -584,7 +581,9 @@ public class FastByteOperations
                 System.arraycopy(src, srcPosition, trg.array(), trg.arrayOffset() + trgPosition, length);
                 return;
             }
-            trg.duplicate().put(src, srcPosition, length);
+            trg = trg.duplicate();
+            trg.limit(trgPosition + length).position(trgPosition);
+            trg.put(src, srcPosition, length);
         }
 
         public void copy(ByteBuffer src, int srcPosition, ByteBuffer trg, int trgPosition, int length)
@@ -595,9 +594,9 @@ public class FastByteOperations
                 return;
             }
             src = src.duplicate();
-            src.position(srcPosition).limit(srcPosition + length);
+            src.limit(srcPosition + length).position(srcPosition);
             trg = trg.duplicate();
-            trg.position(trgPosition);
+            trg.limit(trgPosition + length).position(trgPosition);
             trg.put(src);
         }
     }
