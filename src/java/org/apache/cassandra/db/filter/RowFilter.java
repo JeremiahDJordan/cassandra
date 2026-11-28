@@ -520,18 +520,7 @@ public class RowFilter
      */
     private boolean isRelaxedByApache()
     {
-        if (!needsReconciliation)
-            return false;
-        if (isMutableIntersection())
-            return true;
-
-        Set<ColumnMetadata> columns = new HashSet<>();
-        for (Expression expression : expressions())
-        {
-            if (!expression.column.isPrimaryKeyColumn() && !columns.add(expression.column) && expression.column.type.isMultiCell())
-                return true;
-        }
-        return false;
+        return needsReconciliation && isMutableIntersection();
     }
 
     /**
