@@ -30,13 +30,20 @@ import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.Schema;
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,9 +51,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Tests modifications to the Schema in the {@link CQLSSTableWriter} class while other Schema modifications are
  * occurring concurrently
  */
+@RunWith(BMUnitRunner.class)
 public class CQLSSTableWriterConcurrencyTest extends CQLTester
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(CQLSSTableWriterConcurrencyTest.class);
+    private static final String CONCURRENT_TABLE = "concurrent_table";
     @Rule
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
@@ -131,5 +140,40 @@ public class CQLSSTableWriterConcurrencyTest extends CQLTester
             LOGGER.warn("Unable to close executor pool after 1 minute");
         }
         assertThat(errorCount.get()).isEqualTo(0);
+    }
+
+    @Test
+    @BMRule(name = "Create the table with another key type after the builder made its table definition",
+            targetClass = "CQLSSTableWriter$Builder",
+            targetMethod = "createTable",
+            targetLocation = "AT EXIT",
+            action = "org.apache.cassandra.io.sstable.CQLSSTableWriterConcurrencyTest.createTableWithBigintKey()")
+    public void testTableCreatedConcurrentlyWithAnotherSchema() throws IOException
+    {
+        File dataDir = new File(Paths.get(tempFolder.newFolder().getAbsolutePath(), KEYSPACE, CONCURRENT_TABLE));
+        assert dataDir.tryCreateDirectories();
+
+        try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                       .inDirectory(dataDir)
+                                                       .forTable(String.format("CREATE TABLE %s.%s (k int PRIMARY KEY, v int)", KEYSPACE, CONCURRENT_TABLE))
+                                                       .withPartitioner(Murmur3Partitioner.instance)
+                                                       .using(String.format("INSERT INTO %s.%s (k, v) VALUES (?, ?)", KEYSPACE, CONCURRENT_TABLE))
+                                                       .build())
+        {
+            writer.addRow(1L, 1);
+        }
+
+        File[] dataFiles = dataDir.list(f -> f.name().endsWith('-' + SSTableFormat.Components.DATA.type.repr));
+        assertThat(dataFiles).hasSize(1);
+        Descriptor descriptor = Descriptor.fromFileWithComponent(dataFiles[0], false).left;
+        SerializationHeader.Component header = (SerializationHeader.Component) descriptor.getMetadataSerializer()
+                                                                                         .deserialize(descriptor, MetadataType.HEADER);
+        assertThat(header.getKeyType()).isEqualTo(LongType.instance);
+    }
+
+    @SuppressWarnings("unused")
+    public static void createTableWithBigintKey()
+    {
+        schemaChange(String.format("CREATE TABLE %s.%s (k bigint PRIMARY KEY, v int)", KEYSPACE, CONCURRENT_TABLE));
     }
 }
