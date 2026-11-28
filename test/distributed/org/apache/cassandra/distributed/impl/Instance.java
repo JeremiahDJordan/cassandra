@@ -38,6 +38,8 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -1235,7 +1237,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             for (int i = 0 ; i < inCount ; ++i)
             {
                 Thread thread = threads[i];
-                if (thread.getThreadGroup() == group || !thread.isAlive())
+                // the common pool is shared by all instances and the test JVM; its workers join the group of the
+                // thread that first needs them
+                if (thread.getThreadGroup() == group || !thread.isAlive() || isCommonPoolWorker(thread))
                     continue;
 
                 threads[count++] = thread;
@@ -1251,6 +1255,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         }
 
         return Arrays.asList(Arrays.copyOf(threads, count));
+    }
+
+    private static boolean isCommonPoolWorker(Thread thread)
+    {
+        return thread instanceof ForkJoinWorkerThread && ((ForkJoinWorkerThread) thread).getPool() == ForkJoinPool.commonPool();
     }
 
     /**
