@@ -152,6 +152,8 @@ public abstract class BytePagingUpgradeTestBase extends UpgradeTestBase
                                                            .withVNodes()
                                                            .withTokenCount(4)
                                                            .withConfig(config -> {
+                                                               if (earlier.version.getMajor() == 4)
+                                                                   DataStax40UpgradeTestBase.removeSettings40Rejects(config);
                                                                config.with(NETWORK, GOSSIP)
                                                                      .set("read_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30))
                                                                      .set("range_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30));

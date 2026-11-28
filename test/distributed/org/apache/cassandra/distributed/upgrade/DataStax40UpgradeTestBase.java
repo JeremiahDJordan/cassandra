@@ -61,9 +61,22 @@ public abstract class DataStax40UpgradeTestBase extends UpgradeTestBase
     {
         return UpgradeableCluster.build(nodes)
                                  .withVersion(version)
-                                 .withConfig(c -> config.accept(c.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)))
+                                 .withConfig(c -> {
+                                     removeSettings40Rejects(c);
+                                     config.accept(c.with(NETWORK, GOSSIP, NATIVE_PROTOCOL));
+                                 })
                                  // DataStax 4.0's NativeLibrary classes have other method signatures than this build's
                                  .withSharedClasses(name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && AbstractCluster.SHARED_PREDICATE.test(name));
+    }
+
+    /**
+     * Removes the settings of this build's test configuration that a DataStax 4.0 node can't take: the latest
+     * configuration's memtable configurations, which 4.0 fails to apply to its tables. The node keeps that config
+     * when it moves to this build, so that it can move back.
+     */
+    static void removeSettings40Rejects(IInstanceConfig config)
+    {
+        ((InstanceConfig) config).remove("memtable");
     }
 
     /**
