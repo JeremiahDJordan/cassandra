@@ -63,6 +63,7 @@ import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Awaitable;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.LoadingMap;
 
 import static com.google.common.collect.Iterables.size;
@@ -641,6 +642,8 @@ public class Schema implements SchemaProvider
             {
                 throw new RuntimeException("Schema reset failed - no schema received from other nodes");
             }
+            if (clearCompletion instanceof Future && ((Future<?>) clearCompletion).cause() != null)
+                throw new RuntimeException("Schema reset failed - the schema received from other nodes can't be applied", ((Future<?>) clearCompletion).cause());
         }
         catch (InterruptedException e)
         {
