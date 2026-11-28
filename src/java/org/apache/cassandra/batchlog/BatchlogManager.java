@@ -62,6 +62,7 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.gms.IFailureDetector;
@@ -586,7 +587,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 }
                 else
                 {
-                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated).
+                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated or dropped).
                     if (missed != null && batch.isExpired())
                         logger.warn("{} compatibility mode: batch {} kept in the batchlog is removed at the end " +
                                     "of its gc grace before its mutations reached {}; repair the tables {}",
@@ -698,7 +699,8 @@ public class BatchlogManager implements BatchlogManagerMBean
                 UntypedResultSet.Row row = result.one();
                 ReplayingBatch batch = new ReplayingBatch(id, row.getInt("version"), row.getList("mutations", BytesType.instance));
                 rateLimiter.acquire(batch.replayedBytes);
-                if (tryNotifyInterceptor(batch))
+                // As on the first replay, a batch whose tables were all truncated or dropped since gets no callback.
+                if (batch.mutations.isEmpty() || tryNotifyInterceptor(batch))
                 {
                     hintedNodes.addAll(entry.getValue());
                     replayedBatches.add(id);
@@ -921,6 +923,8 @@ public class BatchlogManager implements BatchlogManagerMBean
         private int addMutations(int version, List<ByteBuffer> serializedMutations) throws IOException
         {
             int ret = 0;
+            int skipped = 0;
+            TableId unknownTableId = null;
             for (ByteBuffer serializedMutation : serializedMutations)
             {
                 ret += serializedMutation.remaining();
@@ -929,7 +933,19 @@ public class BatchlogManager implements BatchlogManagerMBean
                     // the stored version, mapped as in isSupportedVersion
                     addMutation(Mutation.serializer.deserialize(in, DseCompat.storedDecodingVersion(version)));
                 }
+                catch (UnknownTableException e)
+                {
+                    unknownTableId = e.id;
+                    ++skipped;
+                }
             }
+
+            if (skipped > 0)
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Skipped {} mutation(s) of batch {} for unknown tables, such as the table with id {}; their updates of other tables, if any, are lost",
+                                 skipped,
+                                 id,
+                                 unknownTableId);
 
             return ret;
         }

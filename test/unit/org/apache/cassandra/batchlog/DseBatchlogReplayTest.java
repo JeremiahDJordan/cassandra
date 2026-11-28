@@ -244,7 +244,7 @@ public class DseBatchlogReplayTest extends CQLTester
 
     /**
      * A DSE batch writing to a table this software does not have (DSE's {@code system_distributed.nodesync_status}) is
-     * dropped with the warning the replay logs for a batch of a dropped table; the batch after it is replayed.
+     * dropped with the warning the replay logs for the mutations of a dropped table; the batch after it is replayed.
      */
     @Test
     public void dseBatchOfAnUnknownTableIsDropped() throws Throwable
@@ -259,11 +259,12 @@ public class DseBatchlogReplayTest extends CQLTester
 
             assertEquals(Collections.emptySet(), storedBatchIds());
             assertReplayed(DseVersion.DSE_6_8_65);
-            String skipped = "Skipped batch replay of " + unknownTable + " due to Couldn't find table with id " +
-                             DseFixtures.NODESYNC_STATUS_TABLE_ID + '.';
+            String skipped = " of batch " + unknownTable + " for unknown tables, such as the table with id " +
+                             DseFixtures.NODESYNC_STATUS_TABLE_ID + ';';
             int found = 0;
             for (ILoggingEvent event : appender.list)
-                if (event.getLevel() == Level.WARN && event.getFormattedMessage().startsWith(skipped))
+                if (event.getLevel() == Level.WARN && event.getFormattedMessage().startsWith("Skipped ")
+                    && event.getFormattedMessage().contains(skipped))
                     found++;
             assertEquals(appender.list.toString(), 1, found);
         });
