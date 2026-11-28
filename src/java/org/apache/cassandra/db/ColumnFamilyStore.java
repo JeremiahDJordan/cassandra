@@ -441,7 +441,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     @VisibleForTesting
     final DiskBoundaryManager diskBoundaryManager = new DiskBoundaryManager();
-    private volatile ShardBoundaries cachedShardBoundaries = null;
+    private volatile LocalRangeSplits cachedShardBoundaries = null;
 
     private volatile boolean neverPurgeTombstones = false;
 
@@ -2129,23 +2129,36 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (shardCount == 1 || !getPartitioner().splitter().isPresent())
             return ShardBoundaries.NONE;
 
-        ShardBoundaries shardBoundaries = cachedShardBoundaries;
+        LocalRangeSplits splits = cachedShardBoundaries;
         ClusterMetadata metadata = ClusterMetadata.currentNullable();
         if (metadata == null)
             return ShardBoundaries.NONE;
 
+        // the ranges are created again whenever they change; before the first epoch, their epoch stays the same
         SortedLocalRanges localRanges = getLocalRanges();
-        if (shardBoundaries == null ||
-            shardBoundaries.shardCount() != shardCount ||
-            !shardBoundaries.epoch.equals(localRanges.getEpoch()))
+        if (splits == null ||
+            splits.boundaries.shardCount() != shardCount ||
+            splits.localRanges != localRanges)
         {
             List<Token> positions = localRanges.split(shardCount);
-            shardBoundaries = new ShardBoundaries(positions.subList(0, positions.size() - 1),
-                                                  localRanges.getEpoch());
-            cachedShardBoundaries = shardBoundaries;
+            splits = new LocalRangeSplits(localRanges, new ShardBoundaries(positions.subList(0, positions.size() - 1),
+                                                                           localRanges.getEpoch()));
+            cachedShardBoundaries = splits;
             logger.debug("Memtable shard boundaries for {}.{}: {}", keyspace.getName(), getTableName(), positions);
         }
-        return shardBoundaries;
+        return splits.boundaries;
+    }
+
+    private static final class LocalRangeSplits
+    {
+        final SortedLocalRanges localRanges;
+        final ShardBoundaries boundaries;
+
+        LocalRangeSplits(SortedLocalRanges localRanges, ShardBoundaries boundaries)
+        {
+            this.localRanges = localRanges;
+            this.boundaries = boundaries;
+        }
     }
 
     @VisibleForTesting

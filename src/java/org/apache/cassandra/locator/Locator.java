@@ -21,6 +21,8 @@ package org.apache.cassandra.locator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -76,10 +78,26 @@ public class Locator
     {
         final Epoch epoch;
         final Location location;
+        // before the first epoch, when every directory has the same epoch, the directory the location was read from
+        @Nullable
+        final Directory source;
+
         private VersionedLocation(Epoch epoch, Location location)
+        {
+            this(epoch, location, null);
+        }
+
+        private VersionedLocation(Epoch epoch, Location location, @Nullable Directory source)
         {
             this.epoch = epoch;
             this.location = location;
+            this.source = source;
+        }
+
+        boolean isOutdated(Directory directory)
+        {
+            return epoch.isBefore(directory.lastModified())
+                   || (directory.lastModified().isBefore(Epoch.EMPTY) && source != directory);
         }
     }
 
@@ -176,13 +194,13 @@ public class Locator
         }
 
         VersionedLocation versionedLocation = locationCache.get(endpoint);
-        if (versionedLocation == null || versionedLocation.epoch.isBefore(source.lastModified()))
+        if (versionedLocation == null || versionedLocation.isOutdated(source))
         {
             NodeId nodeId = source.peerId(endpoint);
             if (nodeId != null)
             {
                 Location location = source.location(nodeId);
-                versionedLocation = new VersionedLocation(source.lastModified(), location);
+                versionedLocation = new VersionedLocation(source.lastModified(), location, source.lastModified().isBefore(Epoch.EMPTY) ? source : null);
                 locationCache.put(endpoint, versionedLocation);
             }
             else

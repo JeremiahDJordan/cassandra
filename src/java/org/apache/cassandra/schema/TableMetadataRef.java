@@ -19,7 +19,6 @@
 package org.apache.cassandra.schema;
 
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -34,19 +33,34 @@ public class TableMetadataRef
     public final String keyspace;
     public final String name;
 
-    private volatile TableMetadata localTableMetadata;
+    private static final AtomicReferenceFieldUpdater<TableMetadataRef, LocalOverrides> localOverridesUpdater =
+        AtomicReferenceFieldUpdater.newUpdater(TableMetadataRef.class, LocalOverrides.class, "localOverrides");
+
+    private volatile LocalOverrides localOverrides;
 
     private volatile TableMetadataCache cachedTableMetadata;
 
     private static class TableMetadataCache
     {
-        private final UUID lastSeenSchemaVersion;
+        private final Keyspaces lastSeenKeyspaces;
         private final TableMetadata tableMetadata;
 
-        private TableMetadataCache(UUID lastSeenSchemaVersion, TableMetadata tableMetadata)
+        private TableMetadataCache(Keyspaces lastSeenKeyspaces, TableMetadata tableMetadata)
         {
-            this.lastSeenSchemaVersion = lastSeenSchemaVersion;
+            this.lastSeenKeyspaces = lastSeenKeyspaces;
             this.tableMetadata = tableMetadata;
+        }
+    }
+
+    private static final class LocalOverrides
+    {
+        private final TableMetadata global;
+        private final TableMetadata local;
+
+        private LocalOverrides(TableMetadata global, TableMetadata local)
+        {
+            this.global = global;
+            this.local = local;
         }
     }
 
@@ -131,8 +145,19 @@ public class TableMetadataRef
          */
         public void setPendingUpdate(TableMetadata updated, PendingUpdates base, Epoch epoch)
         {
+            TableMetadata published = base.published.get();
+            if (isGossipMode(epoch))
+            {
+                // the update is pending until the schema holds another version of the base table than it holds now
+                Pending basePending = base.pending;
+                if (base != this)
+                    pending = basePending == null || base.pendingUpdate() == null ? null : new Pending(updated, base.published, epoch, basePending.unchanged);
+                else
+                    pending = published.equals(updated) ? null : new Pending(updated, base.published, epoch, published);
+                return;
+            }
             // nothing is pending if the schema holds that version already, e.g. a reload with the published table
-            pending = base.published.get().epoch.isBefore(epoch) ? new Pending(updated, base.published, epoch) : null;
+            pending = published.epoch.isBefore(epoch) ? new Pending(updated, base.published, epoch, published) : null;
         }
 
         /**
@@ -167,11 +192,18 @@ public class TableMetadataRef
                 return null;
 
             TableMetadata base = current.base.getOrDefault(null);
-            if (base != null && base.epoch.isBefore(current.epoch))
+            if (base != null && (isGossipMode(current.epoch) ? base == current.unchanged || base.equals(current.unchanged)
+                                                             : base.epoch.isBefore(current.epoch)))
                 return current.updated;
 
             pendingUpdater.compareAndSet(this, current, null);
             return null;
+        }
+
+        // before the first epoch, a change of a table needn't change its epoch
+        private static boolean isGossipMode(Epoch epoch)
+        {
+            return !epoch.isAfter(Epoch.FIRST);
         }
 
         private static final class Pending
@@ -179,12 +211,15 @@ public class TableMetadataRef
             private final TableMetadata updated;
             private final TableMetadataRef base;
             private final Epoch epoch;
+            // the base table the schema held when the update was set
+            private final TableMetadata unchanged;
 
-            private Pending(TableMetadata updated, TableMetadataRef base, Epoch epoch)
+            private Pending(TableMetadata updated, TableMetadataRef base, Epoch epoch, TableMetadata unchanged)
             {
                 this.updated = updated;
                 this.base = base;
                 this.epoch = epoch;
+                this.unchanged = unchanged;
             }
         }
     }
@@ -252,23 +287,23 @@ public class TableMetadataRef
 
     private TableMetadata getWithCaching()
     {
-        UUID schemaVersion = schema.getVersion();
-        if (schemaVersion == null)
-            return schema.getTableMetadata(keyspace, name);
+        // the distributed keyspaces change with every schema change, also before the first epoch, where the schema
+        // version stays the same
+        Keyspaces distributed = schema.distributedKeyspaces();
 
         TableMetadataCache cache = cachedTableMetadata;
-        // we assume that local keyspaces and virtual keyspaces are immutable, so we need to track only a distributed schema version
+        // we assume that local keyspaces and virtual keyspaces are immutable, so we need to track only the distributed keyspaces
         TableMetadata metadata;
-        if (cache != null && schemaVersion.equals(cache.lastSeenSchemaVersion) && cache.tableMetadata != null)
+        if (cache != null && distributed == cache.lastSeenKeyspaces && cache.tableMetadata != null)
             metadata = cache.tableMetadata;
         else
         {
-            // we always retrieve metadata after schema version and assume they are changed coherently
-            // we may put new metadata + old schema version to the cache but not vice versa
-            // it we put non-latest schema version + latest metadata then it will be just updated on the next get() invocation
+            // we always retrieve metadata after the keyspaces and assume they are changed coherently
+            // we may put new metadata + old keyspaces to the cache but not vice versa
+            // it we put non-latest keyspaces + latest metadata then it will be just updated on the next get() invocation
             metadata = schema.getTableMetadata(keyspace, name);
             if (metadata != null)
-                cachedTableMetadata = new TableMetadataCache(schemaVersion, metadata);
+                cachedTableMetadata = new TableMetadataCache(distributed, metadata);
         }
         return metadata;
     }
@@ -278,15 +313,19 @@ public class TableMetadataRef
      */
     public TableMetadata getLocal()
     {
-        if (this.localTableMetadata != null)
+        LocalOverrides overrides = this.localOverrides;
+        if (overrides != null)
         {
             TableMetadata global = get();
-            if (!this.localTableMetadata.epoch.equals(global.epoch))
+            // before the first epoch, a change of the table needn't change its epoch
+            if (!overrides.local.epoch.equals(global.epoch) || (global != overrides.global && !global.equals(overrides.global)))
             {
-                this.localTableMetadata = null;
+                localOverridesUpdater.compareAndSet(this, overrides, null);
                 return global;
             }
-            return localTableMetadata;
+            if (global != overrides.global)
+                localOverridesUpdater.compareAndSet(this, overrides, new LocalOverrides(global, overrides.local));
+            return overrides.local;
         }
 
         return get();
@@ -294,8 +333,9 @@ public class TableMetadataRef
 
     public void setLocalOverrides(TableMetadata metadata)
     {
-        metadata.validateCompatibility(get());
-        this.localTableMetadata = metadata;
+        TableMetadata global = get();
+        metadata.validateCompatibility(global);
+        this.localOverrides = new LocalOverrides(global, metadata);
     }
 
     @Override

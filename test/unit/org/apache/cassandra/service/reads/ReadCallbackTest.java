@@ -50,7 +50,7 @@ import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -369,7 +369,7 @@ public class ReadCallbackTest extends AbstractReadResponseTest
 
     private ReplicaPlan.SharedForTokenRead plan(Keyspace keyspace, ConsistencyLevel consistencyLevel, EndpointsForToken candidates, EndpointsForToken contacts)
     {
-        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, candidates, contacts, candidates, null, (self) -> null, Epoch.EMPTY));
+        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, candidates, contacts, candidates, null, (self) -> null, ClusterMetadata.current()));
     }
     
     // Test implementation that doesn't support response size tracking

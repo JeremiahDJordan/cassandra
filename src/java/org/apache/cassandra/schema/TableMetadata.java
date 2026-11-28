@@ -924,7 +924,8 @@ public class TableMetadata implements SchemaElement
      */
     boolean changeAffectsPreparedStatements(TableMetadata updated)
     {
-        return epoch.isBefore(updated.epoch);
+        // a change before the first epoch needn't change the table's epoch
+        return epoch.isBefore(updated.epoch) || (!updated.epoch.isAfter(Epoch.FIRST) && !equals(updated));
     }
 
     /**

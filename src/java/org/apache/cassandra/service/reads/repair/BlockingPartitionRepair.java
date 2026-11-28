@@ -260,7 +260,7 @@ public class BlockingPartitionRepair
     @Override
     public void checkPlacements(ClusterMetadata metadata)
     {
-        if (repairPlan.epoch().equals(metadata.epoch))
+        if (repairPlan.isMadeFrom(metadata))
             return;
         ReplicaPlan.ForWrite r = repairPlan.copyForPlacementCheck();
         // consider replicas from repairPlan.contacts which were not sent mutations as already up to date

@@ -98,8 +98,9 @@ public class DiskBoundaryManager
             localRanges = getLocalRanges(cfs, metadata);
             logger.debug("Got local ranges {} (epoch = {})", localRanges, epoch);
         }
-        while (!metadata.epoch.equals(ClusterMetadata.current().epoch)); // if epoch is different here it means that
-                                                                         // it might have changed before we calculated localRanges - recalculate
+        while (metadata != ClusterMetadata.current()); // if the metadata is different here it might have changed before we
+                                                        // calculated localRanges - recalculate; before the first epoch,
+                                                        // the epoch stays the same
         return new VersionedRangesAtEndpoint(localRanges, epoch);
     }
 

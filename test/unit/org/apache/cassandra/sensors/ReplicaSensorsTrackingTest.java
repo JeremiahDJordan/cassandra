@@ -90,6 +90,7 @@ import org.apache.cassandra.service.reads.DigestResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.range.EndpointGroupingCoordinator;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -255,7 +256,7 @@ public class ReplicaSensorsTrackingTest
         EndpointsForRange replicas = EndpointsForRange.of(targets.get(0), targets.get(1), targets.get(2));
         ReplicaPlan.ForRangeRead plan = new ReplicaPlan.ForRangeRead(ks, ks.getReplicationStrategy(), ConsistencyLevel.ALL,
                                                                      command.dataRange().keyRange(), replicas, replicas, replicas, 1,
-                                                                     null, (self, token) -> null, Epoch.EMPTY);
+                                                                     null, (self, token) -> null, ClusterMetadata.current());
         EndpointGroupingCoordinator coordinator =
             new EndpointGroupingCoordinator(command,
                                             ReadCoordinator.DEFAULT,
@@ -867,7 +868,7 @@ public class ReplicaSensorsTrackingTest
 
     private ReplicaPlan.SharedForTokenRead plan(ConsistencyLevel consistencyLevel, EndpointsForToken replicas)
     {
-        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas, replicas, null, (self) -> null, Epoch.EMPTY));
+        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas, replicas, null, (self) -> null, ClusterMetadata.current()));
     }
 
     private Message<?> createResponseMessageWithSensor(Message<?> request, InetAddressAndPort endpoint, Sensor... sensors)
