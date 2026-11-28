@@ -375,7 +375,19 @@ public class Keyspace
         }
         if (cfss.isEmpty())
             return;
-        CommitLog.instance.forceRecycleAllSegments(tableIds);
+
+        Set<TableId> recycled = new HashSet<>();
+        for (ColumnFamilyStore cfs : cfss)
+        {
+            // offline services (e.g. standalone compactor) don't have Memtables or CommitLog
+            if (cfs.getTracker().isDummy())
+                logger.debug("Memtables and CommitLog are disabled; not recycling or flushing {}", cfs.metadata);
+            else
+                recycled.add(cfs.metadata.id);
+        }
+        if (!recycled.isEmpty() && !CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean())
+            CommitLog.instance.forceRecycleAllSegments(recycled);
+
         cfss.forEach((cfs) -> {
             cfs.onTableDroppedPostCommitlogSegmentRecycling();
             unloadCf(cfs, dropData);

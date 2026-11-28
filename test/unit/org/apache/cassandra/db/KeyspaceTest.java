@@ -31,6 +31,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -55,6 +57,7 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -100,6 +103,22 @@ public class KeyspaceTest extends CQLTester
         dropTable(KEYSPACE_PER_TEST, "DROP TABLE %s");
 
         new Mutation(update, PotentialTxnConflicts.ALLOW).apply(WriteOptions.FOR_ACCORD_APPLY);
+    }
+
+    @Test
+    public void testDropTableRecyclesCommitLogSegmentsUnlessUnsafeSystem() throws Throwable
+    {
+        for (boolean unsafeSystem : new boolean[]{ true, false })
+        {
+            try (WithProperties properties = new WithProperties().set(UNSAFE_SYSTEM, unsafeSystem))
+            {
+                createTable("CREATE TABLE %s (a int PRIMARY KEY, b int)");
+                execute("INSERT INTO %s (a, b) VALUES (1, 1)");
+                long segment = CommitLog.instance.getCurrentPosition().segmentId;
+                dropTable(KEYSPACE_PER_TEST, "DROP TABLE %s");
+                assertEquals(unsafeSystem, segment == CommitLog.instance.getCurrentPosition().segmentId);
+            }
+        }
     }
 
     @Test
