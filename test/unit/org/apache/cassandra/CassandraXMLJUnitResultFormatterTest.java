@@ -26,15 +26,46 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.tools.ant.taskdefs.optional.junit.JUnitTest;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+
+import junit.framework.AssertionFailedError; // checkstyle: permit this import
+
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_HEAD_CHARS;
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_TAIL_CHARS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES;
 import static org.junit.Assert.assertEquals;
 
 public class CassandraXMLJUnitResultFormatterTest
 {
     private static final DocumentBuilderFactory DOCUMENT_BUILDER_FACTORY = DocumentBuilderFactory.newInstance();
+
+    // Minimal junit.framework.Test implementation used to drive the formatter.
+    private static class FakeTest implements junit.framework.Test
+    {
+        private final String className;
+        private final String methodName;
+
+        FakeTest(String className, String methodName)
+        {
+            this.className = className;
+            this.methodName = methodName;
+        }
+
+        @Override
+        public int countTestCases() { return 1; }
+
+        @Override
+        public void run(junit.framework.TestResult result) {}
+
+        // Providing toString() in JUnit3 name-extraction format: "methodName(className)"
+        @Override
+        public String toString() { return methodName + "(" + className + ")"; }
+    }
 
     private CassandraXMLJUnitResultFormatter formatter;
     private ByteArrayOutputStream out;
@@ -58,7 +89,7 @@ public class CassandraXMLJUnitResultFormatterTest
         formatter.setSystemError(head + StringUtils.repeat('e', 10) + tail);
 
         JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
-        suite.setCounts(0, 0, 0, 0);
+        suite.setCounts(0, 0, 1, 0);
         formatter.endTestSuite(suite);
 
         Document doc = parseOutput();
@@ -75,10 +106,78 @@ public class CassandraXMLJUnitResultFormatterTest
         formatter.setSystemOutput(output);
 
         JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
-        suite.setCounts(0, 0, 0, 0);
+        suite.setCounts(0, 0, 1, 0);
         formatter.endTestSuite(suite);
 
         assertEquals(output, parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testPassingSuiteHasNoSystemOut() throws Exception
+    {
+        FakeTest test = new FakeTest("org.apache.cassandra.SomeTest", "someTestMethod");
+
+        formatter.startTest(test);
+        formatter.endTest(test);
+        formatter.setSystemOutput("some output");
+        formatter.setSystemError("some error output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 0, 0, 0);
+        formatter.endTestSuite(suite);
+
+        Document doc = parseOutput();
+        assertEquals(0, doc.getElementsByTagName("system-out").getLength());
+        assertEquals("some error output", doc.getElementsByTagName("system-err").item(0).getTextContent());
+    }
+
+    @Test
+    public void testFailingSuiteKeepsSystemOut() throws Exception
+    {
+        FakeTest test = new FakeTest("org.apache.cassandra.SomeTest", "someTestMethod");
+
+        formatter.startTest(test);
+        formatter.addFailure(test, new AssertionFailedError("only failure"));
+        formatter.endTest(test);
+        formatter.setSystemOutput("some output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 1, 0, 0);
+        formatter.endTestSuite(suite);
+
+        assertEquals("some output", parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testSuiteErrorOutsideTestsKeepsSystemOut() throws Exception
+    {
+        formatter.addError(null, new RuntimeException("suite error"));
+        formatter.setSystemOutput("some output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 0, 1, 0);
+        formatter.endTestSuite(suite);
+
+        assertEquals("some output", parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testSuiteFailingOnForbiddenLogEntryKeepsSystemOut() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES, true))
+        {
+            formatter.startTestSuite(new JUnitTest("org.apache.cassandra.SomeTest"));
+            LoggerFactory.getLogger(Ref.class).error("forbidden entry");
+            formatter.setSystemOutput("some output");
+
+            JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+            suite.setCounts(0, 0, 0, 0);
+            formatter.endTestSuite(suite);
+        }
+
+        Document doc = parseOutput();
+        assertEquals("Forbidden entries detected", ((Element) doc.getElementsByTagName("failure").item(0)).getAttribute("message"));
+        assertEquals("some output", doc.getElementsByTagName("system-out").item(0).getTextContent());
     }
 
     private Document parseOutput() throws Exception
