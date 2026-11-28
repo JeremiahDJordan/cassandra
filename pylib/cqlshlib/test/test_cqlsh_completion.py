@@ -1080,3 +1080,33 @@ class TestCqlshCompletion(CqlshCompletionCase):
 
     def test_complete_in_tracing(self):
         self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON'])
+
+
+class FakeUsersSession(object):
+    def __init__(self, names):
+        self.names = names
+
+    def execute(self, query):
+        assert query == 'LIST USERS'
+        return [{'name': name} for name in self.names]
+
+
+class FakeUsersConnection(object):
+    def __init__(self, names):
+        self.session = FakeUsersSession(names)
+
+
+class TestCqlshUserNameCompletion(BaseTestCase):
+
+    def test_complete_in_alter_and_drop_user(self):
+        # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
+        # aren't plain identifiers or are keywords complete as string literals
+        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true'])
+        for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
+            self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
+                                  keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
+                                              "'true'"])
+            # a single completion comes with what follows it, a space or the closing ;
+            for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
+                completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)
+                self.assertEqual([c.rstrip(' ;') for c in completions], [name])
