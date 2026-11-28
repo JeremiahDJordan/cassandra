@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.net;
 
+import java.util.Map;
+
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -123,7 +125,8 @@ public enum ParamType
      * nodes on versions without the 6.0 serialization changes (see {@link MessagingService#isVersion60OrLater}) don't
      * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use the ids of
      * {@link #WRITE_SIZE_WARN} and {@link #WRITE_TOMBSTONE_WARN} for {@link #TRACE_KEYSPACE} and
-     * {@link #REQUEST_VERB_NAME}. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}.
+     * {@link #REQUEST_VERB_NAME}. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}. {@link #sendableCount}
+     * counts the params that aren't sent the same way.
      */
     int idFor(int version)
     {
@@ -142,6 +145,25 @@ public enum ParamType
             default:
                 return id;
         }
+    }
+
+    /**
+     * The number of the given params that can be sent to nodes on the given messaging version (see {@link #idFor}).
+     */
+    static int sendableCount(Map<ParamType, ?> params, int version)
+    {
+        int count = params.size();
+        if (count == 0)
+            return 0;
+
+        if (MessagingService.isVersion60OrLater(version))
+            return params.containsKey(SNAPSHOT_RANGES) ? count - 1 : count;
+
+        if (params.containsKey(WRITE_SIZE_WARN))
+            count--;
+        if (params.containsKey(WRITE_TOMBSTONE_WARN))
+            count--;
+        return count;
     }
 
     /**
