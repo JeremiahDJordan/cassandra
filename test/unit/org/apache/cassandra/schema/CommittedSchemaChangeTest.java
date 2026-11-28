@@ -160,8 +160,8 @@ public class CommittedSchemaChangeTest extends CQLTester
     }
 
     /**
-     * Apache Cassandra creates SAI indexes on the keys, values and entries of frozen collections, which this node's SAI
-     * can't serve: they're unavailable, and the table is written, flushed and read as without them.
+     * Apache Cassandra creates SAI indexes on the keys, values and entries of frozen collections (CASSANDRA-18492):
+     * committed ones are built and serve queries.
      */
     @Test
     public void testSAIIndexesOnFrozenCollectionElements() throws Throwable
@@ -170,19 +170,19 @@ public class CommittedSchemaChangeTest extends CQLTester
         execute("INSERT INTO %s (pk, fm, fs) VALUES (0, {1: 'a'}, {2})");
         flush();
 
-        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(KEYS(fm)) USING 'sai'", "on frozen column");
-        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(VALUES(fm)) USING 'sai'", "on frozen column");
-        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(ENTRIES(fm)) USING 'sai'", "on frozen column");
-        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(VALUES(fs)) USING 'sai'", "on frozen column");
-        assertUnavailable(indexNames());
+        commit("CREATE INDEX ON %s(KEYS(fm)) USING 'sai'");
+        commit("CREATE INDEX ON %s(VALUES(fm)) USING 'sai'");
+        commit("CREATE INDEX ON %s(ENTRIES(fm)) USING 'sai'");
+        commit("CREATE INDEX ON %s(VALUES(fs)) USING 'sai'");
         assertThat(indexNames()).hasSize(4);
+        waitForTableIndexesQueryable();
 
         execute("INSERT INTO %s (pk, fm, fs) VALUES (1, {4: 'b'}, {5})");
         beforeAndAfterFlush(() -> {
-            assertRows(execute("SELECT pk FROM %s WHERE fm CONTAINS KEY 1 ALLOW FILTERING"), row(0));
-            assertRows(execute("SELECT pk FROM %s WHERE fm CONTAINS 'b' ALLOW FILTERING"), row(1));
-            assertRows(execute("SELECT pk FROM %s WHERE fm[1] = 'a' ALLOW FILTERING"), row(0));
-            assertRows(execute("SELECT pk FROM %s WHERE fs CONTAINS 5 ALLOW FILTERING"), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE fm CONTAINS KEY 1"), row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE fm CONTAINS 'b'"), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE fm[1] = 'a'"), row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE fs CONTAINS 5"), row(1));
         });
     }
 
@@ -210,7 +210,7 @@ public class CommittedSchemaChangeTest extends CQLTester
     @Test
     public void testUnavailableSAIIndexAcrossSchemaChanges() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int, fm frozen<map<int, text>>, fs frozen<set<int>>)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int, s set<int>, l list<int>)");
         Injections.Barrier build = Injections.newBarrier("hold_initial_build", 2, false)
                                              .add(InvokePointBuilder.newInvokePoint()
                                                                     .onClass(StorageAttachedIndex.class)
@@ -221,9 +221,9 @@ public class CommittedSchemaChangeTest extends CQLTester
         {
             schemaChange(formatQuery("CREATE INDEX v_idx ON %s(v) USING 'sai'"));
             waitForAssert(() -> assertThat(build.getCount()).isEqualTo(1));
-            assertAppliedOnlyWhenCommitted("CREATE INDEX fm_idx ON %s(KEYS(fm)) USING 'sai'", "on frozen column");
+            assertAppliedOnlyWhenCommitted("CREATE INDEX s_idx ON %s(FULL(s)) USING 'sai'", "can only be created on frozen collections");
             schemaChange(formatQuery("ALTER TABLE %s ADD x int"));
-            assertUnavailable("fm_idx");
+            assertUnavailable("s_idx");
         }
         finally
         {
@@ -231,18 +231,18 @@ public class CommittedSchemaChangeTest extends CQLTester
             Injections.deleteAll();
         }
         waitForIndexQueryable("v_idx");
-        assertUnavailable("fm_idx");
+        assertUnavailable("s_idx");
         // as an in-place upgrade from Apache Cassandra, which built the index, leaves it
-        SystemKeyspace.setIndexBuilt(KEYSPACE, "fm_idx");
+        SystemKeyspace.setIndexBuilt(KEYSPACE, "s_idx");
 
-        schemaChange("DROP INDEX " + KEYSPACE + ".fm_idx");
-        assertDropped("fm_idx");
+        schemaChange("DROP INDEX " + KEYSPACE + ".s_idx");
+        assertDropped("s_idx");
 
-        assertAppliedOnlyWhenCommitted("CREATE INDEX fs_idx ON %s(VALUES(fs)) USING 'sai'", "on frozen column");
-        assertUnavailable("fs_idx");
-        SystemKeyspace.setIndexBuilt(KEYSPACE, "fs_idx");
+        assertAppliedOnlyWhenCommitted("CREATE INDEX l_idx ON %s(FULL(l)) USING 'sai'", "can only be created on frozen collections");
+        assertUnavailable("l_idx");
+        SystemKeyspace.setIndexBuilt(KEYSPACE, "l_idx");
         dropTable("DROP TABLE %s");
-        assertDropped("fs_idx");
+        assertDropped("l_idx");
     }
 
     @Test
@@ -318,7 +318,13 @@ public class CommittedSchemaChangeTest extends CQLTester
     {
         String cql = formatQuery(query);
         assertThatThrownBy(() -> schemaChange(cql)).hasStackTraceContaining(message);
+        commit(query);
+    }
 
+    /** Commits the schema change without the coordinator's checks, as an Apache Cassandra node would. */
+    private void commit(String query)
+    {
+        String cql = formatQuery(query);
         SchemaTransformation transformation = (SchemaTransformation) QueryProcessor.getStatement(cql, ClientState.forInternalCalls(KEYSPACE));
         ClusterMetadataService.instance().commit(new AlterSchema(transformation));
         assertSnapshotReadable();

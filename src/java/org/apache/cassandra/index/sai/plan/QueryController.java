@@ -816,7 +816,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // rows whose map has no entry at all, which no range of entries can find. So, like NOT CONTAINS, it is
         // served by all the keys of the index, which post-filtering then checks (see IndexContext#getNonEqIterator
         // and IndexContext#canSubtractMatches).
-        if (predicate.context.isNonFrozenCollection())
+        if (predicate.context.indexesCollectionElements())
         {
             long matchingRowCount = Math.min(estimateMatchingRowCount(predicate, scope), planFactory.tableMetrics.rows);
             return planFactory.indexScan(predicate, matchingRowCount, scope);

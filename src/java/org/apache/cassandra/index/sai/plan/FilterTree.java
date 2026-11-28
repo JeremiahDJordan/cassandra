@@ -281,18 +281,12 @@ public class FilterTree
         // with three-valued negations, a row without the collection or the map entry satisfies no negation of it
         boolean negationNeedsElement = filter.getOp().isNonEquality()
                                        && StorageCompatibilityMode.current().threeValuedNegations();
-        if (TypeUtil.isNonFrozenCollection(column.type))
+        if (filter.context.indexesCollectionElements())
         {
             if (negationNeedsElement && !filter.context.hasNegatedElement(key, row, filter, now))
                 return false;
-            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
+            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(key, row, now);
             return filter.isSatisfiedBy(valueIterator);
-        }
-        else if (filter.context.isFrozenCollectionElements())
-        {
-            if (negationNeedsElement && !filter.context.hasNegatedElement(key, row, filter, now))
-                return false;
-            return filter.isSatisfiedBy(filter.context.getFrozenCollectionElementsOf(key, row, now));
         }
         else
         {

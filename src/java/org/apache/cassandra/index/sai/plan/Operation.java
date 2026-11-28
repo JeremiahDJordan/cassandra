@@ -116,7 +116,7 @@ public class Operation
                     // case BM25: leave it at the default of `false`
                     case EQ:
                         // EQ operator will always be a multiple expression because it is being used by map entries
-                        isMultiExpression = indexContext.isNonFrozenCollection();
+                        isMultiExpression = indexContext.indexesCollectionElements();
 
                         // EQ wil behave like ANALYZER_MATCHES for analyzed columns if the analyzer supports EQ queries
                         isMultiExpression |= indexContext.isAnalyzed() && analyzerFactory.supportsEquals();

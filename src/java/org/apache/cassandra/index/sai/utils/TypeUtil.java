@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -193,9 +194,11 @@ public class TypeUtil
                     }
             }
         }
-        if (isFrozenCollection(type) && (indexType == IndexTarget.Type.KEYS || indexType == IndexTarget.Type.VALUES))
+        if (isFrozenCollection(type) && indexType.hasElementTarget())
         {
             CollectionType<?> collection = (CollectionType<?>) baseType(type);
+            if (indexType == IndexTarget.Type.KEYS_AND_VALUES)
+                return CompositeType.getInstance(collection.nameComparator(), collection.valueComparator());
             return collection.kind == CollectionType.Kind.SET || indexType == IndexTarget.Type.KEYS
                    ? collection.nameComparator()
                    : collection.valueComparator();
@@ -635,31 +638,49 @@ public class TypeUtil
     }
 
     /**
-     * Returns the elements of a serialized frozen collection: the keys of a map for {@link IndexTarget.Type#KEYS}, and
-     * otherwise its values, or the elements of a list or a set.
+     * Returns the elements of a serialized frozen collection: the keys of a map for {@link IndexTarget.Type#KEYS}, its
+     * entries for {@link IndexTarget.Type#KEYS_AND_VALUES}, and otherwise its values, or the elements of a list or a
+     * set.
+     * <p>
+     * The map entries that can't be entry terms (see {@link #fitsMapEntryTerm(int, int)}) are left out, and given to
+     * {@code onUnindexableMapEntry} (key and value) if it isn't null.
      */
-    public static Iterator<ByteBuffer> frozenCollectionIterator(AbstractType<?> type, ByteBuffer value, IndexTarget.Type indexType)
+    public static Iterator<ByteBuffer> frozenCollectionIterator(AbstractType<?> type,
+                                                                ByteBuffer value,
+                                                                IndexTarget.Type indexType,
+                                                                @Nullable BiConsumer<ByteBuffer, ByteBuffer> onUnindexableMapEntry)
     {
         if (!value.hasRemaining())
             return Collections.emptyIterator();
 
         boolean hasKeys = ((CollectionType<?>) baseType(type)).kind == CollectionType.Kind.MAP;
         boolean getKeys = hasKeys && indexType == IndexTarget.Type.KEYS;
+        boolean getEntries = hasKeys && indexType == IndexTarget.Type.KEYS_AND_VALUES;
         int size = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
         int offset = CollectionSerializer.sizeOfCollectionSize();
         List<ByteBuffer> elements = new ArrayList<>(size);
         for (int i = 0; i < size; i++)
         {
+            ByteBuffer key = null;
             if (hasKeys)
             {
-                ByteBuffer key = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                key = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
                 if (getKeys)
                     elements.add(key);
                 offset += CollectionSerializer.sizeOfValue(key, ByteBufferAccessor.instance);
             }
             ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
-            if (!getKeys)
+            if (getEntries)
+            {
+                if (fitsMapEntryTerm(key.remaining(), element.remaining()))
+                    elements.add(CompositeType.build(ByteBufferAccessor.instance, key, element));
+                else if (onUnindexableMapEntry != null)
+                    onUnindexableMapEntry.accept(key, element);
+            }
+            else if (!getKeys)
+            {
                 elements.add(element);
+            }
             offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
         }
         return elements.iterator();
@@ -695,40 +716,45 @@ public class TypeUtil
      */
     public static boolean fitsMapEntryTerm(Cell<?> cell)
     {
-        return cell.path().get(0).remaining() <= MAX_MAP_ENTRY_KEY_SIZE && cell.valueSize() <= MAX_MAP_ENTRY_VALUE_SIZE;
+        return fitsMapEntryTerm(cell.path().get(0).remaining(), cell.valueSize());
+    }
+
+    /** Whether an entry term can be built for a map entry of the given key and value sizes, as written. */
+    public static boolean fitsMapEntryTerm(int keySize, int valueSize)
+    {
+        return keySize <= MAX_MAP_ENTRY_KEY_SIZE && valueSize <= MAX_MAP_ENTRY_VALUE_SIZE;
     }
 
     /**
-     * Whether a client write of the given map cell is accepted by an {@link IndexTarget.Type#KEYS_AND_VALUES} index of
+     * Whether a client write of the given map entry is accepted by an {@link IndexTarget.Type#KEYS_AND_VALUES} index of
      * the given validator (the {@link CompositeType} of the map's key and value types), i.e. whether its key is at most
      * {@link #MAX_MAP_ENTRY_KEY_SIZE} bytes and its value at most {@link #MAX_MAP_ENTRY_VALUE_SIZE} in canonical form
      * (see {@link #mapEntryKeySize} and {@link #mapEntryValueSize}), so that the index holds them in that form. An
      * entry that only fits as written, which reaches the index without this check, is indexed as written (see
      * {@link #fitsMapEntryTerm}).
      */
-    public static boolean isIndexableMapEntry(Cell<?> cell, AbstractType<?> validator)
+    public static boolean isIndexableMapEntry(ByteBuffer key, ByteBuffer value, AbstractType<?> validator)
     {
-        return mapEntryKeySize(cell, validator) <= MAX_MAP_ENTRY_KEY_SIZE
-               && mapEntryValueSize(cell, validator) <= MAX_MAP_ENTRY_VALUE_SIZE;
+        return mapEntryKeySize(key, validator) <= MAX_MAP_ENTRY_KEY_SIZE
+               && mapEntryValueSize(value, validator) <= MAX_MAP_ENTRY_VALUE_SIZE;
     }
 
     /**
-     * The size of the key of the given map cell in the canonical form an entries index of the given validator holds it
-     * in when it fits (see {@link #canonicalizeComponents}), which can be larger than the written form (2.5 is 5
-     * bytes, 2.50 is 6).
+     * The size of the given map key in the canonical form an entries index of the given validator holds it in when it
+     * fits (see {@link #canonicalizeComponents}), which can be larger than the written form (2.5 is 5 bytes, 2.50 is 6).
      */
-    public static int mapEntryKeySize(Cell<?> cell, AbstractType<?> validator)
+    public static int mapEntryKeySize(ByteBuffer key, AbstractType<?> validator)
     {
-        return indexedComponentSize(cell.path().get(0), validator.subTypes().get(0), MAX_MAP_ENTRY_KEY_SIZE);
+        return indexedComponentSize(key, validator.subTypes().get(0), MAX_MAP_ENTRY_KEY_SIZE);
     }
 
     /**
-     * The size of the value of the given map cell as an entries index of the given validator holds it (see
+     * The size of the given map value as an entries index of the given validator holds it (see
      * {@link #mapEntryKeySize}).
      */
-    public static int mapEntryValueSize(Cell<?> cell, AbstractType<?> validator)
+    public static int mapEntryValueSize(ByteBuffer value, AbstractType<?> validator)
     {
-        return indexedComponentSize(cell.buffer(), validator.subTypes().get(1), MAX_MAP_ENTRY_VALUE_SIZE);
+        return indexedComponentSize(value, validator.subTypes().get(1), MAX_MAP_ENTRY_VALUE_SIZE);
     }
 
     private static int indexedComponentSize(ByteBuffer component, AbstractType<?> type, int maxSize)

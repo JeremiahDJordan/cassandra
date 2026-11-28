@@ -57,6 +57,7 @@ import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -3558,10 +3559,31 @@ public class RowFilter
             }
             else
             {
-                assert analyzer == null : "Analyzers are not supported on frozen collections";
                 ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
-                return foundValue != null && Operator.CONTAINS.isSatisfiedBy(type, foundValue, value);
+                if (foundValue == null)
+                    return false;
+                if (analyzer == null)
+                    return Operator.CONTAINS.isSatisfiedBy(type, foundValue, value);
+                AbstractType<?> elementType = type.kind == CollectionType.Kind.SET ? type.nameComparator() : type.valueComparator();
+                return anyAnalyzedElementMatches(elementType, TypeUtil.frozenCollectionIterator(type, foundValue, IndexTarget.Type.VALUES, null));
             }
+        }
+
+        /**
+         * Whether one of the given elements of a frozen collection, analyzed by an index on its keys or values
+         * (CASSANDRA-18492), matches the analyzed value, as in {@link #contains} for a non-frozen collection.
+         */
+        private boolean anyAnalyzedElementMatches(AbstractType<?> elementType, Iterator<ByteBuffer> elements)
+        {
+            List<ByteBuffer> queriedTokens = analyzer.queriedTokens();
+            if (queriedTokens.isEmpty())
+                return false;
+            while (elements.hasNext())
+            {
+                if (Operator.ANALYZER_MATCHES.isSatisfiedByAnalyzed(elementType, analyzer.indexedTokens(elements.next()), queriedTokens))
+                    return true;
+            }
+            return false;
         }
 
         private boolean containsKey(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -3598,9 +3620,12 @@ public class RowFilter
             }
             else
             {
-                assert analyzer == null : "Analyzers are not supported on frozen collections";
                 ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
-                return foundValue != null && Operator.CONTAINS_KEY.isSatisfiedBy(mapType, foundValue, value);
+                if (foundValue == null)
+                    return false;
+                if (analyzer == null)
+                    return Operator.CONTAINS_KEY.isSatisfiedBy(mapType, foundValue, value);
+                return anyAnalyzedElementMatches(mapType.nameComparator(), TypeUtil.frozenCollectionIterator(mapType, foundValue, IndexTarget.Type.KEYS, null));
             }
         }
 

@@ -487,13 +487,12 @@ public class StorageAttachedIndex implements Index
 
     /**
      * Whether this node's SAI can index the target of the given index. Apache Cassandra also creates SAI indexes on the
-     * keys, values or entries of a frozen collection and on the whole of a non-frozen collection (see
-     * CreateIndexStatement), which SecondaryIndexManager holds as unavailable.
+     * whole of a non-frozen collection (see CreateIndexStatement), which SecondaryIndexManager holds as unavailable.
      */
     public static boolean isSupportedTarget(TableMetadata table, IndexMetadata index)
     {
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-        return TypeUtil.isFrozenCollection(target.left.type) == (target.right == IndexTarget.Type.FULL);
+        return !(TypeUtil.isNonFrozenCollection(target.left.type) && target.right == IndexTarget.Type.FULL);
     }
 
     /**
@@ -1660,22 +1659,29 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * An index of a frozen map doesn't serve its map entries, which are filtered (see
-     * {@link #supportsFilteringOnMapElementExpression()}).
+     * An index of a frozen map serves its map entries only if it is an entries index, otherwise they are filtered
+     * (see {@link #supportsFilteringOnMapElementExpression()}). An entries index serves nothing else.
      */
     @Override
     public boolean supportsExpression(RowFilter.Expression expression)
     {
-        if (expression instanceof RowFilter.MapComparisonExpression
-            && TypeUtil.isFrozenCollection(expression.column().type))
+        boolean isMapEntry = expression instanceof RowFilter.MapComparisonExpression;
+        if (isMapEntry ? supportsFilteringOnMapElementExpression() : supportsMapElementExpression())
             return false;
         return supportsExpression(expression.column(), expression.operator());
     }
 
     @Override
+    public boolean supportsMapElementExpression()
+    {
+        return TypeUtil.isFrozenCollection(indexContext.getDefinition().type)
+               && indexContext.getIndexTargetType() == IndexTarget.Type.KEYS_AND_VALUES;
+    }
+
+    @Override
     public boolean supportsFilteringOnMapElementExpression()
     {
-        return TypeUtil.isFrozenCollection(indexContext.getDefinition().type);
+        return TypeUtil.isFrozenCollection(indexContext.getDefinition().type) && !supportsMapElementExpression();
     }
 
     @Override
