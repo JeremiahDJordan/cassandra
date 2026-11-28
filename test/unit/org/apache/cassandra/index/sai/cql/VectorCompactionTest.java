@@ -304,12 +304,23 @@ abstract public class VectorCompactionTest extends VectorTester
         disableCompaction();
 
         insertZeroOrOneToManyRows(vectorsPerSstable, sstables);
+        // a ZERO_OR_ONE_TO_MANY source segment makes CompactionGraph, used when the sources have PQ, number the
+        // ordinals sequentially
+        boolean syntheticOrdinals = vectorsPerSstable >= MIN_PQ_ROWS && hasZeroOrOneToManySegment(indexName);
 
         validateQueries();
         compact();
         validateQueries();
 
-        validatePostingsStructureAndOrdinalToVectorMapping(indexName, V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY, vectorsPerSstable * sstables);
+        validatePostingsStructureAndOrdinalToVectorMapping(indexName, V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY, vectorsPerSstable * sstables, syntheticOrdinals);
+    }
+
+    private boolean hasZeroOrOneToManySegment(String indexName)
+    {
+        return getIndexContext(indexName).getView().getIndexes().stream()
+                                         .flatMap(index -> index.getSegments().stream())
+                                         .anyMatch(segment -> ((V2VectorIndexSearcher) segment.getIndexSearcher()).getPostingsStructure()
+                                                              == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY);
     }
 
     private void insertZeroOrOneToManyRows(int vectorsPerSstable, int sstables)
@@ -383,6 +394,11 @@ abstract public class VectorCompactionTest extends VectorTester
 
     private void validatePostingsStructureAndOrdinalToVectorMapping(String indexName, V5VectorPostingsWriter.Structure expectedStructure, int numRows)
     {
+        validatePostingsStructureAndOrdinalToVectorMapping(indexName, expectedStructure, numRows, false);
+    }
+
+    private void validatePostingsStructureAndOrdinalToVectorMapping(String indexName, V5VectorPostingsWriter.Structure expectedStructure, int numRows, boolean syntheticOrdinals)
+    {
         // Validate that we have the expected structure for all the sstables-segment indexes.
         var sai = (StorageAttachedIndex) Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable()).getIndexManager().getIndexByName(indexName);
         var indexes = sai.getIndexContext().getView().getIndexes();
@@ -414,6 +430,7 @@ abstract public class VectorCompactionTest extends VectorTester
                 assertNotNull(segment.metadata);
                 var vectorsSet = new HashSet<VectorFloat<?>>();
                 boolean hasUniqueVectors = true;
+                int maxOrdinal = -1;
                 for (long i = segment.metadata.minSSTableRowId; i <= segment.metadata.maxSSTableRowId; i++)
                 {
                     var primaryKey = pkm.primaryKeyFromRowId(i);
@@ -439,6 +456,7 @@ abstract public class VectorCompactionTest extends VectorTester
                             VectorFloat<?> vectorFloat = vts.createFloatVector(vector);
                             hasUniqueVectors &= vectorsSet.add(vectorFloat);
                             int ordinal = ordinalsView.getOrdinalForRowId(rowId);
+                            maxOrdinal = Math.max(maxOrdinal, ordinal);
                             // Compare using cosine to ignore magnitude
                             float sim = view.rerankerFor(vectorFloat, VectorSimilarityFunction.COSINE).similarityTo(ordinal);
                             assertEquals(1.0f, sim, 0.001f);
@@ -468,14 +486,19 @@ abstract public class VectorCompactionTest extends VectorTester
                 }
 
                 assertEquals(vectorsSet.size(), searcher.graph.size());
+                if (syntheticOrdinals)
+                    assertEquals("ordinals have holes", searcher.graph.size() - 1, maxOrdinal);
 
                 // When we have a row with a null vector, it is valid for the missing row vector(s) to be at the
                 // start or end of the sstable, and in that case, we actually skip them within the segment.
                 if (!nullValueObserved && isMissingRows)
                 {
+                    // versions before V5 postings and synthetic ordinals write ZERO_OR_ONE_TO_MANY instead of ONE_TO_MANY
                     var struct = hasUniqueVectors
                                  ? V5VectorPostingsWriter.Structure.ONE_TO_ONE
-                                 : V5VectorPostingsWriter.tooManyOrdinalMappingHoles(searcher.graph.size(), numRows)
+                                 : !V5OnDiskFormat.writeV5VectorPostings(version)
+                                   || syntheticOrdinals
+                                   || V5VectorPostingsWriter.tooManyOrdinalMappingHoles(searcher.graph.size(), numRows)
                                    ? V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY
                                    : V5VectorPostingsWriter.Structure.ONE_TO_MANY;
                     assertEquals(struct, searcher.getPostingsStructure());
