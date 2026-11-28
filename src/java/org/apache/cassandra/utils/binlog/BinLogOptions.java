@@ -32,7 +32,7 @@ public class BinLogOptions
     public boolean allow_nodetool_archive_command = false;
     /**
      * How often to roll BinLog segments so they can potentially be reclaimed. Some available options are:
-     * FIVE_MINUTELY, FAST_HOURLY, FAST_DAILY, LargeRollCycles.LARGE_DAILY, LargeRollCycles.XLARGE_DAILY, LargeRollCycles.HUGE_DAILY.
+     * FIVE_MINUTELY, FAST_HOURLY, FAST_DAILY, LARGE_DAILY, XLARGE_DAILY, HUGE_DAILY.
      * See FAQ: <a href="https://github.com/OpenHFT/Chronicle-Queue/blob/50af322d0022fb8d265779ed6f4c1073d32b6b54/docs/FAQ.adoc" />
      * For more options, refer: {@link net.openhft.chronicle.queue.RollCycles}
      */
