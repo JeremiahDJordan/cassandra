@@ -1179,7 +1179,7 @@ public class RowFilterPeerGateTest extends CQLTester
         }
         finally
         {
-            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            removeFromRing(peer);
             MessagingService.instance().versions.reset(peer);
         }
     }
@@ -1274,7 +1274,7 @@ public class RowFilterPeerGateTest extends CQLTester
         }
         finally
         {
-            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            removeFromRing(peer);
             MessagingService.instance().versions.reset(peer);
         }
     }

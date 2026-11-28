@@ -147,11 +147,15 @@ public class DiskBoundaryManagerTest extends CQLTester
     @Test
     public void testNoLocalRanges() throws Throwable
     {
-        execute("INSERT INTO %s (id, x) VALUES (1, 'a')");
-        flush();
-        StorageService.instance.getTokenMetadata().clearUnsafe();
+        // a keyspace replicated only in a datacenter whose node holds no tokens has no local ranges
+        ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.0.0.11"), DATA_CENTER_REMOTE, "rack1");
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER_REMOTE + "': 1}");
+        String table = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, x text)");
+        execute("INSERT INTO " + keyspace + '.' + table + " (id, x) VALUES (1, 'a')");
+        flush(keyspace, table);
 
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
+        assertFalse(cfs.getLiveSSTables().isEmpty());
         Assert.assertNull(cfs.getDiskBoundaries().getPositions());
         assertFalse(cfs.hasMisplacedSSTables());
     }
