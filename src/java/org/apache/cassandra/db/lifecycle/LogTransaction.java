@@ -108,7 +108,7 @@ class LogTransaction extends Transactional.AbstractTransactional implements Tran
      */
     public static final class CorruptTransactionLogException extends RuntimeException
     {
-        public final LogFile txnFile;
+        public final transient LogFile txnFile;
 
         public CorruptTransactionLogException(String message, LogFile txnFile)
         {
