@@ -524,6 +524,9 @@ Upgrading
       unrepaired rows the restrictions match beyond the whole WHERE clause. Replicas of this release relax their
       filtering only for coordinators that ask with the "ds.sai.nonstrict" message parameter, so the reads of earlier
       DataStax and Apache Cassandra coordinators can miss such rows.
+    - If a node crashes while it applies a schema change that replaces a storage-attached index with a new index of
+      the same name, the new index can use the files of the earlier one on that node after the restart. Run
+      nodetool rebuild_index <keyspace> <table> <index> for that index on that node.
     - The coordinator caches the candidate rows of the replicas to filter them (replica filtering protection).
       Queries over several partitions, and queries without a limit or page size, cache whole partitions before
       filtering them, as in Apache Cassandra, and so do partition-restricted queries with GROUP BY, whatever they
