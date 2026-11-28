@@ -199,12 +199,14 @@ final class HintsDispatchExecutor
         private final HintsStore store;
         private final UUID hostId;
         private final RateLimiter rateLimiter;
+        private final boolean isTransfer;
 
         DispatchHintsTask(HintsStore store, UUID hostId, boolean isTransfer)
         {
             this.store = store;
             this.hostId = hostId;
             this.rateLimiter = HintsRateLimiterFactory.instance.create(hostId, isTransfer);
+            this.isTransfer = isTransfer;
         }
 
         DispatchHintsTask(HintsStore store, UUID hostId)
@@ -287,6 +289,17 @@ final class HintsDispatchExecutor
             if (optVersion.isEmpty())
             {
                 logger.debug("Cannot deliver handoff to endpoint {}: its version is unknown. This should be temporary.", address);
+                store.offerFirst(descriptor);
+                return false;
+            }
+
+            // A node may acknowledge a hint whose table it doesn't know as one for a dropped table while it is only
+            // behind on the table's creation, as Apache nodes and DataStax nodes without the schema check of
+            // HintVerbHandler do, so hints wait until the node has the schema of this node.
+            if (!isTransfer && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
+            {
+                store.offerFirst(descriptor);
+                logger.debug("Not delivering hints to endpoint {} until it has the schema version of this node", address);
                 return false;
             }
 
