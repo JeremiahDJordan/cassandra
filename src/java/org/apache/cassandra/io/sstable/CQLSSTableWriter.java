@@ -733,6 +733,8 @@ public class CQLSSTableWriter implements Closeable
                 }
 
                 ModificationStatement preparedModificationStatement = prepareModificationStatement();
+                // a concurrent CREATE TABLE may have added the table first; the statement is prepared against that one
+                tableMetadata = preparedModificationStatement.metadata;
 
                 TableMetadataRef ref = TableMetadataRef.forOfflineTools(tableMetadata);
                 AbstractSSTableSimpleWriter writer = sorted
