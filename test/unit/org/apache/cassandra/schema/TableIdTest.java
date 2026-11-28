@@ -19,24 +19,36 @@ package org.apache.cassandra.schema;
  */
 
 import org.assertj.core.api.Assertions;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import accord.utils.LazyToString;
 import accord.utils.ReflectionUtils;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.Serializers;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.Generators;
 import org.apache.cassandra.utils.Pair;
 
 import static accord.utils.Property.qt;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 
 public class TableIdTest
 {
+    @BeforeClass
+    public static void setUpClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
+
     @Test
     public void serialize()
     {
@@ -98,5 +110,16 @@ public class TableIdTest
         assertNotNull(tableNameAndId);
         assertEquals("cf", tableNameAndId.left);
         assertEquals(tableId, tableNameAndId.right);
+    }
+
+    @Test
+    public void testGetBeforeFirstEpoch()
+    {
+        // two tables created from the same gossip-mode metadata, on two nodes
+        ClusterMetadata gossipMode = new ClusterMetadata(Murmur3Partitioner.instance).forceEpoch(Epoch.UPGRADE_GOSSIP);
+        assertNotEquals(TableId.get(gossipMode), TableId.get(gossipMode));
+
+        ClusterMetadata initialized = new ClusterMetadata(Murmur3Partitioner.instance).forceEpoch(Epoch.create(5));
+        assertEquals(TableId.fromLong(5), TableId.get(initialized));
     }
 }
