@@ -49,6 +49,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.PaxosRepair;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
+import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
@@ -214,5 +216,45 @@ public abstract class CASTestBase extends TestBaseImpl
     public static void addToRingBootstrapping(IInstance peer)
     {
         addToRing(true, peer);
+    }
+
+    public static void joinPartially(Cluster cluster, int node)
+    {
+        startJoin(cluster, node, true);
+    }
+
+    /**
+     * Registers the node and starts its join, after which it is a pending replica of its range (write placements
+     * only), until {@link #finishJoin} completes it.
+     */
+    public static void startJoin(Cluster cluster, int node)
+    {
+        startJoin(cluster, node, false);
+    }
+
+    private static void startJoin(Cluster cluster, int node, boolean midJoin)
+    {
+        IInstanceConfig config = cluster.get(node).config();
+        InetAddressAndPort address = InetAddressAndPort.getByAddress(config.broadcastAddress());
+        String dc = config.localDatacenter();
+        String rack = config.localRack();
+        IPartitioner partitioner = FBUtilities.newPartitioner(config.getString("partitioner"));
+        Token token = partitioner.getTokenFactory().fromString(config.getString("initial_token"));
+        cluster.get(node).runOnInstance(() -> {
+            ClusterMetadataTestHelper.register(address, dc, rack);
+            if (midJoin)
+                ClusterMetadataTestHelper.joinPartially(address, token);
+            else
+                ClusterMetadataTestHelper.lazyJoin(address, token).prepareJoin().startJoin();
+        });
+    }
+
+    public static void finishJoin(Cluster cluster, int node)
+    {
+        cluster.get(node).runOnInstance(() -> {
+            BootstrapAndJoin plan;
+            while ((plan = ClusterMetadataTestHelper.getBootstrapPlan(ClusterMetadata.current().myNodeId())) != null)
+                InProgressSequences.resume(plan);
+        });
     }
 }

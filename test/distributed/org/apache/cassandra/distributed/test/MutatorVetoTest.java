@@ -43,6 +43,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -59,6 +60,8 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_USE_SELF_EXECUTION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SKIP_CMS_RECONFIGURATION_AFTER_TOPOLOGY_CHANGE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_USE_ATOMIC_LONG_PROCESSOR;
 import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -99,12 +102,16 @@ public class MutatorVetoTest extends CASTestBase
     public static void beforeClass() throws Throwable
     {
         PAXOS_USE_SELF_EXECUTION.setBoolean(false);
+        TCM_SKIP_CMS_RECONFIGURATION_AFTER_TOPOLOGY_CHANGE.setBoolean(true);
+        TCM_USE_ATOMIC_LONG_PROCESSOR.setBoolean(true);
         // Read once at MutatorProvider class-init inside every instance classloader (system
         // properties are JVM-global), exactly how a real deployment installs a custom Mutator.
         CassandraRelevantProperties.CUSTOM_MUTATOR_CLASS.setString(VetoMutator.class.getName());
         TestBaseImpl.beforeClass();
         cluster = init(Cluster.build(4)
+                              // {4} rejoins with the same address, which Accord does not support (CASSANDRA-21026)
                               .withConfig(config -> config.set("paxos_variant", "v2")
+                                                          .set("accord.enabled", false)
                                                           .set("write_request_timeout", REQUEST_TIMEOUT)
                                                           .set("cas_contention_timeout", CONTENTION_TIMEOUT)
                                                           .set("request_timeout", REQUEST_TIMEOUT))
@@ -277,8 +284,7 @@ public class MutatorVetoTest extends CASTestBase
 
     private static void takeNodeFourOutOfRing()
     {
-        for (int i = 1; i <= 4; ++i)
-            cluster.get(i).acceptsOnInstance(CASTestBase::removeFromRing).accept(cluster.get(4));
+        removeFromRing(cluster.get(4));
     }
 
 
@@ -469,12 +475,8 @@ public class MutatorVetoTest extends CASTestBase
         String tableName = "veto_begin";
 
         // {4} is bootstrapping (pending), witnessed by every node
-        takeNodeFourOutOfRing();
-        for (int i = 1; i <= 4; ++i)
-        {
-            cluster.get(i).acceptsOnInstance(CASTestBase::addToRingBootstrapping).accept(cluster.get(4));
-            cluster.get(i).acceptsOnInstance(CASTestBase::assertVisibleInRing).accept(cluster.get(4));
-        }
+        startJoin(cluster, 4);
+        ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
         try
         {
             int pk = pk(cluster, 3, 4);
@@ -519,6 +521,7 @@ public class MutatorVetoTest extends CASTestBase
         }
         finally
         {
+            finishJoin(cluster, 4);
             takeNodeFourOutOfRing();
         }
     }
