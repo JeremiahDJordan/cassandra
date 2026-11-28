@@ -97,16 +97,6 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
         Memtable create(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadaRef, Owner owner);
 
         /**
-         * Create a release action for the memtable's metrics. This is used to release any resources that are not needed.
-         * @param metadataRef Pointer to the up-to-date table metadata.
-         * @return Runnable that releases the metrics resources.
-         */
-        default Runnable createMemtableMetricsReleaser(TableMetadataRef metadataRef)
-        {
-            return () -> {};
-        }
-
-        /**
          * If the memtable can achieve write durability directly (i.e. using some feature other than the commitlog, e.g.
          * persistent memory), it can return true here, in which case the commit log will not store mutations in this
          * table.

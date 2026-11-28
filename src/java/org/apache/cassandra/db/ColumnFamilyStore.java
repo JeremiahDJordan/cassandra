@@ -416,7 +416,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private final Directories directories;
 
     public volatile TableMetrics metric;
-    private final Runnable memtableMetricsReleaser;
     public volatile long sampleReadLatencyMicros;
     public volatile long additionalWriteLatencyMicros;
 
@@ -743,7 +742,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             data = new Tracker(this, null, false);
         }
-        memtableMetricsReleaser = memtableFactory.createMemtableMetricsReleaser(metadata);
 
         // Note that this needs to happen before we load the first sstables, or the global sstable tracker will not
         // be notified on the initial loading.
@@ -1080,7 +1078,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
 
         // unregister metrics
-        memtableMetricsReleaser.run();
         metric.release();
     }
 
