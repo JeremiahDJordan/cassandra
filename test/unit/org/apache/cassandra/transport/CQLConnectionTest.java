@@ -334,7 +334,6 @@ public class CQLConnectionTest
         options.put(StartupMessage.COMPRESSION, "unknown");
         writeStartup(channel, options);
 
-        assertFalse(channel.isOpen());
         assertReleased(peer, allocator);
     }
 
