@@ -27,12 +27,14 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageProxy;
@@ -47,6 +49,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_HIN
 import static org.apache.cassandra.exceptions.RequestFailureReason.INCOMPATIBLE_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.REPLICA_BEHIND_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
+import static org.apache.cassandra.net.NoPayload.noPayload;
+import static org.apache.cassandra.net.Verb.SCHEMA_VERSION_REQ;
 
 /**
  * Verb handler used both for hint dispatch and streaming.
@@ -71,46 +75,9 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         Hint hint = message.payload.hint;
         InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
 
-        // If we see an unknown table id, either the table, or one of the tables in the mutation, had been dropped, or
-        // this node hadn't caught up with its creation yet. A hint is written for a table its writer knows, so a table
-        // still unknown at the epoch of the sender was dropped, and there is nothing we can really do, or should do,
-        // other than log it and go on. Otherwise the hint fails, and the sender sends it again later. For a sender
-        // without an epoch (before 6.0, or before CMS initialization), the table is taken as dropped if this node has
-        // the schema version the sender gossips and still doesn't know the table. The version goes first, as a schema
-        // change makes its tables visible before its version. Endpoint states report the schema version of this node's
-        // cluster metadata, and this node doesn't take the schema of such a sender, so the versions only differ when
-        // the sender has no endpoint state; otherwise the check is whether the table is known now.
         if (message.payload.unknownTableID != null)
         {
-            boolean behind = message.epoch().isBefore(Epoch.FIRST)
-                             ? !HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
-                               || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null
-                             : message.payload.decodedAtEpoch.isBefore(message.epoch());
-            if (behind)
-            {
-                NoSpamLogger.log(logger,
-                                 NoSpamLogger.Level.INFO,
-                                 1,
-                                 TimeUnit.SECONDS,
-                                 "Rejected a hint from {} for table {}, unknown when decoded (local schema version {})",
-                                 message.from(),
-                                 message.payload.unknownTableID,
-                                 Schema.instance.getVersion());
-                if (!message.epoch().isBefore(Epoch.FIRST))
-                    ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
-                MessagingService.instance().respondWithFailure(INCOMPATIBLE_SCHEMA, message);
-                return;
-            }
-            NoSpamLogger.log(logger,
-                             NoSpamLogger.Level.INFO,
-                             1,
-                             TimeUnit.SECONDS,
-                             "Failed to decode and apply a hint for {}: {} - table with id {} is unknown; " +
-                             "the hint's updates of other tables, if any, are lost",
-                             address,
-                             hostId,
-                             message.payload.unknownTableID);
-            respond(message);
+            doVerbForUnknownTable(message, address);
             return;
         }
 
@@ -212,6 +179,97 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 MessagingService.instance().respondWithFailure(RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM, message);
             }
         }
+    }
+
+    /**
+     * If we see an unknown table id, either the table, or one of the tables in the mutation, had been dropped, or this
+     * node hadn't caught up with its creation yet. A hint is written for a table its writer knows, so a table still
+     * unknown at the epoch of the sender was dropped, and there is nothing we can really do, or should do, other than
+     * log it and go on. Otherwise the hint fails, and the sender sends it again later. A sender without an epoch
+     * (before 6.0, or before CMS initialization) can't tell; if the table is known now, the hint fails. If this node is
+     * past CMS initialization, which fences schema changes made through gossip, the table was dropped. Otherwise the
+     * table is taken as dropped if the sender gossips the schema version this node had when it decoded the hint, and
+     * confirms it when asked; the version goes first, as a schema change makes its tables visible before its version.
+     */
+    private void doVerbForUnknownTable(Message<HintMessage> message, InetAddressAndPort address)
+    {
+        HintMessage payload = message.payload;
+        if (!message.epoch().isBefore(Epoch.FIRST))
+        {
+            if (payload.decodedAtEpoch.isBefore(message.epoch()))
+            {
+                ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
+                rejectUnknownTable(message);
+                return;
+            }
+        }
+        else if (Schema.instance.getTableMetadata(payload.unknownTableID) != null)
+        {
+            rejectUnknownTable(message);
+            return;
+        }
+        else if (payload.decodedAtEpoch.isBefore(Epoch.FIRST))
+        {
+            if (!payload.decodedAtSchemaVersion.equals(Schema.instance.getVersion())
+                || !HintsEndpointProvider.instance.isSameSchemaVersion(message.from()))
+            {
+                rejectUnknownTable(message);
+                return;
+            }
+
+            MessagingService.instance().sendWithCallback(Message.out(SCHEMA_VERSION_REQ, noPayload), message.from(), new RequestCallback<UUID>()
+            {
+                @Override
+                public void onResponse(Message<UUID> response)
+                {
+                    if (payload.decodedAtSchemaVersion.equals(response.payload) && Schema.instance.getTableMetadata(payload.unknownTableID) == null)
+                        acknowledgeUnknownTable(message, address);
+                    else
+                        rejectUnknownTable(message);
+                }
+
+                @Override
+                public void onFailure(InetAddressAndPort from, RequestFailure failure)
+                {
+                    rejectUnknownTable(message);
+                }
+
+                @Override
+                public boolean invokeOnFailure()
+                {
+                    return true;
+                }
+            });
+            return;
+        }
+        acknowledgeUnknownTable(message, address);
+    }
+
+    private static void rejectUnknownTable(Message<HintMessage> message)
+    {
+        NoSpamLogger.log(logger,
+                         NoSpamLogger.Level.INFO,
+                         1,
+                         TimeUnit.SECONDS,
+                         "Rejected a hint from {} for table {}, unknown when decoded (local schema version {})",
+                         message.from(),
+                         message.payload.unknownTableID,
+                         Schema.instance.getVersion());
+        MessagingService.instance().respondWithFailure(INCOMPATIBLE_SCHEMA, message);
+    }
+
+    private static void acknowledgeUnknownTable(Message<HintMessage> message, InetAddressAndPort address)
+    {
+        NoSpamLogger.log(logger,
+                         NoSpamLogger.Level.INFO,
+                         1,
+                         TimeUnit.SECONDS,
+                         "Failed to decode and apply a hint for {}: {} - table with id {} is unknown; " +
+                         "the hint's updates of other tables, if any, are lost",
+                         address,
+                         message.payload.hostId,
+                         message.payload.unknownTableID);
+        respond(message);
     }
 
     private static Epoch latestSerializedAt(Hint hint)

@@ -38,6 +38,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -46,11 +47,17 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -66,6 +73,7 @@ import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.apache.cassandra.net.Verb.FAILURE_RSP;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
+import static org.apache.cassandra.net.Verb.SCHEMA_VERSION_REQ;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -133,19 +141,7 @@ public class HintVerbHandlerTest
     @Test
     public void testFailsHintFromSenderWithEpochInGossipMode() throws Exception
     {
-        ClusterMetadataService service = ClusterMetadataService.unsetInstance();
-        try
-        {
-            StubClusterMetadataService gossipMode = StubClusterMetadataService.forTesting(service.metadata().forceEpoch(Epoch.EMPTY));
-            gossipMode.setMetadata(service.metadata().forceEpoch(Epoch.UPGRADE_GOSSIP));
-            ClusterMetadataService.setInstance(gossipMode);
-            assertFailed(unknownTableHint(localHostId(), Epoch.FIRST));
-        }
-        finally
-        {
-            ClusterMetadataService.unsetInstance();
-            ClusterMetadataService.setInstance(service);
-        }
+        inGossipMode(() -> assertFailed(unknownTableHint(localHostId(), Epoch.FIRST)));
     }
 
     @Test
@@ -156,9 +152,63 @@ public class HintVerbHandlerTest
     }
 
     @Test
+    public void testAcknowledgesHintInGossipModeForDroppedTable() throws Exception
+    {
+        inGossipMode(() -> {
+            UUID digest = SchemaKeyspace.calculateSchemaDigest();
+            assertEquals(digest, Schema.instance.getVersion());
+            gossipSchemaVersion(sender, digest);
+            MockMessagingService.when(verb(SCHEMA_VERSION_REQ)).respond((request, to) -> request.responseWith(digest));
+            for (Epoch senderEpoch : new Epoch[]{ Epoch.EMPTY, Epoch.UPGRADE_GOSSIP })
+                assertAcknowledged(unknownTableHint(localHostId(), senderEpoch).withFrom(sender));
+        });
+    }
+
+    @Test
+    public void testFailsHintInGossipModeFromSenderWithAnotherSchema() throws Exception
+    {
+        InetAddressAndPort unknown = InetAddressAndPort.getByName("127.0.0.3");
+        inGossipMode(() -> {
+            UUID senderDigest = digestWithTable("created_by_sender", "unknown");
+            gossipSchemaVersion(sender, senderDigest);
+            MockMessagingService.when(verb(SCHEMA_VERSION_REQ)).respond((request, to) -> request.responseWith(senderDigest));
+            for (Epoch senderEpoch : new Epoch[]{ Epoch.EMPTY, Epoch.UPGRADE_GOSSIP })
+            {
+                assertFailed(unknownTableHint(localHostId(), senderEpoch).withFrom(sender));
+                assertFailed(unknownTableHint(localHostId(), senderEpoch).withFrom(unknown));
+            }
+        });
+    }
+
+    @Test
+    public void testFailsHintInGossipModeFromSenderThatDoesNotConfirmTheSchemaVersion() throws Exception
+    {
+        inGossipMode(() -> {
+            gossipSchemaVersion(sender, Schema.instance.getVersion());
+            MockMessagingService.when(verb(SCHEMA_VERSION_REQ)).respond((request, to) -> request.responseWith(UUID.randomUUID()));
+            assertFailed(unknownTableHint(localHostId(), Epoch.UPGRADE_GOSSIP).withFrom(sender));
+            MockMessagingService.cleanup();
+            MockMessagingService.when(verb(SCHEMA_VERSION_REQ)).respond((request, to) -> request.failureResponse(RequestFailureReason.UNKNOWN));
+            assertFailed(unknownTableHint(localHostId(), Epoch.UPGRADE_GOSSIP).withFrom(sender));
+        });
+    }
+
+    @Test
+    public void testFailsHintInGossipModeAfterSchemaChangeSinceDecode() throws Exception
+    {
+        inGossipMode(() -> {
+            UUID current = Schema.instance.getVersion();
+            gossipSchemaVersion(sender, current);
+            MockMessagingService.when(verb(SCHEMA_VERSION_REQ)).respond((request, to) -> request.responseWith(current));
+            HintMessage decoded = new HintMessage(localHostId(), TableId.generate(), ClusterMetadata.current().epoch, UUID.randomUUID());
+            assertFailed(Message.out(HINT_REQ, decoded).withFrom(sender).withEpoch(Epoch.UPGRADE_GOSSIP));
+        });
+    }
+
+    @Test
     public void testFailsHintFromSenderWithoutEpochForTableCreatedSinceTheHintWasDecoded() throws Exception
     {
-        HintMessage decoded = new HintMessage(localHostId(), Schema.instance.getTableMetadata(KEYSPACE, TABLE).id, ClusterMetadata.current().epoch);
+        HintMessage decoded = new HintMessage(localHostId(), Schema.instance.getTableMetadata(KEYSPACE, TABLE).id, ClusterMetadata.current().epoch, Schema.instance.getVersion());
         assertFailed(Message.out(HINT_REQ, decoded).withFrom(sender).withEpoch(Epoch.EMPTY));
     }
 
@@ -228,6 +278,46 @@ public class HintVerbHandlerTest
         SchemaTestUtil.announceTableDrop(KEYSPACE, "dropped_after_decode");
         assertAcknowledged(Message.out(HINT_REQ, decoded).withEpoch(senderEpoch));
         assertEquals(1, QueryProcessor.executeInternal(String.format("SELECT val FROM %s.\"%s\" WHERE key = 'live'", KEYSPACE, TABLE)).size());
+    }
+
+    private interface ThrowingRunnable
+    {
+        void run() throws Exception;
+    }
+
+    /** Runs the given test with this node's cluster metadata before CMS initialization, read from the schema tables. */
+    private static void inGossipMode(ThrowingRunnable test) throws Exception
+    {
+        ClusterMetadataService service = ClusterMetadataService.unsetInstance();
+        try
+        {
+            StubClusterMetadataService gossipMode = StubClusterMetadataService.forTesting(service.metadata().forceEpoch(Epoch.EMPTY));
+            gossipMode.setMetadata(service.metadata().forceEpoch(Epoch.UPGRADE_GOSSIP).transformer().with(DistributedSchema.fromSystemTables()).build().metadata);
+            ClusterMetadataService.setInstance(gossipMode);
+            test.run();
+        }
+        finally
+        {
+            ClusterMetadataService.unsetInstance();
+            ClusterMetadataService.setInstance(service);
+        }
+    }
+
+    /** The schema digest of a node that also has a keyspace with the given table. */
+    private static UUID digestWithTable(String keyspace, String table)
+    {
+        KeyspaceMetadata created = KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1), Tables.of(SchemaLoader.standardCFMD(keyspace, table).build()));
+        SchemaKeyspace.applyChanges(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(created)), FBUtilities.timestampMicros()));
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        SchemaKeyspace.applyChanges(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(created), Keyspaces.none()), FBUtilities.timestampMicros()));
+        assertEquals(Schema.instance.getVersion(), SchemaKeyspace.calculateSchemaDigest());
+        return digest;
+    }
+
+    private static void gossipSchemaVersion(InetAddressAndPort endpoint, UUID version)
+    {
+        Gossiper.instance.initializeNodeUnsafe(endpoint, UUID.randomUUID(), 1);
+        Gossiper.instance.injectApplicationState(endpoint, ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(version));
     }
 
     /** A table with a static column, on a B-tree memtable. */

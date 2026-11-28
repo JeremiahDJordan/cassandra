@@ -76,6 +76,9 @@ public final class HintMessage implements SerializableHintMessage
     @Nullable // the epoch of this node before it decoded the hint; null for a message built on this node
     final Epoch decodedAtEpoch;
 
+    @Nullable // set with unknownTableID: the schema version of this node before it decoded the hint
+    final UUID decodedAtSchemaVersion;
+
     HintMessage(UUID hostId, Hint hint)
     {
         this(hostId, hint, null);
@@ -90,9 +93,10 @@ public final class HintMessage implements SerializableHintMessage
         this.decodeFailure = null;
         this.decodeFailureWithTableVersions = false;
         this.decodedAtEpoch = decodedAtEpoch;
+        this.decodedAtSchemaVersion = null;
     }
 
-    HintMessage(UUID hostId, TableId unknownTableID, Epoch decodedAtEpoch)
+    HintMessage(UUID hostId, TableId unknownTableID, Epoch decodedAtEpoch, UUID decodedAtSchemaVersion)
     {
         this.hostId = hostId;
         this.hint = null;
@@ -100,6 +104,7 @@ public final class HintMessage implements SerializableHintMessage
         this.decodeFailure = null;
         this.decodeFailureWithTableVersions = false;
         this.decodedAtEpoch = decodedAtEpoch;
+        this.decodedAtSchemaVersion = decodedAtSchemaVersion;
     }
 
     HintMessage(UUID hostId, MarshalException decodeFailure, boolean withTableVersions, Epoch decodedAtEpoch)
@@ -110,6 +115,7 @@ public final class HintMessage implements SerializableHintMessage
         this.decodeFailure = decodeFailure;
         this.decodeFailureWithTableVersions = withTableVersions;
         this.decodedAtEpoch = decodedAtEpoch;
+        this.decodedAtSchemaVersion = null;
     }
 
     public UUID hostId()
@@ -230,7 +236,8 @@ public final class HintMessage implements SerializableHintMessage
 
             long hintSize = in.readUnsignedVInt();
             TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
-            Epoch epoch = ClusterMetadata.current().epoch;
+            ClusterMetadata metadata = ClusterMetadata.current();
+            Epoch epoch = metadata.epoch;
             try
             {
                 return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion), epoch);
@@ -238,7 +245,7 @@ public final class HintMessage implements SerializableHintMessage
             catch (UnknownTableException e)
             {
                 in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, e.id, epoch);
+                return new HintMessage(hostId, e.id, epoch, metadata.schema.getVersion());
             }
             catch (MarshalException e)
             {
@@ -251,7 +258,7 @@ public final class HintMessage implements SerializableHintMessage
                     throw e;
 
                 in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch);
+                return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch, metadata.schema.getVersion());
             }
         }
     }

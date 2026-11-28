@@ -76,11 +76,12 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
 
         long hintSize = in.readUnsignedVInt();
         TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
-        Epoch epoch = ClusterMetadata.current().epoch;
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Epoch epoch = metadata.epoch;
         if (hintSize == 0)
         {
             if (in.readBoolean())
-                return new HintMessage(hostId, TableId.deserialize(countingIn), epoch);
+                return new HintMessage(hostId, TableId.deserialize(countingIn), epoch, metadata.schema.getVersion());
             boolean withTableVersions = in.readBoolean();
             return new HintMessage(hostId, new MarshalException(in.readUTF()), withTableVersions, epoch);
         }
@@ -92,7 +93,7 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         catch (UnknownTableException e)
         {
             in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-            return new HintMessage(hostId, e.id, epoch);
+            return new HintMessage(hostId, e.id, epoch, metadata.schema.getVersion());
         }
         catch (MarshalException e)
         {
@@ -105,7 +106,7 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
                 throw e;
 
             in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-            return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch);
+            return new HintMessage(hostId, ((UnknownTableException) e.getCause()).id, epoch, metadata.schema.getVersion());
         }
     }
 

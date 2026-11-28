@@ -2244,6 +2244,17 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         return state != null ? state.getSchemaVersion() : null;
     }
 
+    /**
+     * The schema version the given node gossips, unlike {@link #getSchemaVersion}, which is this node's for every node.
+     */
+    @Nullable
+    public UUID getGossipedSchemaVersion(InetAddressAndPort ep)
+    {
+        EndpointState state = getEndpointStateForEndpoint(ep);
+        VersionedValue schema = state == null ? null : state.getApplicationState(ApplicationState.SCHEMA);
+        return schema == null ? null : UUID.fromString(schema.value);
+    }
+
     // TODO: (TM/alexp): we do not need to wait for gossip to settle anymore, since main keys are now coming from TM
     public static void waitToSettle()
     {
