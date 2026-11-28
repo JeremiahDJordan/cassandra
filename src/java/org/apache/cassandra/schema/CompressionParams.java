@@ -56,6 +56,7 @@ import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 
@@ -445,6 +446,20 @@ public final class CompressionParams
     public boolean isDictionaryCompressionEnabled()
     {
         return isEnabled() && sstableCompressor instanceof IDictionaryCompressor;
+    }
+
+    /**
+     * Refuses dictionary compression in the storage compatibility modes whose rollback targets, Cassandra 4.x and 5.0
+     * and the DataStax 4.0 and 5.0 lines, have no dictionary compressor. Only done where a change is submitted, never
+     * where a committed one is applied.
+     */
+    public void validateStorageCompatibility()
+    {
+        StorageCompatibilityMode mode = StorageCompatibilityMode.current();
+        if (isDictionaryCompressionEnabled() && mode.isBefore(6))
+            throw new ConfigurationException(format("%s is not supported while storage_compatibility_mode is %s; "
+                                                    + "set storage_compatibility_mode to UPGRADING or NONE",
+                                                    sstableCompressor.getClass().getSimpleName(), mode));
     }
 
     /**

@@ -134,6 +134,16 @@ public final class TableAttributes extends PropertyDefinitions
         }
     }
 
+    /**
+     * Checks the compression option, if any, against this node's storage compatibility mode, where an altering statement
+     * is submitted. Done after the table properties guardrail, which may remove the option.
+     */
+    public void validateCompressionStorageCompatibility()
+    {
+        if (hasOption(COMPRESSION))
+            CompressionParams.fromMap(getMap(COMPRESSION)).validateStorageCompatibility();
+    }
+
     public void addDroppedColumnRecord(ColumnIdentifier name, CQL3Type.Raw type, boolean isStatic, long timestamp)
     {
         DroppedColumn.Raw newRecord = new DroppedColumn.Raw(name, type, isStatic, timestamp);

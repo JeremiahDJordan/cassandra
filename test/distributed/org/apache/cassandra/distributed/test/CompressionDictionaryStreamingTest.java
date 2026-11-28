@@ -61,8 +61,10 @@ public class CompressionDictionaryStreamingTest extends TestBaseImpl
     @Test
     public void partialSSTable() throws Throwable
     {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(2)
                                            .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                             .set("storage_compatibility_mode", "NONE")
                                                              .set("flush_compression", "table")
                                                              .set("stream_entire_sstables", false)
                                                              .set("compression_dictionary_refresh_initial_delay", "1h"))
@@ -89,6 +91,7 @@ public class CompressionDictionaryStreamingTest extends TestBaseImpl
         try (Cluster cluster = init(Cluster.build(2)
                                            .withDataDirCount(1)
                                            .withConfig(c -> c.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
+                                                             .set("storage_compatibility_mode", "NONE")
                                                              .set("flush_compression", "table")
                                                              .set("compression_dictionary_refresh_initial_delay", "1h"))
                                            .start(), 1))

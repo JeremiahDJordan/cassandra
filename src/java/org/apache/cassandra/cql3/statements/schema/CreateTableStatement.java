@@ -202,6 +202,9 @@ public final class CreateTableStatement extends AlterSchemaStatement
             builder.id(TableId.get(metadata));
         TableMetadata table = builder.build();
         table.validate();
+        // the compression the table gets, given or default, is refused where the statement is submitted
+        if (state != null)
+            table.params.compression.validateStorageCompatibility();
 
         if (keyspace.replicationStrategy.hasTransientReplicas()
             && table.params.readRepair != ReadRepairStrategy.NONE)

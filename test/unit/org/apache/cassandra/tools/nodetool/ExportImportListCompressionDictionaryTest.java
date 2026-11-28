@@ -30,6 +30,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.compression.CompressionDictionaryDetailsTabularData.CompressionDictionaryDataObject;
 import org.apache.cassandra.io.util.File;
@@ -37,6 +38,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetool;
@@ -51,6 +53,8 @@ public class ExportImportListCompressionDictionaryTest extends CQLTester
     {
         requireNetwork();
         startJMXServer();
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Test

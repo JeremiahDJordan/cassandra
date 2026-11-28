@@ -21,9 +21,11 @@ package org.apache.cassandra.tools.nodetool;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.io.compress.IDictionaryCompressor;
 import org.apache.cassandra.tools.ToolRunner;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,6 +37,8 @@ public class TrainCompressionDictionaryTest extends CQLTester
     {
         requireNetwork();
         startJMXServer();
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Test

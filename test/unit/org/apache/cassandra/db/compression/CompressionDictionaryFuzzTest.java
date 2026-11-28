@@ -77,6 +77,7 @@ import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -180,6 +181,8 @@ public class CompressionDictionaryFuzzTest extends CQLTester
         };
         appender.start();
         ((ch.qos.logback.classic.Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME)).addAppender(appender);
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @After

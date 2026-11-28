@@ -35,6 +35,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.utils.CompressionDictionaryHelper;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -58,6 +59,8 @@ public class CompressionDictionaryDropTest extends CQLTester
         config.compression_dictionary_refresh_initial_delay = new DurationSpec.IntSecondsBound("1s");
         config.compression_dictionary_refresh_interval = new DurationSpec.IntSecondsBound("1s");
         prepareServer();
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
     }
 
     @Test

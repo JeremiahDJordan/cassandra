@@ -84,6 +84,7 @@ public final class AlterViewStatement extends AlterSchemaStatement
             attrs.removeProperty(property);
             hasIgnoredOptions = true;
         }, state);
+        attrs.validateCompressionStorageCompatibility();
     }
 
     @Override

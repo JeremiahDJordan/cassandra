@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
@@ -38,6 +39,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CompressionDictionaryHelper;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.Util.spinUntilTrue;
 import static org.apache.cassandra.io.compress.IDictionaryCompressor.DEFAULT_TRAINING_MAX_DICTIONARY_SIZE_PARAMETER_VALUE;
@@ -54,6 +56,13 @@ public class CompressionDictionaryIntegrationTest extends CQLTester
 
     private final static String TRAINING_MAX_TOTAL_SAMPLE_SIZE = "128KiB";
     private final static String TRAINING_MAX_DICTIONARY_SIZE = "10KiB";
+
+    @BeforeClass
+    public static void setUpStorageCompatibilityMode()
+    {
+        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+    }
 
     @Before
     public void configureDatabaseDescriptor()

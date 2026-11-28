@@ -383,6 +383,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
         // masks copied from the base table are refused as new ones are, where the statement is submitted
         if (state != null && Iterables.any(view.metadata.columns(), ColumnMetadata::isMasked))
             ColumnMask.validateStorageCompatibility();
+        if (state != null)
+            view.metadata.params.compression.validateStorageCompatibility();
 
         expandedCql = view.toCqlStringWithAllOptions(attrs.hasProperty(TableAttributes.ID), ifNotExists);
         verifyExpandedCql(expandedCql);

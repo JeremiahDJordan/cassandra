@@ -16,6 +16,7 @@
 package org.apache.cassandra.io.compress;
 
 import java.lang.reflect.Field;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.Before;
@@ -28,12 +29,15 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 public class CompressionSelectorTest extends CQLTester
 {
@@ -189,6 +193,70 @@ public class CompressionSelectorTest extends CQLTester
         }
         finally
         {
+            selectorField.set(null, original);
+        }
+    }
+
+    @Test
+    public void testDictionaryCompressionFromSelectorBeforeSixZero() throws Throwable
+    {
+        CompressionParams.Selector selector = Mockito.mock(CompressionParams.Selector.class);
+
+        Field selectorField = CompressionParams.class.getDeclaredField("SELECTOR");
+        selectorField.setAccessible(true);
+        CompressionParams.Selector original = (CompressionParams.Selector) selectorField.get(null);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            selectorField.set(null, selector);
+            Mockito.when(selector.newTableCompression(Mockito.any())).thenReturn(CompressionParams.lz4());
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+            String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+
+            Mockito.when(selector.newTableCompression(Mockito.any()))
+                   .thenReturn(CompressionParams.fromMap(Map.of("class", "ZstdDictionaryCompressor", "training_min_frequency", "1d")));
+            String message = "ZstdDictionaryCompressor is not supported while storage_compatibility_mode is HCD_2; " +
+                             "set storage_compatibility_mode to UPGRADING or NONE";
+            assertInvalidThrowMessage(message, ConfigurationException.class, String.format("CREATE TABLE %s.%s (k int PRIMARY KEY)", KEYSPACE, createTableName()));
+            assertInvalidThrowMessage(message, ConfigurationException.class,
+                                      String.format("CREATE MATERIALIZED VIEW %s.%s AS SELECT k, v FROM %s.%s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)",
+                                                    KEYSPACE, createViewName(), KEYSPACE, table));
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+            assertTrue(getCurrentColumnFamilyStore().metadata().params.compression.isDictionaryCompressionEnabled());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            selectorField.set(null, original);
+        }
+    }
+
+    @Test
+    public void testDictionaryCompressionInstalledFromSelectorBeforeSixZero() throws Throwable
+    {
+        // the compression the table gets is checked, whatever the selector answered before
+        CompressionParams.Selector selector = Mockito.mock(CompressionParams.Selector.class);
+
+        Field selectorField = CompressionParams.class.getDeclaredField("SELECTOR");
+        selectorField.setAccessible(true);
+        CompressionParams.Selector original = (CompressionParams.Selector) selectorField.get(null);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            selectorField.set(null, selector);
+            CompressionParams dictionary = CompressionParams.fromMap(Map.of("class", "ZstdDictionaryCompressor", "training_min_frequency", "1d"));
+            Mockito.when(selector.newTableCompression(Mockito.any())).thenReturn(CompressionParams.lz4(), dictionary);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+            assertInvalidThrowMessage("ZstdDictionaryCompressor is not supported while storage_compatibility_mode is HCD_2; " +
+                                      "set storage_compatibility_mode to UPGRADING or NONE",
+                                      ConfigurationException.class,
+                                      String.format("CREATE TABLE %s.%s (k int PRIMARY KEY)", KEYSPACE, createTableName()));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
             selectorField.set(null, original);
         }
     }
