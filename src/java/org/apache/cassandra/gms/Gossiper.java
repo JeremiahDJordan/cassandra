@@ -197,8 +197,6 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     private volatile long lastProcessedMessageAt = currentTimeMillis();
 
-    private volatile boolean hasNodeWithUnknownVersion = false;
-
     @VisibleForTesting
     public void clearUnsafe()
     {
@@ -223,6 +221,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         // minimum time that needs to pass after the cluster is detected as fully upgraded
         // to report that there is no upgrade in progress
         private final long MIN_STABLE_DURATION_MS = CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION.getLong();
+
+        private volatile boolean hasNodeWithUnknownVersion = false;
 
         private final Supplier<ExpiringMemoizingSupplier.ReturnValue<CassandraVersion>> upgradeFromVersionSupplier = () ->
         {
@@ -312,6 +312,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             long notUpgradingSince = this.notUpgradingSinceMillis.get();
             long stableDuration = notUpgradingSince < 0 ? -1 : Clock.Global.currentTimeMillis() - notUpgradingSince;
             return stableDuration < MIN_STABLE_DURATION_MS;
+        }
+
+        @Override
+        public boolean hasNodeWithUnknownVersion()
+        {
+            return hasNodeWithUnknownVersion;
         }
     }
 
@@ -2741,7 +2747,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         return isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0) || // this is quite obvious
                // this is not so obvious:// however if we discovered only nodes at current version so far (in particular only this node),
                // but still there are nodes with unknown version, we also want to report that the cluster may have nodes at 3.x
-               hasNodeWithUnknownVersion;
+               clusterVersionProvider.hasNodeWithUnknownVersion();
     }
 
     /**
