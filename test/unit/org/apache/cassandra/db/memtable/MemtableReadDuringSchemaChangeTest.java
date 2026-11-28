@@ -148,9 +148,10 @@ public class MemtableReadDuringSchemaChangeTest extends CQLTester
             ColumnMetadata x = metadata.getColumn(ColumnIdentifier.getInterned("x", false));
             ByteBuffer one = Int32Type.instance.decompose(1);
             ByteBuffer two = Int32Type.instance.decompose(2);
-            Cell<?> old = before.getCellForKey(key, Clustering.make(TupleType.buildValue(one, two, null)), x);
+            TupleType type = (TupleType) metadata.clusteringColumns().get(0).type;
+            Cell<?> old = before.getCellForKey(key, Clustering.make(type.pack(one, two, null)), x);
             assertEquals(Int32Type.instance.decompose(0), old.buffer());
-            assertNull(before.getCellForKey(key, Clustering.make(TupleType.buildValue(one, two, Int32Type.instance.decompose(3))), x));
+            assertNull(before.getCellForKey(key, Clustering.make(type.pack(one, two, Int32Type.instance.decompose(3))), x));
         });
     }
 

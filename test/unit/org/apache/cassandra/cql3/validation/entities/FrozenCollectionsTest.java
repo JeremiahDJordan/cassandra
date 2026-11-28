@@ -38,6 +38,7 @@ import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -822,14 +823,12 @@ public class FrozenCollectionsTest extends CQLTester
                     "PRIMARY KEY (a, b))");
 
         VectorType<?> type = VectorType.getInstance(SetType.getInstance(Int32Type.instance, false), 1);
-        ByteBuffer unsortedSet = CollectionSerializer.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)), 3);
-        ByteBuffer sortedSet = CollectionSerializer.pack(Arrays.asList(bytes(1), bytes(2)), 2);
-        ByteBuffer unsorted = type.decomposeRaw(Arrays.asList(unsortedSet));
-        ByteBuffer sorted = type.decomposeRaw(Arrays.asList(sortedSet));
-        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(unsorted), 1);
+        ByteBuffer unsorted = type.pack(Arrays.asList(unsortedSet()));
+        ByteBuffer sorted = type.pack(Arrays.asList(sortedSet()));
+        ByteBuffer list = pack(unsorted);
         execute("INSERT INTO %s (a, b, c) VALUES (0, [{1, 2}], ?)", list);
 
-        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(CollectionSerializer.pack(Arrays.asList(sorted), 1)));
+        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(pack(sorted)));
         assertRows(execute("SELECT a, b FROM %s WHERE a = 0 AND b IN ?", list), row(0, sorted));
     }
 
@@ -841,7 +840,7 @@ public class FrozenCollectionsTest extends CQLTester
         execute("INSERT INTO %s (a, b, c) VALUES (0, 1, blobAsInt(0x))");
         execute("INSERT INTO %s (a, b) VALUES (0, 2)");
 
-        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(EMPTY_BYTE_BUFFER), 1);
+        ByteBuffer list = pack(EMPTY_BYTE_BUFFER);
         assertRows(execute("SELECT b FROM %s WHERE a = 0 AND b IN ?", list), row(EMPTY_BYTE_BUFFER));
         assertRows(execute("SELECT b FROM %s WHERE c IN ? ALLOW FILTERING", list), row(1));
         assertRows(execute("UPDATE %s SET c = 3 WHERE a = 0 AND b = 2 IF c IN ?", list), row(false, null));
@@ -1485,10 +1484,12 @@ public class FrozenCollectionsTest extends CQLTester
     @Test
     public void testBoundUnsortedSetInDescendingClustering() throws Throwable
     {
-        createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c frozen<list<frozen<set<int>>>>, PRIMARY KEY (a, b, c)) WITH CLUSTERING ORDER BY (b DESC, c DESC)");
+        createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c frozen<list<frozen<set<int>>>>, d frozen<map<int, int>>, PRIMARY KEY (a, b, c, d)) WITH CLUSTERING ORDER BY (b DESC, c DESC, d DESC)");
 
-        execute("INSERT INTO %s (a, b, c) VALUES (0, ?, ?)", unsortedSet(), pack(unsortedSet()));
-        execute("INSERT INTO %s (a, b, c) VALUES (0, {1, 2}, [{1, 2}])");
+        // {2: 0, 1: 0}
+        ByteBuffer map = packMap(bytes(2), bytes(0), bytes(1), bytes(0));
+        execute("INSERT INTO %s (a, b, c, d) VALUES (0, ?, ?, ?)", unsortedSet(), pack(unsortedSet()), map);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (0, {1, 2}, [{1, 2}], {1: 0, 2: 0})");
         assertRowCount(execute("SELECT * FROM %s"), 1);
         assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND b = ? AND c = ?", unsortedSet(), pack(unsortedSet())), 1);
         assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND (b, c) = ?", tuple(unsortedSet(), pack(unsortedSet()))), 1);
@@ -1581,24 +1582,6 @@ public class FrozenCollectionsTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b IN ({}, {2: 20})"), row(0, map(), set()));
             assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b = {1: 10} AND c IN ({}, {1})"), row(0, map(1, 10), set(1)));
         });
-    }
-
-    @Test
-    public void testBoundUnsortedSetInDescendingClustering() throws Throwable
-    {
-        createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c frozen<list<frozen<set<int>>>>, d frozen<map<int, int>>, PRIMARY KEY (a, b, c, d)) WITH CLUSTERING ORDER BY (b DESC, c DESC, d DESC)");
-
-        // {2, 1, 2}, not sorted and with a duplicate
-        ByteBuffer set = CollectionSerializer.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)), 3);
-        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(set), 1);
-        // {2: 0, 1: 0}
-        ByteBuffer map = CollectionSerializer.pack(Arrays.asList(bytes(2), bytes(0), bytes(1), bytes(0)), 2);
-        execute("INSERT INTO %s (a, b, c, d) VALUES (0, ?, ?, ?)", set, list, map);
-        execute("INSERT INTO %s (a, b, c, d) VALUES (0, {1, 2}, [{1, 2}], {1: 0, 2: 0})");
-        assertRowCount(execute("SELECT * FROM %s"), 1);
-        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND b = ? AND c = ?", set, list), 1);
-        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND (b, c) = ?", tuple(set, list)), 1);
-        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND (b, c) IN ?", list(tuple(set, list))), 1);
     }
 
     private static String clean(String classname)

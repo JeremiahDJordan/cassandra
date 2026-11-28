@@ -37,6 +37,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -357,7 +358,7 @@ public class ScrubTrieMemtableFormTest extends CQLTester
                         {
                             Unfiltered unfiltered = partition.next();
                             for (int i = 0; i < unfiltered.clustering().size(); i++)
-                                sstable.header.clusteringTypes().get(i).validate(unfiltered.clustering().bufferAt(i));
+                                sstable.header.clusteringTypes()[i].validate(unfiltered.clustering().bufferAt(i));
                             if (previous != null)
                                 assertThat(sstable.metadata().comparator.compare(previous, unfiltered)).isNegative();
                             previous = unfiltered;
@@ -370,12 +371,12 @@ public class ScrubTrieMemtableFormTest extends CQLTester
 
     private static ByteBuffer udt(ByteBuffer a, ByteBuffer b)
     {
-        return TupleType.buildValue(a, b);
+        return TupleType.pack(ByteBufferAccessor.instance, a, b);
     }
 
     private static ByteBuffer tuple(ByteBuffer... components)
     {
-        return TupleType.buildValue(components);
+        return TupleType.pack(ByteBufferAccessor.instance, components);
     }
 
     private static ByteBuffer i(int value)

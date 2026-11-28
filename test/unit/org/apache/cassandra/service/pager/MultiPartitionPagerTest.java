@@ -71,7 +71,7 @@ public class MultiPartitionPagerTest extends AbstractPartitionsPagerTest
         SinglePartitionReadCommand.Group singlePartitionReadQueryGroup = SinglePartitionReadCommand.Group.create(metadata,
                                                                                                                  FBUtilities.nowInSeconds(),
                                                                                                                  ColumnFilter.all(metadata),
-                                                                                                                 RowFilter.NONE, limits,
+                                                                                                                 RowFilter.none(), limits,
                                                                                                                  asList(metadata.partitioner.decorateKey(bytes(1)), metadata.partitioner.decorateKey(bytes(2))),
                                                                                                                  new ClusteringIndexSliceFilter(Slices.ALL, false),
                                                                                                                  PotentialTxnConflicts.DISALLOW);

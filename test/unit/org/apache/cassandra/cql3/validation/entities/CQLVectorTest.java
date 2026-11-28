@@ -36,10 +36,10 @@ import org.apache.cassandra.cql3.functions.NativeFunctions;
 import org.apache.cassandra.cql3.functions.NativeScalarFunction;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
@@ -255,7 +255,7 @@ public class CQLVectorTest extends CQLTester
         createTable(KEYSPACE, "CREATE TABLE %s (pk vector<frozen<set<int>>, 1> primary key)");
 
         // {2, 1, 2}, not sorted and with a duplicate
-        ByteBuffer set = CollectionSerializer.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)), 3);
+        ByteBuffer set = ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(bytes(2), bytes(1), bytes(2)));
         execute("INSERT INTO %s (pk) VALUES (?)", vector(set));
         assertRowCount(execute("SELECT * FROM %s WHERE pk = [{1, 2}]"), 1);
     }
