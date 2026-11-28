@@ -89,6 +89,9 @@ final class SettingsTable extends AbstractVirtualTable
         {
             throw new ServerError(e);
         }
+        // unset means a default that depends on storage_compatibility_mode
+        if (value == null && f.getName().equals("enable_uuid_sstable_identifiers"))
+            value = DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled(config);
         return value;
     }
 

@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -29,15 +30,21 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.schema.KeyspaceMetadata.validateKeyspaceName;
 
@@ -125,7 +132,16 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, InvalidRequestException::new);
 
-        SchemaTransformationResult result = Schema.instance.transform(this, locally);
+        List<InetAddressAndPort> withoutModes = ApacheUpgradePath.membersWithoutModes();
+        if (!withoutModes.isEmpty())
+            throw ire("Refused while the Apache upgrade path is active, as the members %s don't advertise their " +
+                      "storage_compatibility_mode and may be Apache Cassandra nodes, which pull schema only from nodes at " +
+                      "messaging version %d. Run it on a node in storage_compatibility_mode %s or on an Apache " +
+                      "Cassandra node, or retry once these nodes advertise their mode.",
+                      withoutModes, MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4);
+
+        SchemaTransformation transformation = ApacheUpgradePath.checksSchemaChanges() ? compatibleWithApache() : this;
+        SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
         clientWarnings(result.diff).forEach(ClientWarn.instance::warn);
 
@@ -144,6 +160,22 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             createdResources(result.diff).forEach(r -> grantPermissionsOnResource(r, user));
 
         return new ResultMessage.SchemaChange(schemaChangeEvent(result.diff));
+    }
+
+    /**
+     * This statement's transformation, refused when its result has elements Apache Cassandra 4.0 doesn't read or
+     * accept.
+     */
+    private SchemaTransformation compatibleWithApache()
+    {
+        return schema -> {
+            Keyspaces after = apply(schema);
+            List<String> incompatibilities = SchemaCompatibility.incompatibilities(schema, after);
+            if (!incompatibilities.isEmpty())
+                throw ire("Refused while Apache Cassandra 4.0 nodes may be in the cluster, as Apache Cassandra 4.0 doesn't support: %s",
+                          String.join("; ", incompatibilities));
+            return after;
+        };
     }
 
     private void grantPermissionsOnResource(IResource resource, AuthenticatedUser user)

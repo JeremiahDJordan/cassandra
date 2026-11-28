@@ -29,12 +29,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -43,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -119,6 +123,8 @@ public class Nodes
 {
     private static final Logger logger = LoggerFactory.getLogger(Nodes.class);
 
+    private static final String LOCAL_FILE = "local";
+
     private final ExecutorService updateExecutor;
 
     private final Path baseDirectory;
@@ -161,6 +167,16 @@ public class Nodes
         return nodes().peers;
     }
 
+    /**
+     * Whether the production code singleton's local node file exists, or the backup of it that opening the node files
+     * restores, without opening them.
+     */
+    public static boolean localFileExists()
+    {
+        Path directory = Instance.directory();
+        return Files.exists(directory.resolve(LOCAL_FILE)) || Files.exists(directory.resolve(LOCAL_FILE + ".old"));
+    }
+
     public void shutdown()
     {
         local.close();
@@ -168,9 +184,8 @@ public class Nodes
     }
 
     /**
-     * Wait for all in-flight updates to complete. Only used for testing to coordinate with other unsafe operations.
+     * Wait for all in-flight updates to complete.
      */
-    @VisibleForTesting
     public void awaitInflightUpdateCompletion()
     {
         local.awaitInflightUpdateCompletion();
@@ -258,6 +273,25 @@ public class Nodes
             local.update(value, updater::accept, false);
         else
             peers.update(peer, value, updater::accept);
+    }
+
+    /**
+     * Replaces the information about the local node and the peers, and the node files, with {@code localInfo} and
+     * {@code peerInfos}, which come from Apache Cassandra 4.0's node tables (see {@link ApacheNodeTables}).
+     */
+    void replace(LocalInfo localInfo, Collection<PeerInfo> peerInfos)
+    {
+        local.replace(localInfo);
+        peers.replace(peerInfos);
+    }
+
+    /**
+     * Replaces the information about the peers, and the peers file, with {@code peerInfos}, which come from Apache
+     * Cassandra 4.0's node tables (see {@link ApacheNodeTables}).
+     */
+    void replacePeers(Collection<PeerInfo> peerInfos)
+    {
+        peers.replace(peerInfos);
     }
 
     @VisibleForTesting
@@ -497,9 +531,13 @@ public class Nodes
         private volatile boolean closed;
         private final boolean localInfoPresent;
 
+        // on a node keeping Apache Cassandra 4.0's node tables, an update and its dirty check, and the copy a save
+        // writes, are made under it
+        private final ReentrantLock stateLock = new ReentrantLock();
+
         public Local(ObjectMapper objectMapper, Path storageDirectory)
         {
-            localPath = storageDirectory.resolve("local");
+            localPath = storageDirectory.resolve(LOCAL_FILE);
             localBackupPath = localPath.resolveSibling(localPath.getFileName().toString() + ".old");
             localTempPath = localPath.resolveSibling(localPath.getFileName().toString() + ".txn");
 
@@ -517,14 +555,45 @@ public class Nodes
                 logger.warn("Failed to load localinfo at startup. Creating new local table", e);
                 localInfo = new LocalInfo();
             }
-            getOrInitializeLocalHostId();
+            // a node keeping Apache Cassandra 4.0's node tables takes its host ID from system.local
+            if (!ApacheNodeTables.areKept())
+                getOrInitializeLocalHostId();
         }
 
-        private synchronized void saveToDisk()
+        private synchronized void saveToDisk(boolean flushTables)
         {
             // called via updateExecutor
+            if (!ApacheNodeTables.areKept())
+            {
+                writeToDisk(localInfo);
+                return;
+            }
+
+            LocalInfo saved;
+            stateLock.lock();
+            try
+            {
+                saved = localInfo.copy();
+                localInfo.resetDirty();
+            }
+            finally
+            {
+                stateLock.unlock();
+            }
+            ApacheNodeTables.writeLocal(saved, flushTables);
+            writeToDisk(saved);
+        }
+
+        private synchronized void writeToDisk(LocalInfo info)
+        {
             // This one takes about 80µs to serialize
-            transactionalWrite(localPath, localBackupPath, localTempPath, this::write, baseDirectory);
+            transactionalWrite(localPath, localBackupPath, localTempPath, output -> write(output, info), baseDirectory);
+        }
+
+        private synchronized void replace(LocalInfo info)
+        {
+            localInfo = info;
+            writeToDisk(info);
         }
 
         private synchronized void snapshot(Path snapshotPath) throws IOException
@@ -534,12 +603,12 @@ public class Nodes
                 Files.createLink(localSnapshot, localPath);
         }
 
-        private void write(OutputStream output) throws IOException
+        private void write(OutputStream output, LocalInfo info) throws IOException
         {
             lastLocalSave = System.nanoTime();
 
-            localInfo.resetDirty();
-            localWriter.writeValue(output, localInfo);
+            info.resetDirty();
+            localWriter.writeValue(output, info);
         }
 
         public long getLastSaveTimeNanos()
@@ -560,13 +629,13 @@ public class Nodes
         private void syncToDisk()
         {
             if (localInfo.isDirty())
-                saveToDisk();
+                saveToDisk(false);
         }
 
         private void resetUnsafe()
         {
             localInfo = new LocalInfo();
-            saveToDisk();
+            writeToDisk(localInfo);
         }
 
         public boolean localInfoWasPresent()
@@ -589,15 +658,7 @@ public class Nodes
             if (closed)
                 throw new IllegalStateException("Nodes instance already closed");
 
-            LocalInfo local = localInfo;
-            updater.accept(local);
-
-            if (local.isDirty())
-            {
-                Future future = updateExecutor.submit(this::saveToDisk);
-                if (blocking)
-                    FBUtilities.waitOnFuture(future);
-            }
+            save(apply(updater), blocking);
         }
 
         /**
@@ -618,12 +679,37 @@ public class Nodes
             if (closed)
                 throw new IllegalStateException("Nodes instance already closed");
 
-            LocalInfo local = localInfo;
-            updater.accept(local, value);
+            save(apply(local -> updater.accept(local, value)), blocking);
+        }
 
-            if (local.isDirty())
+        /**
+         * Applies {@code updater} and returns whether it changed the information.
+         */
+        private boolean apply(Consumer<LocalInfo> updater)
+        {
+            boolean kept = ApacheNodeTables.areKept();
+            if (kept)
+                stateLock.lock();
+            try
             {
-                Future future = updateExecutor.submit(this::saveToDisk);
+                LocalInfo local = localInfo;
+                updater.accept(local);
+                return local.isDirty();
+            }
+            finally
+            {
+                if (kept)
+                    stateLock.unlock();
+            }
+        }
+
+        private void save(boolean dirty, boolean blocking)
+        {
+            // a blocking update made without a change waits too, for a save that may have taken the change and not
+            // yet written Apache Cassandra 4.0's node tables
+            if (dirty || (blocking && ApacheNodeTables.areKept()))
+            {
+                Future future = updateExecutor.submit(() -> saveToDisk(blocking));
                 if (blocking)
                     FBUtilities.waitOnFuture(future);
             }
@@ -646,6 +732,9 @@ public class Nodes
          */
         public void removeTruncationRecord(TableId id)
         {
+            // as Apache Cassandra 4.0 does, a table without a record doesn't write system.local
+            if (ApacheNodeTables.areKept() && !get().getTruncationRecords().containsKey(id.asUUID()))
+                return;
             update(l -> {
                 Map<UUID, LocalInfo.TruncationRecord> truncatedMap = new HashMap<>(l.getTruncationRecords());
                 if (truncatedMap.remove(id.asUUID()) != null)
@@ -706,7 +795,7 @@ public class Nodes
             return generation;
         }
 
-        private UUID getOrInitializeLocalHostId()
+        UUID getOrInitializeLocalHostId()
         {
             UUID hostId = localInfo.getHostId();
             if (hostId != null)
@@ -731,8 +820,15 @@ public class Nodes
         private final Path peersTempPath;
         private long lastPeersSave;
 
-        private ConcurrentMap<InetAddressAndPort, PeerInfo> peers;
+        private volatile ConcurrentMap<InetAddressAndPort, PeerInfo> peers;
         private volatile boolean closed;
+
+        // on a node keeping Apache Cassandra 4.0's node tables, an update and its dirty check, and the copies a save
+        // writes, are made under it
+        private final ReentrantLock stateLock = new ReentrantLock();
+        // what Apache Cassandra 4.0's node tables don't have yet, on a node that keeps them
+        private final Set<InetAddressAndPort> changedPeers = new HashSet<>();
+        private final Set<InetAddressAndPort> removedPeers = new HashSet<>();
 
         public Peers(ObjectMapper objectMapper, Path storageDirectory)
         {
@@ -754,10 +850,64 @@ public class Nodes
             }
         }
 
-        private synchronized void saveToDisk()
+        private synchronized void saveToDisk(boolean flushTables)
         {
             // called via updateExecutor
-            transactionalWrite(peersPath, peersBackupPath, peersTempPath, this::write, baseDirectory);
+            if (!ApacheNodeTables.areKept())
+            {
+                writeToDisk(peers.values());
+                return;
+            }
+
+            Map<InetAddressAndPort, PeerInfo> saved = new HashMap<>();
+            List<PeerInfo> changed = new ArrayList<>();
+            List<InetAddressAndPort> removed = new ArrayList<>();
+            stateLock.lock();
+            try
+            {
+                for (PeerInfo peerInfo : peers.values())
+                {
+                    saved.put(peerInfo.getPeer(), peerInfo.copy());
+                    peerInfo.resetDirty();
+                }
+                // a peer removed and added again is written whole, over its old row
+                for (InetAddressAndPort peer : removedPeers)
+                {
+                    if (saved.containsKey(peer))
+                        changedPeers.add(peer);
+                    else
+                        removed.add(peer);
+                }
+                for (InetAddressAndPort peer : changedPeers)
+                {
+                    if (saved.containsKey(peer))
+                        changed.add(saved.get(peer));
+                }
+                changedPeers.clear();
+                removedPeers.clear();
+            }
+            finally
+            {
+                stateLock.unlock();
+            }
+
+            ApacheNodeTables.writePeers(changed, removed, flushTables);
+            writeToDisk(saved.values());
+        }
+
+        private synchronized void writeToDisk(Collection<PeerInfo> peerInfos)
+        {
+            transactionalWrite(peersPath, peersBackupPath, peersTempPath, output -> write(output, peerInfos), baseDirectory);
+        }
+
+        private synchronized void replace(Collection<PeerInfo> peerInfos)
+        {
+            ConcurrentMap<InetAddressAndPort, PeerInfo> map = new ConcurrentHashMap<>();
+            for (PeerInfo peerInfo : peerInfos)
+                map.put(peerInfo.getPeer(), peerInfo);
+            peers = map;
+            writeToDisk(map.values());
+            PeerCheckCache.peersChanged();
         }
 
         private synchronized void snapshot(Path snapshotPath) throws IOException
@@ -769,11 +919,11 @@ public class Nodes
                 Files.createLink(peersSnapshot, peersPath);
         }
 
-        private void write(OutputStream output) throws IOException
+        private void write(OutputStream output, Collection<PeerInfo> peerInfos) throws IOException
         {
             lastPeersSave = System.nanoTime();
-            peers.values().forEach(NodeInfo::resetDirty);
-            peerWriter.writeValue(output, peers.values());
+            peerInfos.forEach(NodeInfo::resetDirty);
+            peerWriter.writeValue(output, peerInfos);
         }
 
         @VisibleForTesting
@@ -795,7 +945,7 @@ public class Nodes
         private void syncToDisk()
         {
             if (peers.values().stream().anyMatch(NodeInfo::isDirty))
-                saveToDisk();
+                saveToDisk(false);
         }
 
         private ConcurrentMap<InetAddressAndPort, PeerInfo> read(InputStream input) throws IOException
@@ -810,7 +960,7 @@ public class Nodes
         private void resetUnsafe()
         {
             peers.clear();
-            saveToDisk();
+            writeToDisk(peers.values());
         }
 
         /**
@@ -821,15 +971,42 @@ public class Nodes
          */
         public void update(InetAddressAndPort peer, Consumer<PeerInfo> updater)
         {
+            update(peer, updater, false);
+        }
+
+        /**
+         * Update information about a peer. If {@code flushTables} and this node keeps Apache Cassandra 4.0's node
+         * tables, waits for the peer tables to be written and flushed, as Apache Cassandra 4.0 does.
+         */
+        private void update(InetAddressAndPort peer, Consumer<PeerInfo> updater, boolean flushTables)
+        {
             if (closed)
                 throw new IllegalStateException("Nodes instance already closed");
 
-            PeerInfo existing = peers.get(peer);
-            PeerInfo peerInfo = existing != null ? existing : peers.computeIfAbsent(peer, PeerInfo::new);
-            String datacenter = peerInfo.getDataCenter();
-            updater.accept(peerInfo);
-            if (peerInfo.isDirty())
-                updateExecutor.submit(this::saveToDisk);
+            PeerInfo existing;
+            PeerInfo peerInfo;
+            String datacenter;
+            boolean dirty;
+            boolean kept = ApacheNodeTables.areKept();
+            if (kept)
+                stateLock.lock();
+            try
+            {
+                existing = peers.get(peer);
+                peerInfo = existing != null ? existing : peers.computeIfAbsent(peer, PeerInfo::new);
+                datacenter = peerInfo.getDataCenter();
+                updater.accept(peerInfo);
+                dirty = peerInfo.isDirty();
+                if (dirty && kept)
+                    changedPeers.add(peer);
+            }
+            finally
+            {
+                if (kept)
+                    stateLock.unlock();
+            }
+            if (dirty)
+                save(flushTables);
 
             // the peers and their datacenter are read by the checks of the nodes that the reads can contact
             if (existing == null || !Objects.equals(datacenter, peerInfo.getDataCenter()))
@@ -852,6 +1029,13 @@ public class Nodes
             update(peer, peerInfo -> updater.accept(peerInfo, value));
         }
 
+        private void save(boolean flushTables)
+        {
+            Future<?> future = updateExecutor.submit(() -> saveToDisk(flushTables));
+            if (flushTables && ApacheNodeTables.areKept())
+                FBUtilities.waitOnFuture(future);
+        }
+
         /**
          * Get a {@link Stream} of all {@link PeerInfo}s.
          */
@@ -865,9 +1049,25 @@ public class Nodes
             if (closed)
                 throw new IllegalStateException("Nodes instance already closed");
 
-            if (peers.remove(peer) != null)
+            boolean removed;
+            boolean kept = ApacheNodeTables.areKept();
+            if (kept)
+                stateLock.lock();
+            try
             {
-                updateExecutor.submit(this::saveToDisk);
+                removed = peers.remove(peer) != null;
+                if (removed && kept)
+                    removedPeers.add(peer);
+            }
+            finally
+            {
+                if (kept)
+                    stateLock.unlock();
+            }
+            if (removed)
+            {
+                // Apache Cassandra 4.0 flushes its peer tables after a removal
+                save(true);
                 PeerCheckCache.peersChanged();
             }
         }
@@ -936,7 +1136,8 @@ public class Nodes
             if (Objects.equals(current, preferred))
                 return;
 
-            update(ep, (peerInfo) -> peerInfo.setPreferred(preferred));
+            // Apache Cassandra 4.0 flushes its peer tables after a preferred IP change
+            update(ep, (peerInfo) -> peerInfo.setPreferred(preferred), true);
         }
 
         /**
@@ -987,12 +1188,17 @@ public class Nodes
                     nodes = instance;
                     if (nodes == null)
                     {
-                        logger.debug("Initialising nodes instance at {}", DatabaseDescriptor.getMetadataDirectory().resolve("nodes").toPath());
-                        nodes = instance = new Nodes(DatabaseDescriptor.getMetadataDirectory().resolve("nodes").toPath());
+                        logger.debug("Initialising nodes instance at {}", directory());
+                        nodes = instance = new Nodes(directory());
                     }
                 }
             }
             return nodes;
+        }
+
+        private static Path directory()
+        {
+            return DatabaseDescriptor.getMetadataDirectory().resolve("nodes").toPath();
         }
 
         @VisibleForTesting

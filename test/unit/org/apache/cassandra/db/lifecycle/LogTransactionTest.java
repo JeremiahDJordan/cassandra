@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.spi.FileSystemProvider;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -48,6 +49,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
@@ -73,6 +75,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.AlwaysPresentFilter;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AbstractTransactionalTest;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -538,6 +541,79 @@ public class LogTransactionTest extends AbstractTransactionalTest
         // complete the transaction to avoid LEAK errors
         tidier.commit();
         assertNull(log.complete(null));
+    }
+
+    @Test
+    public void testRemoveUnfinishedLeftovers_commit_plainPathsInCassandra4Mode() throws Throwable
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+            File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+            SSTableReader sstableOld = sstable(dataFolder, cfs, 0, 128);
+            SSTableReader sstableNew = sstable(dataFolder, cfs, 1, 128);
+
+            LogTransaction log = createLogTransaction(OperationType.COMPACTION, cfs.metadata);
+            assertNotNull(log);
+
+            log.trackNew(sstableNew);
+            List<AbstractLogTransaction.Obsoletion> obsoletions = new ArrayList<>();
+            assertNull(log.prepareForObsoletion(Collections.singleton(sstableOld), obsoletions, null, null));
+            log.txnFile().commit();
+
+            List<String> lines = Files.readAllLines(log.txnFile().getFiles().get(0).toPath());
+            assertEquals(3, lines.size());
+            assertTrue(lines.get(0), lines.get(0).startsWith("ADD:[" + sstableNew.descriptor.baseFilename() + Component.SEPARATOR + ','));
+            assertTrue(lines.get(1), lines.get(1).startsWith("REMOVE:[" + sstableOld.descriptor.baseFilename() + Component.SEPARATOR + ','));
+
+            sstableNew.selfRef().release();
+            sstableOld.selfRef().release();
+
+            LifecycleTransaction.removeUnfinishedLeftovers(cfs.metadata());
+
+            assertFiles(dataFolder.path(), getAllFilePaths(sstableNew));
+
+            obsoletions.get(0).tidier.commit();
+            assertNull(log.complete(null));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
+    }
+
+    @Test
+    public void testRemoveUnfinishedLeftovers_apacheOperationNamesInCassandra4Mode() throws Throwable
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+            File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+            int generation = 0;
+            for (OperationType type : new OperationType[]{ OperationType.TRUNCATE_TABLE, OperationType.DROP_TABLE })
+            {
+                SSTableReader sstable = sstable(dataFolder, cfs, generation++, 128);
+
+                LogTransaction log = createLogTransaction(type, cfs.metadata);
+                AbstractLogTransaction.ReaderTidier tidier = log.obsoleted(sstable);
+                log.txnFile().commit();
+                // the name of Apache Cassandra 4.0's UNKNOWN operation
+                assertEquals("nb_txn_unknowncompactiontype_" + log.id() + ".log", log.txnFile().getFiles().get(0).name());
+
+                sstable.selfRef().release();
+                LifecycleTransaction.removeUnfinishedLeftovers(cfs.metadata());
+                assertFiles(dataFolder.path(), Collections.emptySet());
+
+                tidier.commit();
+                assertNull(log.complete(null));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     @Test

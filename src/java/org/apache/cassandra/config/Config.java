@@ -38,6 +38,7 @@ import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.guardrails.GuardrailsConfig;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * A class that contains configuration properties for the cassandra node it runs within.
@@ -644,8 +645,9 @@ public class Config
     public volatile boolean auto_optimise_full_repair_streams = false;
     public volatile boolean auto_optimise_preview_repair_streams = false;
 
-    // see CASSANDRA-17048 and the comment in cassandra.yaml
-    public boolean enable_uuid_sstable_identifiers = true;
+    // see CASSANDRA-17048 and the comment in cassandra.yaml; unset means true, except in storage_compatibility_mode
+    // CASSANDRA_4
+    public Boolean enable_uuid_sstable_identifiers;
 
     /**
      * Client mode means that the process is a pure client, that uses C* code base but does
@@ -666,6 +668,11 @@ public class Config
      * Default compaction configuration, used if a table does not specify any.
      */
     public ParameterizedClass default_compaction = null;
+
+    /**
+     * The mode of compatibility with older Cassandra versions; unset means {@link StorageCompatibilityMode#NONE}.
+     */
+    public StorageCompatibilityMode storage_compatibility_mode;
 
     public static Supplier<Config> getOverrideLoadConfig()
     {

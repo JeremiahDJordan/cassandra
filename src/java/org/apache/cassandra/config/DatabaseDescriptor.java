@@ -72,8 +72,10 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.SeedProvider;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.SSLFactory;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.CacheService.CacheType;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -154,6 +156,7 @@ public class DatabaseDescriptor
     private static boolean toolInitialized;
     private static boolean daemonInitialized;
     private static boolean enableMemtableAndCommitLog;
+    private static StorageCompatibilityMode storageCompatibilityMode = StorageCompatibilityMode.NONE;
 
     private static final int searchConcurrencyFactor = Integer.parseInt(System.getProperty(Config.PROPERTY_PREFIX + "search_concurrency_factor", "1"));
 
@@ -269,6 +272,9 @@ public class DatabaseDescriptor
 
         applySimpleConfig();
 
+        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_4)
+            Cassandra4ModeChecks.validateConfiguration(conf);
+
         applyPartitioner();
 
         applySnitch();
@@ -276,6 +282,8 @@ public class DatabaseDescriptor
         applyEncryptionContext();
 
         createAllDirectories();
+
+        ApacheUpgradePath.instance.initializeTool();
     }
 
     /**
@@ -437,6 +445,16 @@ public class DatabaseDescriptor
         applyEncryptionContext();
 
         applySslContext();
+
+        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_4)
+            Cassandra4ModeChecks.validateConfiguration(conf);
+    }
+
+    private static void applyStorageCompatibilityMode()
+    {
+        storageCompatibilityMode = conf.storage_compatibility_mode == null ? StorageCompatibilityMode.NONE : conf.storage_compatibility_mode;
+        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_4)
+            Cassandra4ModeChecks.validateMode(daemonInitialized);
     }
 
     private static void applyGuardrails()
@@ -451,6 +469,8 @@ public class DatabaseDescriptor
         //Doing this first before all other things in case other pieces of config want to construct
         //InetAddressAndPort and get the right defaults
         InetAddressAndPort.initializeDefaultPort(getStoragePort());
+
+        applyStorageCompatibilityMode();
 
         if (conf.commitlog_sync == null)
         {
@@ -3762,7 +3782,25 @@ public class DatabaseDescriptor
 
     public static boolean isUUIDSSTableIdentifiersEnabled()
     {
-        return conf.enable_uuid_sstable_identifiers;
+        return isUUIDSSTableIdentifiersEnabled(conf);
+    }
+
+    public static boolean isUUIDSSTableIdentifiersEnabled(Config config)
+    {
+        if (config.enable_uuid_sstable_identifiers == null)
+            return storageCompatibilityMode != StorageCompatibilityMode.CASSANDRA_4;
+        return config.enable_uuid_sstable_identifiers;
+    }
+
+    public static StorageCompatibilityMode getStorageCompatibilityMode()
+    {
+        return storageCompatibilityMode;
+    }
+
+    @VisibleForTesting
+    public static void setStorageCompatibilityMode(StorageCompatibilityMode mode)
+    {
+        storageCompatibilityMode = mode;
     }
 
     public static int getSAISegmentWriteBufferSpace()
