@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -2415,6 +2416,9 @@ public class RowFilter
         static final String MULTIPLE_UPPER_BOUNDS_MESSAGE = "Unexpected multiple upper bounds on the same cell";
         static final String EQUALITY_WITH_BOUNDS_MESSAGE = "Unexpected equality combined with slice bounds on the same cell";
         static final String UNEXPECTED_OPERATOR_MESSAGE = "Unexpected operator: ";
+        // the operators of the expressions whose value is one bound or value of the cell
+        static final Set<Operator> OPERATORS = EnumSet.of(Operator.GT, Operator.GTE, Operator.LT, Operator.LTE,
+                                                          Operator.EQ, Operator.NEQ);
 
         private final AbstractType<?> type;
         private ByteBuffer lowerBound = null;
@@ -2550,8 +2554,7 @@ public class RowFilter
         @Nullable
         private static AbstractType<?> boundValueType(Expression expression, TableMetadata table, IndexHints hints)
         {
-            Operator op = expression.operator;
-            if (!op.isSlice() && op != Operator.EQ && op != Operator.NEQ)
+            if (!OPERATORS.contains(expression.operator))
                 return null;
 
             ColumnMetadata column = expression.column;
