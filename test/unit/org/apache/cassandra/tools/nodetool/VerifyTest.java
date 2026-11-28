@@ -171,9 +171,10 @@ public class VerifyTest extends CQLTester
             throw new RuntimeException(e);
         }
 
-        invokeNodetool("verify", "--force", keyspace(), currentTable()).asserts().success();
-        invokeNodetool("verify", "--force", "--sai-only", keyspace(), currentTable()).asserts().failure().errorContains("file truncated");
-        invokeNodetool("verify", "--force", "--include-sai", keyspace(), currentTable()).asserts().failure().errorContains("file truncated");
+        invokeNodetool("verify", "--force", "--sai-only", keyspace(), currentTable()).asserts().failure().errorContains("Invalid SAI components");
+        // DataStax's verify checks the SAI components without --include-sai
+        invokeNodetool("verify", "--force", keyspace(), currentTable()).asserts().failure().errorContains("Incomplete or obsolete per-column index build");
+        invokeNodetool("verify", "--force", "--include-sai", keyspace(), currentTable()).asserts().failure().errorContains("Incomplete or obsolete per-column index build");
     }
 
     @Test
