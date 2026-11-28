@@ -614,7 +614,8 @@ public class CQLSSTableWriter implements Closeable
 
                 UpdateStatement preparedInsert = prepareInsert();
 
-                TableMetadataRef ref = TableMetadataRef.forOfflineTools(tableMetadata);
+                // The table of the schema, which a concurrent schema change may have created instead of ours
+                TableMetadataRef ref = TableMetadataRef.forOfflineTools(preparedInsert.metadata);
                 AbstractSSTableSimpleWriter writer = sorted
                                                    ? new SSTableSimpleWriter(directory, ref, preparedInsert.updatedColumns(), maxSSTableSizeInMiB)
                                                    : new SSTableSimpleUnsortedWriter(directory, ref, preparedInsert.updatedColumns(), maxSSTableSizeInMiB);
