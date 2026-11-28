@@ -186,6 +186,27 @@ public class CommittedSchemaChangeTest extends CQLTester
         });
     }
 
+    /**
+     * Apache Cassandra creates SAI indexes on the vector elements of a collection, frozen or not, which this node's SAI
+     * can't search: they're unavailable, and the table is written, flushed and read as without them.
+     */
+    @Test
+    public void testSAIIndexesOnVectorElements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, l list<vector<float, 2>>, fl frozen<list<vector<float, 2>>>)");
+        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(VALUES(l)) USING 'sai'", "whose values are vectors");
+        assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(VALUES(fl)) USING 'sai'", "whose values are vectors");
+        assertUnavailable(indexNames());
+        assertThat(indexNames()).hasSize(2);
+
+        execute("INSERT INTO %s (pk, l, fl) VALUES (0, [[1.0, 2.0]], [[1.0, 2.0]])");
+        execute("INSERT INTO %s (pk, l, fl) VALUES (1, [[3.0, 4.0]], [[3.0, 4.0]])");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE l CONTAINS [1.0, 2.0] ALLOW FILTERING"), row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE fl CONTAINS [3.0, 4.0] ALLOW FILTERING"), row(1));
+        });
+    }
+
     /** Apache Cassandra creates full SAI indexes of non-frozen collections, which this node's SAI can't serve. */
     @Test
     public void testFullSAIIndexOnNonFrozenCollection() throws Throwable

@@ -47,7 +47,6 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -96,7 +95,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public static final String FULL_ON_FROZEN_COLLECTIONS = "full() non-SAI indexes can only be created on frozen collections";
     public static final String CREATE_ON_FROZEN_COLUMN_IN_COMPATIBILITY_MODE = "Cannot create %s() index on frozen column %s while storage_compatibility_mode is %s; " +
                                                                               "set storage_compatibility_mode to UPGRADING or NONE";
-    public static final String CREATE_ON_VECTORS_OF_FROZEN_COLUMN = "Cannot create %s() index on frozen column %s, whose %<s are vectors";
+    public static final String CREATE_ON_VECTOR_ELEMENTS = "Cannot create %s() index on column %s, whose %s are vectors";
     public static final String NON_COLLECTION_SIMPLE_INDEX = "Cannot create %s() index on %s. Non-collection columns only support simple indexes";
     public static final String CREATE_WITH_NON_MAP_TYPE = "Cannot create index on %s of column %s with non-map type";
     public static final String CREATE_ON_NON_FROZEN_UDT = "Cannot create index on non-frozen UDT column %s";
@@ -430,15 +429,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (column.type.isUDT() && column.type.isMultiCell())
             throw ire(CREATE_ON_NON_FROZEN_UDT, column);
 
-        // The releases that the compatibility modes before 6.0 roll back to can't load an SAI index on the elements of a
-        // frozen collection, and SAI can't search vector elements. Only checked where the statement is submitted, as above.
-        if (!AlterSchema.isExecuting() && !isNonSAIIndex && baseType.isCollection() && !baseType.isMultiCell() && target.type.hasElementTarget())
+        // Only checked where the statement is submitted, as above: SAI can't search the vectors that are the elements
+        // of a collection (see StorageAttachedIndex#isSupportedTarget), and the releases that the compatibility modes
+        // before 6.0 roll back to can't load an SAI index on the elements of a frozen collection.
+        if (!AlterSchema.isExecuting() && !isNonSAIIndex)
         {
+            if (StorageAttachedIndex.indexesVectorElements(column, target.type))
+                throw ire(CREATE_ON_VECTOR_ELEMENTS, target.type, column, target.type);
+
             StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-            if (mode.isBefore(6))
+            if (baseType.isCollection() && !baseType.isMultiCell() && target.type.hasElementTarget() && mode.isBefore(6))
                 throw ire(CREATE_ON_FROZEN_COLUMN_IN_COMPATIBILITY_MODE, target.type, column, mode);
-            if (TypeUtil.cellValueType(column, target.type).isVector())
-                throw ire(CREATE_ON_VECTORS_OF_FROZEN_COLUMN, target.type, column);
         }
     }
 

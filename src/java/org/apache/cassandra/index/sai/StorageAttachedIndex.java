@@ -487,12 +487,23 @@ public class StorageAttachedIndex implements Index
 
     /**
      * Whether this node's SAI can index the target of the given index. Apache Cassandra also creates SAI indexes on the
-     * whole of a non-frozen collection (see CreateIndexStatement), which SecondaryIndexManager holds as unavailable.
+     * whole of a non-frozen collection and on the vector elements of a collection (see CreateIndexStatement), which
+     * SecondaryIndexManager holds as unavailable.
      */
     public static boolean isSupportedTarget(TableMetadata table, IndexMetadata index)
     {
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-        return !(TypeUtil.isNonFrozenCollection(target.left.type) && target.right == IndexTarget.Type.FULL);
+        return !(TypeUtil.isNonFrozenCollection(target.left.type) && target.right == IndexTarget.Type.FULL)
+               && !indexesVectorElements(target.left, target.right);
+    }
+
+    /**
+     * Whether the target is the elements, keys or values of a collection of vectors, which SAI can't search. A stored
+     * target of a vector column is parsed as its values (see {@link TargetParser}), so the column must be a collection.
+     */
+    public static boolean indexesVectorElements(ColumnMetadata column, IndexTarget.Type target)
+    {
+        return column.type.unwrap().isCollection() && target.hasElementTarget() && TypeUtil.cellValueType(column, target).isVector();
     }
 
     /**

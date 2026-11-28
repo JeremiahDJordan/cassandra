@@ -424,7 +424,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             if (unavailableIndexes.put(indexDef.name, indexDef) == null)
             {
                 logger.error("Index [{}] isn't available on this node: storage-attached indexes on the whole of a non-frozen " +
-                             "collection aren't supported. Queries on its column need ALLOW FILTERING.", indexDef.name);
+                             "collection, or on the vector elements of a collection, aren't supported. Queries on its column " +
+                             "need ALLOW FILTERING.", indexDef.name);
                 IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexDef.name, Index.Status.BUILD_FAILED);
             }
             return ImmediateFuture.success(null);
