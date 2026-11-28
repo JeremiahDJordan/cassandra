@@ -1252,7 +1252,10 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                         SinglePartitionReadCommand readCommand = request.read;
                         // Allows txn recovery to read even if it would be blocked by migration away from Paxos
                         if (request.isForRecovery)
+                        {
                             readCommand = readCommand.withTransactionalSettings(false, readCommand.nowInSec());
+                            readCommand.withholdStaticCandidates();
+                        }
                         long readStartNanos = nanoTime();
                         try (ReadExecutionController executionController = readCommand.executionController();
                              UnfilteredPartitionIterator iterator = readCommand.executeLocally(executionController, cm))

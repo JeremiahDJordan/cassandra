@@ -458,15 +458,20 @@ public abstract class ReadCommand extends AbstractReadQuery
     /**
      * Returns whether this read returns, from each replica, the partitions without matching rows whose static row
      * satisfies a static expression, as their static row alone, and counts them as rows in its limits (see
-     * {@link RowFilter#canReturnStaticCandidates()}). Reads with an index query plan don't. The coordinator of such a
-     * read asks the replicas for them with {@link #STATIC_CANDIDATES_PARAM}, filters the reconciled rows, counts those
-     * partitions in each replica's response as the replica does, and asks a replica that stopped at its limit for more,
-     * also when it reads a single replica; replicas that don't know the parameter filter strictly, and return none.
-     * Those partitions have no rows, so the responses of single-partition reads can be compared by digest.
+     * {@link RowFilter#canReturnStaticCandidates()}). Reads with an index query plan, and reads of tables that Accord
+     * reads or is migrating from, don't. The coordinator of such a read asks the replicas for them with
+     * {@link #STATIC_CANDIDATES_PARAM}, filters the reconciled rows, counts those partitions in each replica's response
+     * as the replica does, and asks a replica that stopped at its limit for more, also when it reads a single replica;
+     * replicas that don't know the parameter filter strictly, and return none. Those partitions have no rows, so the
+     * responses of single-partition reads can be compared by digest.
      */
     public boolean returnsStaticCandidates()
     {
-        return indexQueryPlan == null && !staticCandidatesWithheld && rowFilter().canReturnStaticCandidates();
+        return indexQueryPlan == null
+               && !staticCandidatesWithheld
+               && !metadata().isAccordEnabled()
+               && !metadata().migratingFromAccord()
+               && rowFilter().canReturnStaticCandidates();
     }
 
     /**

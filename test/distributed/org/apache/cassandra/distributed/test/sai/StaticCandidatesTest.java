@@ -57,6 +57,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -229,6 +230,33 @@ public class StaticCandidatesTest extends TestBaseImpl
             CLUSTER.filters().reset();
             CLUSTER.forEach(instance -> instance.runOnInstance(() -> Paxos.setPaxosVariant(Config.PaxosVariant.v1)));
         }
+    }
+
+    @Test
+    public void testAccordTables()
+    {
+        // Accord reads its tables in transactions, without the replicas' static candidates
+        String accord = ALL_NODES + ".accord";
+        CLUSTER.schemaChange("CREATE TABLE " + accord + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) WITH transactional_mode = 'full'");
+        String plain = ALL_NODES + ".not_accord";
+        CLUSTER.schemaChange("CREATE TABLE " + plain + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck))");
+        // a table migrating from Accord until the migration completes
+        String migrating = ALL_NODES + ".from_accord";
+        CLUSTER.schemaChange("CREATE TABLE " + migrating + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) WITH transactional_mode = 'full'");
+        CLUSTER.schemaChange("ALTER TABLE " + migrating + " WITH transactional_mode = 'off'");
+
+        assertFalse(returnsStaticCandidatesOnNode1("SELECT pk, ck FROM " + accord + " WHERE s = 1 AND v = 1 ALLOW FILTERING"));
+        assertFalse(returnsStaticCandidatesOnNode1("SELECT pk, ck FROM " + migrating + " WHERE s = 1 AND v = 1 ALLOW FILTERING"));
+        assertTrue(returnsStaticCandidatesOnNode1("SELECT pk, ck FROM " + plain + " WHERE s = 1 AND v = 1 ALLOW FILTERING"));
+    }
+
+    private static boolean returnsStaticCandidatesOnNode1(String select)
+    {
+        return CLUSTER.get(1).callOnInstance(() -> {
+            SelectStatement statement = (SelectStatement) QueryProcessor.getStatement(select, ClientState.forInternalCalls());
+            QueryOptions options = QueryOptions.forInternalCalls(ConsistencyLevel.ALL, Collections.emptyList());
+            return ((ReadCommand) statement.getQuery(options, FBUtilities.nowInSeconds())).returnsStaticCandidates();
+        });
     }
 
     private static String paxosTable(String name)
