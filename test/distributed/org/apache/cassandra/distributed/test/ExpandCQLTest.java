@@ -86,7 +86,7 @@ public class ExpandCQLTest extends TestBaseImpl
         static void install(ClassLoader cl, Class<?> c)
         {
             new ByteBuddy().rebase(c)
-                           .method(named("toCqlString"))
+                           .method(named("toCqlString").or(named("toCqlStringWithAllOptions")))
                            .intercept(MethodDelegation.to(BBTable.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
