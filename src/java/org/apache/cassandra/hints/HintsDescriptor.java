@@ -74,7 +74,7 @@ final class HintsDescriptor
     static final int VERSION_DS_10 = MessagingService.VERSION_DS_10;
     static final int VERSION_DS_11 = MessagingService.VERSION_DS_11;
     static final int VERSION_DS_12 = MessagingService.VERSION_DS_12;
-    static final int CURRENT_VERSION = MessagingService.current_version;
+    static final int CURRENT_VERSION = hintsVersionFromMessagingVersion(MessagingService.current_version);
 
     static final String COMPRESSION = "compression";
     static final String ENCRYPTION = "encryption";
@@ -131,6 +131,26 @@ final class HintsDescriptor
     HintsDescriptor(UUID hostId, long timestamp)
     {
         this(hostId, CURRENT_VERSION, timestamp, ImmutableMap.<String, Object>of());
+    }
+
+    /**
+     * Hints files of nodes at an Apache messaging version use Apache's hints version; DataStax messaging versions are
+     * their own hints versions.
+     */
+    @VisibleForTesting
+    static int hintsVersionFromMessagingVersion(int messagingVersion)
+    {
+        switch (messagingVersion)
+        {
+            case MessagingService.VERSION_30:
+            case MessagingService.VERSION_3014:
+                return VERSION_30;
+            case MessagingService.VERSION_40:
+            case MessagingService.VERSION_41:
+                return VERSION_40;
+            default:
+                return messagingVersion;
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -265,6 +285,7 @@ final class HintsDescriptor
             case VERSION_30:
                 return MessagingService.VERSION_30;
             case VERSION_40:
+            case MessagingService.VERSION_40: // files that have the messaging version 12 as their version
                 return MessagingService.VERSION_40;
             case VERSION_DS_10:
                 return MessagingService.VERSION_DS_10;
