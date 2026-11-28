@@ -40,6 +40,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.AsyncStreamingInputPlus;
 import org.apache.cassandra.streaming.StreamReceiveException;
 import org.apache.cassandra.streaming.StreamSession;
+import org.apache.cassandra.streaming.messages.IncomingStreamMessage;
 import org.apache.cassandra.streaming.messages.KeepAliveMessage;
 import org.apache.cassandra.streaming.messages.StreamInitMessage;
 import org.apache.cassandra.streaming.messages.StreamMessage;
@@ -154,6 +155,7 @@ public class StreamingInboundHandler extends ChannelInboundHandlerAdapter
         @Override
         public void run()
         {
+            StreamMessage message = null;
             try
             {
                 while (true)
@@ -170,7 +172,7 @@ public class StreamingInboundHandler extends ChannelInboundHandlerAdapter
                         Uninterruptibles.sleepUninterruptibly(400, TimeUnit.MILLISECONDS);
                     }
 
-                    StreamMessage message = StreamMessage.deserialize(buffers, protocolVersion);
+                    message = StreamMessage.deserialize(buffers, protocolVersion);
 
                     // keep-alives don't necessarily need to be tied to a session (they could be arrive before or after
                     // wrt session lifecycle, due to races), just log that we received the message and carry on
@@ -188,11 +190,15 @@ public class StreamingInboundHandler extends ChannelInboundHandlerAdapter
                         logger.debug("{} Received {}", createLogTag(session, channel), message);
 
                     session.messageReceived(message);
+                    // a delivered stream belongs to its receiver
+                    message = null;
                 }
             }
             catch (Throwable t)
             {
                 JVMStabilityInspector.inspectThrowable(t);
+                if ((session == null || session.isFailedOrAborted()) && message instanceof IncomingStreamMessage)
+                    t = ((IncomingStreamMessage) message).stream.abort(t);
                 if (session != null)
                 {
                     session.onError(t);
