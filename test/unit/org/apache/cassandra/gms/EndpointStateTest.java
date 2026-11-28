@@ -56,6 +56,12 @@ public class EndpointStateTest
     private static final ApplicationState DSE__SCHEMA_COMPATIBILITY_VERSION = ApplicationState.values()[20];
     private static final ApplicationState DSE__DISK_USAGE = ApplicationState.values()[21];
 
+    // Apache Cassandra 4.0 applicationState ordinals
+    private static final ApplicationState APACHE_40__SSTABLE_VERSIONS = ApplicationState.values()[18];
+    private static final ApplicationState APACHE_40__X8 = ApplicationState.values()[26];
+    private static final ApplicationState APACHE_40__X9 = ApplicationState.values()[27];
+    private static final ApplicationState APACHE_40__X10 = ApplicationState.values()[28];
+
     public volatile VersionedValue.VersionedValueFactory valueFactory =
         new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
 
@@ -258,6 +264,44 @@ public class EndpointStateTest
 
         assertEquals("10.0.0.1:7000", filtered.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT).value);
         assertEquals(1, filtered.size());
+    }
+
+    @Test
+    public void testFilterStatesApache40Ordinals_40()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        VersionedValue sstableVersions = valueFactory.sstableVersions(Collections.singleton(VersionAndType.fromString("big-nb")));
+        VersionedValue diskUsage = valueFactory.diskUsage("u:0.5");
+        VersionedValue indexStatus = valueFactory.indexStatus("test_index_status");
+        VersionedValue x10 = VersionedValue.unsafeMakeVersionedValue("x10", 1);
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.SSTABLE_VERSIONS, sstableVersions);
+        states.put(ApplicationState.DISK_USAGE, diskUsage);
+        states.put(ApplicationState.INDEX_STATUS, indexStatus);
+        states.put(ApplicationState.X8, VersionedValue.unsafeMakeVersionedValue("x8", 1));
+        states.put(ApplicationState.X10, x10);
+
+        Map<ApplicationState, VersionedValue> outgoing = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<ApplicationState, VersionedValue> entry : EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_40))
+            outgoing.put(entry.getKey(), entry.getValue());
+        assertEquals(Map.of(ApplicationState.DC, dc,
+                            APACHE_40__SSTABLE_VERSIONS, sstableVersions,
+                            APACHE_40__X8, diskUsage,
+                            APACHE_40__X9, indexStatus,
+                            APACHE_40__X10, x10),
+                     outgoing);
+
+        Map<ApplicationState, VersionedValue> incoming = EndpointStateSerializer.filterIncomingStates(outgoing, MessagingService.VERSION_40);
+        assertEquals(Map.of(ApplicationState.DC, dc,
+                            ApplicationState.SSTABLE_VERSIONS, sstableVersions,
+                            ApplicationState.DISK_USAGE, diskUsage,
+                            ApplicationState.INDEX_STATUS, indexStatus,
+                            ApplicationState.X10, x10),
+                     incoming);
+
+        assertEquals(states.entrySet(), EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_DS_12));
+        assertEquals(states, EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_DS_12));
     }
 
     @Test
