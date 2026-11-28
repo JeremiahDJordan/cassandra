@@ -53,10 +53,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.PaxosRepair;
 import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.service.paxos.uncommitted.UncommittedPaxosKey;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
-import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
-import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -931,28 +928,6 @@ public class CASTest extends CASCommonTestCases
         cluster.get(node).runOnInstance(() -> {
             ClusterMetadataTestHelper.register(address, dc, rack);
             ClusterMetadataTestHelper.join(address, token);
-        });
-    }
-
-    private void joinPartially(Cluster cluster, int node)
-    {
-        IInstanceConfig config = cluster.get(node).config();
-        InetAddressAndPort address = InetAddressAndPort.getByAddress(config.broadcastAddress());
-        String dc = config.localDatacenter();
-        String rack = config.localRack();
-        IPartitioner partitioner = FBUtilities.newPartitioner(config.getString("partitioner"));
-        Token token = partitioner.getTokenFactory().fromString(config.getString("initial_token"));
-        cluster.get(node).runOnInstance(() -> {
-            ClusterMetadataTestHelper.register(address, dc, rack);
-            ClusterMetadataTestHelper.joinPartially(address, token);
-        });
-    }
-
-    private void finishJoin(Cluster cluster, int node)
-    {
-        cluster.get(node).runOnInstance(() -> {
-            BootstrapAndJoin plan = ClusterMetadataTestHelper.getBootstrapPlan(ClusterMetadata.current().myNodeId());
-            InProgressSequences.resume(plan);
         });
     }
 
