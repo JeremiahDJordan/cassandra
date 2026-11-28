@@ -101,8 +101,12 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 MessagingService.instance().respondWithFailure(INCOMPATIBLE_SCHEMA, message);
                 return;
             }
-            if (logger.isTraceEnabled())
-                logger.trace("Failed to decode and apply a hint for {}: {} - table with id {} is unknown",
+            NoSpamLogger.log(logger,
+                             NoSpamLogger.Level.INFO,
+                             1,
+                             TimeUnit.SECONDS,
+                             "Failed to decode and apply a hint for {}: {} - table with id {} is unknown; " +
+                             "the hint's updates of other tables, if any, are lost",
                              address,
                              hostId,
                              message.payload.unknownTableID);
