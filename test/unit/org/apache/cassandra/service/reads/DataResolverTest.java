@@ -72,7 +72,6 @@ import org.apache.cassandra.service.reads.repair.RepairedDataTracker;
 import org.apache.cassandra.service.reads.repair.RepairedDataVerifier;
 import org.apache.cassandra.service.reads.repair.TestableReadRepair;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.transformations.Register;
@@ -1392,7 +1391,7 @@ public class DataResolverTest extends AbstractReadResponseTest
                                                                replicas, replicas, replicas,
                                                                1, null,
                                                                repairPlan,
-                                                               Epoch.EMPTY));
+                                                               ClusterMetadata.current()));
     }
 
     private static void resolveAndConsume(DataResolver resolver)

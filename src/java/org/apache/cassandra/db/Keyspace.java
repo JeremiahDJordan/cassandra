@@ -25,7 +25,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,6 +60,7 @@ import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.metrics.KeyspaceMetrics;
 import org.apache.cassandra.repair.KeyspaceRepairManager;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaProvider;
@@ -881,12 +881,12 @@ public class Keyspace
 
         private static class KeyspaceMetadataCache
         {
-            private final UUID lastSeenSchemaVersion;
+            private final Keyspaces lastSeenKeyspaces;
             private final KeyspaceMetadata keyspaceMetadata;
 
-            private KeyspaceMetadataCache(UUID lastSeenSchemaVersion, KeyspaceMetadata keyspaceMetadata)
+            private KeyspaceMetadataCache(Keyspaces lastSeenKeyspaces, KeyspaceMetadata keyspaceMetadata)
             {
-                this.lastSeenSchemaVersion = lastSeenSchemaVersion;
+                this.lastSeenKeyspaces = lastSeenKeyspaces;
                 this.keyspaceMetadata = keyspaceMetadata;
             }
         }
@@ -907,23 +907,23 @@ public class Keyspace
 
         private KeyspaceMetadata getWithCaching()
         {
-            UUID schemaVersion = provider.getVersion();
-            if (schemaVersion == null)
-                return provider.getKeyspaceMetadata(name);
+            // the distributed keyspaces change with every schema change, also before the first epoch, where the
+            // schema version stays the same
+            Keyspaces distributed = provider.distributedKeyspaces();
 
             KeyspaceMetadataCache cache = cachedKeyspaceMetadata;
-            // we assume that local keyspaces and virtual keyspaces are immutable, so we need to track only a distributed schema version
+            // we assume that local keyspaces and virtual keyspaces are immutable, so we need to track only the distributed keyspaces
             KeyspaceMetadata metadata;
-            if (cache != null && schemaVersion.equals(cache.lastSeenSchemaVersion) && cache.keyspaceMetadata != null)
+            if (cache != null && distributed == cache.lastSeenKeyspaces && cache.keyspaceMetadata != null)
                 metadata = cache.keyspaceMetadata;
             else
             {
-                // we always retrieve metadata after schema version and assume they are changed coherently
-                // we may put new metadata + old schema version to the cache but not vice versa
-                // it we put non-latest schema version + latest metadata then it will be just updated on the next get() invocation
+                // we always retrieve metadata after the keyspaces and assume they are changed coherently
+                // we may put new metadata + old keyspaces to the cache but not vice versa
+                // it we put non-latest keyspaces + latest metadata then it will be just updated on the next get() invocation
                 metadata = provider.getKeyspaceMetadata(name);
                 if (metadata != null)
-                    cachedKeyspaceMetadata = new KeyspaceMetadataCache(schemaVersion, metadata);
+                    cachedKeyspaceMetadata = new KeyspaceMetadataCache(distributed, metadata);
             }
             return metadata;
         }

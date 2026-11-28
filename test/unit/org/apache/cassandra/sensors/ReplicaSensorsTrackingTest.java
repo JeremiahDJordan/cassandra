@@ -95,6 +95,7 @@ import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.range.EndpointGroupingCoordinator;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -384,11 +385,11 @@ public class ReplicaSensorsTrackingTest
         ReplicaPlan.ForRangeRead plan1 = new ReplicaPlan.ForRangeRead(ks, ks.getReplicationStrategy(),
                                                                        ConsistencyLevel.QUORUM, range,
                                                                        rangeReplicas, rangeReplicas, rangeReplicas, 1,
-                                                                       null, (self, token) -> null, Epoch.EMPTY);
+                                                                       null, (self, token) -> null, ClusterMetadata.current());
         ReplicaPlan.ForRangeRead plan2 = new ReplicaPlan.ForRangeRead(ks, ks.getReplicationStrategy(),
                                                                        ConsistencyLevel.QUORUM, range,
                                                                        rangeReplicas, rangeReplicas, rangeReplicas, 1,
-                                                                       null, (self, token) -> null, Epoch.EMPTY);
+                                                                       null, (self, token) -> null, ClusterMetadata.current());
         Iterator<ReplicaPlan.ForRangeRead> replicaPlans = Arrays.asList(plan1, plan2).iterator();
 
         DataLimits.Counter outerCounter = DataLimits.NONE.newCounter(command.nowInSec(), true,
@@ -1030,13 +1031,13 @@ public class ReplicaSensorsTrackingTest
 
     private ReplicaPlan.SharedForTokenRead readPlan(ConsistencyLevel consistencyLevel, EndpointsForToken replicas)
     {
-        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas, replicas, null, (self) -> null, Epoch.EMPTY));
+        return ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), consistencyLevel, replicas, replicas, replicas, null, (self) -> null, ClusterMetadata.current()));
     }
 
     private ReplicaPlan.SharedForRangeRead rangePlan(ConsistencyLevel consistencyLevel, AbstractBounds<PartitionPosition> range, EndpointsForRange replicas)
     {
         return ReplicaPlan.shared(new ReplicaPlan.ForRangeRead(ks, ks.getReplicationStrategy(), consistencyLevel, range, replicas, replicas, replicas, 1,
-                                                               null, (self, token) -> null, Epoch.EMPTY));
+                                                               null, (self, token) -> null, ClusterMetadata.current()));
     }
 
     private Message<?> createResponseMessageWithSensor(Message<?> request, InetAddressAndPort endpoint, Sensor... sensors)

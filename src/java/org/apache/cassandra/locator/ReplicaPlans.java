@@ -220,7 +220,7 @@ public class ReplicaPlans
 
         return new ReplicaPlan.ForWrite(keyspace, keyspace.getReplicationStrategy(), ConsistencyLevel.ONE, empty, replicas.right, one, one,
                                         (newClusterMetadata) -> forSingleReplicaWrite(newClusterMetadata, keyspace, token, replicasSupplier),
-                                        metadata.epoch);
+                                        metadata);
     }
 
     /**
@@ -388,7 +388,7 @@ public class ReplicaPlans
                                         liveAndDown.all().filter(FailureDetector.isReplicaAlive),
                                         contacts,
                                         (newMetadata) -> forBatchlogWrite(newMetadata, isAny, preferLocalRack, keyspaceName),
-                                        metadata.epoch) {
+                                        metadata) {
             @Override
             public boolean stillAppliesTo(ClusterMetadata newMetadata)
             {
@@ -584,7 +584,7 @@ public class ReplicaPlans
                                         live.all(),
                                         contacts,
                                         (newClusterMetadata) -> forReadRepair(forRead, newClusterMetadata, keyspace, tableId, consistencyLevel, token, isAlive, coordinator),
-                                        metadata.epoch);
+                                        metadata);
     }
 
     public static ReplicaPlan.ForWrite forWrite(Keyspace keyspace, ConsistencyLevel consistencyLevel, Token token, Selector selector) throws UnavailableException
@@ -638,7 +638,7 @@ public class ReplicaPlans
                                         live.all(),
                                         contacts,
                                         (newClusterMetadata) -> forWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier, isAlive, selector),
-                                        metadata.epoch);
+                                        metadata);
     }
 
     /**
@@ -666,7 +666,7 @@ public class ReplicaPlans
                                         live.all(),
                                         contacts,
                                         (newClusterMetadata) -> forViewWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier),
-                                        metadata.epoch);
+                                        metadata);
     }
 
     public interface Selector
@@ -852,7 +852,7 @@ public class ReplicaPlans
                                              live.all(),
                                              requiredParticipants,
                                              (newClusterMetadata) -> forPaxos(newClusterMetadata, keyspace, key, consistencyForPaxos, false),
-                                             metadata.epoch);
+                                             metadata);
     }
 
     // the replicas a read at this consistency level can use, filtered before the snitch sorts them
@@ -933,7 +933,7 @@ public class ReplicaPlans
                                             (self) -> {
                                                 throw new IllegalStateException("Read repair is not supported for short read/replica filtering protection.");
                                             },
-                                            metadata.epoch);
+                                            metadata);
     }
 
     /**
@@ -959,7 +959,7 @@ public class ReplicaPlans
                                             (self, token) -> {
                                                 throw new IllegalStateException("Read repair is not supported for short read/replica filtering protection.");
                                             },
-                                            metadata.epoch);
+                                            metadata);
     }
 
     /**
@@ -1016,7 +1016,7 @@ public class ReplicaPlans
         return new ReplicaPlan.ForTokenRead(keyspace, replicationStrategy, consistencyLevel, candidates, contacts, forTokenReadLiveAndDown.all(),
                                             (newClusterMetadata) -> forRead(newClusterMetadata, keyspace, tableId, token, indexQueryPlan, consistencyLevel, retry, coordinator, false),
                                             (self) -> forReadRepair(self, metadata, keyspace, tableId, consistencyLevel, token, FailureDetector.isReplicaAlive, coordinator),
-                                            metadata.epoch);
+                                            metadata);
     }
 
     /**
@@ -1065,7 +1065,7 @@ public class ReplicaPlans
                                             vnodeCount,
                                             (newClusterMetadata) -> forRangeRead(newClusterMetadata, keyspace, tableId, indexQueryPlan, consistencyLevel, range, vnodeCount, false),
                                             (self, token) -> forReadRepair(self, metadata, keyspace, tableId, consistencyLevel, token, FailureDetector.isReplicaAlive, ReadCoordinator.DEFAULT),
-                                            metadata.epoch);
+                                            metadata);
     }
 
     /**
@@ -1090,7 +1090,7 @@ public class ReplicaPlans
         EndpointsForRange contacts = builder.build();
 
         ClusterMetadata metadata = ClusterMetadata.current();
-        return new ReplicaPlan.ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, contacts, contacts, contacts, vnodeCount, metadata.epoch);
+        return new ReplicaPlan.ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, contacts, contacts, contacts, vnodeCount, metadata);
     }
 
     /**
@@ -1105,7 +1105,7 @@ public class ReplicaPlans
     {
         assert left.range.right.equals(right.range.left);
 
-        if (!left.epoch.equals(right.epoch))
+        if (!left.isMadeFrom(right.metadata))
             return null;
 
         EndpointsForRange mergedLiveAndDown = left.liveAndDown().keep(right.liveAndDown().endpoints());
@@ -1147,6 +1147,6 @@ public class ReplicaPlans
                                                 // after the operation is complete, we will catch inconsistencies either way.
                                                 return forReadRepair(self, ClusterMetadata.current(), keyspace, tableId, consistencyLevel, token, FailureDetector.isReplicaAlive, ReadCoordinator.DEFAULT);
                                             },
-                                            left.epoch);
+                                            left.metadata);
     }
 }

@@ -82,6 +82,7 @@ import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaLayout.ForTokenWrite;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlan.ForRead;
 import org.apache.cassandra.metrics.CASClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestMetrics;
@@ -402,12 +403,14 @@ public class Paxos
         final int sizeOfReadQuorum;
 
         final Epoch epoch;
+        final ClusterMetadata metadata;
         final Function<ClusterMetadata, Participants> recompute;
 
-        Participants(Epoch epoch, Keyspace keyspace, ConsistencyLevel consistencyForConsensus, ReplicaLayout.ForTokenWrite all, ReplicaLayout.ForTokenWrite electorate, EndpointsForToken live,
+        Participants(ClusterMetadata metadata, Keyspace keyspace, ConsistencyLevel consistencyForConsensus, ReplicaLayout.ForTokenWrite all, ReplicaLayout.ForTokenWrite electorate, EndpointsForToken live,
                      Function<ClusterMetadata, Participants> recompute)
         {
-            this.epoch = epoch;
+            this.metadata = metadata;
+            this.epoch = metadata.epoch;
             this.keyspace = keyspace;
             this.replicationStrategy = all.replicationStrategy();
             this.consistencyForConsensus = consistencyForConsensus;
@@ -445,7 +448,7 @@ public class Paxos
         @Override
         public boolean stillAppliesTo(ClusterMetadata newMetadata)
         {
-            if (newMetadata.epoch.equals(epoch))
+            if (ReplicaPlan.isMadeFrom(metadata, newMetadata))
                 return true;
 
             Participants newParticipants = recompute.apply(newMetadata);
@@ -482,7 +485,7 @@ public class Paxos
                                                      ? all.filter(InOurDc.replicas()) : all;
 
             EndpointsForToken live = all.all().filter(isReplicaAlive);
-            return new Participants(metadata.epoch, Keyspace.open(table.keyspace), consistencyForConsensus, all, electorate, live,
+            return new Participants(metadata, Keyspace.open(table.keyspace), consistencyForConsensus, all, electorate, live,
                                     (cm) -> get(cm, table, actualToken, consistencyForConsensus));
         }
 
