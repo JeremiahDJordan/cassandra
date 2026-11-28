@@ -309,7 +309,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // we call add for every index definition in the collection as
         // some may not have been created here yet, only added to schema
         for (IndexMetadata tableIndex : tableIndexes)
-            addIndex(tableIndex, SystemKeyspace.isIndexBuilt(baseTable.keyspace, tableIndex.name));
+            addIndex(tableIndex, false, SystemKeyspace.isIndexBuilt(baseTable.keyspace, tableIndex.name));
     }
 
     private Future<?> reloadIndex(IndexMetadata indexDef)
@@ -321,7 +321,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                : blockingExecutor.submit(reloadTask);
     }
 
-    private synchronized Future<Void> createIndex(IndexMetadata indexDef, boolean isNewCF)
+    private synchronized Future<Void> createIndex(IndexMetadata indexDef, boolean isNewCF, boolean isBuilt)
     {
         // an index that didn't register itself isn't dropped first when a schema change replaces it
         Index unregistered = writableIndexes.get(indexDef.name);
@@ -335,7 +335,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (writableIndexes.put(index.getIndexMetadata().name, index) == null)
             logger.info("Index [{}] registered and writable.", index.getIndexMetadata().name);
 
-        markIndexesBuilding(ImmutableSet.of(index), true, isNewCF);
+        markIndexesBuilding(ImmutableSet.of(index), true, isBuilt);
 
         return buildIndex(index);
     }
@@ -410,6 +410,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF)
     {
+        return addIndex(indexDef, isNewCF, isNewCF);
+    }
+
+    /**
+     * @param isBuilt true if the build state recorded under the index name is kept, false if it is cleared
+     */
+    private synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF, boolean isBuilt)
+    {
         if (IndexMetadata.isSAIIndex(indexDef.getIndexClassName()) && !StorageAttachedIndex.isSupportedTarget(baseCfs.metadata(), indexDef))
         {
             if (indexes.containsKey(indexDef.name))
@@ -427,13 +435,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         Index registered = indexes.get(indexDef.name);
         if (registered == null)
-            return createIndex(indexDef, isNewCF);
+            return createIndex(indexDef, isNewCF, isBuilt);
 
         // the index was dropped and created again with another definition, and this node got both as one schema change
         if (!registered.getIndexMetadata().equals(indexDef))
         {
             removeIndex(indexDef.name);
-            return createIndex(indexDef, isNewCF);
+            return createIndex(indexDef, isNewCF, false);
         }
 
         return reloadIndex(indexDef);
