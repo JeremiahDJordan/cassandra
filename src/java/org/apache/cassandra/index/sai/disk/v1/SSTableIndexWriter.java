@@ -45,8 +45,8 @@ import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
 import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
-import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
@@ -510,10 +510,12 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         for (SSTableIndex index : indexContext.getView().getIndexes())
         {
+            // V2 postings don't tell missing rows from shared vectors, so we err on the side of being optimistic.
+            // See comments in CompactionGraph
+            if (!V5OnDiskFormat.writeV5VectorPostings(index.getVersion()))
+                continue;
             for (Segment segment : index.getSegments())
             {
-                if (segment.getIndexSearcher() instanceof  V2VectorIndexSearcher)
-                    return true; // V2 doesn't know, so we err on the side of being optimistic.  See comments in CompactionGraph
                 var searcher = (V5VectorIndexSearcher) segment.getIndexSearcher();
                 var structure = searcher.getPostingsStructure();
                 if (structure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
