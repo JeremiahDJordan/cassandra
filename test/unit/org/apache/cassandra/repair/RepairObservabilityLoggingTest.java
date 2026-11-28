@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.repair;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -52,6 +53,7 @@ import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -115,18 +117,24 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
 
     private static List<String> messagesAt(ListAppender<ILoggingEvent> appender, Level level)
     {
-        return appender.list.stream()
-                            .filter(e -> e.getLevel() == level)
-                            .map(ILoggingEvent::getFormattedMessage)
-                            .collect(Collectors.toList());
+        // a stream left by another test can log on its own thread while this one reads the list
+        List<ILoggingEvent> events;
+        synchronized (appender)
+        {
+            events = new ArrayList<>(appender.list);
+        }
+        return events.stream()
+                     .filter(e -> e.getLevel() == level)
+                     .map(ILoggingEvent::getFormattedMessage)
+                     .collect(Collectors.toList());
     }
 
     /**
      * onFailure was previously silent. It must now log at ERROR and include the session IDs
      * and the src/dst endpoints so a streaming failure is traceable in logs.
      *
-     * The logger.error call in onFailure happens before MessagingService.send, so the log is
-     * captured even if the subsequent send call throws (no cluster running in unit tests).
+     * The logger.error call in onFailure comes after it sends the sync response, which doesn't throw
+     * without a running cluster.
      */
     @Test
     public void streamingRepairTask_onFailure_logsErrorWithCorrelationIds()
@@ -138,13 +146,14 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
                                                           Collections.emptyList(), null,
                                                           PreviewKind.NONE, false);
 
-        try { task.onFailure(new RuntimeException("connection refused")); }
-        catch (Exception ignored) { /* MessagingService.send may throw without a running cluster */ }
+        task.onFailure(new RuntimeException("connection refused"));
 
-        List<String> errors = messagesAt(streamingAppender, Level.ERROR);
-        assertFalse("onFailure must produce at least one ERROR log", errors.isEmpty());
-        String msg = errors.get(0);
-        assertTrue("log must contain sessionId",       msg.contains(desc.sessionId.toString()));
+        // the stream of another task can fail and log meanwhile
+        String msg = messagesAt(streamingAppender, Level.ERROR).stream()
+                                                                .filter(m -> m.contains(desc.sessionId.toString()))
+                                                                .findFirst()
+                                                                .orElse(null);
+        assertNotNull("onFailure must log an ERROR with its sessionId", msg);
         assertTrue("log must contain parentSessionId", msg.contains(desc.parentSessionId.toString()));
         assertTrue("log must contain src endpoint",    msg.contains(PARTICIPANT2.toString()));
         assertTrue("log must contain dst endpoint",    msg.contains(PARTICIPANT3.toString()));
