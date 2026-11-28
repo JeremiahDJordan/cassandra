@@ -215,7 +215,7 @@ public class SAIUtil
     {
         InetAddressAndPort nodeAddress = nodeAddress(replica.broadcastAddress());
 
-        coordinator.runsOnInstance(() -> {
+        coordinator.runOnInstance(() -> {
             Index.Status status = SecondaryIndexManager.getIndexStatus(nodeAddress, keyspace, index);
             assert status == Index.Status.BUILD_FAILED
                 : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
