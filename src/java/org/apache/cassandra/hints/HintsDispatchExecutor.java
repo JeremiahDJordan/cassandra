@@ -186,7 +186,7 @@ final class HintsDispatchExecutor
         private boolean transfer(UUID hostId)
         {
             catalog.stores()
-                   .map(store -> new DispatchHintsTask(store, hostId))
+                   .map(store -> new DispatchHintsTask(store, hostId, true))
                    .forEach(Runnable::run);
 
             return !catalog.hasFiles();
@@ -198,12 +198,19 @@ final class HintsDispatchExecutor
         private final HintsStore store;
         private final UUID hostId;
         private final RateLimiter rateLimiter;
+        private final boolean isTransfer;
 
-        DispatchHintsTask(HintsStore store, UUID hostId)
+        DispatchHintsTask(HintsStore store, UUID hostId, boolean isTransfer)
         {
             this.store = store;
             this.hostId = hostId;
             this.rateLimiter = HintsRateLimiterFactory.instance.create(hostId);
+            this.isTransfer = isTransfer;
+        }
+
+        DispatchHintsTask(HintsStore store, UUID hostId)
+        {
+            this(store, hostId, false);
         }
 
         public void run()
@@ -278,6 +285,16 @@ final class HintsDispatchExecutor
             if (optVersion.isEmpty())
             {
                 logger.debug("Cannot deliver handoff to endpoint {}: its version is unknown. This should be temporary.", address);
+                store.offerFirst(descriptor);
+                return false;
+            }
+
+            // A node acknowledges a hint whose table it doesn't know as one for a dropped table, also while it is only
+            // behind on the table's creation, so hints wait until the node has the schema of this node.
+            if (!isTransfer && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
+            {
+                store.offerFirst(descriptor);
+                logger.debug("Not delivering hints to endpoint {} until it has the schema version of this node", address);
                 return false;
             }
 
