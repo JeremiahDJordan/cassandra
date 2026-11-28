@@ -1009,7 +1009,7 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         SSTableIndex held = getIndexContext(INDEX).getView().getIndexes().iterator().next();
         assertThat(held.reference()).isTrue();
         Injections.inject(Injections.newCustom("fail_link")
-                                    .add(InvokePointBuilder.newInvokePoint().onClass(FBUtilities.class).onMethod("classForName").atEntry())
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(FBUtilities.class).onMethod("classForNameWithoutInitialization").atEntry())
                                     .add(ActionBuilder.newActionBuilder()
                                                       .conditions()
                                                       .when(StaleSameNameIndexComponentsTest.class.getName() + ".calledBy(\"isStorageAttachedIndexClass\")")

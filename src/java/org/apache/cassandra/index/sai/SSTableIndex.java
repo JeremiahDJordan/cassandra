@@ -37,6 +37,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.EmptyIndex;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMapIterator;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
@@ -387,7 +388,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         // the files of the dropped index.
         try
         {
-            return StorageAttachedIndex.class.isAssignableFrom(FBUtilities.classForName(className, "custom indexer"));
+            Class<? extends Index> indexClass = FBUtilities.classForNameWithoutInitialization(className, "custom indexer", Index.class);
+            return StorageAttachedIndex.class.isAssignableFrom(indexClass);
         }
         catch (ConfigurationException | LinkageError e)
         {
