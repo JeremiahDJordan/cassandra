@@ -2104,7 +2104,8 @@ transparent_data_encryption_options:
   ## and filter the reconciled rows instead, as Apache Cassandra does (CASSANDRA-19018). That finds rows whose columns
   ## were written to different replicas, which strict filtering misses, but it can make queries whose restrictions
   ## match many unrepaired rows much more expensive. Reads that can contact a node below messaging version DS 10 are
-  ## relaxed whatever the setting (see NEWS.txt). It can also be changed at runtime with the
+  ## relaxed whatever the setting (see NEWS.txt). Defaults to true with storage_compatibility_mode NONE, as in Apache
+  ## Cassandra 6.0, and to false in the other modes, as in DataStax 5.0. It can also be changed at runtime with the
   ## setSAINonStrictReplicaFilteringEnabled operation of the StorageService MBean.
   # non_strict_replica_filtering_enabled: false
 

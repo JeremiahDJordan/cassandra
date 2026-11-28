@@ -6525,7 +6525,8 @@ public class DatabaseDescriptor
 
     public static boolean getSAINonStrictReplicaFilteringEnabled()
     {
-        return conf.sai_options.non_strict_replica_filtering_enabled;
+        Boolean enabled = conf.sai_options.non_strict_replica_filtering_enabled;
+        return enabled != null ? enabled : storageCompatibilityMode == StorageCompatibilityMode.NONE;
     }
 
     public static void setSAINonStrictReplicaFilteringEnabled(boolean value)

@@ -75,9 +75,7 @@ public class SAIUtil
      */
     public static IInstanceConfig withNonStrictReplicaFiltering(IInstanceConfig config, boolean enabled)
     {
-        if (!enabled)
-            return config;
-        return config.set("sai_options", Collections.singletonMap("non_strict_replica_filtering_enabled", true));
+        return config.set("sai_options", Collections.singletonMap("non_strict_replica_filtering_enabled", enabled));
     }
 
     /**
