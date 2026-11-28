@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
@@ -45,6 +46,7 @@ import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -79,8 +81,8 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
                                IndexContext indexContext) throws IOException
     {
         super(sstableContext.primaryKeyMapFactory(), perIndexFiles, segmentMetadata, indexContext);
-        this.termType = ApacheTermType.of(indexContext.getValidator());
-        this.perColumnEventListener = (QueryEventListener.TrieIndexEventListener) indexContext.getColumnQueryMetrics();
+        this.termType = ApacheTermType.of(indexContext);
+        this.perColumnEventListener = trieListener(indexContext.getColumnQueryMetrics());
 
         SegmentMetadata.ComponentMetadata termsMetadata = segmentMetadata.componentMetadatas.get(IndexComponentType.TERMS_DATA);
         Map<String, String> attributes = termsMetadata.attributes;
@@ -115,7 +117,7 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
             case MATCH:
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
-                return reader.exactMatch(termType.asComparableBytes(expression.lower.value.encoded), listener, context);
+                return reader.exactMatch(termType.asLiteralTerm(expression.lower.value), listener, context);
             case RANGE:
             {
                 // The terms of strings are ordered like the values, so the scan can be bounded by the terms of the
@@ -138,6 +140,38 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
             default:
                 throw new IllegalArgumentException(indexContext.logMessage("Unsupported expression: " + expression));
         }
+    }
+
+    /**
+     * The metrics of the column as a listener of trie searches: those of a numeric index for the numeric elements of
+     * a frozen collection, which Apache writes to a terms dictionary (see {@link ApacheTermType}).
+     */
+    private static QueryEventListener.TrieIndexEventListener trieListener(ColumnQueryMetrics metrics)
+    {
+        if (!(metrics instanceof QueryEventListener.BKDIndexEventListener))
+            return (QueryEventListener.TrieIndexEventListener) metrics;
+
+        QueryEventListener.BKDIndexEventListener numeric = (QueryEventListener.BKDIndexEventListener) metrics;
+        return new QueryEventListener.TrieIndexEventListener()
+        {
+            @Override
+            public void onSegmentHit()
+            {
+                numeric.onSegmentHit();
+            }
+
+            @Override
+            public void onTraversalComplete(long traversalTotalTime, TimeUnit unit)
+            {
+                numeric.onIntersectionComplete(traversalTotalTime, unit);
+            }
+
+            @Override
+            public QueryEventListener.PostingListEventListener postingListEventListener()
+            {
+                return numeric.postingListEventListener();
+            }
+        };
     }
 
     /**

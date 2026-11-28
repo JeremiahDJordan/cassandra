@@ -1,0 +1,156 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai;
+
+import java.io.FileWriter;
+import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
+
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+
+/**
+ * Writes, with Apache Cassandra 6.0, an SSTable with SAI indexes on the values, keys and entries of frozen collections
+ * (CASSANDRA-18492), of numeric, inet, uuid and text elements, in a partition key component, a descending clustering
+ * column and regular columns, and a full index of a frozen list, and records what Apache returns for queries on them.
+ */
+public class GenerateApacheSAIDataFrozenElementsTest extends SAITester
+{
+    static final String DIR = System.getProperty("sai.out", "/tmp/apache-frozen-gen/"); // needs an out/ directory
+
+    public static final String TABLE = "CREATE TABLE %s (pk int, pl frozen<list<int>>, ck frozen<set<bigint>>, " +
+                                       "li frozen<list<int>>, sv frozen<set<varint>>, ld frozen<list<decimal>>, " +
+                                       "si frozen<set<inet>>, lu frozen<list<uuid>>, lt frozen<list<text>>, " +
+                                       "m frozen<map<int, text>>, fl frozen<list<int>>, v int, " +
+                                       "PRIMARY KEY ((pk, pl), ck)) WITH CLUSTERING ORDER BY (ck DESC)";
+
+    public static final String[] INDEXES = { "VALUES(pl)", "VALUES(ck)", "VALUES(li)", "VALUES(sv)", "VALUES(ld)",
+                                             "VALUES(si)", "VALUES(lu)", "VALUES(lt)", "KEYS(m)", "VALUES(m)",
+                                             "ENTRIES(m)", "FULL(fl)" };
+
+    public static final String[] INDEX_NAMES = { "fe_pl", "fe_ck", "fe_li", "fe_sv", "fe_ld", "fe_si", "fe_lu", "fe_lt",
+                                                 "fe_mk", "fe_mv", "fe_me", "fe_fl" };
+
+    public static final String[] RESTRICTIONS = {
+        "pl CONTAINS -1", "pl CONTAINS 2", "ck CONTAINS -7", "ck CONTAINS 30", "ck CONTAINS 7",
+        "li CONTAINS -6", "li CONTAINS 0", "li CONTAINS 5", "li CONTAINS -2147483648",
+        "sv CONTAINS -6", "sv CONTAINS 3", "sv CONTAINS 100000000000000000000",
+        "ld CONTAINS -2", "ld CONTAINS 1.0", "ld CONTAINS 1.00", "ld CONTAINS 0.5",
+        "si CONTAINS '127.0.0.3'", "si CONTAINS '::3'", "si CONTAINS '::ffff:127.0.0.4'",
+        "lu CONTAINS 00000000-0000-0000-0000-000000000001", "lu CONTAINS ffffffff-0000-0000-0000-000000000000",
+        "lt CONTAINS 't1'", "lt CONTAINS 'common'",
+        "m CONTAINS KEY -1", "m CONTAINS KEY 2", "m CONTAINS 'v1'", "m CONTAINS 'neg'",
+        "m[-1] = 'neg'", "m[1] = 'v0'", "m[1] = 'v1'",
+        "fl = [-1, -5]", "fl = [1, -5]", "fl = [0, -5]"
+    };
+
+    private static final String[] UUIDS = { "00000000-0000-0000-0000-000000000001", "ffffffff-0000-0000-0000-000000000000",
+                                            "12345678-1234-1234-1234-123456789abc" };
+
+    @Test
+    public void generate() throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat("big");
+        String ks = "apache_sai";
+        schemaChange("CREATE KEYSPACE IF NOT EXISTS " + ks + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        schemaChange(String.format(TABLE, ks + ".frozen_elements"));
+        for (int i = 0; i < INDEXES.length; i++)
+            schemaChange("CREATE INDEX " + INDEX_NAMES[i] + " ON " + ks + ".frozen_elements(" + INDEXES[i] + ") USING 'sai'");
+
+        List<String> rows = new ArrayList<>();
+        for (int pk = 0; pk < 12; pk++)
+        {
+            for (int c = 0; c < 2; c++)
+            {
+                String pl = "[" + (pk % 4 - 1) + "]";
+                String ck = "{" + (pk * 10 - 50 + c) + ", " + (pk % 2 == 0 ? -7 : 7) + "}";
+                String li = pk == 3 ? "[-2147483648, " + (pk - 6) + "]" : "[" + (pk - 6) + ", " + (pk % 3) + ", " + (pk % 3) + "]";
+                String sv = pk == 5 ? "{100000000000000000000, -1}" : "{" + (pk - 6) + ", " + (pk % 4) + "}";
+                String ld = "[" + (pk * 0.5 - 2) + ", " + (pk % 2 == 0 ? "1.0" : "1.00") + "]";
+                String si = "{'127.0.0." + pk + "', '::" + Integer.toHexString(pk) + "'}";
+                String lu = "[" + UUIDS[pk % 3] + "]";
+                String lt = "['t" + (pk % 3) + "', 'common']";
+                String m = pk == 7 ? "{}" : pk == 8 ? "null" : "{" + (pk % 3) + ": 'v" + (pk % 2) + "', -1: 'neg'}";
+                String fl = "[" + (pk % 3 - 1) + ", -5]";
+                String values = pk + ", " + pl + ", " + ck + ", " + li + ", " + sv + ", " + ld + ", " + si + ", " + lu + ", " + lt + ", " + m + ", " + fl + ", " + c;
+                if (pk == 11 && c == 1)
+                {
+                    // a row without the collections
+                    execute("INSERT INTO " + ks + ".frozen_elements (pk, pl, ck, v) VALUES (" + pk + ", " + pl + ", " + ck + ", " + c + ")");
+                    rows.add("row " + pk + ", " + pl + ", " + ck + ", " + c);
+                    continue;
+                }
+                execute("INSERT INTO " + ks + ".frozen_elements (pk, pl, ck, li, sv, ld, si, lu, lt, m, fl, v) VALUES (" + values + ")");
+                rows.add("row " + values);
+            }
+        }
+        flush(ks, "frozen_elements");
+
+        try (PrintWriter out = new PrintWriter(new FileWriter(DIR + "out/apachefixture-apache-6.0.txt")))
+        {
+            rows.forEach(out::println);
+            for (String q : RESTRICTIONS)
+            {
+                out.println(q + " | index " + keys("SELECT pk, v FROM " + ks + ".frozen_elements WHERE " + q)
+                            + " | ALLOW FILTERING on v " + keys("SELECT pk, v FROM " + ks + ".frozen_elements WHERE v >= 0 AND " + q + " ALLOW FILTERING"));
+            }
+        }
+
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ks, "frozen_elements");
+        Path dir = new File(DIR + "apache-gen/frozen-elements").toPath();
+        Files.createDirectories(dir);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            Path data = sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath();
+            String prefix = data.getFileName().toString().replace("Data.db", "");
+            try (Stream<Path> files = Files.list(data.getParent()))
+            {
+                for (Path src : (Iterable<Path>) files.filter(f -> f.getFileName().toString().startsWith(prefix))::iterator)
+                    Files.copy(src, dir.resolve(src.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+
+    private String keys(String query)
+    {
+        try
+        {
+            List<String> keys = new ArrayList<>();
+            for (UntypedResultSet.Row row : execute(query))
+                keys.add(row.getInt("pk") + "/" + row.getInt("v"));
+            keys.sort(String::compareTo);
+            return keys.toString();
+        }
+        catch (Throwable t)
+        {
+            return "FAILED " + t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()).split("\n")[0];
+        }
+    }
+}
