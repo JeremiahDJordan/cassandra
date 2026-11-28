@@ -55,11 +55,11 @@ import static org.junit.Assert.assertTrue;
             targetLocation = "AT ENTRY",
             action = "createCountDown(\"deletes\", $1);"),
     @BMRule(name = "Fail the delete once the countdown runs out",
-            targetClass = "org.apache.cassandra.io.util.FileUtils",
-            targetMethod = "deleteWithConfirm(org.apache.cassandra.io.util.File)",
+            targetClass = "org.apache.cassandra.io.util.File",
+            targetMethod = "deleteIfExists()",
             targetLocation = "AT ENTRY",
             condition = "countDown(\"deletes\")",
-            action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"simulated delete failure\"), $1);")
+            action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"simulated delete failure\"), $0);")
 })
 public class SSTableTidierPartialDeleteTest
 {
