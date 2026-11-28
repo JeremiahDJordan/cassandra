@@ -486,7 +486,11 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 // CC versions add a sha suffix that C* 3.x nodes cannot parse
                 return Map.of(ApplicationState.RELEASE_VERSION, VersionedValue.unsafeMakeVersionedValue(vv.value.replaceFirst("-[0-9a-f]{7,40}$", ""), vv.version));
             default:
-                return Map.of(state.getKey(), state.getValue());
+                // an unmapped state from INTERNAL_ADDRESS_AND_PORT on, such as a padding state, is another state before 4.0
+                // or past the peer's last state, which fails the whole message
+                if (state.getKey().ordinal() < ApplicationState.INTERNAL_ADDRESS_AND_PORT.ordinal())
+                    return Map.of(state.getKey(), state.getValue());
+                return Map.of();
         }
     }
 

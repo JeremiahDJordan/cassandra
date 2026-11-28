@@ -33,10 +33,12 @@ import org.junit.Test;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.InternodeEncryption;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.security.SSLFactory;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class SettingsTableTest extends CQLTester
 {
@@ -130,6 +132,26 @@ public class SettingsTableTest extends CQLTester
     {
         String q = "SELECT * FROM vts.settings WHERE name = '"+setting+'\'';
         assertRowsNet(executeNet(q), new Object[] {setting, expected});
+    }
+
+    @Test
+    public void testUUIDSSTableIdentifiers() throws Throwable
+    {
+        String name = "enable_uuid_sstable_identifiers";
+        check(name, "true");
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+        try
+        {
+            check(name, "false");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
+
+        config.enable_uuid_sstable_identifiers = false;
+        check(name, "false");
     }
 
     @Test

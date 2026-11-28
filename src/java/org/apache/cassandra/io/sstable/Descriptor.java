@@ -80,7 +80,7 @@ public class Descriptor
     @VisibleForTesting
     public Descriptor(File directory, String ksname, String cfname, SSTableId id)
     {
-        this(SSTableFormat.Type.current().info.getLatestVersion(), directory, ksname, cfname, id, SSTableFormat.Type.current());
+        this(directory, ksname, cfname, id, SSTableFormat.Type.current());
     }
 
     /**

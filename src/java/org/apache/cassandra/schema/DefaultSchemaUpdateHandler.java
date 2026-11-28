@@ -232,7 +232,8 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         if (diff.isEmpty())
             return new SchemaTransformationResult(before, before, diff);
 
-        Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(diff, transformation.fixedTimestampMicros().orElse(FBUtilities.timestampMicros()));
+        long timestamp = transformation.fixedTimestampMicros().orElse(FBUtilities.timestampMicros());
+        Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(diff, transformation.fixedKeyspaceTimestampMicros().orElse(timestamp), timestamp);
         SchemaKeyspace.applyChanges(mutations);
 
         DistributedSchema after = new DistributedSchema(afterKeyspaces, SchemaKeyspace.calculateSchemaDigest());
@@ -252,7 +253,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private void updateSchema(SchemaTransformationResult update, boolean local)
     {
-        if (!update.diff.isEmpty())
+        if (!update.diff.isEmpty() || !update.after.getVersion().equals(schema.getVersion()))
         {
             this.schema = update.after;
             logger.debug("Schema updated: {}", update);

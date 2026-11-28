@@ -43,6 +43,15 @@ public interface SchemaTransformation
     }
 
     /**
+     * The timestamp of the keyspace rows of the transformation, if they are written with another timestamp than the
+     * rest of it.
+     */
+    default Optional<Long> fixedKeyspaceTimestampMicros()
+    {
+        return Optional.empty();
+    }
+
+    /**
      * The result of applying (on this node) a given schema transformation.
      */
     class SchemaTransformationResult

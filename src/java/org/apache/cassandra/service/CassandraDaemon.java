@@ -72,9 +72,11 @@ import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.ApacheNodeTables;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.nodes.virtual.LegacySystemKeyspaceToNodes;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.security.ThreadAwareSecurityManager;
@@ -85,6 +87,7 @@ import org.apache.cassandra.utils.JMXServerUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.Mx4jTool;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.WindowsTimer;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -254,6 +257,16 @@ public class CassandraDaemon
 
         INativeLibrary.instance.tryMlockall();
 
+        try
+        {
+            ApacheUpgradePath.instance.initialize();
+        }
+        catch (ConfigurationException e)
+        {
+            exitOrFail(StartupException.ERR_WRONG_CONFIG, e.getMessage());
+        }
+
+        StorageCompatibilityMode.current().validateMessagingVersion();
         CommitLog.instance.start();
 
         runStartupChecks();
@@ -315,6 +328,15 @@ public class CassandraDaemon
 
         Keyspace.setInitialized();
 
+        try
+        {
+            SchemaCompatibility.validateLoadedSchemaInCassandra4Mode();
+        }
+        catch (ConfigurationException e)
+        {
+            exitOrFail(StartupException.ERR_WRONG_CONFIG, e.getMessage());
+        }
+
         // initialize keyspaces
         for (String keyspaceName : Schema.instance.getKeyspaces())
         {
@@ -360,6 +382,10 @@ public class CassandraDaemon
         {
             throw new RuntimeException(e);
         }
+
+        RollbackEligibility.warnInCassandra4Mode();
+
+        ApacheNodeTables.loadPeersFile();
 
         // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
         StorageService.instance.populateTokenMetadata();

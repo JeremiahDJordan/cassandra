@@ -55,6 +55,7 @@ import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Digest;
 import org.apache.cassandra.db.Keyspace;
@@ -62,7 +63,10 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.ListType;
@@ -82,12 +86,14 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toList;
@@ -294,8 +300,164 @@ public final class SchemaKeyspace
               + "deterministic boolean,"
               + "PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))");
 
+    // Apache Cassandra 4.0's layouts of the tables above that have DataStax-only columns (cassandra-4.0.21
+    // SchemaKeyspace), which storage_compatibility_mode CASSANDRA_4 declares
+    private static final TableMetadata KeyspacesCassandra4 =
+        parse(KEYSPACES,
+              "keyspace definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "durable_writes boolean,"
+              + "replication frozen<map<text, text>>,"
+              + "PRIMARY KEY ((keyspace_name)))");
+
+    private static final TableMetadata TablesCassandra4 =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>," // SUPER, COUNTER, DENSE, COMPOUND
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    private static final TableMetadata ColumnsCassandra4 =
+        parse(COLUMNS,
+              "column definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "column_name text,"
+              + "clustering_order text,"
+              + "column_name_bytes blob,"
+              + "kind text,"
+              + "position int,"
+              + "type text,"
+              + "PRIMARY KEY ((keyspace_name), table_name, column_name))");
+
+    private static final TableMetadata ViewsCassandra4 =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double," // no longer used, left for drivers' sake
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "read_repair_chance double," // no longer used, left for drivers' sake
+              + "speculative_retry text,"
+              + "additional_write_policy text,"
+              + "cdc boolean,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    private static final TableMetadata FunctionsCassandra4 =
+        parse(FUNCTIONS,
+              "user defined function definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "function_name text,"
+              + "argument_types frozen<list<text>>,"
+              + "argument_names frozen<list<text>>,"
+              + "body text,"
+              + "language text,"
+              + "return_type text,"
+              + "called_on_null_input boolean,"
+              + "PRIMARY KEY ((keyspace_name), function_name, argument_types))");
+
+    private static final TableMetadata AggregatesCassandra4 =
+        parse(AGGREGATES,
+              "user defined aggregate definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "aggregate_name text,"
+              + "argument_types frozen<list<text>>,"
+              + "final_func text,"
+              + "initcond text,"
+              + "return_type text,"
+              + "state_func text,"
+              + "state_type text,"
+              + "PRIMARY KEY ((keyspace_name), aggregate_name, argument_types))");
+
     private static final List<TableMetadata> ALL_TABLE_METADATA =
         ImmutableList.of(Keyspaces, Tables, Columns, Triggers, DroppedColumns, Views, Types, Functions, Aggregates, Indexes);
+
+    private static final List<TableMetadata> CASSANDRA_4_TABLE_METADATA =
+        ImmutableList.of(KeyspacesCassandra4, TablesCassandra4, ColumnsCassandra4, Triggers, DroppedColumns, ViewsCassandra4, Types,
+                         FunctionsCassandra4, AggregatesCassandra4, Indexes);
+
+    private static boolean cassandra4Layouts()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
+    }
+
+    private static List<TableMetadata> allTableMetadata()
+    {
+        return cassandra4Layouts() ? CASSANDRA_4_TABLE_METADATA : ALL_TABLE_METADATA;
+    }
+
+    private static TableMetadata keyspacesTableMetadata()
+    {
+        return cassandra4Layouts() ? KeyspacesCassandra4 : Keyspaces;
+    }
+
+    private static TableMetadata tablesTableMetadata()
+    {
+        return cassandra4Layouts() ? TablesCassandra4 : Tables;
+    }
+
+    private static TableMetadata columnsTableMetadata()
+    {
+        return cassandra4Layouts() ? ColumnsCassandra4 : Columns;
+    }
+
+    private static TableMetadata viewsTableMetadata()
+    {
+        return cassandra4Layouts() ? ViewsCassandra4 : Views;
+    }
+
+    private static TableMetadata functionsTableMetadata()
+    {
+        return cassandra4Layouts() ? FunctionsCassandra4 : Functions;
+    }
+
+    private static TableMetadata aggregatesTableMetadata()
+    {
+        return cassandra4Layouts() ? AggregatesCassandra4 : Aggregates;
+    }
 
     private static TableMetadata parse(String name, String description, String cql)
     {
@@ -309,20 +471,24 @@ public final class SchemaKeyspace
 
     public static KeyspaceMetadata metadata()
     {
-        return KeyspaceMetadata.create(SchemaConstants.SCHEMA_KEYSPACE_NAME, KeyspaceParams.local(), org.apache.cassandra.schema.Tables.of(ALL_TABLE_METADATA));
+        return KeyspaceMetadata.create(SchemaConstants.SCHEMA_KEYSPACE_NAME, KeyspaceParams.local(), org.apache.cassandra.schema.Tables.of(allTableMetadata()));
     }
 
-    static Collection<Mutation> convertSchemaDiffToMutations(KeyspacesDiff diff, long timestamp)
+    /**
+     * The mutations of a schema change, written at {@code timestamp} except for the keyspace rows, written at
+     * {@code keyspaceTimestamp}.
+     */
+    static Collection<Mutation> convertSchemaDiffToMutations(KeyspacesDiff diff, long keyspaceTimestamp, long timestamp)
     {
         Map<String, Mutation> mutations = new HashMap<>();
 
         diff.dropped.forEach(k -> mutations.put(k.name, makeDropKeyspaceMutation(k, timestamp).build()));
-        diff.created.forEach(k -> mutations.put(k.name, makeCreateKeyspaceMutation(k, timestamp).build()));
+        diff.created.forEach(k -> mutations.put(k.name, makeCreateKeyspaceMutation(k, keyspaceTimestamp, timestamp).build()));
         diff.altered.forEach(kd ->
         {
             KeyspaceMetadata ks = kd.after;
 
-            Mutation.SimpleBuilder builder = makeCreateKeyspaceMutation(ks.name, ks.params, timestamp);
+            Mutation.SimpleBuilder builder = makeCreateKeyspaceMutation(ks.name, ks.params, keyspaceTimestamp).timestamp(timestamp);
 
             kd.types.dropped.forEach(t -> addDropTypeToSchemaMutation(t, builder));
             kd.types.created.forEach(t -> addTypeToSchemaMutation(t, builder));
@@ -389,13 +555,18 @@ public final class SchemaKeyspace
     /**
      * Read schema from system keyspace and calculate MD5 digest of every row, resulting digest
      * will be converted into UUID which would act as content-based version of the schema.
+     * While this node uses Apache's schema columns (see {@link ApacheUpgradePath#usesApacheSchemaColumns()}) with
+     * DataStax's layouts, only the columns of Apache Cassandra 4.0's schema tables are read, so that the digest equals
+     * the one Apache Cassandra 4.0 nodes compute.
      */
     public static UUID calculateSchemaDigest()
     {
         Digest digest = Digest.forSchema();
+        boolean cassandra4Columns = ApacheUpgradePath.usesApacheSchemaColumns() && !cassandra4Layouts();
         for (String table : ALL)
         {
-            ReadCommand cmd = getReadCommandForTableSchema(table);
+            ReadCommand cmd = cassandra4Columns ? getCassandra4ColumnsReadCommandForTableSchema(table)
+                                                : getReadCommandForTableSchema(table);
             try (ReadExecutionController executionController = cmd.executionController();
                  PartitionIterator schema = cmd.executeInternal(executionController))
             {
@@ -431,6 +602,24 @@ public final class SchemaKeyspace
         return PartitionRangeReadCommand.allDataRead(cfs.metadata(), FBUtilities.nowInSeconds());
     }
 
+    private static ReadCommand getCassandra4ColumnsReadCommandForTableSchema(String schemaTableName)
+    {
+        TableMetadata metadata = getSchemaCFS(schemaTableName).metadata();
+        TableMetadata cassandra4Table = CASSANDRA_4_TABLE_METADATA.stream()
+                                                                  .filter(table -> table.name.equals(schemaTableName))
+                                                                  .findFirst()
+                                                                  .orElseThrow(() -> new IllegalStateException("No Apache Cassandra 4.0 layout for " + schemaTableName));
+        RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
+        for (ColumnMetadata column : cassandra4Table.regularAndStaticColumns())
+            columns.add(metadata.getColumn(column.name));
+        return PartitionRangeReadCommand.create(metadata,
+                                                FBUtilities.nowInSeconds(),
+                                                ColumnFilter.selection(columns.build()),
+                                                RowFilter.NONE,
+                                                DataLimits.NONE,
+                                                DataRange.allData(metadata.partitioner));
+    }
+
     static Collection<Mutation> convertSchemaToMutations()
     {
         Map<DecoratedKey, Mutation.PartitionUpdateCollector> mutationMap = new HashMap<>();
@@ -456,7 +645,7 @@ public final class SchemaKeyspace
 
                     DecoratedKey key = partition.partitionKey();
                     Mutation.PartitionUpdateCollector puCollector = mutationMap.computeIfAbsent(key, k -> new Mutation.PartitionUpdateCollector(SchemaConstants.SCHEMA_KEYSPACE_NAME, key));
-                    puCollector.add(makeUpdateForSchema(partition, cmd.columnFilter()));
+                    puCollector.add(makeUpdateForSchema(partition, cmd.columnFilter()).withOnlyPresentColumns());
                 }
             }
         }
@@ -504,10 +693,11 @@ public final class SchemaKeyspace
 
     private static Mutation.SimpleBuilder makeCreateKeyspaceMutation(String name, KeyspaceParams params, long timestamp)
     {
-        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(Keyspaces.keyspace, decorate(Keyspaces, name))
+        TableMetadata keyspacesTable = keyspacesTableMetadata();
+        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(keyspacesTable.keyspace, decorate(keyspacesTable, name))
                                                  .timestamp(timestamp);
 
-        builder.update(Keyspaces)
+        builder.update(keyspacesTable)
                .row()
                .add(KeyspaceParams.Option.DURABLE_WRITES.toString(), params.durableWrites)
                .add(KeyspaceParams.Option.REPLICATION.toString(), params.replication.asMap());
@@ -518,7 +708,12 @@ public final class SchemaKeyspace
     @VisibleForTesting
     static Mutation.SimpleBuilder makeCreateKeyspaceMutation(KeyspaceMetadata keyspace, long timestamp)
     {
-        Mutation.SimpleBuilder builder = makeCreateKeyspaceMutation(keyspace.name, keyspace.params, timestamp);
+        return makeCreateKeyspaceMutation(keyspace, timestamp, timestamp);
+    }
+
+    private static Mutation.SimpleBuilder makeCreateKeyspaceMutation(KeyspaceMetadata keyspace, long keyspaceTimestamp, long timestamp)
+    {
+        Mutation.SimpleBuilder builder = makeCreateKeyspaceMutation(keyspace.name, keyspace.params, keyspaceTimestamp).timestamp(timestamp);
 
         keyspace.tables.forEach(table -> addTableToSchemaMutation(table, true, builder));
         keyspace.views.forEach(view -> addViewToSchemaMutation(view, true, builder));
@@ -531,10 +726,10 @@ public final class SchemaKeyspace
 
     private static Mutation.SimpleBuilder makeDropKeyspaceMutation(KeyspaceMetadata keyspace, long timestamp)
     {
-        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(SchemaConstants.SCHEMA_KEYSPACE_NAME, decorate(Keyspaces, keyspace.name))
+        Mutation.SimpleBuilder builder = Mutation.simpleBuilder(SchemaConstants.SCHEMA_KEYSPACE_NAME, decorate(keyspacesTableMetadata(), keyspace.name))
                                                  .timestamp(timestamp);
 
-        for (TableMetadata schemaTable : ALL_TABLE_METADATA)
+        for (TableMetadata schemaTable : allTableMetadata())
             builder.update(schemaTable).delete();
 
         return builder;
@@ -564,7 +759,7 @@ public final class SchemaKeyspace
 
     private static void addTableToSchemaMutation(TableMetadata table, boolean withColumnsAndTriggers, Mutation.SimpleBuilder builder)
     {
-        Row.SimpleBuilder rowBuilder = builder.update(Tables)
+        Row.SimpleBuilder rowBuilder = builder.update(tablesTableMetadata())
                                               .row(table.name)
                                               .add("id", table.id.asUUID())
                                               .add("flags", TableMetadata.Flag.toStringSet(table.flags));
@@ -604,9 +799,12 @@ public final class SchemaKeyspace
                .add("caching", params.caching.asMap())
                .add("compaction", params.compaction.asMap())
                .add("compression", params.compression.asMap())
-               .add("memtable", params.memtable.asMap())
                .add("read_repair", params.readRepair.toString())
                .add("extensions", params.extensions);
+
+        // Apache Cassandra 4.0 has no memtable column
+        if (!ApacheUpgradePath.usesApacheSchemaColumns())
+            builder.add("memtable", params.memtable.asMap());
 
         // Only add CDC-enabled flag to schema if it's enabled on the node. This is to work around RTE's post-8099 if a 3.8+
         // node sends table schema to a < 3.8 versioned node with an unknown column.
@@ -704,7 +902,7 @@ public final class SchemaKeyspace
 
     private static void addDropTableToSchemaMutation(TableMetadata table, Mutation.SimpleBuilder builder)
     {
-        builder.update(Tables).row(table.name).delete();
+        builder.update(tablesTableMetadata()).row(table.name).delete();
 
         for (ColumnMetadata column : table.columns())
             dropColumnFromSchemaMutation(table, column, builder);
@@ -725,7 +923,7 @@ public final class SchemaKeyspace
         if (type instanceof ReversedType)
             type = ((ReversedType) type).baseType;
 
-        builder.update(Columns)
+        builder.update(columnsTableMetadata())
                .row(table.name, column.name.toString())
                .add("column_name_bytes", column.name.bytes)
                .add("kind", column.kind.toString().toLowerCase())
@@ -737,7 +935,7 @@ public final class SchemaKeyspace
     private static void dropColumnFromSchemaMutation(TableMetadata table, ColumnMetadata column, Mutation.SimpleBuilder builder)
     {
         // Note: we do want to use name.toString(), not name.bytes directly for backward compatibility (For CQL3, this won't make a difference).
-        builder.update(Columns).row(table.name, column.name.toString()).delete();
+        builder.update(columnsTableMetadata()).row(table.name, column.name.toString()).delete();
     }
 
     private static void addDroppedColumnToSchemaMutation(TableMetadata table, DroppedColumn column, Mutation.SimpleBuilder builder)
@@ -769,7 +967,7 @@ public final class SchemaKeyspace
     private static void addViewToSchemaMutation(ViewMetadata view, boolean includeColumns, Mutation.SimpleBuilder builder)
     {
         TableMetadata table = view.metadata;
-        Row.SimpleBuilder rowBuilder = builder.update(Views)
+        Row.SimpleBuilder rowBuilder = builder.update(viewsTableMetadata())
                                               .row(view.name())
                                               .add("include_all_columns", view.includeAllColumns)
                                               .add("base_table_id", view.baseTableId.asUUID())
@@ -791,7 +989,7 @@ public final class SchemaKeyspace
 
     private static void addDropViewToSchemaMutation(ViewMetadata view, Mutation.SimpleBuilder builder)
     {
-        builder.update(Views).row(view.name()).delete();
+        builder.update(viewsTableMetadata()).row(view.name()).delete();
 
         TableMetadata table = view.metadata;
         for (ColumnMetadata column : table.columns())
@@ -839,18 +1037,29 @@ public final class SchemaKeyspace
 
     private static void addFunctionToSchemaMutation(UDFunction function, Mutation.SimpleBuilder builder)
     {
-        builder.update(Functions)
-               .row(function.name().name, function.argumentsList())
-               .add("body", function.body())
-               .add("language", function.language())
-               .add("return_type", function.returnType().asCQL3Type().toString())
-               .add("called_on_null_input", function.isCalledOnNullInput())
-               .add("argument_names", function.argNames().stream().map((c) -> bbToString(c.bytes)).collect(toList()))
-               // below values (deterministic, monotonic, monotonic_on) are needed to keep the backward compatibility with some drivers (C# driver for instance)
-               .add("deterministic", false)
-               .add("monotonic", false)
-               .add("monotonic_on", Collections.emptyList());
-        addDropLegacyFunctionRowToSchemaMutation(Functions, function, builder);
+        TableMetadata schemaTable = functionsTableMetadata();
+        Row.SimpleBuilder rowBuilder = builder.update(schemaTable)
+                                              .row(function.name().name, function.argumentsList())
+                                              .add("body", function.body())
+                                              .add("language", function.language())
+                                              .add("return_type", functionTypeString(function.returnType()))
+                                              .add("called_on_null_input", function.isCalledOnNullInput())
+                                              .add("argument_names", function.argNames().stream().map((c) -> bbToString(c.bytes)).collect(toList()));
+        // below values (deterministic, monotonic, monotonic_on) are needed to keep the backward compatibility with some drivers (C# driver for instance)
+        if (!ApacheUpgradePath.usesApacheSchemaColumns())
+            rowBuilder.add("deterministic", false)
+                      .add("monotonic", false)
+                      .add("monotonic_on", Collections.emptyList());
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, function, builder);
+    }
+
+    /**
+     * The schema string of a function's return type or an aggregate's return or state type. Apache Cassandra 4.0 writes
+     * it with the {@code frozen<>} of tuples and nested collections, which {@link CQL3Type#toString()} leaves out.
+     */
+    private static String functionTypeString(AbstractType<?> type)
+    {
+        return ApacheUpgradePath.usesApacheSchemaColumns() ? type.asCQL3Type().toSchemaString() : type.asCQL3Type().toString();
     }
 
     private static String bbToString(ByteBuffer bb)
@@ -867,31 +1076,35 @@ public final class SchemaKeyspace
 
     private static void addDropFunctionToSchemaMutation(UDFunction function, Mutation.SimpleBuilder builder)
     {
-        builder.update(Functions).row(function.name().name, function.argumentsList()).delete();
-        addDropLegacyFunctionRowToSchemaMutation(Functions, function, builder);
+        TableMetadata schemaTable = functionsTableMetadata();
+        builder.update(schemaTable).row(function.name().name, function.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, function, builder);
     }
 
     private static void addAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
     {
-        builder.update(Aggregates)
-               .row(aggregate.name().name, aggregate.argumentsList())
-               .add("return_type", aggregate.returnType().asCQL3Type().toString())
-               .add("state_func", aggregate.stateFunction().name().name)
-               .add("state_type", aggregate.stateType().asCQL3Type().toString())
-               .add("final_func", aggregate.finalFunction() != null ? aggregate.finalFunction().name().name : null)
-                // below value (deterministic) is needed to keep the backward compatibility with some drivers (C# driver for instance)
-               .add("deterministic", false)
-               .add("initcond", aggregate.initialCondition() != null
-                                // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
-                                ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition(), ProtocolVersion.CURRENT)
-                                : null);
-        addDropLegacyFunctionRowToSchemaMutation(Aggregates, aggregate, builder);
+        TableMetadata schemaTable = aggregatesTableMetadata();
+        Row.SimpleBuilder rowBuilder = builder.update(schemaTable)
+                                              .row(aggregate.name().name, aggregate.argumentsList())
+                                              .add("return_type", functionTypeString(aggregate.returnType()))
+                                              .add("state_func", aggregate.stateFunction().name().name)
+                                              .add("state_type", functionTypeString(aggregate.stateType()))
+                                              .add("final_func", aggregate.finalFunction() != null ? aggregate.finalFunction().name().name : null)
+                                              .add("initcond", aggregate.initialCondition() != null
+                                                               // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
+                                                               ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition(), ProtocolVersion.CURRENT)
+                                                               : null);
+        // below value (deterministic) is needed to keep the backward compatibility with some drivers (C# driver for instance)
+        if (!ApacheUpgradePath.usesApacheSchemaColumns())
+            rowBuilder.add("deterministic", false);
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, aggregate, builder);
     }
 
     private static void addDropAggregateToSchemaMutation(UDAggregate aggregate, Mutation.SimpleBuilder builder)
     {
-        builder.update(Aggregates).row(aggregate.name().name, aggregate.argumentsList()).delete();
-        addDropLegacyFunctionRowToSchemaMutation(Aggregates, aggregate, builder);
+        TableMetadata schemaTable = aggregatesTableMetadata();
+        builder.update(schemaTable).row(aggregate.name().name, aggregate.argumentsList()).delete();
+        addDropLegacyFunctionRowToSchemaMutation(schemaTable, aggregate, builder);
     }
 
     /**
