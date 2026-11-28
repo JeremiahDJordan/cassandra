@@ -38,8 +38,10 @@ import ch.qos.logback.core.status.StatusListener;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.shared.InstanceClassLoader;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_JAVA_COMMAND;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_STDERR_ENCODING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_STDOUT_ENCODING;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_SUITENAME;
 
 /*
  * Listen for logback readiness and then redirect stdout/stderr to logback
@@ -56,21 +58,28 @@ public class LogbackStatusListener implements StatusListener, LoggerContextListe
     private PrintStream replacementOut;
     private PrintStream replacementErr;
 
-    /*
-     * Set the property for the test suite name so that log configuration can pick it up
-     * and log to a file specific to this test suite
-     */
     static
     {
-        // checkstyle: suppress below 'blockSystemPropertyUsage'
-        String command = System.getProperty("sun.java.command");
-        List<String> args = Arrays.asList(command.split(" "));
-        int idx = args.lastIndexOf("-junit4");
+        SuiteName.set();
+    }
 
-        if (idx > 0 && (idx + 1) < args.size())
-            System.setProperty("suitename", args.get(idx + 1));
-        else
-            System.setProperty("suitename", args.get(1));
+    /**
+     * Sets the suitename property, which names the test's log files, from the test runner's command line, unless it is
+     * set already or the JVM runs several suites (testsfile=). Nested, so that the result formatter can use it without
+     * initializing this class, and capturing System.out, early.
+     */
+    static class SuiteName
+    {
+        static void set()
+        {
+            if (TEST_CASSANDRA_SUITENAME.isPresent())
+                return;
+            List<String> args = Arrays.asList(SUN_JAVA_COMMAND.getString().split(" "));
+            int idx = args.lastIndexOf("-junit4");
+            int suiteIdx = idx >= 0 ? idx + 1 : 1;
+            if (suiteIdx < args.size() && !args.get(suiteIdx).startsWith("testsfile="))
+                TEST_CASSANDRA_SUITENAME.setString(args.get(suiteIdx));
+        }
     }
 
     @Override
