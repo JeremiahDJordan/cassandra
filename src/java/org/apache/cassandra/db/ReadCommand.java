@@ -990,6 +990,10 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     private static int countedRowTombstones(Row row, long nowInSec, boolean hasLiveData)
     {
+        // a row without deletion has no tombstone cells and no deletion to count
+        if (!row.hasDeletion(nowInSec))
+            return 0;
+
         int tombstones = 0;
         for (Cell<?> cell : row.cells())
             if (!cell.isLive(nowInSec))
@@ -998,8 +1002,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         // a row without tombstone cells counts one for its primary key deletion
         if (tombstones == 0
             && !hasLiveData
-            && !row.primaryKeyLivenessInfo().isLive(nowInSec)
-            && row.hasDeletion(nowInSec))
+            && !row.primaryKeyLivenessInfo().isLive(nowInSec))
             tombstones = 1;
 
         return tombstones;
