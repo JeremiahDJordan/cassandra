@@ -191,7 +191,8 @@ public class IndexGroupRemovalTest extends SAITester
                 }
             });
             drop.start();
-            waitForAssert(() -> assertTrue(dropHeld || (group.getIndexes().isEmpty() && drop.getState() == Thread.State.BLOCKED)),
+            // the cluster metadata log follower removes the index, while the DROP waits for its commit
+            waitForAssert(() -> assertTrue(dropHeld || (group.getIndexes().isEmpty() && isBlockedIn(StorageAttachedIndexGroup.class, "removeIndex"))),
                           60, TimeUnit.SECONDS);
             holdBuild = false;
             waitForAssert(() -> assertEquals(1, failures.get() + completions.get()), 60, TimeUnit.SECONDS);
@@ -281,6 +282,13 @@ public class IndexGroupRemovalTest extends SAITester
             holdBuild = false;
             Injections.deleteAll();
         }
+    }
+
+    private static boolean isBlockedIn(Class<?> klass, String method)
+    {
+        return Thread.getAllStackTraces().entrySet().stream()
+                     .anyMatch(e -> e.getKey().getState() == Thread.State.BLOCKED &&
+                                    Arrays.stream(e.getValue()).anyMatch(f -> f.getClassName().equals(klass.getName()) && f.getMethodName().equals(method)));
     }
 
     private static Injection hold(String name, InvokePointBuilder at, String method)
