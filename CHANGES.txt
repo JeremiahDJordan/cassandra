@@ -113,6 +113,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Reject GRANT and REVOKE on a function that does not exist with an invalid request instead of an AssertionError (CASSANDRA-XXXXX)
  * Delete all of an obsoleted SSTable's files in its tidier, SAI components included (CASSANDRA-XXXXX)
  * Report the syntax error instead of a NullPointerException when a statement fails to parse (CASSANDRA-18843)
  * Fix FastByteOperations copy and compare between byte arrays and direct buffers (CASSANDRA-XXXXX)

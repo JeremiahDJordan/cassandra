@@ -20,7 +20,6 @@ package org.apache.cassandra.auth;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 
 import com.google.common.base.Joiner;
@@ -62,15 +61,10 @@ public class FunctionResource implements IResource
                                                                                               Permission.AUTHORIZE,
                                                                                               Permission.EXECUTE);
     // permissions which may be granted on resources representing a specific function
-    private static final Set<Permission> SCALAR_FUNCTION_PERMISSIONS = Sets.immutableEnumSet(Permission.ALTER,
-                                                                                             Permission.DROP,
-                                                                                             Permission.AUTHORIZE,
-                                                                                             Permission.EXECUTE);
-
-    private static final Set<Permission> AGGREGATE_FUNCTION_PERMISSIONS = Sets.immutableEnumSet(Permission.ALTER,
-                                                                                                Permission.DROP,
-                                                                                                Permission.AUTHORIZE,
-                                                                                                Permission.EXECUTE);
+    private static final Set<Permission> FUNCTION_PERMISSIONS = Sets.immutableEnumSet(Permission.ALTER,
+                                                                                      Permission.DROP,
+                                                                                      Permission.AUTHORIZE,
+                                                                                      Permission.EXECUTE);
 
     private static final String ROOT_NAME = "functions";
     private static final FunctionResource ROOT_RESOURCE = new FunctionResource();
@@ -295,11 +289,7 @@ public class FunctionResource implements IResource
             case KEYSPACE:
                 return COLLECTION_LEVEL_PERMISSIONS;
             case FUNCTION:
-            {
-                Optional<UserFunction> function = Schema.instance.findUserFunction(getFunctionName(), argTypes);
-                assert function.isPresent() : "Unable to find function object for resource " + toString();
-                return function.get().isAggregate() ? AGGREGATE_FUNCTION_PERMISSIONS : SCALAR_FUNCTION_PERMISSIONS;
-            }
+                return FUNCTION_PERMISSIONS;
         }
         throw new AssertionError();
     }
