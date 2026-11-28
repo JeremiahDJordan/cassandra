@@ -35,6 +35,9 @@ public abstract class MultiNodeSAITestBase extends SingleNodeSAITestBase
     public static void before() throws Throwable
     {
         init(2);
+        // nodes written NODE_LOCAL diverge, so multi-column SAI queries need CASSANDRA-19018's non-strict replica
+        // filtering
+        SAIUtil.setNonStrictReplicaFiltering(cluster, true);
     }
 
     @Override
