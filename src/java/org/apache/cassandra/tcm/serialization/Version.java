@@ -201,6 +201,15 @@ public enum Version
                : dataStaxLevel(version) > dataStaxLevel(other.version);
     }
 
+    /**
+     * The version with the given id, or {@link #UNKNOWN} for one this node doesn't know, such as a later Apache
+     * version that a node advertises.
+     */
+    public static Version fromIntOrUnknown(int i)
+    {
+        return values.getOrDefault(i, UNKNOWN);
+    }
+
     public static Version fromInt(int i)
     {
         Version v = values.get(i);

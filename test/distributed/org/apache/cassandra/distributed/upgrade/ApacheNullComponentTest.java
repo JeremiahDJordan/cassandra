@@ -67,29 +67,33 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
     @Test
     public void testEntireSSTableStreamingFromApache() throws Throwable
     {
-        testEntireSSTableStreaming(apacheVersion(), CURRENT);
+        testEntireSSTableStreaming(1, 2);
     }
 
     @Test
     public void testEntireSSTableStreamingToApache() throws Throwable
     {
-        testEntireSSTableStreaming(CURRENT, apacheVersion());
+        testEntireSSTableStreaming(2, 1);
     }
 
-    private static void testEntireSSTableStreaming(Version from, Version to) throws Throwable
+    /**
+     * Streams from node {@code from} to node {@code to} of a cluster of an Apache node and a node of this build that
+     * joins it, as in an upgrade.
+     */
+    private static void testEntireSSTableStreaming(int from, int to) throws Throwable
     {
-        try (UpgradeableCluster cluster = startCluster(2, ApacheNullComponentTest::configure, from, to))
+        try (UpgradeableCluster cluster = startCluster(2, ApacheNullComponentTest::configure, apacheVersion(), CURRENT))
         {
             createSchema(cluster, 2);
-            write(cluster.get(1));
-            cluster.get(1).flush(KEYSPACE);
-            cluster.get(2).nodetoolResult("rebuild", "dc0").asserts().success();
+            write(cluster.get(from));
+            cluster.get(from).flush(KEYSPACE);
+            cluster.get(to).nodetoolResult("rebuild", "dc0").asserts().success();
             for (int i = 0; i < VALUES.length; i++)
             {
                 for (String order : ORDERS)
-                    assertFalse(cluster.get(2).logs().grep("Started receiving sstable .* table = " + KEYSPACE + ".t" + i + order.toLowerCase()).getResult().isEmpty());
+                    assertFalse(cluster.get(to).logs().grep("Started receiving sstable .* table = " + KEYSPACE + ".t" + i + order.toLowerCase()).getResult().isEmpty());
             }
-            assertReads(cluster.get(2));
+            assertReads(cluster.get(to));
         }
     }
 

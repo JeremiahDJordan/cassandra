@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +40,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.Boolean.TRUE;
@@ -204,6 +206,49 @@ public class UDFTest extends TestBaseImpl
             // the definition comes from the cluster metadata, which the nodes share whatever their schema tables store
             assertThat(describe(cluster, "FUNCTION " + KEYSPACE + ".f_upgrading")).contains("DETERMINISTIC");
         }
+    }
+
+    @Test
+    public void testDeterministicFunctionsFromMetadataSnapshot() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(1, config -> config.set("enable_user_defined_functions", "true")
+                                                                      .set("user_defined_functions_threads_enabled", false)
+                                                                      .set("allow_insecure_udfs", true)
+                                                                      .set("sstable", Map.of("selected_format", "big")))))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".grouped (k int, c int, v int, PRIMARY KEY (k, c))");
+            cluster.schemaChange("CREATE FUNCTION " + KEYSPACE + ".f_monotonic (input int) " +
+                                 "CALLED ON NULL INPUT RETURNS int DETERMINISTIC MONOTONIC LANGUAGE java AS 'return input / 2;'");
+            cluster.schemaChange("CREATE FUNCTION " + KEYSPACE + ".f_monotonic_on (input int, divisor int) " +
+                                 "CALLED ON NULL INPUT RETURNS int MONOTONIC ON input LANGUAGE java AS 'return input / divisor;'");
+            createFunctionAndAggregate(cluster, "DETERMINISTIC");
+            for (int c = 0; c < 4; c++)
+                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".grouped (k, c, v) VALUES (1, ?, 1)", ALL, c);
+            assertDeterministicFunctions(cluster);
+
+            cluster.get(1).runOnInstance(() -> ClusterMetadataService.instance().triggerSnapshot());
+            cluster.get(1).shutdown().get();
+            cluster.get(1).startup();
+
+            assertDeterministicFunctions(cluster);
+        }
+    }
+
+    private static void assertDeterministicFunctions(Cluster cluster)
+    {
+        assertThat(describe(cluster, "FUNCTION " + KEYSPACE + ".f_monotonic")).contains("DETERMINISTIC").contains("MONOTONIC");
+        assertThat(describe(cluster, "FUNCTION " + KEYSPACE + ".f_monotonic_on")).contains("MONOTONIC ON input");
+        assertThat(describe(cluster, "AGGREGATE " + KEYSPACE + ".a_sum")).contains("DETERMINISTIC");
+        assertRows(cluster.coordinator(1).execute("SELECT function_name, deterministic, monotonic, monotonic_on FROM system_schema.functions " +
+                                                  "WHERE keyspace_name = ? AND function_name IN ('f_monotonic', 'f_monotonic_on')", ALL, KEYSPACE),
+                   row("f_monotonic", true, true, Collections.singletonList("input")),
+                   row("f_monotonic_on", false, false, Collections.singletonList("input")));
+        assertRows(cluster.coordinator(1).execute("SELECT k, " + KEYSPACE + ".f_monotonic(c), count(*) FROM " + KEYSPACE + ".grouped " +
+                                                  "WHERE k = 1 GROUP BY k, " + KEYSPACE + ".f_monotonic(c)", ALL),
+                   row(1, 0, 2L), row(1, 1, 2L));
+        assertRows(cluster.coordinator(1).execute("SELECT k, " + KEYSPACE + ".f_monotonic_on(c, 2), count(*) FROM " + KEYSPACE + ".grouped " +
+                                                  "WHERE k = 1 GROUP BY k, " + KEYSPACE + ".f_monotonic_on(c, 2)", ALL),
+                   row(1, 0, 2L), row(1, 1, 2L));
     }
 
     private static void restartInMode(Cluster cluster, StorageCompatibilityMode mode) throws Exception

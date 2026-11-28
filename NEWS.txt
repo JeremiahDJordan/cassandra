@@ -101,6 +101,15 @@ map of HCD_1:
       enabled, and don't enable it for the first time while the cluster may roll back to a version without it. In
       UPGRADING and NONE they always have it.
 
+CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES
+================================================
+
+The cluster metadata keeps the DETERMINISTIC and MONOTONIC flags of functions and aggregates in a metadata version of
+its own, which the nodes write once every node of the cluster runs this release:
+    - While an Apache Cassandra 6.0 node is in the cluster, CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and
+      CREATE AGGREGATE with DETERMINISTIC, are refused: Apache Cassandra can't read the metadata that holds them.
+    - Once every node runs this release, an Apache Cassandra node can no longer join the cluster or come back to it.
+
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
 

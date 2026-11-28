@@ -844,7 +844,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
     {
         NodeVersion minVersion = null;
         NodeVersion maxVersion = null;
-        int commonVersion = Integer.MAX_VALUE;
+        int level = Integer.MAX_VALUE;
+        int baseline = Integer.MAX_VALUE;
         for (Map.Entry<NodeId, NodeState> entry : states.entrySet())
         {
             if (entry.getValue() != NodeState.LEFT)
@@ -854,16 +855,30 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                     minVersion = ver;
                 if (maxVersion == null || ver.compareTo(maxVersion) > 0)
                     maxVersion = ver;
-                if (ver.serializationVersion > Version.OLD.asInt() && ver.serializationVersion < commonVersion)
-                    commonVersion = ver.serializationVersion;
+                if (ver.serializationVersion > Version.OLD.asInt())
+                {
+                    level = Math.min(level, Version.dataStaxLevel(ver.serializationVersion));
+                    baseline = Math.min(baseline, Version.apacheBaseline(ver.serializationVersion));
+                }
             }
         }
         if (minVersion == null)
             return new ClusterVersions(CURRENT, CURRENT, CURRENT_METADATA_VERSION);
 
-        // every node may have a later version than this node knows, which reads the newest version it writes
-        return new ClusterVersions(minVersion, maxVersion,
-                                   commonVersion > CURRENT_METADATA_VERSION.asInt() ? CURRENT_METADATA_VERSION : Version.fromInt(commonVersion));
+        return new ClusterVersions(minVersion, maxVersion, commonSerializationVersion(level, baseline));
+    }
+
+    /**
+     * The version with the lowest DataStax level and the lowest Apache baseline that the nodes advertise, which every
+     * node reads. A node may advertise a version this node doesn't know, later on either axis than its own, so neither
+     * is later than this node's.
+     */
+    private static Version commonSerializationVersion(int level, int baseline)
+    {
+        level = Math.min(level, Version.dataStaxLevel(CURRENT_METADATA_VERSION.asInt()));
+        baseline = Math.min(baseline, Version.apacheBaseline(CURRENT_METADATA_VERSION.asInt()));
+        Version common = Version.fromIntOrUnknown(1000 * level + baseline);
+        return common != Version.UNKNOWN ? common : Version.fromInt(baseline);
     }
 
     /**

@@ -38,9 +38,12 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -48,11 +51,22 @@ import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
+import org.apache.cassandra.tcm.transformations.ForceSnapshot;
+import org.apache.cassandra.tcm.transformations.Startup;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -969,6 +983,51 @@ public class UFTest extends CQLTester
 
         QueryProcessor.executeInternal(String.format(update, "monotonic = true"), KEYSPACE, shortFunctionName(function));
         Assert.assertTrue(loadedFunction(function).isMonotonic());
+    }
+
+    @Test
+    public void testDeterminismRefusedBeforeDataStaxMetadataVersion() throws Throwable
+    {
+        Assume.assumeTrue("DETERMINISTIC is refused where the schema tables can't store it", SchemaKeyspace.hasDeterminismColumns());
+        String stateFunction = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (state int, input int) CALLED ON NULL INPUT " +
+                                                                    "RETURNS int LANGUAGE java AS 'return input;'");
+        String function = "CREATE FUNCTION " + KEYSPACE + ".%s (state int, input int) CALLED ON NULL INPUT RETURNS int %s " +
+                          "LANGUAGE java AS 'return input;'";
+        String aggregate = "CREATE AGGREGATE " + KEYSPACE + ".a_flagged (int) SFUNC " + shortFunctionName(stateFunction) + " STYPE int DETERMINISTIC";
+
+        // an Apache Cassandra 6.0 node that was in the cluster before this node
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        NodeId peerId = ClusterMetadataTestHelper.register(peer, "dc1", "rack1");
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Directory directory = metadata.directory.withNodeVersion(peerId, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10));
+        ClusterMetadataTestHelper.commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+        try
+        {
+            for (String flags : Arrays.asList("DETERMINISTIC", "MONOTONIC", "MONOTONIC ON input"))
+            {
+                String statement = String.format(function, "f_flagged", flags);
+                assertInvalidMessageNet("DETERMINISTIC and MONOTONIC functions are not supported while the metadata serialization version of the cluster is V10", statement);
+                assertCommitRejected(statement);
+            }
+            assertInvalidMessageNet("DETERMINISTIC aggregates are not supported while the metadata serialization version of the cluster is V10", aggregate);
+            assertCommitRejected(aggregate);
+            executeNet(String.format(function, "f_unflagged", ""));
+
+            ClusterMetadataTestHelper.commit(new Startup(peerId, new NodeAddresses(peer), NodeVersion.CURRENT));
+            executeNet(String.format(function, "f_flagged", "DETERMINISTIC MONOTONIC ON input"));
+            executeNet(aggregate);
+        }
+        finally
+        {
+            ClusterMetadataTestHelper.unregister(peerId);
+        }
+    }
+
+    /** The metadata service refuses to commit the statement, as it does one from a coordinator that hasn't checked it. */
+    private static void assertCommitRejected(String statement)
+    {
+        AlterSchema transformation = new AlterSchema((AlterSchemaStatement) QueryProcessor.parseStatement(statement, ClientState.forInternalCalls()));
+        assertThatThrownBy(() -> ClusterMetadataService.instance().commit(transformation)).hasMessageContaining("Transformation rejected");
     }
 
     /** The function as this node loads it from the schema tables, reusing the one it has if they're the same. */

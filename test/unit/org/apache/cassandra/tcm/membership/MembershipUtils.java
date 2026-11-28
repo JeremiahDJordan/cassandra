@@ -83,10 +83,18 @@ public class MembershipUtils
 
     public static NodeVersion futureVersion(int versionsAhead) throws IOException
     {
+        return nodeVersion("8.0.0", NodeVersion.CURRENT.serializationVersion + versionsAhead);
+    }
+
+    /**
+     * A node version with a metadata serialization version that may be one this node doesn't know.
+     */
+    public static NodeVersion nodeVersion(String cassandraVersion, int serializationVersion) throws IOException
+    {
         ByteBuffer bb;
         try (DataOutputBuffer dob = new DataOutputBuffer())
         {
-            NodeVersion.Serializer.serializeHelper(dob, "8.0.0", NodeVersion.CURRENT.serializationVersion + versionsAhead);
+            NodeVersion.Serializer.serializeHelper(dob, cassandraVersion, serializationVersion);
             bb = dob.asNewBuffer();
         }
 

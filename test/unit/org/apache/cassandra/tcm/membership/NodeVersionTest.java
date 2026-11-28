@@ -47,4 +47,12 @@ public class NodeVersionTest
             assertEquals(n.serializationVersion().asInt(), Version.UNKNOWN.asInt());
         }
     }
+
+    @Test
+    public void laterApacheNodeVersionTest() throws IOException
+    {
+        NodeVersion n = MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1);
+        assertEquals(Version.UNKNOWN, n.serializationVersion());
+        assertEquals(Version.V10.asInt() + 1, n.serializationVersion);
+    }
 }

@@ -16,14 +16,21 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
+import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertTrue;
 
 public class ApacheMixedClusterTest extends ApacheMixedClusterTestBase
@@ -47,6 +54,102 @@ public class ApacheMixedClusterTest extends ApacheMixedClusterTestBase
             bootstrapNode(cluster, CURRENT);
             assertAllRows(cluster, 1, 2, 3);
         }
+    }
+
+    @Test
+    public void testFunctionFlagsRefusedWithApacheNodes() throws Throwable
+    {
+        Version apache = apacheVersion();
+        Assume.assumeTrue("Only Apache Cassandra 6.0 nodes share the cluster metadata log", apache.version.getMajor() == 6);
+        try (UpgradeableCluster cluster = startCluster(2, config -> config.set("user_defined_functions_enabled", true), apache, CURRENT))
+        {
+            schemaChange(cluster, KEYSPACE, withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
+            String function = "CREATE FUNCTION " + KEYSPACE + ".%s (input int) CALLED ON NULL INPUT RETURNS int %s LANGUAGE java AS 'return input;'";
+            assertThatThrownBy(() -> cluster.coordinator(2).execute(String.format(function, "f_flagged", "DETERMINISTIC"), ALL))
+            .hasMessageContaining("DETERMINISTIC and MONOTONIC functions are not supported while the metadata serialization version of the cluster is V10");
+
+            schemaChange(cluster, KEYSPACE, String.format(function, "f", ""));
+            assertRows(cluster.coordinator(1).execute("SELECT " + KEYSPACE + ".f(1) FROM system.local", ALL), row(1));
+        }
+    }
+
+    @Test
+    public void testFunctionsAlongTheUpgradeFromApache() throws Throwable
+    {
+        Version apache = apacheVersion();
+        Assume.assumeTrue("Only Apache Cassandra 6.0 nodes share the cluster metadata log", apache.version.getMajor() == 6);
+        // BIG sstables: the nodes upgraded from Apache Cassandra 6.0 can't read its BTI (ea) ones yet
+        try (UpgradeableCluster cluster = startCluster(2, config -> config.set("user_defined_functions_enabled", true)
+                                                                          .set("user_defined_functions_threads_enabled", false)
+                                                                          .set("allow_insecure_udfs", true)
+                                                                          .set("sstable", Map.of("selected_format", "big")),
+                                                       apache, apache))
+        {
+            schemaChange(cluster, KEYSPACE, withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
+            schemaChange(cluster, KEYSPACE, withKeyspace("CREATE TABLE %s.grouped (k int, c int, v int, PRIMARY KEY (k, c))"));
+            for (int c = 0; c < 4; c++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.grouped (k, c, v) VALUES (1, ?, 1)"), ALL, c);
+
+            // the metadata service node first: it writes the log entries and the snapshots that the Apache node reads
+            upgrade(cluster.get(1));
+            long mark = cluster.get(2).logs().mark();
+            cluster.get(2).shutdown().get();
+            schemaChangeOn(cluster.get(1), withKeyspace("CREATE FUNCTION %s.f (input int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return input / 2;'"));
+            cluster.get(1).nodetoolResult("cms", "snapshot").asserts().success();
+            schemaChangeOn(cluster.get(1), withKeyspace("CREATE FUNCTION %s.f_sum (state int, input int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return state + input;'"));
+            schemaChangeOn(cluster.get(1), withKeyspace("CREATE AGGREGATE %s.a_sum (int) SFUNC f_sum STYPE int INITCOND 0"));
+            // with two snapshots newer than its last epoch, the Apache node catches up from the latest one
+            cluster.get(1).nodetoolResult("cms", "snapshot").asserts().success();
+            schemaChangeOn(cluster.get(1), withKeyspace("CREATE TABLE %s.after_snapshot (k int PRIMARY KEY)"));
+            cluster.get(2).startup();
+            await().atMost(1, TimeUnit.MINUTES).until(() -> cluster.get(2).executeInternal(withKeyspace("SELECT table_name FROM system_schema.tables WHERE keyspace_name = '%s' AND table_name = 'after_snapshot'")).length == 1);
+            assertTrue(cluster.get(2).logs().grep(mark, "Enacted ForceSnapshot").getResult().size() > 0);
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT %s.f(4), %<s.a_sum(v) FROM %<s.grouped WHERE k = 1"), ALL), row(2, 4));
+            assertLowestVersion(cluster.get(2), 10);
+
+            upgrade(cluster.get(2));
+            assertLowestVersion(cluster.get(1), 1010);
+            assertLowestVersion(cluster.get(2), 1010);
+            schemaChangeOn(cluster.get(2), withKeyspace("CREATE FUNCTION %s.f_monotonic (input int) CALLED ON NULL INPUT RETURNS int " +
+                                                      "DETERMINISTIC MONOTONIC LANGUAGE java AS 'return input / 2;'"));
+            String groupBy = withKeyspace("SELECT k, %s.f_monotonic(c), count(*) FROM %<s.grouped WHERE k = 1 GROUP BY k, %<s.f_monotonic(c)");
+            for (int n = 1; n <= 2; n++)
+                assertRows(cluster.coordinator(n).execute(groupBy, ALL), row(1, 0, 2L), row(1, 1, 2L));
+
+            cluster.get(1).nodetoolResult("cms", "snapshot").asserts().success();
+            for (int n = 1; n <= 2; n++)
+            {
+                cluster.get(n).shutdown().get();
+                cluster.get(n).startup();
+            }
+            for (int n = 1; n <= 2; n++)
+                assertRows(cluster.coordinator(n).execute(groupBy, ALL), row(1, 0, 2L), row(1, 1, 2L));
+        }
+    }
+
+    private static void upgrade(IUpgradeableInstance node) throws Exception
+    {
+        node.shutdown().get();
+        node.setVersion(CURRENT);
+        node.startup();
+    }
+
+    private static void schemaChangeOn(IUpgradeableInstance node, String query)
+    {
+        node.coordinator().execute(query, ALL);
+    }
+
+    /**
+     * Waits until the lowest metadata version that the nodes advertise, as {@code node} sees them, is {@code version}.
+     */
+    private static void assertLowestVersion(IUpgradeableInstance node, int version)
+    {
+        await().atMost(1, TimeUnit.MINUTES).until(() -> {
+            int lowest = Integer.MAX_VALUE;
+            for (Object[] row : node.executeInternal("SELECT serialization_version FROM system_views.cluster_metadata_directory"))
+                lowest = Math.min(lowest, (Integer) row[0]);
+            return lowest == version;
+        });
     }
 
     private static void assertAllRows(UpgradeableCluster cluster, int... coordinators)
