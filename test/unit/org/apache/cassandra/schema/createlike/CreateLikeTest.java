@@ -92,8 +92,9 @@ public class CreateLikeTest extends CQLTester
     private final Double d2 = Double.valueOf("2.2");
     private final Float f1 = Float.valueOf("3.33");
     private final Float f2 = Float.valueOf("4.44");
-    private final BigDecimal decimal1 = BigDecimal.valueOf(1.1);
-    private final BigDecimal decimal2 = BigDecimal.valueOf(2.2);
+    // Trie memtables read a decimal clustering key back from its base-100 digits, so 1.1 would come back as 1.10.
+    private final BigDecimal decimal1 = BigDecimal.valueOf(1.25);
+    private final BigDecimal decimal2 = BigDecimal.valueOf(2.25);
     private final Vector<Integer> vector1 = vector(1, 2);
     private final Vector<Integer> vector2 = vector(3, 4);
     private final String keyspace1 = "keyspace1";
