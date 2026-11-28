@@ -389,8 +389,16 @@ public class SAIUtil
      */
     public static boolean isStrict(Cluster cluster, int node, String query, ConsistencyLevel consistency)
     {
+        return isStrict(cluster.get(node), query, consistency);
+    }
+
+    /**
+     * Whether the given node makes the row filter of the given SELECT strict at the given consistency level.
+     */
+    public static boolean isStrict(IInvokableInstance node, String query, ConsistencyLevel consistency)
+    {
         String level = consistency.name();
-        return cluster.get(node).callOnInstance(() -> {
+        return node.callOnInstance(() -> {
             ClientState state = ClientState.forInternalCalls();
             SelectStatement select = (SelectStatement) QueryProcessor.getStatement(query, state);
             org.apache.cassandra.db.ConsistencyLevel cl = org.apache.cassandra.db.ConsistencyLevel.valueOf(level);

@@ -34,6 +34,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.FailureDetector;
@@ -322,12 +323,20 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     /**
      * Records the range read requests of node 1, as "verb to node".
      */
-    private static Set<String> recordRangeRequests(Cluster cluster)
+    public static Set<String> recordRangeRequests(ICluster<?> cluster)
+    {
+        return recordRangeRequests(cluster, 1);
+    }
+
+    /**
+     * Records the range read requests of the given node, as "verb to node".
+     */
+    public static Set<String> recordRangeRequests(ICluster<?> cluster, int coordinator)
     {
         Set<String> requests = ConcurrentHashMap.newKeySet();
         cluster.filters()
                .verbs(Verb.RANGE_REQ.id, Verb.MULTI_RANGE_REQ.id)
-               .from(1)
+               .from(coordinator)
                .messagesMatching((from, to, message) -> {
                    requests.add((message.verb() == Verb.RANGE_REQ.id ? "RANGE_REQ" : "MULTI_RANGE_REQ") + " to " + to);
                    return false;
