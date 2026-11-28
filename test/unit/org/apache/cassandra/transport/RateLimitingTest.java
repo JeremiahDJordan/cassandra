@@ -29,8 +29,6 @@ import java.util.stream.Collectors;
 import com.codahale.metrics.Meter;
 import com.google.common.base.Ticker;
 
-import io.netty.buffer.PooledByteBufAllocator;
-
 import org.awaitility.Awaitility;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -44,6 +42,8 @@ import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.memory.BufferPools;
+
+import io.netty.buffer.PooledByteBufAllocator;
 
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.transport.ProtocolVersion.V4;

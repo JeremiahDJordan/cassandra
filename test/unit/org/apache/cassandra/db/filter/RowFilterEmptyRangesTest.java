@@ -17,10 +17,13 @@
 package org.apache.cassandra.db.filter;
 
 import java.util.Arrays;
+
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.InetAddresses;
+
+import org.assertj.core.api.Assertions;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -40,7 +43,6 @@ import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
-import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE;
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE;

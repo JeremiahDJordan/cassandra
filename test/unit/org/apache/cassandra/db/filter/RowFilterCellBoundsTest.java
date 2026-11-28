@@ -17,6 +17,7 @@ package org.apache.cassandra.db.filter;
 
 import java.util.Arrays;
 
+import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -29,7 +30,6 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.db.filter.RowFilter.CellBounds.EQUALITY_WITH_BOUNDS_MESSAGE;
 import static org.apache.cassandra.db.filter.RowFilter.CellBounds.MULTIPLE_LOWER_BOUNDS_MESSAGE;
