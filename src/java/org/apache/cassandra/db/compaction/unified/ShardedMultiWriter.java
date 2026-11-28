@@ -42,6 +42,7 @@ import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
 /**
@@ -239,7 +240,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         for (SSTableWriter writer : writers)
             if (writer != null)
             {
-                lifecycleNewTracker.untrackNew(writer);
+                t = Throwables.perform(t, () -> lifecycleNewTracker.untrackNew(writer));
                 t = writer.abort(t);
             }
         return t;
