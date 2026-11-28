@@ -181,6 +181,24 @@ public class ANNOptionsTest extends CQLTester
     }
 
     /**
+     * Test that ANN options are accepted with a {@code GEO_DISTANCE} restriction and an ANN ordering, and refused with
+     * the restriction alone.
+     */
+    @Test
+    public void testGeoDistanceWithAnnOrdering()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        execute("INSERT INTO %s (k, v) VALUES (0, [5, 5])");
+
+        assertRows(execute("SELECT k FROM %s WHERE GEO_DISTANCE(v, [5, 5]) < 157000 ORDER BY v ANN OF [5, 5] LIMIT 3 WITH ann_options = {'rerank_k': 3}"),
+                   row(0));
+        assertInvalidThrowMessage(StatementRestrictions.ANN_OPTIONS_WITHOUT_ORDER_BY_ANN,
+                                  InvalidRequestException.class,
+                                  "SELECT k FROM %s WHERE GEO_DISTANCE(v, [5, 5]) < 157000 WITH ann_options = {'rerank_k': 3}");
+    }
+
+    /**
      * Test that ANN options are considered when generating the CQL string representation of a {@link ReadCommand}.
      */
     @Test

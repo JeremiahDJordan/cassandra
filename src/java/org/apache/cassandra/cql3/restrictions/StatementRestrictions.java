@@ -955,7 +955,8 @@ public class StatementRestrictions
 
     private boolean hasAnnOrdering()
     {
-        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(r -> r instanceof SingleColumnRestriction.AnnRestriction);
+        // a GEO_DISTANCE restriction merges only with an ANN ordering (see MergedRestriction)
+        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(r -> r.isANN() || (r.isBoundedAnn() && r.isIndexBasedOrdering()));
     }
 
     public boolean hasIndexBasedOrdering()
