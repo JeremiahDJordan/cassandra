@@ -81,9 +81,11 @@ public class ForbiddenLogEntriesFilter extends Filter<ILoggingEvent>
         expectedPhrases.clear();
     }
 
-    public void setListener(Consumer<ILoggingEvent> listener)
+    public Consumer<ILoggingEvent> setListener(Consumer<ILoggingEvent> listener)
     {
+        Consumer<ILoggingEvent> previous = this.listener;
         this.listener = listener;
+        return previous;
     }
 
     @Override
