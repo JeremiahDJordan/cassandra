@@ -56,6 +56,9 @@ public final class DataStaxFeatureSupport
     /** The result of {@link #checkDataStax50BytesCount}. */
     private static final PeerCheckCache<Boolean> bytesCountChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkDataStax50BytesCount());
 
+    /** The result of {@link #checkNodesBefore50}. */
+    private static final PeerCheckCache<Boolean> before50Checks = new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore50());
+
     private DataStaxFeatureSupport()
     {
     }
@@ -147,6 +150,30 @@ public final class DataStaxFeatureSupport
                 continue;
             Integer version = messaging.versions.getRawIfKnown(node);
             if (version == null ? !directory.version(id).isUpgraded() : MessagingService.countsBytesAsDataStax50(version))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether a node of the cluster that hasn't left speaks a messaging version before 5.0 (see
+     * {@link MessagingService#isVersion50OrLater}). A node whose messaging version isn't known counts while it's alive.
+     */
+    public static boolean hasNodesBefore50()
+    {
+        return before50Checks.get();
+    }
+
+    private static boolean checkNodesBefore50()
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        MessagingService messaging = MessagingService.instance();
+        Directory directory = ClusterMetadata.current().directory;
+        for (InetAddressAndPort node : directory.allAddresses())
+        {
+            if (node.equals(local) || directory.peerState(node) == NodeState.LEFT)
+                continue;
+            if (!supports(messaging, node, false, MessagingService::isVersion50OrLater))
                 return true;
         }
         return false;

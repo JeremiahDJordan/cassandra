@@ -20,9 +20,14 @@ import java.util.function.UnaryOperator;
 import org.junit.After;
 import org.junit.Test;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Directory;
@@ -39,11 +44,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class DataStaxFeatureSupportTest extends CQLTester
 {
     private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
+    private static final InetAddressAndPort OLD_PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.98");
 
     @After
-    public void resetPeer()
+    public void resetPeer() throws Exception
     {
-        MessagingService.instance().versions.reset(PEER);
+        // on the gossip stage, which also resets the versions of a node that left
+        Stage.GOSSIP.submit(() -> {
+            MessagingService.instance().versions.reset(PEER);
+            MessagingService.instance().versions.reset(OLD_PEER);
+        }).get();
     }
 
     /**
@@ -72,6 +82,38 @@ public class DataStaxFeatureSupportTest extends CQLTester
         MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
         updateDirectory(directory -> directory.withNodeState(directory.peerId(PEER), NodeState.LEFT));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
+    }
+
+    /**
+     * A node that hasn't left is before 5.0 while it announced a messaging version before 5.0, whatever its release
+     * version, and then column filters fetch every static column.
+     */
+    @Test
+    public void testHasNodesBefore50()
+    {
+        createTable("CREATE TABLE %s (k int, c int, s1 int static, s2 int static, v int, PRIMARY KEY (k, c))");
+        TableMetadata table = currentTableMetadata();
+        RegularAndStaticColumns queried = RegularAndStaticColumns.builder().add(table.getColumn(ColumnIdentifier.getInterned("s1", false))).build();
+        assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
+
+        updateDirectory(directory -> directory.with(new NodeAddresses(OLD_PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT));
+        assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12 })
+        {
+            MessagingService.instance().versions.set(OLD_PEER, version);
+            assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isTrue();
+            assertThat(ColumnFilter.selection(table, queried, false).fetchedColumns().statics.size()).isEqualTo(2);
+        }
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_60, MessagingService.VERSION_DS_30 })
+        {
+            MessagingService.instance().versions.set(OLD_PEER, version);
+            assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
+            assertThat(ColumnFilter.selection(table, queried, false).fetchedColumns().statics.size()).isEqualTo(1);
+        }
+
+        MessagingService.instance().versions.set(OLD_PEER, MessagingService.VERSION_DS_12);
+        updateDirectory(directory -> directory.withNodeState(directory.peerId(OLD_PEER), NodeState.LEFT));
+        assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
     }
 
     private static void updateDirectory(UnaryOperator<Directory> update)

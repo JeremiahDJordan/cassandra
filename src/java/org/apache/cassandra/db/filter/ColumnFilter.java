@@ -42,12 +42,12 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.btree.BTree;
 
 /**
@@ -230,8 +230,8 @@ public abstract class ColumnFilter
     }
 
     /**
-     * Returns {@code true} if there are pre-5.0 nodes in the cluster (or the cluster metadata isn't known yet),
-     * {@code false} otherwise.
+     * Returns {@code true} if there are pre-5.0 nodes in the cluster, as their messaging version tells (see
+     * {@link DataStaxFeatureSupport#hasNodesBefore50}), or the cluster metadata isn't known yet, {@code false} otherwise.
      *
      * <p>Pre-5.0 nodes (e.g. CC4) that still consider the cluster as upgrading from a pre-4.0 version, which they can do
      * for a while after any node changes its version, turn the filters they receive into wildcard filters that fetch all
@@ -242,8 +242,7 @@ public abstract class ColumnFilter
      */
     private static boolean isUpgradingFromVersionLowerThan50()
     {
-        ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        return metadata == null || metadata.directory.clusterMinVersion.cassandraVersion.compareTo(CassandraVersion.CASSANDRA_5_0) < 0;
+        return ClusterMetadata.currentNullable() == null || DataStaxFeatureSupport.hasNodesBefore50();
     }
 
     /**
