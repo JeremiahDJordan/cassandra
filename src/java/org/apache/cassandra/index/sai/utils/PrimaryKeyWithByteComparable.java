@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -67,8 +66,7 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         {
             ByteSource byteSource = byteComparable.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION);
             byte[] indexedValue = ByteSourceInverse.readBytes(byteSource);
-            byte[] liveValue = ByteBufferUtil.getArray(value);
-            return Arrays.compare(indexedValue, liveValue) == 0;
+            return ByteBufferUtil.compare(indexedValue, value) == 0;
         }
         else
         {
