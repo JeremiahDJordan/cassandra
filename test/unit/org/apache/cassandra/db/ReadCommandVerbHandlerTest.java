@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 
@@ -31,10 +32,14 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -44,9 +49,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -70,6 +77,8 @@ public class ReadCommandVerbHandlerTest
     private static ReadCommandVerbHandler handler;
     private static TableMetadata metadata;
     private static TableMetadata metadata_with_transient;
+    private static TableMetadata metadata_with_set;
+    private static TableMetadata metadata_with_static;
     private static DecoratedKey KEY;
 
     private static final String TEST_NAME = "read_command_vh_test_";
@@ -84,6 +93,18 @@ public class ReadCommandVerbHandlerTest
         SchemaLoader.schemaDefinition(TEST_NAME);
         metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
         metadata_with_transient = Schema.instance.getTableMetadata(KEYSPACE_WITH_TRANSIENT, TABLE);
+        SchemaTestUtil.announceNewTable(TableMetadata.builder(KEYSPACE, "with_set")
+                                                     .addPartitionKeyColumn("k", Int32Type.instance)
+                                                     .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
+                                                     .build());
+        metadata_with_set = Schema.instance.getTableMetadata(KEYSPACE, "with_set");
+        SchemaTestUtil.announceNewTable(TableMetadata.builder(KEYSPACE, "with_static")
+                                                     .addPartitionKeyColumn("k", Int32Type.instance)
+                                                     .addClusteringColumn("c1", Int32Type.instance)
+                                                     .addClusteringColumn("c2", Int32Type.instance)
+                                                     .addStaticColumn("st", Int32Type.instance)
+                                                     .build());
+        metadata_with_static = Schema.instance.getTableMetadata(KEYSPACE, "with_static");
         KEY = key(metadata, 1);
         InetAddressAndPort ep1 = InetAddressAndPort.getByName("127.0.0.2");
         InetAddressAndPort ep2 = InetAddressAndPort.getByName("127.0.0.3");
@@ -143,6 +164,48 @@ public class ReadCommandVerbHandlerTest
                               .from(peer())
                               .build());
         assertFalse(command.isTrackingRepairedData());
+    }
+
+    /**
+     * Replicas relax a non-strict read without the parameter when it comes from a coordinator on an Apache Cassandra
+     * version that filters the reconciled rows of that read: every such read at {@link MessagingService#VERSION_60},
+     * and the range reads without an IN at {@link MessagingService#VERSION_50}, not the single-partition reads.
+     */
+    @Test
+    public void relaxesNonStrictReadsOfApacheCoordinators() throws IOException
+    {
+        RowFilter.Builder columns = RowFilter.builder(true);
+        columns.add(metadata.getColumn(ByteBufferUtil.bytes("v1")), Operator.EQ, ByteBufferUtil.bytes("a"));
+        columns.add(metadata.getColumn(ByteBufferUtil.bytes("v2")), Operator.EQ, ByteBufferUtil.bytes(1));
+        RowFilter twoColumns = columns.build();
+        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.VERSION_60, false);
+        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.VERSION_50, true);
+        assertStrictFilteringRequired(rangeRead(metadata, twoColumns), MessagingService.VERSION_50, false);
+        RowFilter.Builder withIn = RowFilter.builder(true);
+        withIn.add(metadata.getColumn(ByteBufferUtil.bytes("v1")), Operator.EQ, ByteBufferUtil.bytes("a"));
+        withIn.add(metadata.getColumn(ByteBufferUtil.bytes("v2")), Operator.IN,
+                   ListType.getInstance(Int32Type.instance, false).pack(List.of(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2))));
+        assertStrictFilteringRequired(rangeRead(metadata, withIn.build()), MessagingService.VERSION_60, false);
+        assertStrictFilteringRequired(rangeRead(metadata, withIn.build()), MessagingService.VERSION_50, true);
+        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.VERSION_DS_21, true);
+        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.current_version, true);
+        assertStrictFilteringRequired(rangeRead(metadata, twoColumns), MessagingService.current_version, true);
+
+        RowFilter.Builder elements = RowFilter.builder(true);
+        ColumnMetadata s = metadata_with_set.getColumn(ByteBufferUtil.bytes("s"));
+        elements.add(s, Operator.CONTAINS, ByteBufferUtil.bytes(1));
+        elements.add(s, Operator.CONTAINS, ByteBufferUtil.bytes(2));
+        RowFilter twoElements = elements.build();
+        assertStrictFilteringRequired(singlePartitionRead(metadata_with_set, twoElements), MessagingService.VERSION_60, false);
+        assertStrictFilteringRequired(singlePartitionRead(metadata_with_set, twoElements), MessagingService.VERSION_50, true);
+        assertStrictFilteringRequired(rangeRead(metadata_with_set, twoElements), MessagingService.VERSION_50, false);
+
+        RowFilter.Builder staticAndClustering = RowFilter.builder(true);
+        staticAndClustering.add(metadata_with_static.getColumn(ByteBufferUtil.bytes("st")), Operator.EQ, ByteBufferUtil.bytes(1));
+        staticAndClustering.add(metadata_with_static.getColumn(ByteBufferUtil.bytes("c2")), Operator.EQ, ByteBufferUtil.bytes(2));
+        RowFilter staticFilter = staticAndClustering.build();
+        assertStrictFilteringRequired(singlePartitionRead(metadata_with_static, staticFilter), MessagingService.VERSION_50, true);
+        assertStrictFilteringRequired(rangeRead(metadata_with_static, staticFilter), MessagingService.VERSION_50, false);
     }
 
     private static ReadCommand singlePartitionRead(TableMetadata table, RowFilter filter)
