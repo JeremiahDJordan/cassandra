@@ -447,15 +447,15 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
             }
         }
 
-        QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
-
-        if (logger.isTraceEnabled())
-            Message.logger.trace("Received: {}, v={}", request.toString(Redaction.REDACT), connection.getVersion());
-
-        connection.requests.inc();
-        ExecutorLocals executorLocals = ExecutorLocals.current();
         try
         {
+            QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
+
+            if (logger.isTraceEnabled())
+                Message.logger.trace("Received: {}, v={}", request.toString(Redaction.REDACT), connection.getVersion());
+
+            connection.requests.inc();
+            ExecutorLocals executorLocals = ExecutorLocals.current();
             return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
                 // If the request was executed on a different Stage, we need to restore the ExecutorLocals
                 // on the current thread. See CNDB-13432 and CNDB-10759.
