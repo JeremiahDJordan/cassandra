@@ -44,6 +44,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.InetAddressType;
@@ -69,6 +70,7 @@ import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -80,6 +82,9 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
 {
     private static final String[] TYPES_COLUMNS = { "i", "bi", "si", "ti", "f", "d", "dec", "vi", "dt", "tm", "ts", "u", "tu", "ip", "b", "t", "a" };
     private static final String TOMBS = "CREATE TABLE %s (pk int, ck int, s text, n int, st set<text>, v int, PRIMARY KEY (pk, ck))";
+    private static final String BLOBS = "CREATE TABLE %s (pk int PRIMARY KEY, b blob, v int)";
+    private static final String[] BLOB_VALUES = { "0x", "0x00", "0x0000", "0x00ff00", "0x01", "0x0100", "0x7437", "0xff",
+                                                  "0xff00ff", "0x00000001", "0xfffe" };
 
     /**
      * Every type of index, checked against our rebuilt indexes, and against filtering the same data without indexes
@@ -557,6 +562,44 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
             }
         }
         return (double) found / expected;
+    }
+
+    /**
+     * An index on a blob column written by Apache Cassandra 6.0, with an empty value and values with zero bytes:
+     * equality, checked against filtering the same data without indexes, and ordering, checked against our rebuilt
+     * index. The terms of its dictionary are encoded and decoded as Apache does.
+     */
+    @Test
+    public void testBlobs() throws Throwable
+    {
+        createTable(BLOBS);
+        disableCompaction();
+        createIndex("CREATE INDEX blobs_b ON %s(b) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("blobs");
+
+        List<String> equalities = new ArrayList<>();
+        for (String value : BLOB_VALUES)
+            equalities.add("SELECT pk FROM %s WHERE b = " + value);
+        List<String> queries = new ArrayList<>(equalities);
+        queries.add("SELECT b FROM %s ORDER BY b LIMIT 40");
+        queries.add("SELECT b FROM %s ORDER BY b DESC LIMIT 7");
+        Map<String, Object> results = assertSameResultsAfterRebuild(queries, "blobs_b");
+        assertThat((List<?>) results.get("SELECT b FROM %s ORDER BY b LIMIT 40")).hasSize(3 * BLOB_VALUES.length);
+        Map<String, Object> equalityResults = new LinkedHashMap<>();
+        for (String query : equalities)
+        {
+            assertThat((List<?>) results.get(query)).as(query).hasSize(3);
+            equalityResults.put(query, results.get(query));
+        }
+        assertSameResultsAsUnindexed("blobs", BLOBS, equalityResults);
+
+        for (String value : BLOB_VALUES)
+        {
+            ByteBuffer bytes = ByteBufferUtil.hexToBytes(value.substring(2));
+            ByteComparable term = ApacheOnDiskFormat.instance.encodeForTrie(bytes, BytesType.instance);
+            assertThat(ApacheOnDiskFormat.instance.decodeFromTrie(term, BytesType.instance)).as(value).isEqualTo(bytes);
+        }
     }
 
     /**

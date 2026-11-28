@@ -1,0 +1,116 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai;
+
+import java.io.FileWriter;
+import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
+
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+
+/**
+ * Writes, with Apache Cassandra 6.0, an SSTable with an SAI index on a blob column (CASSANDRA-20012), holding empty
+ * values and values with zero bytes, and records what Apache returns for queries on them.
+ */
+public class GenerateApacheSAIDataBlobsTest extends SAITester
+{
+    static final String DIR = "/tmp/apache-blob-gen/"; // needs an out/ directory
+
+    static final String[] VALUES = { "0x", "0x00", "0x0000", "0x00ff00", "0x01", "0x0100", "0x7437", "0xff", "0xff00ff",
+                                     "0x00000001", "0xfffe" };
+
+    @Test
+    public void generate() throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat("big");
+        String ks = "apache_sai";
+        schemaChange("CREATE KEYSPACE IF NOT EXISTS " + ks + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        schemaChange("CREATE TABLE " + ks + ".blobs (pk int PRIMARY KEY, b blob, v int)");
+        schemaChange("CREATE INDEX blobs_b ON " + ks + ".blobs(b) USING 'sai'");
+        List<String> rows = new ArrayList<>();
+        int pk = 0;
+        for (int copy = 0; copy < 3; copy++)
+        {
+            for (String value : VALUES)
+            {
+                pk++;
+                execute("INSERT INTO " + ks + ".blobs (pk, b, v) VALUES (" + pk + ", " + value + ", " + pk + ")");
+                rows.add("row pk " + pk + " | b = " + value);
+            }
+        }
+        // a row without a value
+        pk++;
+        execute("INSERT INTO " + ks + ".blobs (pk, v) VALUES (" + pk + ", " + pk + ")");
+        rows.add("row pk " + pk + " | b = null");
+        flush(ks, "blobs");
+
+        try (PrintWriter out = new PrintWriter(new FileWriter(DIR + "out/apachefixture-apache-6.0.txt")))
+        {
+            rows.forEach(out::println);
+            for (String value : VALUES)
+            {
+                String q = "b = " + value;
+                out.println(q + " | index " + keys("SELECT pk FROM " + ks + ".blobs WHERE " + q)
+                            + " | ALLOW FILTERING on v " + keys("SELECT pk FROM " + ks + ".blobs WHERE v > 0 AND " + q + " ALLOW FILTERING"));
+            }
+        }
+
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ks, "blobs");
+        Path dir = new File(DIR + "apache-gen/blobs").toPath();
+        Files.createDirectories(dir);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            Path data = sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath();
+            String prefix = data.getFileName().toString().replace("Data.db", "");
+            try (Stream<Path> files = Files.list(data.getParent()))
+            {
+                for (Path src : (Iterable<Path>) files.filter(f -> f.getFileName().toString().startsWith(prefix))::iterator)
+                    Files.copy(src, dir.resolve(src.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+
+    private String keys(String query)
+    {
+        try
+        {
+            List<Integer> keys = new ArrayList<>();
+            for (UntypedResultSet.Row row : execute(query))
+                keys.add(row.getInt("pk"));
+            keys.sort(Integer::compareTo);
+            return keys.toString();
+        }
+        catch (Throwable t)
+        {
+            return "FAILED " + t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()).split("\n")[0];
+        }
+    }
+}

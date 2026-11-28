@@ -1,7 +1,7 @@
 # SAI indexes written by Apache Cassandra 5.0
 
 SSTables (format `nb`/big) and their SAI files (`SAI+aa+...`, Apache's on-disk version "aa") written by Apache
-Cassandra's `cassandra-5.0` branch at fb7f1b7aee, for the tests of
+Cassandra's `cassandra-5.0` branch at fb7f1b7aee (`blobs`: by its `cassandra-6.0` branch, see below), for the tests of
 `org.apache.cassandra.index.sai.disk.apache` and `org.apache.cassandra.index.sai.disk.format.ApacheSAIFilesTest`.
 
 | Directory  | Schema (keyspace omitted) | Indexes |
@@ -22,6 +22,7 @@ Cassandra's `cassandra-5.0` branch at fb7f1b7aee, for the tests of
 | `varints`  | `(pk int PRIMARY KEY, vi varint, v int)` | `varints_vi`; varints written with redundant sign bytes (`blobAsVarint(0x0001)`, `blobAsVarint(0x0000ff)`, `blobAsVarint(0xffff)`), which Apache indexes as written |
 | `collisions-skinny`, `collisions-skinny-spread` | `(pk blob PRIMARY KEY, a int, b int)` | `collisions_skinny_a`, `collisions_skinny_b`; three groups of six partition keys that share a token (Murmur3 collisions) and keys of other tokens between the groups: in one sstable, or spread over six with one key of each group in each |
 | `collisions-wide`, `collisions-wide-spread` | `(pk blob, ck int, s int static, a int, b int, PRIMARY KEY (pk, ck))` | `collisions_wide_s`, `collisions_wide_a`, `collisions_wide_b`; the keys of `collisions-skinny`, laid out the same way |
+| `blobs`    | `(pk int PRIMARY KEY, b blob, v int)` | `blobs_b`; three rows of each value, among them an empty blob and values with zero bytes, and a row without a value. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big), as Apache 5.0 has no indexes on blob columns |
 
 The several segments come from lowering `V1OnDiskFormat.SEGMENT_BUILD_MEMORY_LIMITER` while building the indexes of an
 existing sstable.
@@ -34,6 +35,7 @@ The `generator` directory has the source of the tests that wrote them, at the sa
 - `GenerateApacheSAIDataVarintsTest`: `varints`;
 - `GenerateApacheSAITokenCollisionDataTest`: the `collisions-*` directories (the `-spread` sstables, then the one that
   compacts them);
+- `GenerateApacheSAIDataBlobsTest`: `blobs`, with Apache Cassandra 6.0;
 - `GenerateApacheSAIDataExtendedTest`: the others.
 
 To regenerate, copy them to `test/unit/org/apache/cassandra/index/sai/` of an Apache Cassandra 5.0 checkout (with the
@@ -45,3 +47,6 @@ To regenerate, copy them to `test/unit/org/apache/cassandra/index/sai/` of an Ap
 `<DIR>/out/apachefixture-apache-5.0.txt`, committed as
 `generator/GenerateApacheSAIDataVarintsTest.apache-5.0-results.txt` (the "index" column; the "ALLOW FILTERING on v" one
 isn't an independent check, since Apache still uses the `vi` index for those queries).
+`GenerateApacheSAIDataBlobsTest` runs the same way on an Apache Cassandra 6.0 checkout, with `/tmp/apache-blob-gen/`
+as its directory: the sstable goes to `<DIR>/apache-gen/blobs`, and what Apache returns for equality queries to
+`<DIR>/out/apachefixture-apache-6.0.txt`, committed as `generator/GenerateApacheSAIDataBlobsTest.apache-6.0-results.txt`.
