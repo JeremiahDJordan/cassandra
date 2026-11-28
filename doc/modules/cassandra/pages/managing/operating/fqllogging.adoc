@@ -93,7 +93,7 @@ The file includes the following options that can be uncommented for use:
 # when executing nodetool enablefullquerylog
 #full_query_logging_options:
    # log_dir:
-   # roll_cycle: HOURLY
+   # roll_cycle: FAST_HOURLY
    # block: true
    # max_queue_weight: 268435456 # 256 MiB
    # max_log_size: 17179869184 # 16 GiB
@@ -114,8 +114,8 @@ For example, ``log_dir: /tmp/cassandrafullquerylog``.
 === roll_cycle
 
 The ``roll_cycle`` defines the frequency with which the log segments are rolled.
-Supported values are ``HOURLY`` (default), ``MINUTELY``, and ``DAILY``.
-For example: ``roll_cycle: DAILY``
+Supported values include ``FAST_HOURLY`` (default), ``FIVE_MINUTELY``, and ``FAST_DAILY``.
+For example: ``roll_cycle: FAST_DAILY``
 
 === block
 
@@ -203,7 +203,7 @@ In addition, ``nodetool`` has options to set which host and port to run the comm
   Path to the JMX password file
 
    --roll-cycle <roll_cycle>
-  How often to roll the log file (MINUTELY, HOURLY, DAILY).
+  How often to roll the log file (FIVE_MINUTELY, FAST_HOURLY, FAST_DAILY).
 
    -u <username>, --username <username>
   Remote jmx agent username
