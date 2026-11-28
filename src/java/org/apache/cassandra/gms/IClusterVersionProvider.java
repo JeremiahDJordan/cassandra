@@ -39,4 +39,12 @@ public interface IClusterVersionProvider
      * detected that some nodes have no or invalid version. May also implement some grace period to avoid flapping.
      */
     boolean isUpgradeInProgress();
+
+    /**
+     * Returns {@code true} if some nodes in the cluster have no or invalid version, so they may be on 3.x.
+     */
+    default boolean hasNodeWithUnknownVersion()
+    {
+        return false;
+    }
 }
