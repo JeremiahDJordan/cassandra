@@ -27,6 +27,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterTableStatement;
@@ -34,6 +35,7 @@ import org.apache.cassandra.cql3.statements.schema.AlterViewStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateViewStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.memtable.TestMemtable;
@@ -48,6 +50,7 @@ import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
@@ -1094,8 +1097,14 @@ public class AlterTest extends CQLTester
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<int, frozen<" + type1 + ">>);");
         String index10 = createIndex("CREATE INDEX ON %s (entries(val)) USING 'legacy_local_table'");
 
+        String alter = format("ALTER TYPE %s.%s ADD v2 int;", keyspace(), type1);
         for (String index : Arrays.asList(index1, index2, index3, index4, index5, index6, index7, index8, index9, index10))
-            assertInvalidMessage(index + " on ", format("ALTER TYPE %s.%s ADD v2 int;", keyspace(), type1));
+            assertInvalidMessage(index + " on ", alter);
+
+        // a node replaying the change from the metadata log applies it
+        AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.parseStatement(alter).prepare(ClientState.forInternalCalls());
+        UserType altered = statement.apply(ClusterMetadata.current()).getNullable(keyspace()).types.getNullable(ByteBufferUtil.bytes(type1));
+        assertTrue(altered.fieldPosition(FieldIdentifier.forUnquoted("v2")) >= 0);
     }
 
     @Test
