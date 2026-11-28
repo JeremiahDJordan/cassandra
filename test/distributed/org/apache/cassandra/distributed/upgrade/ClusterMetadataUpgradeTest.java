@@ -60,6 +60,7 @@ public class ClusterMetadataUpgradeTest extends UpgradeTestBase
             r = cluster.get(1).executeInternal("select table_name from system_schema.tables where keyspace_name='system_cluster_metadata' and table_name='distributed_metadata_log'");
             assertEquals(0, r.length);
 
+            restartThroughUpgradingToNone(cluster);
             cluster.get(1).nodetoolResult("cms","initialize").asserts().success();
             cluster.forEach(i ->
             {
@@ -113,6 +114,7 @@ public class ClusterMetadataUpgradeTest extends UpgradeTestBase
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             IInvokableInstance n3 = ((IInvokableInstance) cluster.get(3));
             n3.runOnInstance(() -> {
                 ClusterMetadata metadata = ClusterMetadata.current();

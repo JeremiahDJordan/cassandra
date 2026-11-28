@@ -542,6 +542,43 @@ public class UpgradeTestBase extends DistributedTestBase
         }
     }
 
+    /**
+     * Restarts every running node of this release in UPGRADING, then in NONE: the upgrade procedure initializes the
+     * cluster metadata service with every node in NONE.
+     */
+    protected static void restartThroughUpgradingToNone(UpgradeableCluster cluster) throws Exception
+    {
+        int[] nodes = cluster.stream()
+                             .filter(node -> !node.isShutdown() && node.getReleaseVersionString().startsWith("6."))
+                             .mapToInt(node -> node.config().num())
+                             .toArray();
+        restartThroughUpgradingToNone(cluster, IUpgradeableInstance::startup, nodes);
+    }
+
+    /**
+     * Restarts the given nodes of this release in UPGRADING, then in NONE, each started by {@code startup}, as with the
+     * system properties it started with.
+     */
+    protected static void restartThroughUpgradingToNone(UpgradeableCluster cluster, Consumer<IUpgradeableInstance> startup, int... nodes) throws Exception
+    {
+        for (String mode : new String[]{ "UPGRADING", "NONE" })
+        {
+            for (int n : nodes)
+            {
+                IUpgradeableInstance node = cluster.get(n);
+                node.shutdown().get();
+                node.config().set("storage_compatibility_mode", mode);
+                startup.accept(node);
+            }
+            for (int n : nodes)
+            {
+                String actual = storageCompatibilityMode(cluster.get(n));
+                if (!mode.equals(actual))
+                    throw new AssertionError("Node " + n + " restarted in storage_compatibility_mode " + mode + " runs in " + actual);
+            }
+        }
+    }
+
     /** The storage compatibility mode the given running node of this release runs in. */
     protected static String storageCompatibilityMode(IUpgradeableInstance node)
     {

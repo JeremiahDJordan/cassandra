@@ -62,13 +62,12 @@ public class ClusterMetadataUpgradeUnexpectedFailureTest extends UpgradeTestBase
         testCMSInitializationError(true, false, "Something unexpected went wrong");
     }
 
-    @Test
-    public void upgradeFailsUnexpectedlyBeforeInitialize() throws Throwable
-    {
-        testCMSInitializationError(false, true, "CMS initialization failed, see logs for details");
-    }
-
-    private void testCMSInitializationError(boolean failBeforePreInit,
+    /**
+     * The upgrade from each release with the failure before the PRE_INITIALIZE_CMS, or after it. Each case has its own
+     * class, {@link ClusterMetadataUpgradeUnexpectedFailureBeforeInitializeTest} for the latter, as each takes most of
+     * a class's time limit.
+     */
+    static void testCMSInitializationError(boolean failBeforePreInit,
                                             boolean failAfterPreInit,
                                             String expectedError) throws Throwable
     {
@@ -93,6 +92,7 @@ public class ClusterMetadataUpgradeUnexpectedFailureTest extends UpgradeTestBase
                 }
             })
             .runAfterClusterUpgrade((cluster) -> {
+                restartThroughUpgradingToNone(cluster);
                 String oldHostId = getHostId(cluster.get(1));
                 // we injected a BB helper to trigger an unexpected failure on the first attempt at initialization.
                 // i.e. an exception that must be caught as opposed to a mismatch in metadata or down peer.

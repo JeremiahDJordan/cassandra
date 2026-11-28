@@ -47,6 +47,7 @@ public class ClusterMetadataUpgradePreparedStatementsTest extends UpgradeTestBas
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))"));
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             String node1Address = cluster.get(1).config().broadcastAddress().getHostString();
             com.datastax.driver.core.Cluster.Builder builder = com.datastax.driver.core.Cluster.builder()
                                                                                                .addContactPoint(node1Address);

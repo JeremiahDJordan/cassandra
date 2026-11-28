@@ -83,6 +83,7 @@ public class ClusterMetadataUpgradeDelayedInitializeTest extends UpgradeTestBase
             for (IUpgradeableInstance i : cluster)
                 upgradeInstance(i, upgradeVersion);
             logger.info(String.format("Upgrade complete. Current version: %s", upgradeVersion));
+            restartThroughUpgradingToNone(cluster);
             ((IInvokableInstance)cluster.get(2)).runOnInstance(() -> {
                 KeyspaceMetadata ksm = ClusterMetadata.current().schema.getKeyspaceMetadata("distributed_test_keyspace");
                 TableMetadata tm = ksm.tables.getNullable("tbl");

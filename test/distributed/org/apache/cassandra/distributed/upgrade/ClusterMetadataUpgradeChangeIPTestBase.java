@@ -81,6 +81,7 @@ public class ClusterMetadataUpgradeChangeIPTestBase extends UpgradeTestBase
                 assertCassandra5Mode(newInstance);
             }
 
+            restartThroughUpgradingToNone(cluster);
             cluster.get(randomNode(r)).nodetoolResult("cms", "initialize").asserts().success();
             cluster.get(randomNode(r)).nodetoolResult("cms", "reconfigure", String.valueOf(NODE_COUNT)).asserts().success();
         }).run();

@@ -63,6 +63,7 @@ public class ClusterMetadata2iInitializeTest extends UpgradeTestBase
                 cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v) values (?, ?, ?)"), ConsistencyLevel.ALL, 1, i, i%5);
         })
         .runAfterClusterUpgrade((cluster) -> {
+            restartThroughUpgradingToNone(cluster);
             AtomicBoolean stop = new AtomicBoolean();
             AtomicInteger queryFailures = new AtomicInteger();
             Thread t = new Thread(() -> {

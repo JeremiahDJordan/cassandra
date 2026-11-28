@@ -252,21 +252,6 @@ public class AutoRepairUpgradeTest extends UpgradeTestBase
         .run();
     }
 
-    /** Restarts every node in UPGRADING, then in NONE: the upgrade procedure initializes the CMS with every node in NONE. */
-    private static void restartThroughUpgradingToNone(UpgradeableCluster cluster) throws Throwable
-    {
-        for (String mode : new String[]{ "UPGRADING", "NONE" })
-        {
-            for (int node = 1; node <= cluster.size(); node++)
-            {
-                cluster.get(node).shutdown().get();
-                cluster.get(node).config().set("storage_compatibility_mode", mode);
-                cluster.get(node).startup();
-            }
-            assertModes(cluster, mode);
-        }
-    }
-
     /**
      * Waits until every node has applied the initialization of the cluster metadata service, INITIALIZE_CMS, which
      * comes after PRE_INITIALIZE_CMS at Epoch.FIRST.

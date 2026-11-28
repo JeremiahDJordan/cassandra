@@ -28,6 +28,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -52,6 +53,8 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
         })
         .runAfterClusterUpgrade((cluster) -> {
+            // node 3 stays in its compatibility mode, as a down node does
+            restartThroughUpgradingToNone(cluster, IUpgradeableInstance::startup, 1, 2);
             // todo; isolate node 3 - actually shutting it down makes us throw exceptions when test finishes
             cluster.filters().allVerbs().to(3).drop();
             cluster.filters().allVerbs().from(3).drop();
@@ -78,11 +81,12 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                 .runAfterClusterUpgrade((cluster) -> {
                     cluster.filters().allVerbs().to(3).drop();
                     cluster.filters().allVerbs().from(3).drop();
+                    restartThroughUpgradingToNone(cluster);
                     cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
                     cluster.get(3).shutdown().get();
                     cluster.filters().reset();
                     cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
-                    // the settings the nodes upgraded from the same release start with
+                    // node 3 joins the initialized cluster with the settings of the other nodes, in NONE
                     for (String setting : new String[]{ "storage_compatibility_mode", "sstable" })
                     {
                         if (cluster.get(1).config().get(setting) != null)

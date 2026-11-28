@@ -138,6 +138,7 @@ public class ClusterMetadataUpgradeHarryTest extends UpgradeTestBase
                     assertEquals(0, res.length);
                 });
 
+                restartThroughUpgradingToNone(cluster);
                 cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
                 cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().success();
                 cluster.schemaChange(withKeyspace("create table %s.xyz (id int primary key)"));
