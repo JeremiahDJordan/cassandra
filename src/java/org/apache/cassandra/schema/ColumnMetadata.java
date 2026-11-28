@@ -38,6 +38,7 @@ import com.google.common.collect.Lists;
 
 import org.github.jamm.Unmetered;
 
+import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.CqlBuilder;
@@ -975,7 +976,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
             out.writeUTF(t.cfName);
             out.writeUTF(t.kind.name());
             out.writeInt(t.position);
-            out.writeUTF(t.type.asCQL3Type().toString());
+            out.writeUTF(typeString(t));
             out.writeBoolean(t.isReversedType());
             out.writeUTF(t.name.toString());
             ByteBufferUtil.writeWithShortLength(t.name.bytes, out);
@@ -1051,7 +1052,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                    sizeof(t.cfName) +
                    sizeof(t.kind.name()) +
                    sizeof(t.position) +
-                   sizeof(t.type.asCQL3Type().toString()) +
+                   sizeof(typeString(t)) +
                    sizeof(t.isReversedType()) +
                    sizeof(t.name.toString()) +
                    ByteBufferUtil.serializedSizeWithShortLength(t.name.bytes) +
@@ -1060,6 +1061,17 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                    constraintsSize +
                    (version.isAtLeast(Version.V7) ? sizeofVInt(t.uniqueId) : 0) +
                    commentsAndSecurityLabelSize;
+        }
+
+        /**
+         * The record of a dropped non-frozen UDT is a non-frozen tuple, which CQL syntax reads as frozen, so it is
+         * written as its internal type name, which names it non-frozen.
+         */
+        private static String typeString(ColumnMetadata t)
+        {
+            if (t.isDropped() && t.type.isTuple() && t.type.isMultiCell())
+                return new CQL3Type.Custom(t.type).toString();
+            return t.type.asCQL3Type().toString();
         }
     }
 
