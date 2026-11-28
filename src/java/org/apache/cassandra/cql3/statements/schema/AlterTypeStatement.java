@@ -187,7 +187,9 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                           String.join(", ", transform(tablesWithTypeInPartitionKey, TableMetadata::toString)));
             }
 
-            Collection<String> indexesWithTypeInKey = findIndexesReferencingTypeInKey(keyspace, userType);
+            // refused where the statement is submitted: a node replaying it from the metadata log must not refuse it,
+            // so a remote metadata service member can apply it after an index was committed since this node's check
+            Collection<String> indexesWithTypeInKey = state == null ? List.of() : findIndexesReferencingTypeInKey(keyspace, userType);
             if (!indexesWithTypeInKey.isEmpty())
             {
                 throw ire("Cannot add new field %s of type %s to user type %s as the type is being used in the keys of the following indexes: %s. " +
