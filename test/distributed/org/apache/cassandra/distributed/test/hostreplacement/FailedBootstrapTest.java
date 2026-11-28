@@ -24,10 +24,12 @@ import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import net.bytebuddy.implementation.bind.annotation.This;
 
 import org.junit.Test;
@@ -35,20 +37,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.streaming.StreamException;
 import org.apache.cassandra.streaming.StreamResultFuture;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.config.CassandraRelevantProperties.RESET_BOOTSTRAP_PROGRESS;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.addInstance;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.assertRingIs;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.startHostReplacement;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
 import static org.apache.cassandra.distributed.test.hostreplacement.HostReplacementTest.setupCluster;
+import static org.apache.cassandra.distributed.test.hostreplacement.HostReplacementTest.validateRows;
 import static org.apache.cassandra.distributed.test.ring.BootstrapTest.getMetricGaugeValue;
 import static org.apache.cassandra.distributed.test.ring.BootstrapTest.getMetricMeterRate;
 import static org.junit.Assert.assertEquals;
@@ -96,6 +106,45 @@ public class FailedBootstrapTest extends TestBaseImpl
         }
     }
 
+    /**
+     * A replacement whose streaming failed completes when it's resumed.
+     */
+    @Test
+    public void testResumeFailedReplacement() throws IOException, InterruptedException, TimeoutException
+    {
+        Cluster.Builder builder = Cluster.build(3)
+                                         .withConfig(c -> c.with(Feature.values()))
+                                         .withInstanceInitializer(FailFirstStream::install);
+        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(3, builder.getTokenCount());
+        builder = builder.withTokenSupplier((TokenSupplier) node -> even.tokens(node == 4 ? NODE_TO_REMOVE : node));
+        // keeps what the failed streaming received, which nodetool bootstrap resume requires
+        try (WithProperties properties = new WithProperties().set(RESET_BOOTSTRAP_PROGRESS, false);
+             Cluster cluster = builder.start())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(NODE_TO_REMOVE);
+
+            setupCluster(cluster);
+            SimpleQueryResult expectedState = seed.coordinator().executeWithResult("SELECT * FROM " + KEYSPACE + ".tbl", ConsistencyLevel.ALL);
+            Object[][] replacedRows = nodeToRemove.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl");
+            assertTrue(replacedRows.length > 0);
+
+            stopUnchecked(nodeToRemove);
+
+            IInvokableInstance added = addInstance(cluster, nodeToRemove.config(), c -> c.set("auto_bootstrap", true));
+            startHostReplacement(nodeToRemove, added, (a_, b_) -> {});
+            added.logs().watchFor("Node is not yet bootstrapped completely");
+
+            added.nodetoolResult("bootstrap", "resume").asserts().success();
+            awaitRingJoin(seed, added);
+            awaitRingJoin(added, seed);
+            assertRingIs(seed, seed, cluster.get(3), added);
+            assertRows(added.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl"), replacedRows);
+            validateRows(seed.coordinator(), expectedState);
+            validateRows(added.coordinator(), expectedState);
+        }
+    }
+
     public static class BB
     {
         public static void install(ClassLoader classLoader, Integer num)
@@ -112,6 +161,39 @@ public class FailedBootstrapTest extends TestBaseImpl
 
         public static void maybeComplete(@This StreamResultFuture future) throws NoSuchMethodException, InvocationTargetException, IllegalAccessException
         {
+            Method method = future.getClass().getSuperclass().getSuperclass().getDeclaredMethod("tryFailure", Throwable.class);
+            method.setAccessible(true);
+            method.invoke(future, new StreamException(future.getCurrentState(), "Stream failed"));
+        }
+    }
+
+    /**
+     * Fails the first stream of node 4.
+     */
+    public static class FailFirstStream
+    {
+        private static final AtomicReference<StreamResultFuture> failed = new AtomicReference<>();
+
+        public static void install(ClassLoader classLoader, Integer num)
+        {
+            if (num != 4)
+                return;
+
+            new ByteBuddy().rebase(StreamResultFuture.class)
+                           .method(named("maybeComplete"))
+                           .intercept(MethodDelegation.to(FailFirstStream.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        public static void maybeComplete(@This StreamResultFuture future, @SuperCall Runnable real) throws ReflectiveOperationException
+        {
+            failed.compareAndSet(null, future);
+            if (failed.get() != future)
+            {
+                real.run();
+                return;
+            }
             Method method = future.getClass().getSuperclass().getSuperclass().getDeclaredMethod("tryFailure", Throwable.class);
             method.setAccessible(true);
             method.invoke(future, new StreamException(future.getCurrentState(), "Stream failed"));
