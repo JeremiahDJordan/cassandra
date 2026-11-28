@@ -73,6 +73,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -100,6 +101,9 @@ public class BatchlogManagerTest extends CassandraTestBase
     private static final String CF_STANDARD4 = "Standard4";
     private static final String CF_STANDARD5 = "Standard5";
     private static final String DROPPED_AFTER_DECODE = "DroppedAfterDecode";
+    private static final String DROPPED_BEFORE_DECODE = "DroppedBeforeDecode";
+    private static final String NOT_KNOWN_YET = "NotKnownYet";
+    private static final String CREATED_WHILE_DECODING = "CreatedWhileDecoding";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -617,6 +621,131 @@ public class BatchlogManagerTest extends CassandraTestBase
         assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = 0x00000007", KEYSPACE1, CF_STANDARD4)).size());
     }
 
+    @Test
+    public void testReplaySkipsMutationOfTableDroppedBeforeDecode() throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata dropped = SchemaLoader.standardCFMD(KEYSPACE1, DROPPED_BEFORE_DECODE, 1, BytesType.instance).build();
+        SchemaTestUtil.announceNewTable(dropped);
+        TableMetadata live = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        long now = FBUtilities.timestampMicros();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000;
+        Mutation twoTables = Mutation.merge(Arrays.asList(new RowUpdateBuilder(dropped, now, ByteBufferUtil.bytes(21)).clustering("name").add("val", "val").build(),
+                                                          new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(21)).clustering("name").add("val", "val").build()));
+        storeAtVersion(atUnixMillis(timestamp, 0), twoTables, new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(23)).clustering("name").add("val", "val").build());
+        storeAtVersion(atUnixMillis(timestamp, 1), new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(22)).clustering("name").add("val", "val").build());
+        SchemaTestUtil.announceTableDrop(KEYSPACE1, DROPPED_BEFORE_DECODE);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        for (int key : new int[]{ 22, 23 })
+            assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, CF_STANDARD4), ByteBufferUtil.bytes(key)).size());
+    }
+
+    @Test
+    public void testReplayKeepsBatchForTableNotKnownYet() throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata notKnownYet = SchemaLoader.standardCFMD(KEYSPACE1, NOT_KNOWN_YET, 1, BytesType.instance)
+                                                .epoch(Epoch.create(ClusterMetadata.current().epoch.getEpoch() + 1))
+                                                .build();
+        TableMetadata live = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        long now = FBUtilities.timestampMicros();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000;
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(notKnownYet, ByteBufferUtil.bytes(31)).timestamp(now);
+        update.row("name").add("val", "val");
+        storeAtVersion(atUnixMillis(timestamp, 0), new Mutation(update.build()));
+        storeAtVersion(atUnixMillis(timestamp, 1), new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(32)).clustering("name").add("val", "val").build());
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches + 1, BatchlogManager.instance.countAllBatches());
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, CF_STANDARD4), ByteBufferUtil.bytes(32)).size());
+
+        // once this node has the table, the batch replays
+        SchemaTestUtil.announceNewTable(notKnownYet);
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, NOT_KNOWN_YET), ByteBufferUtil.bytes(31)).size());
+    }
+
+    @Test
+    public void testReplaySkipsMutationOfTableDroppedBeforeDecodeWithoutTableVersions() throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata dropped = SchemaLoader.standardCFMD(KEYSPACE1, DROPPED_BEFORE_DECODE, 1, BytesType.instance).build();
+        SchemaTestUtil.announceNewTable(dropped);
+        TableMetadata live = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        long now = FBUtilities.timestampMicros();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000;
+        storeAtVersion(atUnixMillis(timestamp, 0), MessagingService.VERSION_DS_20,
+                       new RowUpdateBuilder(dropped, now, ByteBufferUtil.bytes(41)).clustering("name").add("val", "val").build(),
+                       new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(43)).clustering("name").add("val", "val").build());
+        storeAtVersion(atUnixMillis(timestamp, 1), MessagingService.VERSION_DS_20,
+                       new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(42)).clustering("name").add("val", "val").build());
+        SchemaTestUtil.announceTableDrop(KEYSPACE1, DROPPED_BEFORE_DECODE);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        for (int key : new int[]{ 42, 43 })
+            assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, CF_STANDARD4), ByteBufferUtil.bytes(key)).size());
+    }
+
+    @Test
+    public void testReplayKeepsBatchForTableCreatedWhileItIsDecoded() throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata created = SchemaLoader.standardCFMD(KEYSPACE1, CREATED_WHILE_DECODING, 1, BytesType.instance)
+                                            .epoch(Epoch.create(ClusterMetadata.current().epoch.getEpoch() + 1))
+                                            .build();
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(created, ByteBufferUtil.bytes(51)).timestamp(FBUtilities.timestampMicros());
+        update.row("name").add("val", "val");
+        storeAtVersion(atUnixMillis(currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000, 0), new Mutation(update.build()));
+
+        // this node catches up past the table's creation once it has failed to find the table
+        tableCreatedWhileDecoding = created;
+        Injection catchUp = Injections.newCustom("catch_up_while_decoding")
+                                      .add(InvokePointBuilder.newInvokePoint()
+                                                             .onClass("org.apache.cassandra.db.partitions.PartitionUpdate$PartitionUpdateSerializer")
+                                                             .onMethod("deserialize", "org.apache.cassandra.io.util.DataInputPlus", "int", "org.apache.cassandra.db.rows.DeserializationHelper$Flag")
+                                                             .atInvoke("current"))
+                                      .add(ActionBuilder.newActionBuilder().actions()
+                                                        .doAction(Expression.expr(BatchlogManagerTest.class.getName()).method("createTableWhileDecoding").args()))
+                                      .build();
+        Injections.inject(catchUp);
+        try
+        {
+            BatchlogManager.instance.startBatchlogReplay().get();
+        }
+        finally
+        {
+            catchUp.disable();
+        }
+        assertEquals(initialAllBatches + 1, BatchlogManager.instance.countAllBatches());
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, CREATED_WHILE_DECODING), ByteBufferUtil.bytes(51)).size());
+    }
+
+    private static volatile TableMetadata tableCreatedWhileDecoding;
+
+    /** Called by the injection once a replayed batch's decode fails to find a table; creates it and another one after it. */
+    public static void createTableWhileDecoding()
+    {
+        TableMetadata table = tableCreatedWhileDecoding;
+        if (table != null && Schema.instance.getTableMetadata(table.id) == null)
+        {
+            tableCreatedWhileDecoding = null;
+            SchemaTestUtil.announceNewTable(table);
+            SchemaTestUtil.announceNewTable(SchemaLoader.standardCFMD(KEYSPACE1, CREATED_WHILE_DECODING + "Next", 1, BytesType.instance).build());
+        }
+    }
+
     /** Called by the injection once a replayed batch is decoded. */
     public static void dropTableAfterDecode()
     {
@@ -624,14 +753,24 @@ public class BatchlogManagerTest extends CassandraTestBase
             SchemaTestUtil.announceTableDrop(KEYSPACE1, DROPPED_AFTER_DECODE);
     }
 
-    private static void storeAtVersion(TimeUUID id, Mutation mutation) throws IOException
+    private static void storeAtVersion(TimeUUID id, Mutation... mutations) throws IOException
     {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        storeAtVersion(id, MessagingService.VERSION_DS_30, mutations);
+    }
+
+    private static void storeAtVersion(TimeUUID id, int version, Mutation... mutations) throws IOException
+    {
+        List<ByteBuffer> serialized = new ArrayList<>(mutations.length);
+        for (Mutation mutation : mutations)
         {
-            Mutation.serializer.serialize(mutation, out, MessagingService.VERSION_DS_30);
-            executeInternal(String.format("INSERT INTO %s.%s (id, mutations, version) VALUES (?, ?, ?)", SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES),
-                            id, Collections.singletonList(out.asNewBuffer()), MessagingService.VERSION_DS_30);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                Mutation.serializer.serialize(mutation, out, version);
+                serialized.add(out.asNewBuffer());
+            }
         }
+        executeInternal(String.format("INSERT INTO %s.%s (id, mutations, version) VALUES (?, ?, ?)", SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES),
+                        id, serialized, version);
     }
 
     @Test

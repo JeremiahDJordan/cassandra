@@ -60,8 +60,10 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.gms.FailureDetector;
@@ -81,6 +83,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.StorageService;
@@ -384,24 +387,9 @@ public class BatchlogManager implements BatchlogManagerMBean
             {
                 dispatchBatch(rateLimiter, row, id, version, hintedNodes, unfinishedBatches);
             }
-            catch (IOException e)
+            catch (IOException | MarshalException | ReplicaBehindSchemaException e)
             {
-                logger.warn("Skipped batch replay of {} due to {}", id, e.getMessage());
-                caughtException = e;
-                remove(id);
-                ++skipped;
-            }
-            catch (MarshalException | ReplicaBehindSchemaException e)
-            {
-                if (e instanceof MarshalException && MessagingService.isVersion60OrLater(version))
-                {
-                    // a batch with table versions that doesn't decode or validate never will
-                    logger.warn("Skipped batch replay of {} due to {}", id, e.getMessage());
-                    caughtException = e;
-                    remove(id);
-                    ++skipped;
-                }
-                else
+                if (isBehindOnSchemaOf(e, version))
                 {
                     // A batch written at a later version of one of its tables than this node has yet stays for a
                     // cycle after this node has caught up, rather than being applied, sent or hinted with this node's
@@ -410,6 +398,13 @@ public class BatchlogManager implements BatchlogManagerMBean
                                      "Kept batch {} for a later replay, as this node is behind on the schema of its tables: {}", id, e.getMessage());
                     if (retainedFrom == null)
                         retainedFrom = previous;
+                }
+                else
+                {
+                    logger.warn("Skipped batch replay of {} due to {}", id, e.getMessage());
+                    caughtException = e;
+                    remove(id);
+                    ++skipped;
                 }
             }
             previous = id;
@@ -493,7 +488,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 UntypedResultSet.Row row = result.one();
                 ReplayingBatch batch = new ReplayingBatch(id, row.getInt("version"), row.getList("mutations", BytesType.instance), ClusterMetadata.current(), new HashSet<>());
                 rateLimiter.acquire(batch.replayedBytes);
-                if (tryNotifyInterceptor(batch))
+                if (batch.mutations.isEmpty() || tryNotifyInterceptor(batch))
                 {
                     hintedNodes.addAll(entry.getValue());
                     replayedBatches.add(id);
@@ -520,6 +515,19 @@ public class BatchlogManager implements BatchlogManagerMBean
         }
     }
 
+    /**
+     * Whether a batch that failed to decode or validate with {@code e} is from a later version of one of its tables
+     * than this node has yet: it names a table this node doesn't know and doesn't leave out (see
+     * ReplayingBatch#addMutations), or, without table versions, its values don't decode. With table versions, values
+     * that don't decode or validate never will.
+     */
+    private static boolean isBehindOnSchemaOf(Exception e, int version)
+    {
+        if (e instanceof ReplicaBehindSchemaException || e instanceof UnknownTableException)
+            return true;
+        return e instanceof MarshalException && !MessagingService.isVersion60OrLater(version);
+    }
+
     private void dispatchBatch(RateLimiter rateLimiter, Row row, TimeUUID id, int version, Set<UUID> hintedNodes, ArrayList<ReplayingBatch> unfinishedBatches) throws IOException
     {
         // kept across retries, so a retried batch keeps the hosts hinted by its failed attempts
@@ -537,7 +545,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 else
                 {
                     hintedNodes.addAll(batchHintedNodes);
-                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated).
+                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated or dropped).
                     ++totalBatchesReplayed;
                 }
             }
@@ -634,7 +642,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             this.hintedNodes = hintedNodes;
             this.writtenAt = id.unix(MILLISECONDS);
             List<Mutation> unsplitMutations = new ArrayList<>(serializedMutations.size());
-            this.replayedBytes = addMutations(unsplitMutations, writtenAt, version, serializedMutations);
+            this.replayedBytes = addMutations(id, unsplitMutations, writtenAt, version, serializedMutations);
             unsplitGcGs = gcgs(unsplitMutations);
             SplitMutations<Mutation> splitMutations = ConsensusMigrationMutationHelper.splitMutationsIntoAccordAndNormal(cm, unsplitMutations);
             logger.trace("Replaying batch with Accord {} and normal {}", splitMutations.accordMutations(), splitMutations.normalMutations());
@@ -742,20 +750,51 @@ public class BatchlogManager implements BatchlogManagerMBean
             BatchlogManagerInterceptor.instance.onReplayedBatch(id, writtenAt, Collections.unmodifiableList(mutations));
         }
 
-        private static int addMutations(List<Mutation> unsplitMutations, long writtenAt, int version, List<ByteBuffer> serializedMutations) throws IOException
+        private static int addMutations(TimeUUID id, List<Mutation> unsplitMutations, long writtenAt, int version, List<ByteBuffer> serializedMutations) throws IOException
         {
             int ret = 0;
+            int skipped = 0;
+            TableId unknownTableId = null;
             for (ByteBuffer serializedMutation : serializedMutations)
             {
                 ret += serializedMutation.remaining();
+                UnknownTableException unknown;
                 try (DataInputBuffer in = new DataInputBuffer(serializedMutation, true))
                 {
                     Mutation mutation = Mutation.serializer.deserialize(in, version);
                     for (PartitionUpdate update : mutation.getPartitionUpdates())
                         update.validateDecoded();
                     addMutation(unsplitMutations, writtenAt, mutation);
+                    continue;
                 }
+                catch (UnknownTableException e)
+                {
+                    // with table versions, a table this node hasn't caught up to yet: the batch stays
+                    if (MessagingService.isVersion60OrLater(version))
+                        throw e;
+                    unknown = e;
+                }
+                catch (CoordinatorBehindException e)
+                {
+                    // a table dropped since the mutation was written (this node's epoch is after its table version)
+                    if (!(e.getCause() instanceof UnknownTableException))
+                        throw e;
+                    unknown = (UnknownTableException) e.getCause();
+                }
+                // a table created since this node failed to find it, as it caught up meanwhile: the batch stays
+                if (Schema.instance.getTableMetadata(unknown.id) != null)
+                    throw unknown;
+                // the mutation doesn't decode past the unknown table's update and is lost; the batch's other mutations replay
+                ++skipped;
+                unknownTableId = unknown.id;
             }
+
+            if (skipped > 0)
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Skipped {} mutation(s) of batch {} for unknown tables, such as the table with id {}; their updates of other tables, if any, are lost",
+                                 skipped,
+                                 id,
+                                 unknownTableId);
 
             return ret;
         }
