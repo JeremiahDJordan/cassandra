@@ -28,6 +28,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.schema.CompactionParams;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.OVERRIDE_COMPACTION_ENTITIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.OVERRIDE_COMPACTION_PARAMS;
@@ -51,11 +52,11 @@ public class CompactionStrategyOverrideTest extends TestBaseImpl
             cluster.coordinator(1).execute("CREATE TABLE ks2.tbl1 (id int PRIMARY KEY, value text)", ConsistencyLevel.ALL);
             cluster.coordinator(1).execute("CREATE TABLE ks2.tbl2 (id int PRIMARY KEY, value text)", ConsistencyLevel.ALL);
 
-            // Verify all tables start with the default SizeTieredCompactionStrategy
+            // Verify all tables start with the default compaction strategy
             cluster.get(1).runOnInstance(() -> {
                 for (String ks : new String[]{ "ks1", "ks2" })
                     for (String tbl : new String[]{ "tbl1", "tbl2" })
-                        Assert.assertEquals("org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy",
+                        Assert.assertEquals(CompactionParams.DEFAULT.klass().getName(),
                                             Keyspace.open(ks).getColumnFamilyStore(tbl).getCompactionParameters().get("class"));
             });
 
@@ -82,9 +83,9 @@ public class CompactionStrategyOverrideTest extends TestBaseImpl
                 Assert.assertEquals("org.apache.cassandra.db.compaction.LeveledCompactionStrategy", ks2tbl2.get("class"));
                 Assert.assertEquals("512", ks2tbl2.get("sstable_size_in_mb"));
 
-                // ks2.tbl1 was not listed, so it should retain the default SizeTieredCompactionStrategy
+                // ks2.tbl1 was not listed, so it should retain the default compaction strategy
                 Map<String, String> ks2tbl1 = Keyspace.open("ks2").getColumnFamilyStore("tbl1").getCompactionParameters();
-                Assert.assertEquals("org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy", ks2tbl1.get("class"));
+                Assert.assertEquals(CompactionParams.DEFAULT.klass().getName(), ks2tbl1.get("class"));
                 Assert.assertNull(ks2tbl1.get("sstable_size_in_mb"));
             });
 
