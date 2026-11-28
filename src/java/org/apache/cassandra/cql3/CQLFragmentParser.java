@@ -74,7 +74,17 @@ public final class CQLFragmentParser
         parser.addErrorListener(errorCollector);
 
         // Parse the query string to a statement instance
-        R r = parserFunction.parse(parser);
+        R r;
+        try
+        {
+            r = parserFunction.parse(parser);
+        }
+        catch (RuntimeException e)
+        {
+            // A rule action can fail on the null values left by a syntax error; report that syntax error instead.
+            errorCollector.throwFirstSyntaxError();
+            throw e;
+        }
 
         // The errorCollector has queue up any errors that the lexer and parser may have encountered
         // along the way, if necessary, we turn the last error into exceptions here.
