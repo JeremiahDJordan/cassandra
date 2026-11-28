@@ -9,6 +9,7 @@ SYNOPSIS
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
                 [(-u <username> | --username <username>)] upgradesstables
                 [(-a | --include-all-sstables)] [(-j <jobs> | --jobs <jobs>)]
+                [--rewrite-trie-form]
                 [(-t <max_timestamp> | --max-timestamp <max_timestamp>)] [--]
                 [<keyspace> <tables>...]
 
@@ -32,6 +33,14 @@ OPTIONS
 
         -pwf <passwordFilePath>, --password-file <passwordFilePath>
             Path to the JMX password file
+
+        --rewrite-trie-form
+            On tables that use a trie memtable, rewrite clustering keys, range
+            tombstone bounds, set elements and map keys into the form that
+            memtable reads them back in. A partition that can't be rewritten
+            fails the rewrite of its sstable, which is kept; other sstables may
+            already be rewritten. Includes the sstables already on the current
+            version of the tables whose keys can change.
 
         -t <max_timestamp>, --max-timestamp <max_timestamp>
             Use -t to compact only SSTables that have local creation time
