@@ -55,4 +55,9 @@ public final class BTreePartitionData
         this.staticRow = staticRow == null ? Rows.EMPTY_STATIC_ROW : staticRow;
         this.stats = stats;
     }
+
+    BTreePartitionData withColumns(RegularAndStaticColumns columns)
+    {
+        return new BTreePartitionData(columns, tree, deletionInfo, staticRow, stats);
+    }
 }

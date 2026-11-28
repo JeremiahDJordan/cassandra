@@ -59,6 +59,7 @@ import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.ProgressInfo;
 import org.apache.cassandra.streaming.StreamReceivedOutOfTokenRangeException;
@@ -196,12 +197,13 @@ public class CassandraStreamReader implements IStreamReader
         Preconditions.checkState(streamReceiver instanceof CassandraStreamReceiver);
         LifecycleNewTracker lifecycleNewTracker = CassandraStreamReceiver.fromReceiver(session.getAggregator(tableId)).createLifecycleNewTracker();
 
+        // the sender's format, unless this node writes only what Apache Cassandra 4.0 reads
         RangeAwareSSTableWriter writer = new RangeAwareSSTableWriter(cfs,
                                                                      estimatedKeys,
                                                                      repairedAt,
                                                                      pendingRepair,
                                                                      false,
-                                                                     format,
+                                                                     ApacheUpgradePath.isActive() ? SSTableFormat.Type.current() : format,
                                                                      // Commit log intervals for other nodes are not relevant and should not be copied
                                                                      IntervalSet.empty(),
                                                                      sstableLevel,

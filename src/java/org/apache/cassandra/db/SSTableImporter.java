@@ -35,12 +35,16 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.compaction.Verifier;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Refs;
 
@@ -81,7 +85,8 @@ public class SSTableImporter
         List<String> failedDirectories = new ArrayList<>();
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
-        if (options.verifySSTables || options.verifyTokens)
+        boolean apacheReadable = ApacheUpgradePath.isActive();
+        if (options.verifySSTables || options.verifyTokens || apacheReadable)
         {
             for (Pair<Directories.SSTableLister, String> listerPair : listers)
             {
@@ -94,7 +99,10 @@ public class SSTableImporter
                     {
                         try
                         {
-                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                            if (apacheReadable)
+                                checkApacheReadable(descriptor, entry.getValue());
+                            if (options.verifySSTables || options.verifyTokens)
+                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
                         }
                         catch (Throwable t)
                         {
@@ -330,6 +338,25 @@ public class SSTableImporter
                 cfs.invalidateCachedPartition(decoratedKey);
             }
         }
+    }
+
+    /**
+     * Throws if Apache Cassandra 4.0 can't read the sstable of {@code descriptor}.
+     */
+    private static void checkApacheReadable(Descriptor descriptor, Set<Component> components)
+    {
+        CompressionParams compression = null;
+        if (components.contains(Component.COMPRESSION_INFO))
+        {
+            try (CompressionMetadata metadata = CompressionMetadata.read(descriptor.fileFor(Component.DATA), true))
+            {
+                compression = metadata.parameters;
+            }
+        }
+        List<String> unreadable = ApacheReadability.unreadable(descriptor.version, components, compression);
+        if (!unreadable.isEmpty())
+            throw new IllegalStateException(String.format("Not importing %s, which Apache Cassandra 4.0 can't read: %s",
+                                                          descriptor, String.join("; ", unreadable)));
     }
 
     /**

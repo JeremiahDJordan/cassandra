@@ -139,6 +139,20 @@ public class ClusterUtils
     }
 
     /**
+     * Sets each running instance's record of every other running instance's messaging version to that instance's own
+     * version, as the internode handshake and gossip record it. The cluster records the lower of the two versions
+     * after an instance starts.
+     */
+    public static void recordOwnMessagingVersions(ICluster<? extends IInstance> cluster)
+    {
+        cluster.stream().filter(reportTo -> !reportTo.isShutdown()).forEach(reportTo -> {
+            cluster.stream()
+                   .filter(reportFrom -> reportFrom != reportTo && !reportFrom.isShutdown())
+                   .forEach(reportFrom -> reportTo.setMessagingVersion(reportFrom.broadcastAddress(), reportFrom.getMessagingVersion()));
+        });
+    }
+
+    /**
      * Create a new instance and add it to the cluster, without starting it.
      *
      * @param cluster to add to

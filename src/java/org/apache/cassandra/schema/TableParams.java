@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.reads.PercentileSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
@@ -287,10 +288,16 @@ public final class TableParams
                .append("AND compaction = ").append(compaction.asMap())
                .newLine()
                .append("AND compression = ").append(compression.asMap())
-               .newLine()
-               .append("AND memtable = ").append(memtable.asMap())
-               .newLine()
-               .append("AND crc_check_chance = ").append(crcCheckChance)
+               .newLine();
+
+        // Apache Cassandra 4.0 has no memtable option
+        if (!ApacheUpgradePath.isActive())
+        {
+            builder.append("AND memtable = ").append(memtable.asMap())
+                   .newLine();
+        }
+
+        builder.append("AND crc_check_chance = ").append(crcCheckChance)
                .newLine();
 
         if (!isView)
@@ -331,7 +338,7 @@ public final class TableParams
         private SpeculativeRetryPolicy speculativeRetry = PercentileSpeculativeRetryPolicy.NINETY_NINE_P;
         private SpeculativeRetryPolicy additionalWritePolicy = PercentileSpeculativeRetryPolicy.NINETY_NINE_P;
         private CachingParams caching = CachingParams.DEFAULT;
-        private CompactionParams compaction = CompactionParams.DEFAULT;
+        private CompactionParams compaction = CompactionParams.defaultCompaction();
         private CompressionParams compression = CompressionParams.noCompression();
         private MemtableParams memtable = MemtableParams.DEFAULT;
         private ImmutableMap<String, ByteBuffer> extensions = ImmutableMap.of();

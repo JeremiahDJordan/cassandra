@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
@@ -42,6 +43,7 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.ProgressInfo;
 import org.apache.cassandra.streaming.StreamReceiver;
 import org.apache.cassandra.streaming.StreamSession;
@@ -111,6 +113,16 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                      session.peer,
                      prettyPrintMemory(totalSize),
                      cfs.metadata());
+
+        if (ApacheUpgradePath.isActive())
+        {
+            List<String> unreadable = ApacheReadability.unreadable(header.version, manifest.components(),
+                                                                   header.compressionInfo == null ? null : header.compressionInfo.parameters());
+            if (!unreadable.isEmpty())
+                throw new IOException(format("[Stream #%s] Refusing a whole sstable from %s that Apache Cassandra 4.0 can't read: %s; " +
+                                             "stream it by partitions instead",
+                                             session.planId(), session.peer, String.join("; ", unreadable)));
+        }
 
         SSTableZeroCopyWriter writer = null;
 
