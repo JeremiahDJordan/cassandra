@@ -47,12 +47,9 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.Throwables;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 
 public class ColumnFilterTest
@@ -103,17 +100,15 @@ public class ColumnFilterTest
     @Before
     public void before()
     {
-        setMinVersion("5.0");
+        setPeerMessagingVersion(MessagingService.current_version);
     }
 
-    private static void setMinVersion(String version)
+    /** Makes the cluster's other node speak the given messaging version. */
+    private static void setPeerMessagingVersion(int version)
     {
-        if (ClusterMetadata.current().directory.peerId(PEER) != null)
-            ClusterMetadataTestHelper.unregister(PEER);
-
-        CassandraVersion cassandraVersion = new CassandraVersion(version);
-        ClusterMetadataTestHelper.register(PEER, "dc1", "rack1", new NodeVersion(cassandraVersion, NodeVersion.CURRENT_METADATA_VERSION));
-        assertThat(ClusterMetadata.current().directory.clusterMinVersion.cassandraVersion).isEqualTo(cassandraVersion);
+        if (ClusterMetadata.current().directory.peerId(PEER) == null)
+            ClusterMetadataTestHelper.register(PEER, "dc1", "rack1");
+        MessagingService.instance().versions.set(PEER, version);
     }
 
     // Select all
@@ -522,7 +517,7 @@ public class ColumnFilterTest
     @Test
     public void testSelectStaticColumnWithMetadataWhenUpgradingFromPre50()
     {
-        setMinVersion("4.0");
+        setPeerMessagingVersion(MessagingService.VERSION_DS_12);
 
         Consumer<ColumnFilter> check = filter -> {
             testRoundTrips(filter);
@@ -538,7 +533,7 @@ public class ColumnFilterTest
     @Test
     public void testSelectSimpleColumnWithMetadataWhenUpgradingFromPre50()
     {
-        setMinVersion("4.0");
+        setPeerMessagingVersion(MessagingService.VERSION_DS_12);
 
         Consumer<ColumnFilter> check = filter -> {
             testRoundTrips(filter);
@@ -554,10 +549,10 @@ public class ColumnFilterTest
     @Test
     public void testSelectUsesNarrowStrategyOnceUpgradeCompletes()
     {
-        setMinVersion("4.0");
+        setPeerMessagingVersion(MessagingService.VERSION_DS_12);
         assertEquals("*/[s1]", ColumnFilter.selection(metadata, RegularAndStaticColumns.builder().add(s1).build(), false).toString());
 
-        setMinVersion("5.0");
+        setPeerMessagingVersion(MessagingService.VERSION_DS_20);
         assertEquals("<all regulars>+[s1]/[s1]", ColumnFilter.selection(metadata, RegularAndStaticColumns.builder().add(s1).build(), false).toString());
     }
 
