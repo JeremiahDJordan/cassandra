@@ -432,29 +432,16 @@ public final class MemtableParams
 
     /**
      * Returns the memtable value as a map for CC4 compatibility mode.
-     * Used when storage_compatibility_mode is HCD_1.
+     * Used when the schema tables have the HCD_1 layouts.
      *
+     * @param mode The storage compatibility mode of the schema tables' layouts
      * @return Map representation for CC4 schema (frozen&lt;map&lt;text,text&gt;&gt;)
      * @throws ConfigurationException if the memtable type is not compatible with CC4
      */
-    public Map<String, String> asSchemaValueMap()
-    {
-        return asSchemaValueMap(DatabaseDescriptor.getStorageCompatibilityMode());
-    }
-
-    /**
-     * Returns the memtable value as a map for CC4 compatibility mode.
-     * This overload exists for testing purposes.
-     *
-     * @param mode The storage compatibility mode to use
-     * @return Map representation for CC4 schema (frozen&lt;map&lt;text,text&gt;&gt;)
-     * @throws ConfigurationException if the memtable type is not compatible with CC4
-     */
-    @VisibleForTesting
     Map<String, String> asSchemaValueMap(StorageCompatibilityMode mode)
     {
         if (mode != StorageCompatibilityMode.HCD_1)
-            throw new IllegalStateException("Cannot get map value outside of CC4 compatibility mode. Use asSchemaValueText() instead.");
+            throw new IllegalStateException("The map value is only for the HCD_1 schema layout, not " + mode + "; use asSchemaValueText(mode)");
 
         // CC4 writes empty map {} for "default" configuration
         if ("default".equals(configurationKey))
@@ -478,28 +465,16 @@ public final class MemtableParams
 
     /**
      * Returns the memtable value as text for CC5 mode.
-     * Used when storage_compatibility_mode is not HCD_1.
+     * Used when the schema tables don't have the HCD_1 layouts.
      *
-     * @return String representation for CC5 schema (text)
-     */
-    public String asSchemaValueText()
-    {
-        return asSchemaValueText(DatabaseDescriptor.getStorageCompatibilityMode());
-    }
-
-    /**
-     * Returns the memtable value as text for CC5 mode.
-     * This overload exists for testing purposes.
-     *
-     * @param mode The storage compatibility mode to use
+     * @param mode The storage compatibility mode of the schema tables' layouts
      * @return String representation for CC5 schema (text)
      * @throws IllegalStateException if called in CC4 compatibility mode
      */
-    @VisibleForTesting
     String asSchemaValueText(StorageCompatibilityMode mode)
     {
         if (mode == StorageCompatibilityMode.HCD_1)
-            throw new IllegalStateException("Cannot get text value in CC4 compatibility mode. Use asSchemaValueMap() instead.");
+            throw new IllegalStateException("The text value is not for the HCD_1 schema layout; use asSchemaValueMap(mode)");
 
         return configurationKey;
     }
