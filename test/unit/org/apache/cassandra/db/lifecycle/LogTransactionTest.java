@@ -43,6 +43,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import org.apache.cassandra.db.streaming.ComponentContext;
 import com.google.common.util.concurrent.Runnables;
+import org.apache.commons.lang3.SerializationUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -1072,6 +1073,14 @@ public class LogTransactionTest extends AbstractTransactionalTest
                 FileUtils.replace(f, lines.toArray(new String[lines.size()]));
             }), false, Directories.OnTxnErr.THROW);
         }).hasCauseInstanceOf(LogTransaction.CorruptTransactionLogException.class);
+    }
+
+    @Test
+    public void testCorruptTransactionLogExceptionSerialization()
+    {
+        // JMX sends the failure of an operation to nodetool serialized
+        LogTransaction.CorruptTransactionLogException failure = new LogTransaction.CorruptTransactionLogException("corrupt", new LogFile(OperationType.COMPACTION, TimeUUID.Generator.nextTimeUUID()));
+        assertEquals(failure.getMessage(), SerializationUtils.roundtrip(failure).getMessage());
     }
 
     private static void testCorruptRecord(BiConsumer<LogTransaction, SSTableReader> modifier, boolean isRecoverable) throws IOException
