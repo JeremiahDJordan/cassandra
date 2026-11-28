@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.sai.features;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -41,6 +42,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Tests the availabilty of features in different versions of the SAI on-disk format in a multinode, multiversion cluster.
@@ -93,9 +95,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // The first node, which will be the coordinator in all tests, uses the latest version for all keyspaces
         cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
 
-        // The second node will use the tested version as the default, and specific versions for known keyspaces
-        String versionString = version.toString();
-        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
+        setTestedVersionsOnSecondNode();
 
 
         // Set a comprehensive exception filter that covers all expected exceptions.
@@ -126,6 +126,13 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         });
     }
 
+    /** The second node uses the tested version as the default, and specific versions for known keyspaces. */
+    private static void setTestedVersionsOnSecondNode()
+    {
+        String versionString = version.toString();
+        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
+    }
+
     @AfterClass
     public static void cleanup()
     {
@@ -151,6 +158,8 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
     private void testANN(String keyspace, Version version)
     {
+        // the case of the previous keyspace set the second node to the latest version
+        setTestedVersionsOnSecondNode();
         cluster.schemaChange("CREATE TABLE " + keyspace + ".ann (k int PRIMARY KEY, x int, v vector<float, 2>)");
 
         ICoordinator coordinator = cluster.coordinator(1);
@@ -162,7 +171,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
         // The second node is on the tested version, so it would accept or reject the index creation depending on
         // whether that version supports it.
-        testANN(coordinator, keyspace, "does not support vector indexes");
+        testANN(coordinator, keyspace, version, "does not support vector indexes");
 
         // Create a non-vector index with the tested version, so there are some per-sstable components around
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + keyspace + ".ann(x) USING 'StorageAttachedIndex'");
@@ -171,10 +180,10 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // Set the version of the second node to the latest version, so all nodes are in the latest version,
         // but there is still a non-vector index with components on the tested version.
         cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
-        testANN(coordinator, keyspace, "The current sstables have other indexes using the on-disk format version");
+        testANN(coordinator, keyspace, version, "The current sstables have other indexes using the on-disk format version");
     }
 
-    private void testANN(ICoordinator coordinator, String keyspace, String expectedErrorMessage)
+    private void testANN(ICoordinator coordinator, String keyspace, Version version, String expectedErrorMessage)
     {
         String createIndexQuery = "CREATE CUSTOM INDEX ann_idx ON " + keyspace + ".ann(v) USING 'StorageAttachedIndex' " +
                                   "WITH OPTIONS = {'similarity_function' : 'euclidean'}";
@@ -197,7 +206,9 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
                                                           t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
                                                           t.getMessage().contains(expectedErrorMessage));
             cluster.schemaChange(createIndexQuery);
-            SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx");
+            await().dontCatchUncaughtExceptions()
+                   .atMost(60, TimeUnit.SECONDS)
+                   .untilAsserted(() -> SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx"));
         }
         cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
     }
