@@ -126,7 +126,7 @@ audit_logging_options:
     # excluded_categories:
     # included_users:
     # excluded_users:
-    # roll_cycle: HOURLY
+    # roll_cycle: FAST_HOURLY
     # block: true
     # max_queue_weight: 268435456 # 256 MiB
     # max_log_size: 17179869184 # 16 GiB
@@ -223,18 +223,20 @@ excluded_users: john, mary
 === roll_cycle
 
 The ``roll_cycle`` defines the frequency with which the audit log segments are rolled.
-Supported values are:
+Supported values include:
 
 - ``MINUTELY``
 - ``FIVE_MINUTELY``
 - ``TEN_MINUTELY``
 - ``TWENTY_MINUTELY``
 - ``HALF_HOURLY``
-- ``HOURLY`` (default)
+- ``HOURLY``
+- ``FAST_HOURLY`` (default)
 - ``TWO_HOURLY``
 - ``FOUR_HOURLY``
 - ``SIX_HOURLY``
 - ``DAILY``
+- ``FAST_DAILY``
 
 For example: ``roll_cycle: DAILY``
 
@@ -408,8 +410,8 @@ Options are:
                   waiting for more records
 -h,--help         display this help message
 -r,--roll_cycle   How often to roll the log file was rolled. May be
-                  necessary for Chronicle to correctly parse file names. (MINUTELY, HOURLY,
-                  DAILY). Default HOURLY.
+                  necessary for Chronicle to correctly parse file names. (FIVE_MINUTELY,
+                  FAST_HOURLY, FAST_DAILY). Default FAST_HOURLY.
 ----
 
 == Example
