@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+import java.util.Collections;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -28,19 +29,31 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.TransactionAlreadyCompletedException;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.StorageService;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class RangeAwareSSTableWriterTest
 {
     public static final String KEYSPACE1 = "Keyspace1";
     public static final String CF_STANDARD = "Standard1";
+    public static final String CF_STCS = "Stcs1";
+    public static final String CF_UCS = "Ucs1";
 
     public static ColumnFamilyStore cfs;
 
@@ -56,7 +69,13 @@ public class RangeAwareSSTableWriterTest
         SchemaLoader.createKeyspace(KEYSPACE1,
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD)
-                                                .partitioner(Murmur3Partitioner.instance));
+                                                .partitioner(Murmur3Partitioner.instance),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STCS)
+                                                .partitioner(Murmur3Partitioner.instance)
+                                                .compaction(CompactionParams.stcs(Collections.emptyMap())),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_UCS)
+                                                .partitioner(Murmur3Partitioner.instance)
+                                                .compaction(CompactionParams.ucs(Collections.emptyMap())));
 
         Keyspace keyspace = Keyspace.open(KEYSPACE1);
         cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
@@ -87,5 +106,44 @@ public class RangeAwareSSTableWriterTest
         assertEquals(cfs.metadata.id, writer.getTableId());
         assertEquals(0L, writer.getBytesWritten());
         assertEquals(0L, writer.getOnDiskBytesWritten());
+    }
+
+    @Test
+    public void testAbortAfterStreamAbortedSizeTiered()
+    {
+        testAbortAfterStreamAborted(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STCS));
+    }
+
+    @Test
+    public void testAbortAfterStreamAbortedUnified()
+    {
+        testAbortAfterStreamAborted(Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_UCS));
+    }
+
+    private static void testAbortAfterStreamAborted(ColumnFamilyStore cfs)
+    {
+        SSTableFlushObserver observer = mock(SSTableFlushObserver.class);
+        Index.Group indexGroup = mock(Index.Group.class);
+        when(indexGroup.getFlushObserver(any(), any(), any())).thenReturn(observer);
+
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        SSTableMultiWriter writer = cfs.getCompactionStrategyManager().createSSTableMultiWriter(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                                                                                                1,
+                                                                                                0,
+                                                                                                null,
+                                                                                                false,
+                                                                                                IntervalSet.empty(),
+                                                                                                0,
+                                                                                                SerializationHeader.makeWithoutStats(cfs.metadata()),
+                                                                                                Collections.singleton(indexGroup),
+                                                                                                txn);
+        writer.append(new RowUpdateBuilder(cfs.metadata(), 0, "key").clustering("c").add("val", "v").build()
+                                                                      .getPartitionUpdate(cfs.metadata()).unfilteredIterator());
+
+        // a failed stream session aborts its transaction while a file is still being received
+        txn.abort();
+
+        assertThat(writer.abort(null)).isInstanceOf(TransactionAlreadyCompletedException.class);
+        verify(observer).abort(any());
     }
 }
