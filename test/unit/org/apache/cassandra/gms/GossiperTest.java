@@ -257,6 +257,19 @@ public class GossiperTest
     }
 
     @Test
+    public void testHasVersion3NodesShouldReturnTrueWhenCustomProviderReportsUnknownVersion()
+    {
+        IClusterVersionProvider cvp = Mockito.mock(IClusterVersionProvider.class);
+        Gossiper g = new Gossiper(false, cvp);
+
+        when(cvp.isUpgradeInProgress()).thenReturn(true);
+        when(cvp.getMinClusterVersion()).thenReturn(new CassandraVersion("4.0.0"));
+        when(cvp.hasNodeWithUnknownVersion()).thenReturn(true);
+        assertThat(g.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0)).isFalse();
+        assertThat(g.hasMajorVersion3OrUnknownNodes()).isTrue();
+    }
+
+    @Test
     public void testHasVersion3NodesShouldReturnTrueWhenNoVersion3NodesDetectedButNotAllVersionsKnown() throws Exception
     {
         Gossiper.instance.start(0);
