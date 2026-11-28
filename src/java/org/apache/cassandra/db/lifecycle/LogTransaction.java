@@ -22,6 +22,9 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -50,6 +53,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.RefCounted;
@@ -114,8 +118,8 @@ final class LogTransaction extends AbstractLogTransaction
     private final Ref<LogTransaction> selfRef;
     // Deleting sstables is tricky because the mmapping might not have been finalized yet,
     // and delete will fail (on Windows) until it is (we only force the unmapping on SUN VMs).
-    // Additionally, we need to make sure to delete the data file first, so on restart the others
-    // will be recognized as GCable.
+    // Additionally, an obsoleted sstable's files are deleted oldest first, so on restart the REMOVE record
+    // still matches the files left.
     protected static final Queue<Runnable> failedDeletions = new ConcurrentLinkedQueue<>();
 
     LogTransaction(OperationType opType, UUID uuid)
@@ -188,7 +192,7 @@ final class LogTransaction extends AbstractLogTransaction
                 if (txnFile.contains(Type.REMOVE, reader, logRecord))
                     throw new IllegalArgumentException();
 
-                return new SSTableTidier(reader, true, this, tracker);
+                return new SSTableTidier(reader, logRecord.files, true, this, tracker);
             }
 
             txnFile.addRecord(logRecord);
@@ -196,7 +200,7 @@ final class LogTransaction extends AbstractLogTransaction
             if (tracker != null)
                 tracker.notifyDeleting(reader);
 
-            return new SSTableTidier(reader, false, this, tracker);
+            return new SSTableTidier(reader, logRecord.files, false, this, tracker);
         }
     }
 
@@ -358,6 +362,7 @@ final class LogTransaction extends AbstractLogTransaction
     {
         // must not retain a reference to the SSTableReader, else leak detection cannot kick in
         private final Descriptor desc;
+        private final List<File> files;
         private final long sizeOnDisk;
         private final boolean wasNew;
         private final Object lock;
@@ -365,9 +370,10 @@ final class LogTransaction extends AbstractLogTransaction
         private final boolean onlineTxn;
         private final Counter totalDiskSpaceUsed;
 
-        public SSTableTidier(SSTableReader referent, boolean wasNew, LogTransaction parent, Tracker tracker)
+        public SSTableTidier(SSTableReader referent, List<File> files, boolean wasNew, LogTransaction parent, Tracker tracker)
         {
             this.desc = referent.descriptor;
+            this.files = files;
             this.sizeOnDisk = referent.bytesOnDisk();
             this.wasNew = wasNew;
             this.lock = parent.lock;
@@ -395,24 +401,22 @@ final class LogTransaction extends AbstractLogTransaction
             {
                 try
                 {
-                    // If we can't successfully delete the DATA component, set the task to be retried later: see TransactionTidier
-                    File datafile = desc.fileFor(Component.DATA);
-
+                    // If we can't successfully delete all files, set the task to be retried later: see TransactionTidier
                     if (logger.isTraceEnabled())
                         logger.trace("Tidier running for old sstable {}", desc.baseFileUri());
 
-                    if (datafile.exists())
-                        delete(datafile);
-                    else if (!wasNew)
+                    if (!desc.fileFor(Component.DATA).exists() && !wasNew)
                         logger.error("SSTableTidier ran with no existing data file for an sstable that was not new");
 
-                    // let the remainder be cleaned up by delete
+                    // the REMOVE record covers all these files, custom components such as index files included
+                    deleteOldestFirst(files);
                     SSTable.delete(desc, SSTable.discoverComponentsFor(desc));
                 }
                 catch (Throwable t)
                 {
-                    logger.error("Failed deletion for {}, we'll retry after GC and on server restart", desc);
+                    logger.error("Failed deletion for {}, we'll retry after GC and on server restart", desc, t);
                     failedDeletions.add(this::commit);
+                    JVMStabilityInspector.inspectThrowable(t);
                     return;
                 }
 
@@ -437,6 +441,20 @@ final class LogTransaction extends AbstractLogTransaction
         }
     }
 
+
+    // oldest first, so after a partial delete the newest remaining file still matches the REMOVE record
+    @VisibleForTesting
+    static void deleteOldestFirst(List<File> files)
+    {
+        Map<File, Long> lastModified = new HashMap<>();
+        for (File file : files)
+            lastModified.put(file, file.lastModified());
+        List<File> oldestFirst = new ArrayList<>(files);
+        oldestFirst.sort(Comparator.comparingLong(lastModified::get));
+
+        for (File file : oldestFirst)
+            file.deleteIfExists();
+    }
 
     static void rescheduleFailedDeletions()
     {
