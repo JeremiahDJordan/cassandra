@@ -66,6 +66,7 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tools.SSTableExport;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -189,6 +190,42 @@ public class DropUDTWithRestartTest extends TestBaseImpl
             for (String table : data0.keySet())
                 node.forceCompact(KS, table);
             assertThat(selectData(node)).isEqualTo(data0);
+        }
+    }
+
+    @Test
+    public void replayCommitLogWithDroppedColumnAfterMetadataSnapshotTest() throws Throwable
+    {
+        try (Cluster cluster = startCluster())
+        {
+            // the writes to the dropped columns are only in the commit log, and the node loads the dropped column
+            // records from a cluster metadata snapshot
+            IInvokableInstance node = cluster.get(1);
+            node.executeInternal("CREATE KEYSPACE " + KS + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            createTables(node);
+            List<Path> dataDirs = getDataDirectories(node);
+
+            cluster.disableAutoCompaction(KS);
+            blockFlushing(dataDirs);
+            insertData(node, 0, true);
+            try
+            {
+                dropComplexColumn(node);
+            }
+            finally
+            {
+                unblockFlushing(dataDirs);
+            }
+            Map<String, List<List<Object>>> data = selectData(node);
+            String droppedColumnsQuery = "SELECT table_name, column_name, type FROM system_schema.dropped_columns WHERE keyspace_name = ?";
+            Object[][] droppedColumns = node.executeInternal(droppedColumnsQuery, KS);
+
+            node.runOnInstance(() -> ClusterMetadataService.instance().triggerSnapshot());
+            node.shutdown(true).get(10, TimeUnit.SECONDS);
+            node.startup();
+
+            assertThat(selectData(node)).isEqualTo(data);
+            assertRows(node.executeInternal(droppedColumnsQuery, KS), droppedColumns);
         }
     }
 
