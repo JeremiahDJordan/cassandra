@@ -93,7 +93,9 @@ public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
                                                     "repair_type_overrides",
                                                     ImmutableMap.of(AutoRepairConfig.RepairType.FULL.getConfigName(),
                                                                     ImmutableMap.of(
-                                                                    "initial_scheduler_delay", "5s",
+                                                                    // the first round plans its repairs once
+                                                                    // the test's tables are written and flushed
+                                                                    "initial_scheduler_delay", "30s",
                                                                     "enabled", "true",
                                                                     "parallel_repair_count", "1",
                                                                     // Allow parallel replica repair to allow replicas
