@@ -329,6 +329,13 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 {
     private static final Logger logger = LoggerFactory.getLogger(EndpointStateSerializer.class);
 
+    // Apache Cassandra 4.0 has SSTABLE_VERSIONS right after STATUS_WITH_PORT, then X1..X10, and no DISK_USAGE or
+    // INDEX_STATUS. Those two go in its X8 and X9, which it relays without reading.
+    private static final int APACHE_40_SSTABLE_VERSIONS = 18;
+    private static final int APACHE_40_X1 = 19;
+    private static final int APACHE_40_DISK_USAGE = APACHE_40_X1 + 7;
+    private static final int APACHE_40_INDEX_STATUS = APACHE_40_X1 + 8;
+
     public void serialize(EndpointState epState, DataOutputPlus out, int version) throws IOException
     {
         /* serialize the HeartBeatState */
@@ -384,7 +391,58 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 filteredStates.addAll(filterOutgoingState(state, version).entrySet());
             return filteredStates;
         }
+        if (version == MessagingService.VERSION_40)
+        {
+            Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+            for (Map.Entry<ApplicationState, VersionedValue> state : states)
+            {
+                ApplicationState apacheState = toApache40State(state.getKey());
+                if (apacheState != null)
+                    filteredStates.add(Map.entry(apacheState, state.getValue()));
+            }
+            return filteredStates;
+        }
         return states;
+    }
+
+    @Nullable
+    private static ApplicationState toApache40State(ApplicationState state)
+    {
+        switch (state)
+        {
+            case SSTABLE_VERSIONS:
+                return Gossiper.STATES[APACHE_40_SSTABLE_VERSIONS];
+            case DISK_USAGE:
+                return Gossiper.STATES[APACHE_40_DISK_USAGE];
+            case INDEX_STATUS:
+                return Gossiper.STATES[APACHE_40_INDEX_STATUS];
+            case X8:
+            case X9:
+                return null;
+            default:
+                if (state.ordinal() < ApplicationState.X1.ordinal())
+                    return state;
+                return Gossiper.STATES[APACHE_40_X1 + state.ordinal() - ApplicationState.X1.ordinal()];
+        }
+    }
+
+    @Nullable
+    private static ApplicationState fromApache40State(ApplicationState state)
+    {
+        int ordinal = state.ordinal();
+        if (ordinal < APACHE_40_SSTABLE_VERSIONS)
+            return state;
+        switch (ordinal)
+        {
+            case APACHE_40_SSTABLE_VERSIONS:
+                return ApplicationState.SSTABLE_VERSIONS;
+            case APACHE_40_DISK_USAGE:
+                return ApplicationState.DISK_USAGE;
+            case APACHE_40_INDEX_STATUS:
+                return ApplicationState.INDEX_STATUS;
+        }
+        int x = ApplicationState.X1.ordinal() + ordinal - APACHE_40_X1;
+        return x < Gossiper.STATES.length ? Gossiper.STATES[x] : null;
     }
 
     private static Map<ApplicationState, VersionedValue> filterOutgoingState(Map.Entry<ApplicationState, VersionedValue> state, int version)
@@ -481,6 +539,17 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                     default:
                         filteredStates.put(state.getKey(), vv);
                 }
+            }
+            return filteredStates;
+        }
+        if (version == MessagingService.VERSION_40)
+        {
+            Map<ApplicationState, VersionedValue> filteredStates = new EnumMap<>(ApplicationState.class);
+            for (Map.Entry<ApplicationState, VersionedValue> state : states.entrySet())
+            {
+                ApplicationState localState = fromApache40State(state.getKey());
+                if (localState != null)
+                    filteredStates.put(localState, state.getValue());
             }
             return filteredStates;
         }
