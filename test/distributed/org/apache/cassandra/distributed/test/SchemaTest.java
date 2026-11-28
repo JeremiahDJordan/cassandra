@@ -18,6 +18,11 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
@@ -25,20 +30,37 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
+import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.StorageService;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionFactory;
 
 import static java.time.Duration.ofSeconds;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -183,6 +205,96 @@ public class SchemaTest extends TestBaseImpl
             assertTrue(checkTablesPropagated(cluster.get(1), true, false));
             assertTrue(checkTablesPropagated(cluster.get(2), true, false));
         }
+    }
+
+    @Test
+    public void invalidMultiTableChangeFromPeer() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2).withConfig(cfg -> cfg.with(Feature.GOSSIP, Feature.NETWORK)).start()))
+        {
+            cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE_ONE));
+            cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE_TWO));
+            IInvokableInstance node2 = cluster.get(2);
+            String before = schemaState(node2);
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains("Column mismatch"));
+
+            // in a push
+            long mark = node2.logs().mark();
+            cluster.get(1).runOnInstance(() -> {
+                Collection<Mutation> mutations = incompatibleChange();
+                for (InetAddressAndPort peer : Gossiper.instance.getLiveMembers())
+                {
+                    if (!peer.equals(getBroadcastAddressAndPort()))
+                        MessagingService.instance().send(Message.out(Verb.SCHEMA_PUSH_REQ, mutations), peer);
+                }
+            });
+            node2.logs().watchFor(mark, "Column mismatch");
+            assertEquals(before, schemaState(node2));
+
+            // in a pull from a peer that has the change in its rows
+            mark = node2.logs().mark();
+            cluster.get(1).runOnInstance(() -> {
+                incompatibleChange().forEach(Mutation::apply);
+                Gossiper.instance.addLocalApplicationState(ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(UUID.randomUUID()));
+            });
+            node2.logs().watchFor(mark, "Unable to merge schema from");
+            assertEquals(before, schemaState(node2));
+
+            // in a pull that replaces the local schema
+            Assertions.assertThatThrownBy(() -> node2.runOnInstance(() -> Schema.instance.resetLocalSchema()))
+                      .hasMessageContaining("the schema received from other nodes can't be applied");
+            assertEquals(before, schemaState(node2));
+
+            // a valid change is then applied
+            cluster.coordinator(1).execute(String.format("CREATE TABLE %s.tbl_three (pk int PRIMARY KEY)", KEYSPACE), ConsistencyLevel.ONE);
+            await(30).until(() -> node2.callOnInstance(() -> Schema.instance.getTableMetadata(KEYSPACE, "tbl_three") != null));
+        }
+    }
+
+    private static Collection<Mutation> incompatibleChange()
+    {
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+        TableMetadata one = keyspace.getTableOrViewNullable(TABLE_ONE);
+        TableMetadata two = keyspace.getTableOrViewNullable(TABLE_TWO);
+        TableMetadata oneAltered = one.unbuild().addRegularColumn("w", Int32Type.instance).build();
+        // the second table's column changes to a type it can't load over the current one
+        TableMetadata twoIncompatible = TableMetadata.builder(KEYSPACE, TABLE_TWO, two.id)
+                                                     .params(two.params)
+                                                     .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                     .addRegularColumn("v", UTF8Type.instance)
+                                                     .build();
+        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(oneAltered, twoIncompatible)));
+    }
+
+    /**
+     * The schema version, the digest of the schema rows, and the columns of the tables in the rows, the keyspace
+     * metadata, the keyspace instance and the table references.
+     */
+    private static String schemaState(IInvokableInstance instance)
+    {
+        return instance.callOnInstance(() -> {
+            List<String> state = new ArrayList<>();
+            state.add(Schema.instance.getVersion().toString());
+            state.add(SchemaTestUtil.calculateSchemaDigest().toString());
+            for (KeyspaceMetadata keyspace : Arrays.asList(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE),
+                                                           Schema.instance.getKeyspaceMetadata(KEYSPACE),
+                                                           Keyspace.open(KEYSPACE).getMetadata()))
+                state.add(columns(keyspace.tables));
+            state.add(columns(Arrays.asList(Schema.instance.getTableMetadata(KEYSPACE, TABLE_ONE),
+                                            Schema.instance.getTableMetadata(KEYSPACE, TABLE_TWO))));
+            return state.toString();
+        });
+    }
+
+    private static String columns(Iterable<TableMetadata> tables)
+    {
+        StringBuilder columns = new StringBuilder();
+        for (TableMetadata table : tables)
+        {
+            for (ColumnMetadata column : table.columns())
+                columns.append(table.name).append('.').append(column.name).append(' ').append(column.type.asCQL3Type()).append(';');
+        }
+        return columns.toString();
     }
 
     private static ConditionFactory await(int seconds)
