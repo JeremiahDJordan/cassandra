@@ -763,6 +763,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         // whether the second phase can return rows of the partition that aren't counted, which, with a per-partition
         // limit, take the place of the rows after them
         private boolean mayHaveUncountedRows;
+        // whether a row of the partition is counted
+        private boolean hasCountedRows;
 
         private CompleteRows(DataLimits.Counter counter)
         {
@@ -781,6 +783,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             staticRow = Rows.EMPTY_STATIC_ROW;
             mayHaveRows = false;
             mayHaveUncountedRows = false;
+            hasCountedRows = false;
             if (!counter.isDone())
                 counter.countPartitionStart(key);
         }
@@ -829,7 +832,14 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
             Row row = purge(merged);
             if (row != null && isKept(row))
+            {
+                // when the read counts bytes as Apache 6.0 does, the static row's bytes are counted with the first row
+                // of the partition, as the second phase does (see DataLimits.Counter#countStaticRow)
+                if (!hasCountedRows && !staticRow.isEmpty())
+                    counter.countStaticRow(staticRow);
+                hasCountedRows = true;
                 counter.countRow(row);
+            }
         }
 
         // Merged rows with no live data don't count for the limit, as the second phase purges them
