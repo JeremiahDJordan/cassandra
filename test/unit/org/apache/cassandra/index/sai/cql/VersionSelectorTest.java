@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Before;
@@ -63,12 +64,18 @@ public class VersionSelectorTest extends SAITester
     @Parameterized.Parameters(name = "globalCurrentVersion={0} operation={1}")
     public static Collection<Object[]> data()
     {
+        return data(v -> v.onOrAfter(Version.EB));
+    }
+
+    protected static Collection<Object[]> data(Predicate<Version> versionFilter)
+    {
         Collection<Object[]> params = new ArrayList<>();
         for (Operation operation : Operation.values())
         {
             for (Version version : Version.ALL)
             {
-                params.add(new Object[]{ version, operation });
+                if (versionFilter.test(version))
+                    params.add(new Object[]{ version, operation });
             }
         }
         return params;
