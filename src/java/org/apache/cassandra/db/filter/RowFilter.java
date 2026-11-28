@@ -1300,6 +1300,15 @@ public class RowFilter
         return false;
     }
 
+    public boolean hasInExpression()
+    {
+        for (Expression e : expressions())
+            if (e.operator() == Operator.IN)
+                return true;
+
+        return false;
+    }
+
     public boolean hasStaticExpression()
     {
         Boolean cached = hasStaticExpression;

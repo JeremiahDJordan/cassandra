@@ -219,6 +219,13 @@ public abstract class ReadCommand extends AbstractReadQuery
     private boolean strictFilteringRequired;
 
     /**
+     * The messaging version this command was received at, or 0 if it wasn't received from another node. Coordinators
+     * on the Apache Cassandra versions don't send {@link #NON_STRICT_FILTERING_PARAM} (see
+     * {@link ReadCommandVerbHandler}). This isn't serialized.
+     */
+    private int receivedAtVersion;
+
+    /**
      * Whether this replica must not return static candidates (see {@link #returnsStaticCandidates()}), because the
      * coordinator doesn't ask for them. This isn't serialized: commands received from other nodes have it until
      * {@link ReadCommandVerbHandler} finds that their coordinator asks for them.
@@ -436,6 +443,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     public boolean isStrictFilteringRequired()
     {
         return strictFilteringRequired;
+    }
+
+    /**
+     * @return the messaging version this command was received at, or 0 if it wasn't received from another node
+     */
+    public int receivedAtVersion()
+    {
+        return receivedAtVersion;
     }
 
     /**
@@ -2127,6 +2142,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                            columnFilter, rowFilter, limits, indexQueryPlan);
             // the filter can't say whether its coordinator lets replicas relax it, see ReadCommandVerbHandler
             command.requireStrictFiltering();
+            command.receivedAtVersion = version;
             command.withholdStaticCandidates();
             command.missingIndex = missingIndex;
             return command;

@@ -213,13 +213,25 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
     }
 
     /**
-     * Whether the coordinator of a read whose row filter isn't strict asks the replicas to relax it with
-     * {@link ReadCommand#NON_STRICT_FILTERING_PARAM}, because it filters the reconciled rows (CASSANDRA-19018). Other
-     * coordinators, including Apache Cassandra's, don't send the parameter and get strict filtering.
+     * Whether the coordinator of a read whose row filter isn't strict asks the replicas to relax it, because it filters
+     * the reconciled rows (CASSANDRA-19018): with {@link ReadCommand#NON_STRICT_FILTERING_PARAM}, or, from the
+     * coordinators on the Apache Cassandra versions, which don't send it, by sending a read they filter that way.
+     * Coordinators on {@link MessagingService#VERSION_60} filter the reconciled rows of every read that needs
+     * reconciliation, and those on {@link MessagingService#VERSION_50} of their range reads, which carry every SAI query
+     * they count as non-strict. Their single-partition reads stay strict: those of the queries they count as strict
+     * return a replica's rows unfiltered when the digests of the replica responses match, and the others, that fetch
+     * more rows of a partition after a short read of a range read, can't be told apart from them. So do their range
+     * reads with an IN, which they never relax, and whose reconciled rows they don't check against the IN when another
+     * restriction uses an index with an analyzer. Other coordinators that don't send the parameter get strict filtering.
      */
     @VisibleForTesting
     static boolean coordinatorAsksForNonStrictFiltering(Message<ReadCommand> message)
     {
+        int version = message.payload.receivedAtVersion();
+        if (version == MessagingService.VERSION_60)
+            return true;
+        if (version == MessagingService.VERSION_50)
+            return message.payload instanceof PartitionRangeReadCommand && !message.payload.rowFilter().hasInExpression();
         Map<String, byte[]> customParams = message.header.customParams();
         return customParams != null && customParams.containsKey(ReadCommand.NON_STRICT_FILTERING_PARAM);
     }
