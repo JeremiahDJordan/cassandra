@@ -257,7 +257,7 @@ abstract public class VectorCompactionTest extends VectorTester
     public void testOneToManyCompactionTooManyHoles()
     {
         int sstables = 2;
-        testOneToManyCompactionInternal(10, sstables);
+        testOneToManyCompactionHolesInternal(10, sstables);
         testOneToManyCompactionHolesInternal(MIN_PQ_ROWS, sstables);
     }
 
