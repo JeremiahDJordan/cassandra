@@ -18,15 +18,24 @@
 
 package org.apache.cassandra.nodes;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
 import org.junit.Before;
@@ -37,12 +46,15 @@ import org.mockito.ArgumentCaptor;
 import org.apache.cassandra.locator.InetAddressAndPort;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -242,6 +254,86 @@ public class NodesTest
         verify(persistence).savePeer(argThat(info -> info.getHostId().equals(newHostId)));
 
         checkLiveObject(r, () -> nodes.getPeers().get(addr1), newHostId);
+    }
+
+    @Test
+    public void concurrentPeerUpdatesPersistTheAppliedOne() throws Exception
+    {
+        CountDownLatch copied = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CompletableFuture<IPeerInfo> waiting = CompletableFuture.supplyAsync(() -> nodes.getPeers().update(addr1, current -> {
+            copied.countDown();
+            Uninterruptibles.awaitUninterruptibly(resume, 10, TimeUnit.SECONDS);
+            return current.setHostId(id1);
+        }, false, false));
+        // an update of the same peer that also sets the host id the waiting one sets
+        CompletableFuture<IPeerInfo> other = new CompletableFuture<>();
+        Thread otherThread = new Thread(() -> {
+            try
+            {
+                other.complete(nodes.getPeers().update(addr1, current -> current.setHostId(id1).setDataCenter("dc1"), false, false));
+            }
+            catch (Throwable t)
+            {
+                other.completeExceptionally(t);
+            }
+        });
+        try
+        {
+            assertThat(copied.await(10, TimeUnit.SECONDS)).isTrue();
+            otherThread.start();
+            // the other update either completes, where the map doesn't hold the peer while an update of it runs, or
+            // waits on the map's lock for the peer
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!other.isDone() && !waitsOnMapLock(otherThread))
+            {
+                assertThat(System.nanoTime() - deadline).isNegative();
+                Thread.sleep(10);
+            }
+        }
+        finally
+        {
+            resume.countDown();
+        }
+        waiting.get(10, TimeUnit.SECONDS);
+        other.get(10, TimeUnit.SECONDS);
+
+        verify(executor, times(2)).submit(any(Runnable.class));
+        taskCaptor.getAllValues().forEach(Runnable::run);
+        ArgumentCaptor<PeerInfo> saved = ArgumentCaptor.forClass(PeerInfo.class);
+        verify(persistence, times(2)).savePeer(saved.capture());
+        assertThat(nodes.getPeers().get(addr1).getDataCenter()).isEqualTo("dc1");
+        assertThat(saved.getValue().getDataCenter()).isEqualTo("dc1");
+    }
+
+    private static boolean waitsOnMapLock(Thread thread)
+    {
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
+        return info != null
+               && info.getThreadState() == Thread.State.BLOCKED
+               && info.getLockName() != null
+               && info.getLockName().startsWith(ConcurrentHashMap.class.getName());
+    }
+
+    @Test
+    public void persistenceFailureReachesTheWaitingCaller()
+    {
+        INodesPersistence failing = mock(INodesPersistence.class);
+        doThrow(new RuntimeException("save failed")).when(failing).savePeer(any());
+        doThrow(new RuntimeException("delete failed")).when(failing).deletePeer(any());
+        ExecutorService sequential = Executors.newSingleThreadExecutor();
+        try
+        {
+            Nodes failingNodes = new Nodes(failing, sequential);
+            assertThatThrownBy(() -> failingNodes.getPeers().updateAndAwaitPersistence(addr1, current -> current.setHostId(id1), false))
+                .hasMessageContaining("save failed");
+            assertThatThrownBy(() -> failingNodes.getPeers().removeAndAwaitPersistence(addr1, true))
+                .hasMessageContaining("delete failed");
+        }
+        finally
+        {
+            sequential.shutdownNow();
+        }
     }
 
     @Test

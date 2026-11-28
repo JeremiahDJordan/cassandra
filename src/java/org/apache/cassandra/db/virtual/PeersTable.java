@@ -19,21 +19,22 @@
 package org.apache.cassandra.db.virtual;
 
 import java.util.HashSet;
-import java.util.Set;
+import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.cql3.QueryProcessor;
-import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.dht.LocalPartitioner;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
@@ -42,11 +43,8 @@ import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
-
-import static org.apache.cassandra.db.SystemKeyspace.LEGACY_PEERS;
-import static org.apache.cassandra.db.SystemKeyspace.PEERS_V2;
-import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 
 public class PeersTable extends AbstractVirtualTable
 {
@@ -114,33 +112,16 @@ public class PeersTable extends AbstractVirtualTable
         return result;
     }
 
-    private static String peers_v2_query = "INSERT INTO %s.%s ("
-                                            + "peer, peer_port, "
-                                            + "preferred_ip, preferred_port, "
-                                            + "native_address, native_port, "
-                                            + "data_center, rack, "
-                                            + "host_id, "
-                                            + "release_version, "
-                                            + "schema_version,"
-                                            + "tokens) " +
-                                            "VALUES " +
-                                            "(?,?,?,?,?,?,?,?,?,?,?,?)";
-
-    private static String legacy_peers_query = "INSERT INTO %s.%s ("
-                                               + "peer, preferred_ip, rpc_address, "
-                                               + "data_center, rack, "
-                                               + "host_id, "
-                                               + "release_version, "
-                                               + "schema_version,"
-                                               + "tokens) " +
-                                               "VALUES " +
-                                               "(?,?,?,?,?,?,?,?,?)";
-
-    private static String peers_delete_query = "DELETE FROM %s.%s WHERE peer=? and peer_port=?";
-    private static String legacy_peers_delete_query = "DELETE FROM %s.%s WHERE peer=?";
-
     private static final Logger logger = LoggerFactory.getLogger(PeersTable.class);
     public static void updateLegacyPeerTable(NodeId nodeId, ClusterMetadata prev, ClusterMetadata next)
+    {
+        updateLegacyPeerTable(nodeId, prev, next, false);
+    }
+
+    /**
+     * @param force save the peer even if Nodes holds the same values, for rows changed behind Nodes
+     */
+    public static void updateLegacyPeerTable(NodeId nodeId, ClusterMetadata prev, ClusterMetadata next, boolean force)
     {
         if (nodeId.equals(next.directory.peerId(FBUtilities.getBroadcastAddressAndPort())))
             return;
@@ -164,33 +145,29 @@ public class PeersTable extends AbstractVirtualTable
                 removeFromSystemPeersTables(oldAddresses.broadcastAddress);
 
             Location location = next.directory.location(nodeId);
-
-            Set<String> tokens = SystemKeyspace.tokensAsSet(next.tokenMap.tokens(nodeId));
-            QueryProcessor.executeInternal(String.format(peers_v2_query, SYSTEM_KEYSPACE_NAME, PEERS_V2),
-                                           addresses.broadcastAddress.getAddress(), addresses.broadcastAddress.getPort(),
-                                           addresses.broadcastAddress.getAddress(), addresses.broadcastAddress.getPort(),
-                                           addresses.nativeAddress.getAddress(), addresses.nativeAddress.getPort(),
-                                           location.datacenter, location.rack,
-                                           StorageService.hostId(next, nodeId),
-                                           next.directory.version(nodeId).cassandraVersion.toString(),
-                                           next.schema.getVersion(),
-                                           tokens);
-
-            QueryProcessor.executeInternal(String.format(legacy_peers_query, SYSTEM_KEYSPACE_NAME, LEGACY_PEERS),
-                                           addresses.broadcastAddress.getAddress(), addresses.broadcastAddress.getAddress(), addresses.nativeAddress.getAddress(),
-                                           location.datacenter, location.rack,
-                                           StorageService.hostId(next, nodeId),
-                                           next.directory.version(nodeId).cassandraVersion.toString(),
-                                           next.schema.getVersion(),
-                                           tokens);
+            UUID hostId = StorageService.hostId(next, nodeId);
+            CassandraVersion releaseVersion = next.directory.version(nodeId).cassandraVersion;
+            UUID schemaVersion = next.schema.getVersion();
+            List<Token> tokens = next.tokenMap.tokens(nodeId);
+            // Nodes saves whole rows, so the peer's rows are written through it, not with CQL. A preferred address a
+            // reconnecting snitch chose stays. No sync: the rows only need to be readable once this returns.
+            Nodes.peers().updateAndAwaitPersistence(addresses.broadcastAddress, info -> {
+                if (info.getPreferredAddressAndPort() == null)
+                    info.setPreferredAddressAndPort(addresses.broadcastAddress);
+                return info.setNativeTransportAddressAndPort(addresses.nativeAddress)
+                           .setDataCenter(location.datacenter)
+                           .setRack(location.rack)
+                           .setHostId(hostId)
+                           .setReleaseVersion(releaseVersion)
+                           .setSchemaVersion(schemaVersion)
+                           .setTokens(tokens);
+            }, force);
         }
     }
 
     public static void removeFromSystemPeersTables(InetAddressAndPort addr)
     {
         logger.debug("Purging {} from system.peers_v2 table", addr);
-        SystemKeyspace.removeEndpoint(addr);
-        QueryProcessor.executeInternal(String.format(peers_delete_query, SYSTEM_KEYSPACE_NAME, PEERS_V2), addr.getAddress(), addr.getPort());
-        QueryProcessor.executeInternal(String.format(legacy_peers_delete_query, SYSTEM_KEYSPACE_NAME, LEGACY_PEERS), addr.getAddress());
+        Nodes.peers().removeAndAwaitPersistence(addr, true);
     }
 }
