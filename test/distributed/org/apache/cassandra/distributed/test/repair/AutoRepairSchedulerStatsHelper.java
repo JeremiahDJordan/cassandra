@@ -41,6 +41,7 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.metrics.AutoRepairMetrics;
@@ -50,7 +51,6 @@ import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.AutoRepairService;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.schema.SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -65,6 +65,7 @@ import static org.junit.Assert.assertNotNull;
 public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
 {
     private static Cluster cluster;
+    private static WithProperties properties;
     static SimpleDateFormat sdf;
     private static final String KEYSPACE1 = "ks1";
     private static final String KEYSPACE2 = "ks2";
@@ -79,13 +80,13 @@ public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
         sdf = new SimpleDateFormat(pattern);
         sdf.setLenient(false);
         CassandraRelevantProperties.SYSTEM_DISTRIBUTED_DEFAULT_RF.setInt(1);
+        // the test disables auto-repair through the auto_repair table params, which the schema tables of the modes
+        // before 6.0 store only with this property
+        properties = new WithProperties().set(CassandraRelevantProperties.AUTOREPAIR_ENABLE, true);
         cluster = Cluster.build(1)
                          .withTokenCount(numTokens)
                          .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(1, numTokens))
-                         // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_1, the
-                         // test default, and the test disables auto-repair through the auto_repair table params
                          .withConfig(config -> config
-                                               .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.toString())
                                                .set("num_tokens", numTokens)
                                                .set("auto_repair",
                                                     ImmutableMap.of(
@@ -119,7 +120,14 @@ public class AutoRepairSchedulerStatsHelper extends TestBaseImpl
 
     public static void tearDown()
     {
-        cluster.close();
+        try
+        {
+            cluster.close();
+        }
+        finally
+        {
+            properties.close();
+        }
     }
 
     public static void testSchedulerStats() throws ParseException
