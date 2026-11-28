@@ -35,6 +35,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 
 import org.apache.cassandra.ServerTestUtils.ResettableClusterMetadataService;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.CreateKeyspaceStatement;
@@ -853,6 +854,17 @@ public class ClusterMetadataTestHelper
                 }
             }
         };
+    }
+
+    /**
+     * Waits until the listener of the committed cluster metadata changes has applied them to gossip and the known
+     * peers. The log follower notifies it after a commit returns, and it applies peer changes on
+     * {@link ScheduledExecutors#optionalTasks}.
+     */
+    public static void awaitLegacyStateListener()
+    {
+        ClusterMetadataService.instance().log().waitForHighestConsecutive();
+        FBUtilities.waitOnFuture(ScheduledExecutors.optionalTasks.submit(() -> {}));
     }
 
     public static void addEndpoint(int i)

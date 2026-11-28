@@ -28,6 +28,7 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.virtual.PeersTable;
@@ -38,6 +39,7 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
@@ -62,10 +64,6 @@ public final class SystemPeersValidator
                                                                       SchemaConstants.SYSTEM_KEYSPACE_NAME, PEERS_V2);
     private static final String SELECT_PEERS_QUERY = String.format("SELECT * FROM %s.%s",
                                                                     SchemaConstants.SYSTEM_KEYSPACE_NAME, LEGACY_PEERS);
-    private static final String DELETE_PEERS_V2_QUERY = String.format("DELETE FROM %s.%s WHERE peer = ? AND peer_port = ?",
-                                                                     SchemaConstants.SYSTEM_KEYSPACE_NAME, PEERS_V2);
-    private static final String DELETE_PEERS_QUERY = String.format("DELETE FROM %s.%s WHERE peer = ?",
-                                                                   SchemaConstants.SYSTEM_KEYSPACE_NAME, LEGACY_PEERS);
 
     public static void validateAndRepair(ClusterMetadata metadata)
     {
@@ -75,31 +73,41 @@ public final class SystemPeersValidator
         Map<InetAddress, UntypedResultSet.Row> peersRows = getPeersRows();
 
         Map<InetAddressAndPort, NodeId> knownEndpoints = new HashMap<>();
-        Set<InetAddress> knownAddresses = new HashSet<>();
         InetAddressAndPort localEndpoint = FBUtilities.getBroadcastAddressAndPort();
         for (InetAddressAndPort endpoint : metadata.directory.allJoinedEndpoints())
         {
-            if (endpoint.equals(localEndpoint))
-                continue;
-            knownEndpoints.put(endpoint, metadata.directory.peerId(endpoint));
-            knownAddresses.add(endpoint.getAddress());
+            if (!endpoint.equals(localEndpoint))
+                knownEndpoints.put(endpoint, metadata.directory.peerId(endpoint));
+        }
+
+        // gossip keeps rows for peers that haven't joined yet, so a row is stale only when no registered node that
+        // hasn't left is at its address
+        Set<InetAddressAndPort> liveEndpoints = new HashSet<>();
+        Set<InetAddress> liveAddresses = new HashSet<>();
+        for (InetAddressAndPort endpoint : metadata.directory.allAddresses())
+        {
+            if (!endpoint.equals(localEndpoint) && metadata.directory.peerState(endpoint) != NodeState.LEFT)
+            {
+                liveEndpoints.add(endpoint);
+                liveAddresses.add(endpoint.getAddress());
+            }
         }
 
         for (InetAddressAndPort endpoint : peersV2Rows.keySet())
         {
-            if (!knownEndpoints.containsKey(endpoint))
+            if (!liveEndpoints.contains(endpoint))
             {
                 logger.info("Removing stale peer {} from system.{}", endpoint, PEERS_V2);
-                executeInternal(DELETE_PEERS_V2_QUERY, endpoint.getAddress(), endpoint.getPort());
+                PeersTable.removeFromSystemPeersTables(endpoint);
             }
         }
 
         for (InetAddress address : peersRows.keySet())
         {
-            if (!knownAddresses.contains(address))
+            if (!liveAddresses.contains(address))
             {
                 logger.info("Removing stale peer {} from system.{}", address, LEGACY_PEERS);
-                executeInternal(DELETE_PEERS_QUERY, address);
+                PeersTable.removeFromSystemPeersTables(InetAddressAndPort.getByAddressOverrideDefaults(address, DatabaseDescriptor.getStoragePort()));
             }
         }
 
@@ -114,7 +122,7 @@ public final class SystemPeersValidator
             boolean peersNeedsRepair = needsRepair(peersRow, endpoint, LEGACY_PEERS, nodeId, metadata);
 
             if (peersV2NeedsRepair || peersNeedsRepair)
-                PeersTable.updateLegacyPeerTable(nodeId, metadata, metadata);
+                PeersTable.updateLegacyPeerTable(nodeId, metadata, metadata, true);
         }
     }
 
@@ -141,7 +149,7 @@ public final class SystemPeersValidator
     {
         NodeAddresses addresses = metadata.directory.getNodeAddresses(nodeId);
         return commonColumnsAreEquivalent(row, nodeId, addresses, metadata)
-               && row.has("preferred_port") && row.getInt("preferred_port") == addresses.broadcastAddress.getPort()
+               && row.has("preferred_port") && row.getInt("preferred_port") == SystemKeyspace.getPreferredIP(addresses.broadcastAddress).getPort()
                && row.has("native_port") && row.getInt("native_port") == addresses.nativeAddress.getPort();
     }
 
@@ -159,7 +167,7 @@ public final class SystemPeersValidator
         String nativeAddressColumn = row.has("native_address") ? "native_address" : "rpc_address";
 
         // Check existence first because row.getXXX can NPE if the column is not present
-        return row.has("preferred_ip") && Objects.equals(row.getInetAddress("preferred_ip"), addresses.broadcastAddress.getAddress())
+        return row.has("preferred_ip") && Objects.equals(row.getInetAddress("preferred_ip"), SystemKeyspace.getPreferredIP(addresses.broadcastAddress).getAddress())
                && row.has(nativeAddressColumn) && Objects.equals(row.getInetAddress(nativeAddressColumn), addresses.nativeAddress.getAddress())
                && row.has("data_center") && Objects.equals(row.getString("data_center"), location.datacenter)
                && row.has("rack") && Objects.equals(row.getString("rack"), location.rack)

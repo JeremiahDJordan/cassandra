@@ -30,10 +30,12 @@ import org.junit.Test;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.virtual.PeersTable;
 import org.apache.cassandra.distributed.test.log.CMSTestBase;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.harry.model.TokenPlacementModel;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -64,6 +66,7 @@ public class SystemPeersValidatorTest
     @Before
     public void before() throws Exception
     {
+        Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
         ClusterMetadataService.unsetInstance();
         sut = new CMSTestBase.CMSSut(AtomicLongBackedProcessor::new, false,
                                      new TokenPlacementModel.SimpleReplicationFactor(3));
@@ -203,6 +206,65 @@ public class SystemPeersValidatorTest
     }
 
     @Test
+    public void testPeerSavedThroughNodesKeepsItsRows()
+    {
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+
+        // a change of one of the peer's gossip states saves its whole row through Nodes
+        NodeAddresses addresses = ClusterMetadata.current().directory.getNodeAddresses(ClusterMetadataTestHelper.nodeId(2));
+        Nodes.peers().update(peerEndpoint, info -> info.setNativeTransportAddressAndPort(addresses.nativeAddress), true, true);
+
+        assertPeersV2RowMatchesMetadata(peerEndpoint);
+        assertPeersRowMatchesMetadata(peerEndpoint);
+    }
+
+    @Test
+    public void testSnitchPreferredAddressIsKept() throws UnknownHostException
+    {
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+        InetAddressAndPort preferred = InetAddressAndPort.getByAddressOverrideDefaults(InetAddress.getByName("127.0.0.50"), peerEndpoint.getPort());
+        SystemKeyspace.updatePreferredIP(peerEndpoint, preferred);
+
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+        assertPreferredAddress(preferred);
+
+        ClusterMetadata metadata = ClusterMetadata.current();
+        PeersTable.updateLegacyPeerTable(ClusterMetadataTestHelper.nodeId(2), metadata, metadata);
+        assertPreferredAddress(preferred);
+    }
+
+    @Test
+    public void testStalePortKeepsTheLivePeerAtItsAddress()
+    {
+        InetAddressAndPort stale = InetAddressAndPort.getByAddressOverrideDefaults(peerEndpoint.getAddress(), peerEndpoint.getPort() + 1);
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+        Nodes.peers().update(stale, info -> info.setDataCenter("stale-dc"), true);
+        // the live peer's next save writes the system.peers row both peers share back
+        Nodes.peers().update(peerEndpoint, info -> info, true, true);
+
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+
+        assertFalse(entryExistsInPeersV2(stale));
+        assertPeersV2RowMatchesMetadata(peerEndpoint);
+        assertTrue(entryExistsInPeers(peerEndpoint.getAddress()));
+    }
+
+    @Test
+    public void testJoiningPeerIsKept()
+    {
+        ClusterMetadataTestHelper.register(3);
+        InetAddressAndPort joining = ClusterMetadata.current().directory.endpoint(ClusterMetadataTestHelper.nodeId(3));
+        // gossip writes every peer it hears about to Nodes, joined or not
+        Nodes.peers().update(joining, info -> info.setDataCenter("dc0").setRack("rack0"), true);
+
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+
+        assertTrue(Nodes.peers().get(joining).isExisting());
+        assertTrue(entryExistsInPeersV2(joining));
+        assertTrue(entryExistsInPeers(joining.getAddress()));
+    }
+
+    @Test
     public void testJmxEntryPointRepairsMissingPeer()
     {
         SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
@@ -212,6 +274,19 @@ public class SystemPeersValidatorTest
 
         assertTrue("JMX repair should restore peer in peers_v2", entryExistsInPeersV2(peerEndpoint));
         assertTrue("JMX repair should restore peer in peers", entryExistsInPeers(peerEndpoint.getAddress()));
+    }
+
+    private void assertPreferredAddress(InetAddressAndPort preferred)
+    {
+        assertEquals(preferred, SystemKeyspace.getPreferredIP(peerEndpoint));
+        UntypedResultSet.Row peersV2Row = executeInternal(String.format("SELECT preferred_ip, preferred_port FROM %s.%s WHERE peer = ? AND peer_port = ?",
+                                                                        SYSTEM_KEYSPACE_NAME, PEERS_V2),
+                                                          peerEndpoint.getAddress(), peerEndpoint.getPort()).one();
+        assertEquals(preferred.getAddress(), peersV2Row.getInetAddress("preferred_ip"));
+        assertEquals(preferred.getPort(), peersV2Row.getInt("preferred_port"));
+        UntypedResultSet.Row peersRow = executeInternal(String.format("SELECT preferred_ip FROM %s.%s WHERE peer = ?", SYSTEM_KEYSPACE_NAME, LEGACY_PEERS),
+                                                        peerEndpoint.getAddress()).one();
+        assertEquals(preferred.getAddress(), peersRow.getInetAddress("preferred_ip"));
     }
 
     private void cleanupPeersTables()

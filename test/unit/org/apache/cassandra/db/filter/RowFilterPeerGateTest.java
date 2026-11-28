@@ -125,6 +125,7 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             // a ring member whose version isn't known, and that isn't alive, isn't counted
             addToRing(peer);
+            Gossiper.instance.getEndpointStateForEndpoint(peer).markDead();
             assertAccepted();
 
             MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
@@ -781,9 +782,11 @@ public class RowFilterPeerGateTest extends CQLTester
         EndpointMessagingVersions versions = MessagingService.instance().versions;
 
         // A ring member that isn't a known peer (see Nodes), of unknown version, isn't counted: only known peers are
-        // asked about to the failure detector, which would log an error for this one, unknown to gossip too.
+        // asked about to the failure detector, which would log an error for this one, unknown to gossip too. The
+        // cluster metadata makes a joined node a known peer, so the test removes it.
         InetAddressAndPort unknown = InetAddressAndPort.getByName("127.0.0.3");
         addToRing(unknown);
+        Nodes.peers().remove(unknown, true, true);
         assertAccepted();
         assertThat(failureDetectorLog.list).noneMatch(e -> e.getLevel() == Level.ERROR);
 
@@ -897,8 +900,9 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
-     * A query checks the nodes again after a node joins: its registration, its tokens, then its entry in the known
-     * peers. A change of a peer's datacenter counts, other changes of the peer don't.
+     * A query checks the nodes again after a node joins: its registration, then its tokens, which also make it a known
+     * peer. Becoming a known peer counts on its own too, and so does a change of a peer's datacenter; other changes of
+     * the peer don't.
      */
     @Test
     public void testJoinChecksAgain() throws Throwable
@@ -909,7 +913,11 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             assertChecksAgain(() -> ClusterMetadataTestHelper.register(peer, DatabaseDescriptor.getLocator().local()));
             UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadataTestHelper.nodeId(peer));
-            assertChecksAgain(() -> ClusterMetadataTestHelper.join(peer, DatabaseDescriptor.getPartitioner().getRandomToken()));
+            assertChecksAgain(() -> {
+                ClusterMetadataTestHelper.join(peer, DatabaseDescriptor.getPartitioner().getRandomToken());
+                awaitPeerUpdates();
+            });
+            Nodes.peers().remove(peer, true, true);
             assertChecksAgain(() -> Nodes.peers().update(peer, info -> info.setHostId(hostId), true));
             assertNotCheckedAgain(() -> Nodes.peers().update(peer, info -> info.setReleaseVersion(new CassandraVersion("5.0.10")), true));
             assertChecksAgain(() -> Nodes.peers().update(peer, info -> info.setDataCenter("dc2"), true));
@@ -1263,6 +1271,7 @@ public class RowFilterPeerGateTest extends CQLTester
         String containsRead = "SELECT k FROM %s WHERE v = 1 AND s CONTAINS 'apple' ALLOW FILTERING";
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
         addToRing(peer);
+        Gossiper.instance.getEndpointStateForEndpoint(peer).markDead();
         try
         {
             assertThat(parseReadCommand(rowRead).indexQueryPlan()).isNull();
@@ -1297,15 +1306,22 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /** Registers the given node in the local datacenter and joins it to the ring, returning its host ID. */
-    private static UUID addToRing(InetAddressAndPort endpoint)
+    private static UUID addToRing(InetAddressAndPort endpoint) throws Exception
     {
         NodeId id = ClusterMetadataTestHelper.register(endpoint, DatabaseDescriptor.getLocator().local());
         ClusterMetadataTestHelper.join(endpoint, DatabaseDescriptor.getPartitioner().getRandomToken());
+        awaitPeerUpdates();
         return ClusterMetadata.current().directory.hostId(id);
     }
 
+    /** Waits for the cluster metadata listener, which updates the known peers after a ring change. */
+    private static void awaitPeerUpdates()
+    {
+        ClusterMetadataTestHelper.awaitLegacyStateListener();
+    }
+
     /** Takes the given node out of the ring, by a forced leave, and out of the cluster metadata, if it's there. */
-    private static void removeFromRing(InetAddressAndPort endpoint)
+    private static void removeFromRing(InetAddressAndPort endpoint) throws Exception
     {
         NodeId id = ClusterMetadataTestHelper.nodeId(endpoint);
         if (id == null)
@@ -1318,6 +1334,7 @@ public class RowFilterPeerGateTest extends CQLTester
                                      .midLeave()
                                      .finishLeave();
         ClusterMetadataTestHelper.unregister(id);
+        awaitPeerUpdates();
     }
 
     private void assertAccepted()

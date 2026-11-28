@@ -16,21 +16,20 @@
 package org.apache.cassandra.gms;
 
 import java.net.UnknownHostException;
-import java.util.UUID;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.CassandraVersion;
 
 /**
  * A fake peer in the ring of a single-node test, to test the checks of {@link DataStaxFeatureSupport}: its messaging
  * version is the one {@link MessagingService} knows, its release version the one {@link Nodes} knows, and the failure
- * detector reads its liveness from its gossip state. The peer can't be sent any message. It starts with unknown
- * versions, and with no gossip state, so it isn't alive. Closing it removes it.
+ * detector reads its liveness from its gossip state. The peer can't be sent any message. It starts with an unknown
+ * messaging version, with the release version of its join if {@link Nodes} knows it and an unknown one if not, and with
+ * a gossip state that isn't alive. Closing it removes it.
  */
 public class FakePeer implements AutoCloseable
 {
@@ -50,9 +49,10 @@ public class FakePeer implements AutoCloseable
         ClusterMetadataTestHelper.addEndpoint(this.address,
                                               DatabaseDescriptor.getPartitioner().getRandomToken(),
                                               DatabaseDescriptor.getLocator().local());
-        UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadataTestHelper.nodeId(this.address));
-        if (knownToNodes)
-            Nodes.peers().update(this.address, info -> info.setHostId(hostId), true);
+        // the cluster metadata listener makes the joined peer known to Nodes
+        ClusterMetadataTestHelper.awaitLegacyStateListener();
+        if (!knownToNodes)
+            Nodes.peers().remove(this.address, true, true);
         // joining gives the peer a gossip state that is alive
         alive(false);
     }

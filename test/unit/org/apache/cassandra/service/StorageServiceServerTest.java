@@ -54,6 +54,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.WithPartitioner;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -125,6 +126,9 @@ public class StorageServiceServerTest
     {
         SnapshotManager.instance.clearAllSnapshots();
         ServerTestUtils.resetCMS();
+        // the reset leaves the peers that the joins of earlier tests made known to Nodes
+        ClusterMetadataTestHelper.awaitLegacyStateListener();
+        Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
     }
 
     @AfterClass
