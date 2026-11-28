@@ -355,10 +355,10 @@ public class TypeUtil
         if (type instanceof TupleType)
         {
             TupleType tupleType = (TupleType) type;
-            ByteBuffer[] fields = tupleType.split(ByteBufferAccessor.instance, value);
-            for (int i = 0; i < fields.length; i++)
+            List<ByteBuffer> fields = tupleType.unpack(value);
+            for (int i = 0; i < fields.size(); i++)
             {
-                ByteBuffer field = fields[i];
+                ByteBuffer field = fields.get(i);
                 if (field == null)
                     continue;
                 AbstractType<?> fieldType = tupleType.type(i).unwrap();
