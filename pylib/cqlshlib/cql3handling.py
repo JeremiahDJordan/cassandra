@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from cassandra.metadata import maybe_escape_name
+from cassandra.metadata import cql_keywords, maybe_escape_name
 from cqlshlib import helptopics
 from cqlshlib.cqlhandling import CqlParsingRuleSet, Hint
 
@@ -1605,14 +1605,28 @@ def permission_completer(ctxt, _):
     return suggestions
 
 
+# keywords of the CQL grammar that cassandra.metadata.cql_keywords doesn't list
+cql_keywords_unlisted = set((
+    'access', 'aggregates', 'ann', 'cast', 'cidrs', 'columnfamilies', 'datacenters', 'duration', 'false', 'group',
+    'hashed', 'identity', 'internals', 'like', 'masked', 'maxwritetime', 'only', 'partition', 'per', 'select_masked',
+    'tables', 'true', 'types', 'unmask', 'vector'
+))
+
+
 @completer_for('username', 'name')
 def username_name_completer(ctxt, cass):
     # disable completion for CREATE USER.
     if ctxt.matched[0][1].upper() == 'CREATE':
         return [Hint('<username>')]
 
+    # user names are identifiers or string literals, not quoted names, and no keyword, such as user, is an identifier
+    def maybe_quote(name):
+        if maybe_escape_name(name) == name and name not in cql_keywords and name not in cql_keywords_unlisted:
+            return name
+        return "'%s'" % name.replace("'", "''")
+
     session = cass.session
-    return map(maybe_escape_name, [row['name'] for row in session.execute("LIST USERS")])
+    return [maybe_quote(row['name']) for row in session.execute("LIST USERS")]
 
 
 @completer_for('rolename', 'role')
