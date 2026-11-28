@@ -885,6 +885,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
         Gossiper.waitToSettle();
 
+        Startup.checkApacheMetadataVersions(ClusterMetadata.current().directory);
         NodeId self = Register.maybeRegister();
         if (!AccordService.isSetupOrStarting())
             AccordService.localStartup(self);
