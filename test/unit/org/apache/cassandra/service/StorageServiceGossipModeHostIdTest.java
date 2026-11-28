@@ -70,12 +70,14 @@ import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipCMSListener;
+import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -309,6 +311,7 @@ public class StorageServiceGossipModeHostIdTest
                                                             moved, gossipState(moved, PEER_HOST_ID, 2)));
             EndpointState oldState = gossipState(peer, PEER_HOST_ID, 1);
             Gossiper.runInGossipStageBlocking(() -> new GossipCMSListener().onJoin(peer, oldState));
+            GossipMetadataPublisher.instance.runBlocking(publisher -> null);
             Nodes.getInstance().awaitInflightUpdateCompletion();
             assertEquals(moved, ClusterMetadata.current().directory.endpoint(ClusterMetadata.current().directory.peerId(moved)));
             assertPeerRows(moved, PEER_HOST_ID);
@@ -332,6 +335,60 @@ public class StorageServiceGossipModeHostIdTest
         assertEquals(v2.getSet("tokens", UTF8Type.instance), legacy.getSet("tokens", UTF8Type.instance));
     }
 
+    @Test
+    public void testAddressChangeAfterQuarantineInGossipMode() throws Exception
+    {
+        // the old address's state stays in gossip after its quarantine ends, with the same generation
+        InetAddressAndPort moved = InetAddressAndPort.getByName("127.0.0.4");
+        NodeId peerId = ClusterMetadata.current().directory.peerId(peer);
+        try
+        {
+            EndpointState movedState = gossipState(moved, PEER_HOST_ID);
+            Gossiper.runInGossipStageBlocking(() -> new GossipCMSListener().onJoin(moved, movedState));
+            GossipMetadataPublisher.instance.runBlocking(publisher -> null);
+            assertEquals(moved, ClusterMetadata.current().directory.endpoint(peerId));
+            assertNotNull(Gossiper.instance.getEndpointStateForEndpoint(peer));
+
+            Gossiper.instance.clearQuarantinedEndpoints();
+            GossipMetadataPublisher.instance.runBlocking(publisher -> publisher.publish(null, () -> {}));
+            assertEquals(moved, ClusterMetadata.current().directory.endpoint(ClusterMetadata.current().directory.nodeIdFromHostId(PEER_HOST_ID)));
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
+    @Test
+    public void testIncompleteStateAtNewAddressInGossipMode() throws Exception
+    {
+        // a new address with the peer's host id, whose rack hasn't arrived yet
+        InetAddressAndPort moved = InetAddressAndPort.getByName("127.0.0.4");
+        NodeId peerId = ClusterMetadata.current().directory.peerId(peer);
+        try
+        {
+            EndpointState complete = gossipState(moved, PEER_HOST_ID);
+            EndpointState incomplete = new EndpointState(complete.getHeartBeatState());
+            for (Map.Entry<ApplicationState, VersionedValue> entry : complete.states())
+            {
+                if (entry.getKey() != ApplicationState.RACK)
+                    incomplete.addApplicationState(entry.getKey(), entry.getValue());
+            }
+            Gossiper.runInGossipStageBlocking(() -> {
+                Gossiper.instance.endpointStateMap.put(moved, incomplete);
+                new GossipCMSListener().onJoin(moved, incomplete);
+            });
+            GossipMetadataPublisher.instance.runBlocking(publisher -> null);
+            assertEquals(peer, ClusterMetadata.current().directory.endpoint(peerId));
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            setGossipModeMetadata(ImmutableMap.of(FBUtilities.getBroadcastAddressAndPort(), LOCAL_HOST_ID, peer, PEER_HOST_ID));
+        }
+    }
+
     private static void assertPeersTablesAfterAddressChange(InetAddressAndPort moved)
     {
         NodeId peerId = ClusterMetadata.current().directory.peerId(peer);
@@ -339,6 +396,7 @@ public class StorageServiceGossipModeHostIdTest
         {
             EndpointState movedState = gossipState(moved, PEER_HOST_ID);
             Gossiper.runInGossipStageBlocking(() -> new GossipCMSListener().onJoin(moved, movedState));
+            GossipMetadataPublisher.instance.runBlocking(publisher -> null);
             Nodes.getInstance().awaitInflightUpdateCompletion();
             assertEquals(moved, ClusterMetadata.current().directory.endpoint(peerId));
             assertPeerRows(moved, PEER_HOST_ID);

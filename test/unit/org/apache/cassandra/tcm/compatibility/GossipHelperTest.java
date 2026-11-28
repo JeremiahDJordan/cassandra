@@ -231,6 +231,29 @@ public class GossipHelperTest
         assertNull(metadata.directory.peerId(oldDuplicate));
     }
 
+    @Test
+    public void endpointsWithoutNodeStatesSkipped() throws UnknownHostException
+    {
+        // states of nodes that haven't announced their host id, datacenter or rack yet
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        InetAddressAndPort member = getByName("127.0.0.2");
+        epstates.put(member, epstate(member, member, t(1), UUID.randomUUID(), "dc1"));
+        int i = 3;
+        for (ApplicationState missing : new ApplicationState[]{ ApplicationState.HOST_ID, ApplicationState.DC, ApplicationState.RACK })
+        {
+            InetAddressAndPort endpoint = getByName("127.0.0." + i);
+            EndpointState complete = epstate(endpoint, endpoint, t(100 * i++), UUID.randomUUID(), "dc1");
+            EndpointState incomplete = new EndpointState(complete.getHeartBeatState());
+            for (Map.Entry<ApplicationState, VersionedValue> state : complete.states())
+                if (state.getKey() != missing)
+                    incomplete.addApplicationState(state.getKey(), state.getValue());
+            epstates.put(endpoint, incomplete);
+        }
+
+        ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, new DistributedSchema(Keyspaces.NONE.with(KSM)));
+        assertEquals(Collections.singleton(member), metadata.directory.allAddresses());
+    }
+
     private static void verifyPlacements(Map<Integer, Token> endpoints, ClusterMetadata metadata) throws UnknownHostException
     {
         // quick check to make sure cm.placements is populated

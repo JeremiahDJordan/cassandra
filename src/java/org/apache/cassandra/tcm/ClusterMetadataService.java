@@ -611,17 +611,6 @@ public class ClusterMetadataService
         }
     }
 
-    public boolean applyFromGossip(ClusterMetadata expected, ClusterMetadata updated)
-    {
-        logger.debug("Applying from gossip, current={} new={}", expected, updated);
-        if (!expected.epoch.isBefore(Epoch.EMPTY))
-            throw new IllegalStateException("Can't apply a ClusterMetadata from gossip with epoch " + expected.epoch);
-        if (state() != GOSSIP)
-            throw new IllegalStateException("Can't apply a ClusterMetadata from gossip when CMSState is not GOSSIP: " + state());
-
-        return log.unsafeSetCommittedFromGossip(expected, updated);
-    }
-
     public void setFromGossip(ClusterMetadata fromGossip)
     {
         logger.debug("Setting from gossip, new={}", fromGossip);

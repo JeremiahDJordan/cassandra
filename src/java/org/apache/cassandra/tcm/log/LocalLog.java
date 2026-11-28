@@ -32,8 +32,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -104,6 +106,9 @@ public abstract class LocalLog implements Closeable
     private final AtomicBoolean replayComplete = new AtomicBoolean();
 
     private final AtomicBoolean paused = new AtomicBoolean();
+
+    // held while entries are enacted and while metadata derived from gossip is published, see publishFromGossip
+    private final ReentrantLock processingLock = new ReentrantLock();
 
     private volatile boolean closed = false;
 
@@ -312,25 +317,70 @@ public abstract class LocalLog implements Closeable
         return committed.get();
     }
 
-    public boolean unsafeSetCommittedFromGossip(ClusterMetadata expected, ClusterMetadata updated)
-    {
-        if (!(expected.epoch.isEqualOrBefore(Epoch.UPGRADE_GOSSIP) && updated.epoch.is(Epoch.UPGRADE_GOSSIP)))
-            throw new IllegalStateException(String.format("Illegal epochs for setting from gossip; expected: %s, updated: %s",
-                                                          expected.epoch, updated.epoch));
-        if (!committed.compareAndSet(expected, updated))
-            return false;
-        // the listeners aren't notified of a metadata set from gossip
-        PeerCheckCache.peersChanged();
-        return true;
-    }
-
     public void unsafeSetCommittedFromGossip(ClusterMetadata updated)
     {
         if (!updated.epoch.is(Epoch.UPGRADE_GOSSIP))
             throw new IllegalStateException(String.format("Illegal epoch for setting from gossip; updated: %s",
                                                           updated.epoch));
-        committed.set(updated);
+        processingLock.lock();
+        try
+        {
+            // the listeners aren't notified of a metadata set from gossip
+            committed.set(updated);
+        }
+        finally
+        {
+            processingLock.unlock();
+        }
         PeerCheckCache.peersChanged();
+    }
+
+    /**
+     * Publishes the cluster metadata of a node in gossip mode, derived from gossip by
+     * {@link org.apache.cassandra.tcm.migration.GossipMetadataPublisher}. {@code derive} gets the committed metadata;
+     * if it returns other metadata, {@code beforePublish} runs, then the pre-commit listeners that follow gossip mode,
+     * the metadata is set, and their post-commit listeners run. All of it runs under the lock that enacting entries
+     * takes, so a publication and the enactment of an entry never overlap, and nothing is published once the log has
+     * enacted one.
+     *
+     * @return the published metadata; the committed metadata if {@code derive} returned it; null, without calling
+     * {@code derive}, if the committed metadata isn't in gossip mode
+     */
+    public ClusterMetadata publishFromGossip(UnaryOperator<ClusterMetadata> derive, Runnable beforePublish)
+    {
+        processingLock.lock();
+        try
+        {
+            ClusterMetadata prev = committed.get();
+            if (!prev.epoch.isBefore(EMPTY))
+                return null;
+
+            ClusterMetadata next = derive.apply(prev);
+            if (next == prev)
+                return prev;
+            if (!next.epoch.is(Epoch.UPGRADE_GOSSIP))
+                throw new IllegalStateException(String.format("Illegal epoch for publishing from gossip: %s", next.epoch));
+
+            beforePublish.run();
+            for (ChangeListener listener : changeListeners)
+            {
+                if (listener.followsGossipMode())
+                    listener.notifyPreCommit(prev, next, false);
+            }
+            if (!committed.compareAndSet(prev, next))
+                throw new IllegalStateException("Cluster metadata changed while publishing from gossip");
+            PeerCheckCache.peersChanged();
+            for (ChangeListener listener : changeListeners)
+            {
+                if (listener.followsGossipMode())
+                    listener.notifyPostCommit(prev, next, false);
+            }
+            return next;
+        }
+        finally
+        {
+            processingLock.unlock();
+        }
     }
 
     public int pendingBufferSize()
@@ -500,10 +550,9 @@ public abstract class LocalLog implements Closeable
     /**
      * Called by implementations of {@link #processPending()}.
      *
-     * Implementations have to guarantee there can be no more than one caller of {@link #processPendingInternal()}
-     * at a time, as we are making calls to pre- and post- commit hooks. In other words, this method should be called
-     * _exclusively_ from the implementation, outside of it there's no way to ensure mutual exclusion without
-     * additional guards.
+     * There can be no more than one caller of {@link #processPendingInternal()} at a time, nor a publication from
+     * gossip (see {@link #publishFromGossip}), as we are making calls to pre- and post- commit hooks: callers take the
+     * processing lock.
      *
      * Please note that we are using a custom comparator for pending entries, which ensures that FORCE_SNAPSHOT entries
      * are going to be prioritised over other entry kinds. After application of the snapshot entry, any entry with epoch
@@ -511,6 +560,19 @@ public abstract class LocalLog implements Closeable
      * that have epoch higher than the snapshot entry), are going to be processed in a regular fashion.
      */
     void processPendingInternal()
+    {
+        processingLock.lock();
+        try
+        {
+            processPendingEntries();
+        }
+        finally
+        {
+            processingLock.unlock();
+        }
+    }
+
+    private void processPendingEntries()
     {
         if (paused.get())
         {

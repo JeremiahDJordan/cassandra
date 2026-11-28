@@ -167,6 +167,7 @@ import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tools.NodeTool;
@@ -1045,6 +1046,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 error = parallelRun(error, executor,
                                     () -> Gossiper.instance.shutdownAndWait(1L, MINUTES));
             }
+            error = parallelRun(error, executor, () -> GossipMetadataPublisher.instance.shutdownAndWait(1L, MINUTES));
 
             error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
 
