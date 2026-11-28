@@ -9,8 +9,8 @@ SYNOPSIS
                 [(-j <jobs> | --jobs <jobs>)] [(-n | --no-validate)]
                 [(-ns | --no-snapshot)]
                 [(-o <overwrite-ttl> | --overwrite-ttl <overwrite-ttl>)]
-                [(-r | --reinsert-overflowed-ttl)] [(-s | --skip-corrupted)] [--]
-                [<keyspace> <tables>...]
+                [(-r | --reinsert-overflowed-ttl)] [--rewrite-trie-form]
+                [(-s | --skip-corrupted)] [--] [<keyspace> <tables>...]
 
 OPTIONS
         --bump-ttl-timestamp
@@ -73,6 +73,13 @@ the scrubbed cells. See --bump-ttl-timestamp
             timestamp incremented by one millisecond to override/supersede any
             potential tombstone that may have been generated during compaction
             of the affected rows.
+
+        --rewrite-trie-form
+            On tables that use a trie memtable, rewrite clustering keys, range
+            tombstone bounds, set elements and map keys into the form that
+            memtable reads them back in. A partition that can't be rewritten
+            fails the rewrite of its sstable, which is kept; other sstables may
+            already be rewritten.
 
         -s, --skip-corrupted
             Skip corrupted partitions even when scrubbing counter tables.
