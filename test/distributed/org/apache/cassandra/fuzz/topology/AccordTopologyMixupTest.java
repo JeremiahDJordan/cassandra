@@ -30,6 +30,8 @@ import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
 
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.quicktheories.generators.SourceDSL;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +70,7 @@ import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.accord.AccordTestBase;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.accord.api.AccordAgent;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.tools.nodetool.formatter.TableBuilder;
@@ -79,6 +82,7 @@ import org.apache.cassandra.utils.Generators;
 import org.apache.cassandra.utils.Isolated;
 import org.apache.cassandra.utils.Retry;
 import org.apache.cassandra.utils.Shared;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.schema.SchemaConstants.VIRTUAL_VIEWS;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.overridePrimitiveTypeSupport;
@@ -105,6 +109,22 @@ public class AccordTopologyMixupTest extends TopologyMixupTestBase<AccordTopolog
         overridePrimitiveTypeSupport(AsciiType.instance, AbstractTypeGenerators.TypeSupport.of(AsciiType.instance, SourceDSL.strings().ascii().ofLengthBetween(1, 10), stringComparator(AsciiType.instance)));
         overridePrimitiveTypeSupport(UTF8Type.instance, AbstractTypeGenerators.TypeSupport.of(UTF8Type.instance, Generators.utf8(1, 10), stringComparator(UTF8Type.instance)));
         overridePrimitiveTypeSupport(BytesType.instance, AbstractTypeGenerators.TypeSupport.of(BytesType.instance, Generators.bytes(1, 10), FastByteOperations::compareUnsigned));
+    }
+
+    private static StorageCompatibilityMode previousModeOverride;
+
+    @BeforeClass
+    public static void setModeOverride()
+    {
+        // the test JVM is a client, which writes table options for NONE; write them for the mode the nodes run in
+        previousModeOverride = TableParams.storageCompatibilityModeOverride;
+        TableParams.storageCompatibilityModeOverride = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+    }
+
+    @AfterClass
+    public static void restoreModeOverride()
+    {
+        TableParams.storageCompatibilityModeOverride = previousModeOverride;
     }
 
     private static final List<TransactionalMode> TRANSACTIONAL_MODES = Stream.of(TransactionalMode.supported()).filter(t -> t.accordIsEnabled).collect(Collectors.toList());
