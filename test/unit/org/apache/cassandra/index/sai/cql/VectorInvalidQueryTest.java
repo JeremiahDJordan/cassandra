@@ -71,6 +71,29 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void cannotIndexVectorElementsOfCollections() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, l list<vector<float, 2>>, s set<vector<float, 2>>, " +
+                    "k map<vector<float, 2>, int>, v map<int, vector<float, 2>>)");
+        assertVectorElementsIndexRefused("CREATE INDEX ON %s(l) USING 'sai'", "values", "l");
+        assertVectorElementsIndexRefused("CREATE INDEX ON %s(VALUES(s)) USING 'sai'", "values", "s");
+        assertVectorElementsIndexRefused("CREATE INDEX ON %s(KEYS(k)) USING 'sai'", "keys", "k");
+        assertVectorElementsIndexRefused("CREATE INDEX ON %s(VALUES(v)) USING 'sai'", "values", "v");
+
+        // map entries are indexed as composite terms, not as vectors
+        createIndex("CREATE INDEX ON %s(ENTRIES(v)) USING 'sai'");
+        execute("INSERT INTO %s (pk, l, s, k, v) VALUES (0, [[1.0, 2.0]], {[1.0, 2.0]}, {[1.0, 2.0] : 1}, {1 : [1.0, 2.0]})");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT pk FROM %s WHERE v[1] = [1.0, 2.0]"), row(0)));
+    }
+
+    private void assertVectorElementsIndexRefused(String query, String target, String column)
+    {
+        assertThatThrownBy(() -> createIndex(query))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format("Cannot create %s() index on column %s, whose %s are vectors", target, column, target));
+    }
+
+    @Test
     public void cannotQueryEmptyVectorColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
