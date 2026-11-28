@@ -45,6 +45,20 @@ public interface IMutation
     Supplier<Mutation> hintOnFailure();
     Keyspace getKeyspace();
 
+    /**
+     * Whether an update of this mutation is from a later version of its table than the one it was deserialized with
+     * (see {@link PartitionUpdate#isFromLaterSchema}).
+     */
+    default boolean hasUpdateFromLaterSchema()
+    {
+        for (PartitionUpdate update : getPartitionUpdates())
+        {
+            if (update.isFromLaterSchema())
+                return true;
+        }
+        return false;
+    }
+
     default void validateIndexedColumns(ClientState state)
     {
         for (PartitionUpdate pu : getPartitionUpdates())

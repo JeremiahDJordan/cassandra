@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.InvalidRoutingException;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
@@ -134,7 +135,7 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
             if (t instanceof AbortedOperationException)
                 return;
 
-            if (t instanceof NotCMSException || t instanceof CoordinatorBehindException)
+            if (t instanceof NotCMSException || t instanceof CoordinatorBehindException || t instanceof ReplicaBehindSchemaException)
             {
                 noSpamLogger.warn(t.getMessage());
             }

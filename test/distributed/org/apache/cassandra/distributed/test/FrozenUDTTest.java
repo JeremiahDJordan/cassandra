@@ -19,15 +19,22 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
+import org.awaitility.Awaitility;
+import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
@@ -129,17 +136,125 @@ public class FrozenUDTTest extends TestBaseImpl
     @Test
     public void testDivergentSchemas() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.create(2)))
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                       .set("hinted_handoff_enabled", true)
+                                                                       .set("hints_flush_period", "1s"))
+                                           .start()))
         {
             cluster.schemaChange("create type " + KEYSPACE + ".a (foo text)");
             cluster.schemaChange("create table " + KEYSPACE + ".x (id int, ck frozen<a>, i int, primary key (id, ck))");
-            cluster.filters().verbs(Verb.TCM_REPLICATION.id).drop().on();
+            cluster.filters().verbs(Verb.TCM_REPLICATION.id).to(2).drop().on();
             cluster.coordinator(1).execute("alter type " + KEYSPACE + ".a add bar text", ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (?, " + json(1, 1) + ", ? )", ConsistencyLevel.ALL,
-                                           1, 1);
-            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (?, " + json(1, 2) + ", ? )", ConsistencyLevel.ALL,
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2);
+
+            // node 2 refuses the write from the later version of the type, and gets it from the hint once it has caught up
+            try
+            {
+                cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (?, " + json(1, 1) + ", ? )", ConsistencyLevel.ALL,
+                                               1, 1);
+                Assert.fail("Expected node 2 to refuse the write");
+            }
+            catch (Exception e)
+            {
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains("REPLICA_BEHIND_SCHEMA from /127.0.0.2"));
+            }
+            cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (?, " + json(1, 2) + ", ? )", ConsistencyLevel.QUORUM,
                                            2, 2);
+            Awaitility.await()
+                      .atMost(1, TimeUnit.MINUTES)
+                      .untilAsserted(() -> assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".x"),
+                                                      row(1, 1),
+                                                      row(2, 2)));
             cluster.get(2).flush(KEYSPACE);
+        }
+    }
+
+    @Test
+    public void testDivergentSchemasCounterLeader() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(config -> config.with(NETWORK, GOSSIP)).start()))
+        {
+            String ks = KEYSPACE + "_rf1";
+            cluster.schemaChange("create keyspace " + ks + " with replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            cluster.schemaChange("create type " + ks + ".a (foo text)");
+            cluster.schemaChange("create table " + ks + ".c (id int, ck frozen<a>, n counter, primary key (id, ck))");
+            int key = keyOwnedBy(cluster, ks, "c", "127.0.0.2");
+            cluster.setUncaughtExceptionsFilter((node, t) -> node == 2 && t.getMessage() != null &&
+                                                             t.getMessage().toLowerCase().contains("could not catch up"));
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
+            ClusterUtils.dropAllEntriesBeginningAt(cluster.get(2), ClusterUtils.getCurrentEpoch(cluster.get(1)).nextEpoch());
+            cluster.get(1).schemaChangeInternal("alter type " + ks + ".a add bar text");
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2);
+
+            // node 2, the counter leader, decodes the increment before it catches up, and refuses it before it reads or
+            // changes its counters
+            cluster.filters().inbound().verbs(Verb.COUNTER_MUTATION_REQ.id).to(2).messagesMatching((from, to, message) -> {
+                ClusterUtils.clearEntryFilters(cluster.get(2));
+                return false;
+            }).drop();
+            String increment = "update " + ks + ".c set n = n + 1 where id = " + key + " and ck = " + json(1, 1);
+            try
+            {
+                cluster.coordinator(1).execute(increment, ConsistencyLevel.ONE);
+                Assert.fail("Expected node 2 to refuse the increment");
+            }
+            catch (Exception e)
+            {
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains("REPLICA_BEHIND_SCHEMA from /127.0.0.2"));
+            }
+            cluster.filters().reset();
+            ClusterUtils.waitForCMSToQuiesce(cluster, ClusterUtils.getCurrentEpoch(cluster.get(1)), true);
+            cluster.coordinator(1).execute(increment, ConsistencyLevel.ONE);
+            assertRows(cluster.coordinator(1).execute("select n from " + ks + ".c where id = " + key, ConsistencyLevel.ONE), row(1L));
+        }
+    }
+
+    @Test
+    public void testDivergentSchemasPaxosCommit() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                       .set("paxos_variant", "v2")
+                                                                       .set("hinted_handoff_enabled", true)
+                                                                       .set("hints_flush_period", "1s"))
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter((node, t) -> node == 2 && t.getMessage() != null &&
+                                                             t.getMessage().toLowerCase().contains("could not catch up"));
+            cluster.schemaChange("create type " + KEYSPACE + ".a (foo text)");
+            cluster.schemaChange("create table " + KEYSPACE + ".x (id int, ck frozen<a>, i int, primary key (id, ck))");
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
+            ClusterUtils.dropAllEntriesBeginningAt(cluster.get(2), ClusterUtils.getCurrentEpoch(cluster.get(1)).nextEpoch());
+            cluster.get(1).schemaChangeInternal("alter type " + KEYSPACE + ".a add bar text");
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2);
+
+            // node 2 gets only the commit, refuses it, and gets it from the hint once it has caught up
+            cluster.filters().verbs(Verb.PAXOS2_PREPARE_REQ.id, Verb.PAXOS2_PROPOSE_REQ.id).to(2).drop();
+            long mark = cluster.get(2).logs().mark();
+            assertRows(cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (1, " + json(1, 1) + ", 1) if not exists",
+                                                      ConsistencyLevel.SERIAL, ConsistencyLevel.QUORUM),
+                       row(true));
+            Awaitility.await()
+                      .atMost(1, TimeUnit.MINUTES)
+                      .until(() -> !cluster.get(2).logs().grep(mark, "Replica was behind on the schema").getResult().isEmpty());
+            cluster.filters().reset();
+            ClusterUtils.clearEntryFilters(cluster.get(2));
+            ClusterUtils.waitForCMSToQuiesce(cluster, ClusterUtils.getCurrentEpoch(cluster.get(1)), true);
+            Awaitility.await()
+                      .atMost(1, TimeUnit.MINUTES)
+                      .untilAsserted(() -> assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".x"), row(1, 1)));
+        }
+    }
+
+    private static int keyOwnedBy(Cluster cluster, String keyspace, String table, String address)
+    {
+        for (int i = 0; ; i++)
+        {
+            String key = String.valueOf(i);
+            List<String> replicas = cluster.get(1).callOnInstance(() -> StorageService.instance.getNaturalEndpointsWithPort(keyspace, table, key));
+            if (replicas.size() == 1 && replicas.get(0).contains(address))
+                return i;
         }
     }
 

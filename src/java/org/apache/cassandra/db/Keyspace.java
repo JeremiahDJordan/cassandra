@@ -49,6 +49,7 @@ import org.apache.cassandra.db.repair.CassandraKeyspaceRepairManager;
 import org.apache.cassandra.db.view.ViewManager;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.exceptions.InternalRequestExecutionException;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -551,6 +552,17 @@ public class Keyspace
 
         if (writeBarrier != null)
             return failDueToWriteBarrier(mutation, future);
+
+        // Commit log replay has no sender to catch up to: the table versions of a segment are those of the node that
+        // wrote it, which can be another node whose table epochs differ from this node's (segments moved from cdc_raw)
+        if (writeOptions != WriteOptions.FOR_COMMITLOG_REPLAY && mutation.hasUpdateFromLaterSchema())
+        {
+            for (PartitionUpdate update : mutation.getPartitionUpdates())
+            {
+                if (update.isIncompatibleWithCurrentSchema())
+                    throw new ReplicaBehindSchemaException(update.metadata());
+            }
+        }
 
         Lock[] locks = null;
 

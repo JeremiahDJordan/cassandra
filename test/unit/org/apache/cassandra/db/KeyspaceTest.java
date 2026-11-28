@@ -30,12 +30,15 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
@@ -45,8 +48,10 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
 import org.apache.cassandra.metrics.ClearableHistogram;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -81,6 +86,20 @@ public class KeyspaceTest extends CQLTester
     public ColumnFamilyStore getCurrentColumnFamilyStore()
     {
         return super.getCurrentColumnFamilyStore(KEYSPACE_PER_TEST);
+    }
+
+    @Test
+    public void testAccordApplySkipsDroppedTableOfUpdateFromLaterVersion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int PRIMARY KEY, b int)");
+        TableMetadata metadata = getCurrentColumnFamilyStore().metadata();
+        PartitionUpdate.SimpleBuilder builder = new SimpleBuilders.PartitionUpdateBuilder(metadata, 1).timestamp(FBUtilities.timestampMicros());
+        builder.row().add("b", 1);
+        // as decoded from a sender at a later version of the table
+        PartitionUpdate update = BTreePartitionUpdate.fromIterator(builder.build().unfilteredIterator(), Epoch.create(metadata.epoch.getEpoch() + 1));
+        dropTable(KEYSPACE_PER_TEST, "DROP TABLE %s");
+
+        new Mutation(update, PotentialTxnConflicts.ALLOW).apply(WriteOptions.FOR_ACCORD_APPLY);
     }
 
     @Test

@@ -61,6 +61,7 @@ public class RequestFailure
     public static final RequestFailure UNKNOWN_TABLE = new RequestFailure(RequestFailureReason.UNKNOWN_TABLE);
     public static final RequestFailure REMOTE_STORAGE_FAILURE = new RequestFailure(RequestFailureReason.REMOTE_STORAGE_FAILURE);
     public static final RequestFailure FEATURE_NEEDS_INDEX_REBUILD = new RequestFailure(RequestFailureReason.FEATURE_NEEDS_INDEX_REBUILD);
+    public static final RequestFailure REPLICA_BEHIND_SCHEMA = new RequestFailure(RequestFailureReason.REPLICA_BEHIND_SCHEMA);
 
     static
     {
@@ -180,6 +181,7 @@ public class RequestFailure
             case UNKNOWN_TABLE: return UNKNOWN_TABLE;
             case REMOTE_STORAGE_FAILURE: return REMOTE_STORAGE_FAILURE;
             case FEATURE_NEEDS_INDEX_REBUILD: return FEATURE_NEEDS_INDEX_REBUILD;
+            case REPLICA_BEHIND_SCHEMA: return REPLICA_BEHIND_SCHEMA;
         }
     }
 
