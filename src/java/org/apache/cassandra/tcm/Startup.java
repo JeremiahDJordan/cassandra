@@ -143,6 +143,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     InetAddressAndPort newAddress = FBUtilities.getBroadcastAddressAndPort();
                     if (!newAddress.equals(oldAddress) && replayed.directory.commonSerializationVersion.isAtLeast(Version.V9))
                     {
+                        org.apache.cassandra.tcm.transformations.Startup.checkApacheMetadataVersions(replayed.directory);
                         // Build temporary mappings for addressing CMS nodes who's addresses have been
                         // changed but not yet committed via the CMS or not yet been enacted locally.
                         ClusterMetadataService.instance().log().pause();

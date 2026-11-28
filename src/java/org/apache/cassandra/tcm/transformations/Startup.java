@@ -33,6 +33,7 @@ import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
@@ -119,6 +120,7 @@ public class Startup implements Transformation
     public static void maybeExecuteStartupTransformation(NodeId localNodeId)
     {
         Directory directory = ClusterMetadata.current().directory;
+        checkApacheMetadataVersions(directory);
 
         if (!Objects.equals(directory.addresses.get(localNodeId), NodeAddresses.current()) ||
             !Objects.equals(directory.versions.get(localNodeId), NodeVersion.CURRENT))
@@ -126,6 +128,24 @@ public class Startup implements Transformation
             logger.info("Detected change in node addresses or version, committing updates to Cluster Metadata Service");
             ClusterMetadataService.instance()
                                   .commit(new Startup(localNodeId, NodeAddresses.current(), NodeVersion.CURRENT));
+        }
+    }
+
+    /**
+     * Refuses to start while a node advertises an Apache metadata serialization version later than the one this
+     * node's version extends: the Apache nodes would write it once no node with an earlier version is left, and this
+     * node can't read it.
+     */
+    public static void checkApacheMetadataVersions(Directory directory)
+    {
+        int baseline = Version.apacheBaseline(NodeVersion.CURRENT_METADATA_VERSION.asInt());
+        for (NodeId peer : directory.peerIds())
+        {
+            int version = directory.version(peer).serializationVersion;
+            if (directory.peerState(peer) != NodeState.LEFT && Version.dataStaxLevel(version) == 0 && Version.apacheBaseline(version) > baseline)
+                throw new IllegalStateException(String.format("Cannot start node: node %s advertises Apache Cassandra metadata serialization version V%d, " +
+                                                              "later than V%d, the latest that this node reads",
+                                                              directory.endpoint(peer), version, baseline));
         }
     }
 

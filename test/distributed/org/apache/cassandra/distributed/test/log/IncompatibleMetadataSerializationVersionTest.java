@@ -18,20 +18,36 @@
 
 package org.apache.cassandra.distributed.test.log;
 
+import java.util.concurrent.TimeUnit;
+
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.MembershipUtils;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.ForceSnapshot;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT_METADATA_VERSION;
+import static org.awaitility.Awaitility.await;
 
 public class IncompatibleMetadataSerializationVersionTest extends TestBaseImpl
 {
@@ -65,6 +81,87 @@ public class IncompatibleMetadataSerializationVersionTest extends TestBaseImpl
                                           .getResult()
                                           .isEmpty());
             }
+        }
+    }
+
+    @Test
+    public void laterApacheVersionCausesStartupFailureTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(1).withConfig(LaterApacheVersion::configure).start())
+        {
+            cluster.get(1).runOnInstance(LaterApacheVersion::addApacheNodes);
+            cluster.get(1).shutdown().get();
+
+            cluster.setUncaughtExceptionsFilter((i, t) -> i != 1);
+            LaterApacheVersion.assertStartupRefused(cluster.get(1));
+        }
+    }
+
+    @Test
+    public void laterApacheVersionRefusesRegistrationTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(2).withConfig(LaterApacheVersion::configure).createWithoutStarting())
+        {
+            cluster.get(1).startup();
+            cluster.get(1).runOnInstance(LaterApacheVersion::addApacheNodes);
+
+            cluster.setUncaughtExceptionsFilter((i, t) -> i != 2);
+            LaterApacheVersion.assertStartupRefused(cluster.get(2));
+            Assert.assertTrue(cluster.get(1).callOnInstance(() -> ClusterMetadata.current().directory.peerId(InetAddressAndPort.getByNameUnchecked("127.0.0.2")) == null));
+        }
+    }
+
+    @Test
+    public void laterApacheVersionRefusesAddressChangeTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(2).withConfig(LaterApacheVersion::configure).start())
+        {
+            cluster.get(1).runOnInstance(LaterApacheVersion::addApacheNodes);
+            await().atMost(1, TimeUnit.MINUTES).until(() -> cluster.get(2).callOnInstance(() -> ClusterMetadata.current().directory.peerId(InetAddressAndPort.getByNameUnchecked("127.0.0.6")) != null));
+            cluster.get(2).shutdown().get();
+            ClusterUtils.updateAddress(cluster.get(2), "127.0.0.4");
+
+            cluster.setUncaughtExceptionsFilter((i, t) -> i != 2);
+            LaterApacheVersion.assertStartupRefused(cluster.get(2));
+            Assert.assertTrue(cluster.get(1).callOnInstance(() -> ClusterMetadata.current().directory.peerId(InetAddressAndPort.getByNameUnchecked("127.0.0.4")) == null));
+        }
+    }
+
+    public static class LaterApacheVersion
+    {
+        static void configure(IInstanceConfig config)
+        {
+            // the cluster shuts down the refused node, which runs its messaging and gossip
+            config.with(Feature.GOSSIP, Feature.NETWORK)
+                  .set("accord.enabled", false)
+                  .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
+        }
+
+        /**
+         * Adds an Apache Cassandra 6.0 node that was in the cluster before the nodes of this build, and an Apache
+         * Cassandra node of a release with the next metadata version.
+         */
+        static void addApacheNodes()
+        {
+            try
+            {
+                NodeId apache60 = ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.0.0.5"), "datacenter0", "rack0");
+                NodeId later = ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.0.0.6"), "datacenter0", "rack0");
+                ClusterMetadata metadata = ClusterMetadata.current();
+                Directory directory = metadata.directory.withNodeVersion(apache60, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10))
+                                                        .withNodeVersion(later, MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+                ClusterMetadataTestHelper.commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
+
+        static void assertStartupRefused(IInvokableInstance instance)
+        {
+            Assertions.assertThatThrownBy(instance::startup)
+                      .hasStackTraceContaining("advertises Apache Cassandra metadata serialization version V11, later than V10");
         }
     }
 
