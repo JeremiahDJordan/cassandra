@@ -78,6 +78,14 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
      */
     private static final String UNKNOWN = "unknown";
 
+    /**
+     * Longer system-out and system-err are kept in the XML as their first {@link #OUTPUT_HEAD_CHARS} and last
+     * {@link #OUTPUT_TAIL_CHARS} characters, as the test report loads every XML of a run into memory. Logger output
+     * is also in the test's log files.
+     */
+    static final int OUTPUT_HEAD_CHARS = 1 << 20;
+    static final int OUTPUT_TAIL_CHARS = 4 << 20;
+
     private static DocumentBuilder getDocumentBuilder()
     {
         try
@@ -111,6 +119,8 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
      * individual fields.
      */
     private final ConcurrentMap<String, Element> testElements = new ConcurrentHashMap<>();
+
+    private Element systemOutputElement;
 
     /**
      * Tests that failed - see {@link #testElements} for keys interpretation
@@ -187,7 +197,7 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     public void setSystemOutput(final String out)
     {
         maybeAddClassCaseElement();
-        addOutputNode(SYSTEM_OUT, out);
+        systemOutputElement = formatOutput(SYSTEM_OUT, out);
     }
 
     /**
@@ -197,7 +207,7 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     public void setSystemError(final String out)
     {
         maybeAddClassCaseElement();
-        addOutputNode(SYSTEM_ERR, out);
+        rootElement.appendChild(formatOutput(SYSTEM_ERR, out));
     }
 
     /**
@@ -340,6 +350,12 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
         rootElement.setAttribute(ATTR_ERRORS, String.valueOf(suite.errorCount()));
         rootElement.setAttribute(ATTR_SKIPPED, String.valueOf(suite.skipCount()));
         updateTime(rootElement, suite.getRunTime());
+        // failedTests also holds the forbidden log entries, which suite.failureCount() doesn't count
+        if (!failedTests.isEmpty() || suite.errorCount() > 0)
+        {
+            if (systemOutputElement != null)
+                rootElement.appendChild(systemOutputElement);
+        }
         if (out != null)
         {
             Writer wri = null;
@@ -437,11 +453,22 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
         }
     }
 
-    private void addOutputNode(final String type, final String output)
+    private Element formatOutput(final String type, final String output)
     {
         final Element nested = doc.createElement(type);
-        rootElement.appendChild(nested);
-        nested.appendChild(doc.createCDATASection(output));
+        nested.appendChild(doc.createCDATASection(truncateOutput(output)));
+        return nested;
+    }
+
+    private static String truncateOutput(String output)
+    {
+        int omitted = output.length() - OUTPUT_HEAD_CHARS - OUTPUT_TAIL_CHARS;
+        if (omitted <= 0)
+            return output;
+
+        return output.substring(0, OUTPUT_HEAD_CHARS) +
+               "\n--- " + omitted + " characters of output omitted, logger output is in the test's log files under build/test/logs ---\n" +
+               output.substring(output.length() - OUTPUT_TAIL_CHARS);
     }
 
     private String formatName(String name)
