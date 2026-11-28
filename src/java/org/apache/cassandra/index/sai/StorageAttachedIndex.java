@@ -155,6 +155,7 @@ public class StorageAttachedIndex implements Index
     public static final String DROPPED_INDEX_STILL_BUILDING_MESSAGE =
     "Cannot create index %s while a build of a dropped index of the same name is still running on this node; retry once it has stopped";
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
+    public static final String VECTOR_ELEMENTS_ERROR = "Cannot create %s() index on column %s, whose %s are vectors";
     public static final String EMPTY_CLUSTERING_FIELD_ERROR =
     "Cannot write a row whose clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of a " +
     "type that orders it like a null value, to a table with storage-attached index %s: use null instead, or a range " +
@@ -438,20 +439,20 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects the creation of an index on vectors whose elements aren't floats ({@link #VECTOR_NON_FLOAT_ERROR}). Such
-     * columns only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked when the index is created, so
-     * that an index created on such a column by an earlier version keeps working and doesn't block schema changes.
+     * Rejects the creation of an index on vectors that SAI can't search: the elements, keys or values of a collection
+     * of vectors ({@link #VECTOR_ELEMENTS_ERROR}), and vectors whose elements aren't floats
+     * ({@link #VECTOR_NON_FLOAT_ERROR}), which only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked
+     * when the index is created, so that an index created on such a column by an earlier version keeps working and
+     * doesn't block schema changes.
      */
-    public static void validateVectorElementType(TableMetadata table, IndexMetadata index)
+    public static void validateVectorTarget(ColumnMetadata column, IndexTarget.Type target)
     {
-        // This runs before validateOptions (see CreateIndexStatement), which reports invalid targets
-        String targetColumn = index.options.get(IndexTarget.TARGET_OPTION_NAME);
-        Pair<ColumnMetadata, IndexTarget.Type> target = targetColumn == null ? null : TargetParser.parse(table, targetColumn);
-        if (target == null)
+        AbstractType<?> type = TypeUtil.cellValueType(column, target);
+        if (!type.isVector())
             return;
-
-        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
-        if (type.isVector() && !(((VectorType<?>) type).elementType instanceof FloatType))
+        if (column.type.unwrap().isCollection())
+            throw new InvalidRequestException(String.format(VECTOR_ELEMENTS_ERROR, target, column, target));
+        if (!(((VectorType<?>) type).elementType instanceof FloatType))
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
     }
 
