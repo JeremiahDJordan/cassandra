@@ -628,6 +628,14 @@ public class RowFilter
     }
 
     /**
+     * @return {@code true} if this filter has a custom index expression, which only its index can evaluate
+     */
+    public boolean hasCustomExpression()
+    {
+        return root.hasCustomExpression();
+    }
+
+    /**
      * @return {@code true} if this filter has an expression with an operator that only an index can evaluate (see
      * {@link Operator#requiresIndex()}), {@code false} otherwise. Unlike {@link #requiresIndex()}, this includes an
      * analyzer match with an analyzer, which the filter could evaluate.
@@ -1961,6 +1969,21 @@ public class RowFilter
             return (expression.kind() == Expression.Kind.MAP_COMPARISON && expression.operator() == Operator.EQ)
                    || expression.operator() == Operator.CONTAINS
                    || expression.operator() == Operator.CONTAINS_KEY;
+        }
+
+        private boolean hasCustomExpression()
+        {
+            for (Expression expression : expressions)
+            {
+                if (expression.isCustom())
+                    return true;
+            }
+            for (FilterElement child : children)
+            {
+                if (child.hasCustomExpression())
+                    return true;
+            }
+            return false;
         }
 
         private boolean hasAnalyzer()
