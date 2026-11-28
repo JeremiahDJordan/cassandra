@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.apache;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,9 +32,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -47,6 +50,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -551,6 +555,69 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
         finally
         {
             loaded.unloadCf();
+        }
+    }
+
+    /**
+     * An index created on another column under the name of Apache files in the sstables ("types_t"), while a build of
+     * that name is recorded as done, doesn't use those files.
+     */
+    @Test
+    public void testCreateWithBuiltStateOfName() throws Throwable
+    {
+        String plain = createTable(TYPES);
+        disableCompaction();
+        loadApacheSSTables(plain, "types");
+        String indexed = createTable(TYPES);
+        disableCompaction();
+        loadApacheSSTables(indexed, "types");
+        assertThat(apacheFilesOf("types_t")).isNotEmpty();
+        SystemKeyspace.setIndexBuilt(KEYSPACE, "types_t");
+
+        createIndex("CREATE INDEX types_t ON %s(a) USING 'sai'");
+        waitForTableIndexesQueryable();
+        assertNotListedAndDeleted("types_t");
+        assertSameRowsAsFiltering(List.of("SELECT pk FROM %s WHERE a = 'a3'", "SELECT pk FROM %s WHERE a = 'a13'"), indexed, plain);
+    }
+
+    /**
+     * An index over Apache components ("types_t" on t) replaced by an index of the same name on another column in one
+     * schema change, while a query holds the readers of the first one: the new index doesn't use the Apache files.
+     */
+    @Test
+    public void testReplacedInOneSchemaChangeWhileReaderHeld() throws Throwable
+    {
+        String plain = createTable(TYPES);
+        disableCompaction();
+        loadApacheSSTables(plain, "types");
+        String indexed = createTable(TYPES);
+        disableCompaction();
+        createIndex("CREATE INDEX types_t ON %s(t) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables(indexed, "types");
+        assertReadFromApacheComponents("types_t");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata current = cfs.metadata();
+        IndexMetadata old = current.indexes.get("types_t").orElseThrow();
+        Map<String, String> options = new HashMap<>(old.options);
+        options.put(IndexTarget.TARGET_OPTION_NAME, "a");
+        IndexMetadata replacement = IndexMetadata.fromSchemaMetadata("types_t", old.kind, options);
+
+        List<SSTableIndex> held = new ArrayList<>(getIndexContext("types_t").getView().getIndexes());
+        assertThat(held).isNotEmpty();
+        for (SSTableIndex index : held)
+            assertThat(index.reference()).isTrue();
+        try
+        {
+            cfs.indexManager.reload(current.unbuild().indexes(current.indexes.replace(replacement)).build());
+            waitForAssert(() -> assertThat(isIndexQueryable(KEYSPACE, "types_t")).isTrue(), 30, TimeUnit.SECONDS);
+            assertNotListedAndDeleted("types_t");
+            assertSameRowsAsFiltering(List.of("SELECT pk FROM %s WHERE a = 'a3'", "SELECT pk FROM %s WHERE a = 'a13'"), indexed, plain);
+        }
+        finally
+        {
+            held.forEach(SSTableIndex::release);
         }
     }
 
