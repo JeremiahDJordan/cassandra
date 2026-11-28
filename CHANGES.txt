@@ -113,6 +113,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix SAI encoding of inet, varint and decimal terms from heap buffers with an array offset (CASSANDRA-XXXXX)
  * Make CorruptSSTableException and CorruptTransactionLogException serializable so that nodetool reports them (CASSANDRA-XXXXX)
  * Fix replica filtering protection returning deleted rows for filters on static columns (CASSANDRA-XXXXX)
  * Fix short read protection losing GROUP BY groups and static rows of replicas that stop at the group limit (CASSANDRA-XXXXX)
