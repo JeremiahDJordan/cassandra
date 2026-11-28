@@ -120,6 +120,8 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
      */
     private final ConcurrentMap<String, Element> testElements = new ConcurrentHashMap<>();
 
+    private Element systemOutputElement;
+
     /**
      * Tests that failed - see {@link #testElements} for keys interpretation
      */
@@ -195,7 +197,7 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     public void setSystemOutput(final String out)
     {
         maybeAddClassCaseElement();
-        addOutputNode(SYSTEM_OUT, out);
+        systemOutputElement = formatOutput(SYSTEM_OUT, out);
     }
 
     /**
@@ -205,7 +207,7 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     public void setSystemError(final String out)
     {
         maybeAddClassCaseElement();
-        addOutputNode(SYSTEM_ERR, out);
+        rootElement.appendChild(formatOutput(SYSTEM_ERR, out));
     }
 
     /**
@@ -348,6 +350,12 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
         rootElement.setAttribute(ATTR_ERRORS, String.valueOf(suite.errorCount()));
         rootElement.setAttribute(ATTR_SKIPPED, String.valueOf(suite.skipCount()));
         updateTime(rootElement, suite.getRunTime());
+        // failedTests also holds the forbidden log entries, which suite.failureCount() doesn't count
+        if (!failedTests.isEmpty() || suite.errorCount() > 0)
+        {
+            if (systemOutputElement != null)
+                rootElement.appendChild(systemOutputElement);
+        }
         if (out != null)
         {
             Writer wri = null;
@@ -445,11 +453,11 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
         }
     }
 
-    private void addOutputNode(final String type, final String output)
+    private Element formatOutput(final String type, final String output)
     {
         final Element nested = doc.createElement(type);
-        rootElement.appendChild(nested);
         nested.appendChild(doc.createCDATASection(truncateOutput(output)));
+        return nested;
     }
 
     private static String truncateOutput(String output)
