@@ -38,6 +38,8 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseDialectVersions;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
@@ -505,6 +507,19 @@ final class HintsDispatchExecutor
             {
                 logger.debug("Cannot deliver handoff to endpoint {}: its version is unknown. This should be temporary.", address);
                 store.offerFirst(descriptor);
+                return false;
+            }
+
+            // A node may acknowledge a hint whose table it doesn't know as one for a dropped table while it is only
+            // behind on the table's creation, so hints wait until the node has the schema of this node. Not to a DSE peer
+            // or a node of an Apache or DataStax 4.x version. Those never have it, so the hints would wait until they are
+            // upgraded.
+            if (!isTransfer && !DseDialectVersions.isPre40(MessagingService.instance().versions, address)
+                && MessagingService.isVersion50OrLater(optVersion.get())
+                && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
+            {
+                store.offerFirst(descriptor);
+                logger.debug("Not delivering hints to endpoint {} until it has the schema version of this node", address);
                 return false;
             }
 
