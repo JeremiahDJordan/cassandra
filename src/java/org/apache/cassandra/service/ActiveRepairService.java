@@ -796,7 +796,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 if (failure.reason == RequestFailureReason.TIMEOUT)
                 {
                     pending.set(-1);
-                    promise.setFailure(failRepairException(parentRepairSession, "Did not get replies from all endpoints."));
+                    fail("Did not get replies from all endpoints.");
                 }
                 else
                 {
@@ -810,13 +810,20 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 {
                     if (failedNodes.isEmpty())
                     {
-                        promise.setSuccess(null);
+                        promise.trySuccess(null);
                     }
                     else
                     {
-                        promise.setFailure(failRepairException(parentRepairSession, "Got negative replies from endpoints " + failedNodes));
+                        fail("Got negative replies from endpoints " + failedNodes);
                     }
                 }
+            }
+
+            // the timeout task or another participant's timeout may have failed the promise already
+            private void fail(String errorMsg)
+            {
+                if (!promise.isDone())
+                    promise.tryFailure(failRepairException(parentRepairSession, errorMsg));
             }
         });
 
