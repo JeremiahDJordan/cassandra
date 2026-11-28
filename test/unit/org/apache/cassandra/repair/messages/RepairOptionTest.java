@@ -248,6 +248,22 @@ public class RepairOptionTest
     }
 
     @Test
+    public void testPaxosOnlyOption()
+    {
+        Map<String, String> options = new HashMap<>();
+        options.put(RepairOption.PAXOS_ONLY_KEY, "true");
+        RepairOption option = RepairOption.parse(options, Murmur3Partitioner.instance);
+        assertFalse(option.repairData());
+        assertTrue(option.repairPaxos());
+        assertTrue(option.paxosOnly());
+
+        options.put(RepairOption.PAXOS_ONLY_KEY, "false");
+        option = RepairOption.parse(options, Murmur3Partitioner.instance);
+        assertTrue(option.repairData());
+        assertFalse(option.paxosOnly());
+    }
+
+    @Test
     public void testEntityIdAndRepairTypeParsed()
     {
         Map<String, String> options = new HashMap<>();
