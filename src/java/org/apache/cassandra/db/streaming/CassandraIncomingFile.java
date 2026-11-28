@@ -88,6 +88,14 @@ public class CassandraIncomingFile implements IncomingStream
     }
 
     @Override
+    public synchronized Throwable abort(Throwable t)
+    {
+        if (sstable != null)
+            t = sstable.abort(t);
+        return t;
+    }
+
+    @Override
     public synchronized String getName()
     {
         return sstable == null ? "null" : sstable.getFilename();
