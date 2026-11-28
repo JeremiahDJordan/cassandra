@@ -17,15 +17,20 @@
  */
 package org.apache.cassandra.auth;
 
+import java.util.Arrays;
+import java.util.Optional;
+
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.transport.ProtocolVersion;
 
 import static org.junit.Assert.assertTrue;
 
@@ -74,5 +79,27 @@ public class GrantAndRevokeTest extends CQLTester
 
         res = executeNet("REVOKE MODIFY ON KEYSPACE revoke_yeah FROM " + user);
         assertWarningsContain(res.getExecutionInfo().getWarnings(), "Role '" + user + "' was not granted MODIFY on <keyspace revoke_yeah>");
+    }
+
+    @Test
+    public void testGrantAndRevokeOnMissingFunction() throws Throwable
+    {
+        useSuperUser();
+        executeNet("CREATE ROLE " + user);
+        String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (s int, i int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + i;'");
+        String aggregate = createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0");
+
+        executeNet(String.format("GRANT ALL PERMISSIONS ON FUNCTION %s(int, int) TO %s", function, user));
+        executeNet(String.format("GRANT ALL PERMISSIONS ON FUNCTION %s(int) TO %s", aggregate, user));
+        executeNet(String.format("REVOKE EXECUTE ON FUNCTION %s(int) FROM %s", aggregate, user));
+
+        for (String missing : Arrays.asList(KEYSPACE + ".nofunc()", function + "(int, text)", "nosuchks.nofunc()"))
+        {
+            String message = String.format("Resource <function %s> doesn't exist", missing);
+            for (String query : Arrays.asList(String.format("GRANT EXECUTE ON FUNCTION %s TO %s", missing, user),
+                                              String.format("GRANT ALL PERMISSIONS ON FUNCTION %s TO %s", missing, user),
+                                              String.format("REVOKE EXECUTE ON FUNCTION %s FROM %s", missing, user)))
+                assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
+        }
     }
 }
