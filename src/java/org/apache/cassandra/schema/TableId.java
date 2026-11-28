@@ -35,6 +35,7 @@ import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -100,6 +101,10 @@ public final class TableId implements Comparable<TableId>
 
     public static TableId get(ClusterMetadata prev)
     {
+        // before the first epoch, nodes change the schema without agreeing on the epoch first
+        if (prev.epoch.isBefore(Epoch.FIRST))
+            return generate();
+
         int i = 0;
         while (true)
         {
