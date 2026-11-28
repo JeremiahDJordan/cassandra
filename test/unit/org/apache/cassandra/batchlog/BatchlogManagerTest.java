@@ -86,6 +86,8 @@ public class BatchlogManagerTest
     private static final String CF_STANDARD6 = "Standard6";
     private static final String CF_STANDARD7 = "Standard7";
     private static final String CF_DSE68 = "Dse68";
+    private static final String CF_STANDARD8 = "Standard8";
+    private static final String CF_DROPPED = "Dropped";
 
     static PartitionerSwitcher sw;
 
@@ -105,7 +107,9 @@ public class BatchlogManagerTest
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD6, 1, BytesType.instance),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD7, 1, BytesType.instance),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_DSE68, 1, BytesType.instance)
-                                                .id(TableId.fromString("397cb220-bedc-11ee-a2a7-39f39072efe4")));
+                                                .id(TableId.fromString("397cb220-bedc-11ee-a2a7-39f39072efe4")),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD8, 1, BytesType.instance),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_DROPPED, 1, BytesType.instance));
     }
 
     @AfterClass
@@ -315,6 +319,35 @@ public class BatchlogManagerTest
             // don't leak the truncation record into later tests of this class
             SystemKeyspace.removeTruncationRecord(cf2.id);
         }
+    }
+
+    @Test
+    public void testReplayWithDroppedTable() throws Exception
+    {
+        TableMetadata dropped = Schema.instance.getTableMetadata(KEYSPACE1, CF_DROPPED);
+        TableMetadata live = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD8);
+
+        List<Mutation> mutations = new ArrayList<>(2);
+        mutations.add(new RowUpdateBuilder(dropped, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(0))
+                      .clustering("name0")
+                      .add("val", "val0")
+                      .build());
+        mutations.add(new RowUpdateBuilder(live, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(1))
+                      .clustering("name1")
+                      .add("val", "val1")
+                      .build());
+
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
+        BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp, 0), timestamp * 1000, mutations));
+        SchemaTestUtil.announceTableDrop(KEYSPACE1, CF_DROPPED);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        // The mutation for the dropped table is left out, the batch's other mutations are replayed.
+        assertEquals(0, BatchlogManager.instance.countAllBatches());
+        UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(1)", KEYSPACE1, CF_STANDARD8));
+        assertEquals("name1", result.one().getString("name"));
+        assertEquals("val1", result.one().getString("val"));
     }
 
     @Test
