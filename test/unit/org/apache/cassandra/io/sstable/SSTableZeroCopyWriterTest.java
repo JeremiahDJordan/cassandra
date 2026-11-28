@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
@@ -53,12 +55,14 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.Throwables;
 
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 
 public class SSTableZeroCopyWriterTest
 {
@@ -143,6 +147,28 @@ public class SSTableZeroCopyWriterTest
     }
 
 
+    @Test
+    public void testCommittedSSTableHasItsTOC() throws IOException
+    {
+        Descriptor desc = store.newSSTableDescriptor(store.getDirectories().getDirectoryForNewSSTables());
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, Schema.instance.getTableMetadataRef(desc));
+        SSTableZeroCopyWriter writer = writeComponents(desc, txn, buffer -> new DataInputBuffer(buffer.array()));
+
+        writer.prepareToCommit();
+        txn.prepareToCommit();
+        Throwables.maybeFail(writer.commit(txn.commit(null)));
+        SSTableReader reader = writer.finished().iterator().next();
+
+        assertTrue(reader.components().contains(Components.TOC));
+        assertTrue(TOCComponent.loadTOC(desc).containsAll(reader.components()));
+
+        File snapshot = new File(desc.directory, "snapshots/toc_test");
+        snapshot.tryCreateDirectories();
+        reader.createLinks(snapshot.path());
+        assertTrue(new File(snapshot, desc.fileFor(Components.TOC).name()).exists());
+        reader.selfRef().release();
+    }
+
     private void writeDataTestCycle(Function<ByteBuffer, DataInputPlus> bufferMapper)
     {
         File dir = store.getDirectories().getDirectoryForNewSSTables();
@@ -150,6 +176,22 @@ public class SSTableZeroCopyWriterTest
         TableMetadataRef metadata = Schema.instance.getTableMetadataRef(desc);
 
         LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, metadata);
+        SSTableZeroCopyWriter btzcw = writeComponents(desc, txn, bufferMapper);
+
+        Collection<SSTableReader> readers = btzcw.finish(true, null);
+
+        SSTableReader reader = readers.toArray(new SSTableReader[0])[0];
+
+        assertNotEquals(sstable.getFilename(), reader.getFilename());
+        assertEquals(sstable.estimatedKeys(), reader.estimatedKeys());
+        assertEquals(sstable.isPendingRepair(), reader.isPendingRepair());
+
+        assertRowCount(expectedRowCount);
+    }
+
+    private SSTableZeroCopyWriter writeComponents(Descriptor desc, LifecycleTransaction txn, Function<ByteBuffer, DataInputPlus> bufferMapper)
+    {
+        TableMetadataRef metadata = Schema.instance.getTableMetadataRef(desc);
         Set<Component> componentsToWrite = new HashSet<>(desc.getFormat().uploadComponents());
         if (!metadata.getLocal().params.compression.isEnabled())
             componentsToWrite.remove(Components.COMPRESSION_INFO);
@@ -177,16 +219,7 @@ public class SSTableZeroCopyWriterTest
                 }
             }
         }
-
-        Collection<SSTableReader> readers = btzcw.finish(true, null);
-
-        SSTableReader reader = readers.toArray(new SSTableReader[0])[0];
-
-        assertNotEquals(sstable.getFilename(), reader.getFilename());
-        assertEquals(sstable.estimatedKeys(), reader.estimatedKeys());
-        assertEquals(sstable.isPendingRepair(), reader.isPendingRepair());
-
-        assertRowCount(expectedRowCount);
+        return btzcw;
     }
 
     private void assertRowCount(int expected)

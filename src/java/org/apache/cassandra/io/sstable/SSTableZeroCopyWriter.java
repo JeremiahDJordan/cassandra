@@ -21,6 +21,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -35,6 +36,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -59,14 +61,18 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
                                  ILifecycleTransaction txn,
                                  SSTable.Owner owner)
     {
-        super(builder, owner);
+        // the TOC isn't streamed: it is written once the streamed components are
+        super(builder.addComponents(Collections.singleton(Components.TOC)), owner);
         this.txn = txn;
 
         txn.trackNew(this);
         this.componentWriters = new HashMap<>();
 
         for (Component c : components())
-            componentWriters.put(c, makeWriter(descriptor, c));
+        {
+            if (!c.equals(Components.TOC))
+                componentWriters.put(c, makeWriter(descriptor, c));
+        }
     }
 
     @Override
@@ -199,6 +205,7 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
         for (ZeroCopySequentialWriter writer : componentWriters.values())
             writer.prepareToCommit();
 
+        TOCComponent.updateTOC(descriptor, components());
         txn.trackNewWritten(this);
     }
 
