@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -141,7 +142,7 @@ public class TrieDecodedForm
             return null;
         }
 
-        boolean decodesClusterings = !Iterables.all(comparator.subtypes(), TrieDecodedForm::decodesExactly);
+        boolean decodesClusterings = !Arrays.stream(comparator.subtypes()).allMatch(TrieDecodedForm::decodesExactly);
         decodesCellPaths &= Iterables.any(columns, TrieDecodedForm::hasCellPathsToDecode);
         if (!decodesClusterings && !decodesCellPaths)
             return null;
@@ -416,6 +417,12 @@ public class TrieDecodedForm
         public Set<SSTableReader> getBackingSSTables()
         {
             return scanner.getBackingSSTables();
+        }
+
+        @Override
+        public boolean isFullRange()
+        {
+            return scanner.isFullRange();
         }
 
         @Override
