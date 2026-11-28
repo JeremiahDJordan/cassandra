@@ -19,6 +19,7 @@ package org.apache.cassandra.auth;
 
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 
 import com.google.common.collect.Iterables;
@@ -28,6 +29,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -226,6 +228,28 @@ public class GrantAndRevokeTest extends CQLTester
                                 "DROP MATERIALIZED VIEW " + mv);
         assertUnauthorizedQuery("User user has no ALTER permission on <table " + table + "> or any of its parents",
                                 "DROP INDEX " + index);
+    }
+
+    @Test
+    public void testGrantAndRevokeOnMissingFunction() throws Throwable
+    {
+        useSuperUser();
+        executeNet("CREATE ROLE " + user);
+        String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (s int, i int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + i;'");
+        String aggregate = createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0");
+
+        executeNet(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int, int) TO %s", function, user));
+        executeNet(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int) TO %s", aggregate, user));
+        executeNet(format("REVOKE EXECUTE ON FUNCTION %s(int) FROM %s", aggregate, user));
+
+        for (String missing : Arrays.asList(KEYSPACE + ".nofunc()", function + "(int, text)", "nosuchks.nofunc()"))
+        {
+            String message = format("Resource <function %s> doesn't exist", missing);
+            for (String query : Arrays.asList(format("GRANT EXECUTE ON FUNCTION %s TO %s", missing, user),
+                                              format("GRANT ALL PERMISSIONS ON FUNCTION %s TO %s", missing, user),
+                                              format("REVOKE EXECUTE ON FUNCTION %s FROM %s", missing, user)))
+                assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
+        }
     }
 
     @Test
