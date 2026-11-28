@@ -27,6 +27,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.InvalidRoutingException;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TCMMetrics;
@@ -42,6 +43,7 @@ import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.NoSpamLogger;
 
+import static org.apache.cassandra.exceptions.RequestFailureReason.REPLICA_BEHIND_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
 public abstract class AbstractMutationVerbHandler<T extends IMutation> implements IVerbHandler<T>
@@ -56,16 +58,26 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
 
     protected void processMessage(Message<T> message, InetAddressAndPort respondTo)
     {
-        if (message.epoch().isAfter(Epoch.FIRST))
-        {
-            ClusterMetadata metadata = ClusterMetadata.current();
-            // check schema version first to make sure we can catch up if we're behind
-            metadata = checkSchemaVersion(metadata, message, respondTo);
-            metadata = checkTokenOwnership(metadata, message, respondTo);
-        }
-
         try
         {
+            if (message.epoch().isAfter(Epoch.FIRST))
+            {
+                ClusterMetadata metadata = ClusterMetadata.current();
+                // check schema version first to make sure we can catch up if we're behind
+                metadata = checkSchemaVersion(metadata, message, respondTo);
+                metadata = checkTokenOwnership(metadata, message, respondTo);
+            }
+
+            // before any processing of the mutation, such as a counter leader's read of its counters
+            if (message.payload.hasUpdateFromLaterSchema())
+            {
+                for (PartitionUpdate pu : message.payload.getPartitionUpdates())
+                {
+                    if (pu.isIncompatibleWithCurrentSchema())
+                        throw new ReplicaBehindSchemaException(pu.metadata());
+                }
+            }
+
             applyMutation(message, respondTo);
         }
         catch (RetryOnDifferentSystemException e)
@@ -73,6 +85,12 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
             logger.debug("Responding with retry on different system");
             MessagingService.instance().respondWithFailure(RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM, message);
             Tracing.trace("Payload application resulted in RetryOnDifferentSysten");
+        }
+        catch (ReplicaBehindSchemaException e)
+        {
+            NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.SECONDS, "Refused a write from {}: {}", respondTo, e.getMessage());
+            MessagingService.instance().respondWithFailure(REPLICA_BEHIND_SCHEMA, message);
+            Tracing.trace("Refused a write from a later version of the table's schema");
         }
     }
 
@@ -137,11 +155,16 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
                     {
                         // the partition update was serialized after the epoch we currently know, catch up and
                         // make sure we've seen the epoch it has seen, otherwise fail request.
-                        metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, respondTo, message.epoch());
+                        try
+                        {
+                            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, respondTo, message.epoch());
+                        }
+                        catch (RuntimeException e)
+                        {
+                            throw new ReplicaBehindSchemaException(pu.metadata(), e);
+                        }
                         if (pu.serializedAtEpoch().isAfter(metadata.epoch))
-                            throw new IllegalStateException(String.format("Coordinator %s is still ahead after fetching log, our epoch = %s, their epoch = %s",
-                                                                          respondTo,
-                                                                          metadata.epoch, message.epoch()));
+                            throw new ReplicaBehindSchemaException(pu.metadata());
                     }
                 }
             }

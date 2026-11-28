@@ -60,6 +60,7 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -78,8 +79,9 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.WriteResponseHandler;
@@ -305,8 +307,8 @@ public class BatchlogManager implements BatchlogManagerMBean
                                      SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                      SystemKeyspace.BATCHES);
         UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, limitUuid);
-        processBatchlogEntries(batches, pageSize, rateLimiter);
-        lastReplayedUuid = limitUuid;
+        TimeUUID retainedFrom = processBatchlogEntries(batches, pageSize, rateLimiter);
+        lastReplayedUuid = retainedFrom != null ? retainedFrom : limitUuid;
         if (!batchesAwaitingInterceptor.isEmpty())
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
                              "{} batches whose mutations were replayed are retained in the batchlog awaiting successful interceptor callbacks",
@@ -345,8 +347,14 @@ public class BatchlogManager implements BatchlogManagerMBean
         return (int) Math.max(1, Math.min(DEFAULT_PAGE_SIZE, 4 * 1024 * 1024 / averageRowSize));
     }
 
-    private void processBatchlogEntries(UntypedResultSet batches, int pageSize, RateLimiter rateLimiter)
+    /**
+     * @return the position to scan the next cycle from, so it reads again the first batch this node couldn't decode with
+     * its schema, or null if it decoded every batch
+     */
+    private TimeUUID processBatchlogEntries(UntypedResultSet batches, int pageSize, RateLimiter rateLimiter)
     {
+        TimeUUID previous = lastReplayedUuid;
+        TimeUUID retainedFrom = null;
         int positionInPage = 0;
         ArrayList<ReplayingBatch> unfinishedBatches = new ArrayList<>(pageSize);
 
@@ -383,6 +391,28 @@ public class BatchlogManager implements BatchlogManagerMBean
                 remove(id);
                 ++skipped;
             }
+            catch (MarshalException | ReplicaBehindSchemaException e)
+            {
+                if (e instanceof MarshalException && MessagingService.isVersion60OrLater(version))
+                {
+                    // a batch with table versions that doesn't decode or validate never will
+                    logger.warn("Skipped batch replay of {} due to {}", id, e.getMessage());
+                    caughtException = e;
+                    remove(id);
+                    ++skipped;
+                }
+                else
+                {
+                    // A batch written at a later version of one of its tables than this node has yet stays for a
+                    // cycle after this node has caught up, rather than being applied, sent or hinted with this node's
+                    // older types (see PartitionUpdate#validateDecoded).
+                    NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.MINUTES,
+                                     "Kept batch {} for a later replay, as this node is behind on the schema of its tables: {}", id, e.getMessage());
+                    if (retainedFrom == null)
+                        retainedFrom = previous;
+                }
+            }
+            previous = id;
 
             if (++positionInPage == pageSize)
             {
@@ -421,6 +451,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             if (batchesAwaitingInterceptor.remove(id) != null)
                 ++totalBatchesReplayed;
         }
+        return retainedFrom;
     }
 
     /**
@@ -719,21 +750,22 @@ public class BatchlogManager implements BatchlogManagerMBean
                 ret += serializedMutation.remaining();
                 try (DataInputBuffer in = new DataInputBuffer(serializedMutation, true))
                 {
-                    addMutation(unsplitMutations, writtenAt, Mutation.serializer.deserialize(in, version));
+                    Mutation mutation = Mutation.serializer.deserialize(in, version);
+                    for (PartitionUpdate update : mutation.getPartitionUpdates())
+                        update.validateDecoded();
+                    addMutation(unsplitMutations, writtenAt, mutation);
                 }
             }
 
             return ret;
         }
 
-        // Remove CFs that have been truncated since. writtenAt and SystemTable#getTruncatedAt() both return millis.
-        // We don't abort the replay entirely b/c this can be considered a success (truncated is same as delivered then
-        // truncated.
+        // Remove CFs that have been truncated since, or dropped since the batch was decoded. writtenAt and
+        // SystemTable#getTruncatedAt() both return millis. We don't abort the replay entirely b/c this can be
+        // considered a success (truncated is same as delivered then truncated.
         private static void addMutation(List<Mutation> unsplitMutations, long writtenAt, Mutation mutation)
         {
-            for (TableId tableId : mutation.getTableIds())
-                if (writtenAt <= SystemKeyspace.getTruncatedAt(tableId))
-                    mutation = mutation.without(tableId);
+            mutation = mutation.filter(tableId -> writtenAt > SystemKeyspace.getTruncatedAt(tableId) && Schema.instance.getTableMetadata(tableId) != null);
 
             if (mutation != null)
                 unsplitMutations.add(mutation);

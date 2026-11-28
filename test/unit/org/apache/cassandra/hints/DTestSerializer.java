@@ -32,6 +32,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
@@ -52,7 +53,14 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         if (MessagingService.supportsHintVersion(version))
             out.writeUnsignedVInt32(version);
         out.writeUnsignedVInt32(0);
-        message.unknownTableID.serialize(out);
+        out.writeBoolean(message.unknownTableID != null);
+        if (message.unknownTableID != null)
+            message.unknownTableID.serialize(out);
+        else
+        {
+            out.writeBoolean(message.decodeFailureWithTableVersions);
+            out.writeUTF(String.valueOf(message.decodeFailure.getMessage()));
+        }
     }
 
     public HintMessage deserialize(DataInputPlus in, int version) throws IOException
@@ -70,16 +78,26 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
         Epoch epoch = ClusterMetadata.current().epoch;
         if (hintSize == 0)
-            return new HintMessage(hostId, TableId.deserialize(countingIn), epoch);
+        {
+            if (in.readBoolean())
+                return new HintMessage(hostId, TableId.deserialize(countingIn), epoch);
+            boolean withTableVersions = in.readBoolean();
+            return new HintMessage(hostId, new MarshalException(in.readUTF()), withTableVersions, epoch);
+        }
 
         try
         {
-            return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
+            return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion), epoch);
         }
         catch (UnknownTableException e)
         {
             in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
             return new HintMessage(hostId, e.id, epoch);
+        }
+        catch (MarshalException e)
+        {
+            in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+            return new HintMessage(hostId, e, MessagingService.isVersion60OrLater(hintVersion), epoch);
         }
         catch (CoordinatorBehindException e)
         {
@@ -101,7 +119,11 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         if (MessagingService.supportsHintVersion(version))
             size += TypeSizes.sizeofUnsignedVInt(version);
         size += TypeSizes.sizeofUnsignedVInt(0);
-        size += UUIDSerializer.serializer.serializedSize(message.unknownTableID.asUUID(), version);
+        size += TypeSizes.BOOL_SIZE;
+        if (message.unknownTableID != null)
+            size += UUIDSerializer.serializer.serializedSize(message.unknownTableID.asUUID(), version);
+        else
+            size += TypeSizes.BOOL_SIZE + TypeSizes.sizeof(String.valueOf(message.decodeFailure.getMessage()));
         return size;
     }
 }

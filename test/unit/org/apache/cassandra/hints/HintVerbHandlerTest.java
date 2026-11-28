@@ -19,6 +19,7 @@ package org.apache.cassandra.hints;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -27,8 +28,16 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -38,9 +47,11 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -49,6 +60,8 @@ import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.exceptions.RequestFailureReason.INCOMPATIBLE_SCHEMA;
+import static org.apache.cassandra.exceptions.RequestFailureReason.REPLICA_BEHIND_SCHEMA;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.apache.cassandra.net.Verb.FAILURE_RSP;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
@@ -62,6 +75,7 @@ public class HintVerbHandlerTest
 {
     private static final String KEYSPACE = "hint_verb_handler_test";
     private static final String TABLE = "table";
+    private static final String STATIC_TABLE = "static_table";
 
     private static InetAddressAndPort sender;
 
@@ -70,7 +84,7 @@ public class HintVerbHandlerTest
     {
         SchemaLoader.prepareServer();
         StorageService.instance.initServer();
-        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE), staticTable(AsciiType.instance));
         sender = InetAddressAndPort.getByName("127.0.0.2");
         Gossiper.instance.initializeNodeUnsafe(sender, UUID.randomUUID(), 1);
     }
@@ -148,6 +162,116 @@ public class HintVerbHandlerTest
         assertFailed(Message.out(HINT_REQ, decoded).withFrom(sender).withEpoch(Epoch.EMPTY));
     }
 
+    @Test
+    public void testFailsHintFromLaterTableVersionThanItsSender() throws Exception
+    {
+        HintMessage decoded = deserialize(serialize(new HintMessage(localHostId(), nonAsciiHint(laterTableVersion())), MessagingService.current_version),
+                                          MessagingService.current_version);
+        assertFailed(Message.out(HINT_REQ, decoded), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testFailsHintWithoutTableVersionThatDoesNotValidate() throws Exception
+    {
+        HintMessage decoded = deserialize(serialize(new HintMessage(localHostId(), nonAsciiHint(laterTableVersion())), VERSION_DS_20), VERSION_DS_20);
+        assertFailed(Message.out(HINT_REQ, decoded), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testFailsHintWithoutTableVersionWhoseStaticValueDoesNotValidate() throws Exception
+    {
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(laterStaticTableVersion(), "key").timestamp(FBUtilities.timestampMicros());
+        update.row().add("s", "\u00e9");
+        assertFailed(Message.out(HINT_REQ, deserializeAtDS20(update.build())), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testFailsHintWithoutTableVersionWhoseRangeTombstoneBoundDoesNotValidate() throws Exception
+    {
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(laterStaticTableVersion(), "key").timestamp(FBUtilities.timestampMicros());
+        update.addRangeTombstone().start("\u00e9").end("\u00ea");
+        assertFailed(Message.out(HINT_REQ, deserializeAtDS20(update.build())), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testAcknowledgesHintWithTableVersionsThatDoesNotDecode() throws Exception
+    {
+        HintMessage decoded = new HintMessage(localHostId(), new MarshalException("invalid"), true, ClusterMetadata.current().epoch);
+        assertAcknowledged(Message.out(HINT_REQ, decoded));
+    }
+
+    @Test
+    public void testFailsHintWithoutTableVersionsThatDoesNotDecode() throws Exception
+    {
+        HintMessage decoded = new HintMessage(localHostId(), new MarshalException("invalid"), false, ClusterMetadata.current().epoch);
+        assertFailed(Message.out(HINT_REQ, decoded), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testAppliesLiveTableOfHintWhoseOtherTableIsDroppedAfterDecode() throws Exception
+    {
+        TableMetadata dropped = SchemaLoader.standardCFMD(KEYSPACE, "dropped_after_decode").build();
+        SchemaTestUtil.announceNewTable(dropped);
+        TableMetadata laterDropped = SchemaLoader.standardCFMD(KEYSPACE, "dropped_after_decode", 1, AsciiType.instance, UTF8Type.instance)
+                                                 .id(dropped.id)
+                                                 .epoch(Epoch.create(Schema.instance.getTableMetadata(dropped.id).epoch.getEpoch() + 1))
+                                                 .build();
+        long now = FBUtilities.timestampMicros();
+        PartitionUpdate.SimpleBuilder fromLaterVersion = new SimpleBuilders.PartitionUpdateBuilder(laterDropped, "live").timestamp(now);
+        fromLaterVersion.row("column").add("val", "\u00e9");
+        PartitionUpdate.SimpleBuilder live = new SimpleBuilders.PartitionUpdateBuilder(Schema.instance.getTableMetadata(KEYSPACE, TABLE), "live").timestamp(now);
+        live.row("column").add("val", "val");
+        Mutation mutation = Mutation.merge(Arrays.asList(new Mutation(fromLaterVersion.build()), new Mutation(live.build())));
+        HintMessage decoded = deserialize(serialize(new HintMessage(localHostId(), Hint.create(mutation, now / 1000))));
+        Epoch senderEpoch = ClusterMetadata.current().epoch;
+
+        SchemaTestUtil.announceTableDrop(KEYSPACE, "dropped_after_decode");
+        assertAcknowledged(Message.out(HINT_REQ, decoded).withEpoch(senderEpoch));
+        assertEquals(1, QueryProcessor.executeInternal(String.format("SELECT val FROM %s.\"%s\" WHERE key = 'live'", KEYSPACE, TABLE)).size());
+    }
+
+    /** A table with a static column, on a B-tree memtable. */
+    private static TableMetadata.Builder staticTable(AbstractType<?> type)
+    {
+        return TableMetadata.builder(KEYSPACE, STATIC_TABLE)
+                            .addPartitionKeyColumn("key", AsciiType.instance)
+                            .addClusteringColumn("name", type)
+                            .addStaticColumn("s", type)
+                            .addRegularColumn("val", AsciiType.instance)
+                            .memtable(MemtableParams.get("skiplist"));
+    }
+
+    /** A later version of the static table, whose clustering and static column are text rather than ascii. */
+    private static TableMetadata laterStaticTableVersion()
+    {
+        TableMetadata current = Schema.instance.getTableMetadata(KEYSPACE, STATIC_TABLE);
+        return staticTable(UTF8Type.instance).id(current.id).epoch(Epoch.create(current.epoch.getEpoch() + 1)).build();
+    }
+
+    private static HintMessage deserializeAtDS20(PartitionUpdate update) throws IOException
+    {
+        Hint hint = Hint.create(new Mutation(update), FBUtilities.timestampMicros() / 1000);
+        return deserialize(serialize(new HintMessage(localHostId(), hint), VERSION_DS_20), VERSION_DS_20);
+    }
+
+    /** A later version of the table, whose value column is text rather than ascii. */
+    private static TableMetadata laterTableVersion()
+    {
+        TableMetadata current = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+        return SchemaLoader.standardCFMD(KEYSPACE, TABLE, 1, AsciiType.instance, UTF8Type.instance)
+                           .id(current.id)
+                           .epoch(Epoch.create(current.epoch.getEpoch() + 1))
+                           .build();
+    }
+
+    private static Hint nonAsciiHint(TableMetadata table)
+    {
+        long now = FBUtilities.timestampMicros();
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(table, bytes("key")).timestamp(now);
+        update.row("column").add("val", "\u00e9");
+        return Hint.create(new Mutation(update.build()), now / 1000);
+    }
+
     private static UUID localHostId()
     {
         return StorageService.instance.getLocalHostUUID();
@@ -174,18 +298,28 @@ public class HintVerbHandlerTest
 
     private static byte[] serialize(HintMessage message) throws IOException
     {
+        return serialize(message, MessagingService.current_version);
+    }
+
+    private static byte[] serialize(HintMessage message, int version) throws IOException
+    {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            HintMessage.serializer.serialize(message, out, MessagingService.current_version);
+            HintMessage.serializer.serialize(message, out, version);
             return out.toByteArray();
         }
     }
 
     private static HintMessage deserialize(byte[] serialized) throws IOException
     {
+        return deserialize(serialized, MessagingService.current_version);
+    }
+
+    private static HintMessage deserialize(byte[] serialized, int version) throws IOException
+    {
         try (DataInputBuffer in = new DataInputBuffer(serialized))
         {
-            return HintMessage.serializer.deserialize(in, MessagingService.current_version);
+            return HintMessage.serializer.deserialize(in, version);
         }
     }
 
@@ -200,11 +334,16 @@ public class HintVerbHandlerTest
 
     private static void assertFailed(Message<HintMessage> message) throws Exception
     {
+        assertFailed(message, INCOMPATIBLE_SCHEMA);
+    }
+
+    private static void assertFailed(Message<HintMessage> message, RequestFailureReason reason) throws Exception
+    {
         MockMessagingSpy acks = MockMessagingService.when(verb(HINT_RSP)).dontReply();
         MockMessagingSpy failures = MockMessagingService.when(verb(FAILURE_RSP)).dontReply();
         new HintVerbHandler().doVerb(message);
         Message<?> failure = failures.captureMessageOut().get(1, TimeUnit.SECONDS);
-        assertEquals(INCOMPATIBLE_SCHEMA, ((RequestFailure) failure.payload).reason);
+        assertEquals(reason, ((RequestFailure) failure.payload).reason);
         acks.interceptNoMsg(100, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS);
     }
 }

@@ -61,7 +61,6 @@ import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.Future;
 
-import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
@@ -126,6 +125,9 @@ public class Mutation implements IMutation, Supplier<Mutation>
     // because it is being applied by one or in a context where transaction conflicts don't occur
     private PotentialTxnConflicts potentialTxnConflicts;
 
+    // the result of hasUpdateFromLaterSchema, which the replica checks before and when it applies the mutation
+    private Boolean hasUpdateFromLaterSchema;
+
     public Mutation(PartitionUpdate update)
     {
         this(update, PotentialTxnConflicts.DISALLOW);
@@ -163,26 +165,30 @@ public class Mutation implements IMutation, Supplier<Mutation>
     @Override
     public @Nullable Mutation filter(Predicate<TableId> predicate)
     {
-        boolean allMatch = true;
-        boolean noneMatch = true;
+        if (modifications.size() == 1)
+            return predicate.test(modifications.keySet().iterator().next()) ? this : null;
+
+        // the predicate is evaluated once per table, as its answer can change meanwhile (a table dropped or truncated)
+        boolean[] matches = new boolean[modifications.size()];
+        int matching = 0;
+        int i = 0;
         for (TableId tableId : modifications.keySet())
         {
-            boolean test = predicate.test(tableId);
-            allMatch &= test;
-            noneMatch &= !test;
+            matches[i] = predicate.test(tableId);
+            if (matches[i++])
+                matching++;
         }
-        if (allMatch)
+        if (matching == matches.length)
             return this;
-        if (noneMatch)
+        if (matching == 0)
             return null;
 
         ImmutableMap.Builder<TableId, PartitionUpdate> builder = new ImmutableMap.Builder<>();
+        i = 0;
         for (Map.Entry<TableId, PartitionUpdate> update : modifications.entrySet())
-            if (predicate.test(update.getKey()))
+            if (matches[i++])
                 builder.put(update);
 
-        Map<TableId, PartitionUpdate> updates = builder.build();
-        checkState(!updates.isEmpty(), "Updates should not be empty");
         Mutation filtered = new Mutation(keyspaceName, key, builder.build(), approxCreatedAtNanos, potentialTxnConflicts);
         filtered.origin = origin;
         return filtered;
@@ -232,6 +238,15 @@ public class Mutation implements IMutation, Supplier<Mutation>
     public ImmutableCollection<PartitionUpdate> getPartitionUpdates()
     {
         return modifications.values();
+    }
+
+    @Override
+    public boolean hasUpdateFromLaterSchema()
+    {
+        Boolean result = hasUpdateFromLaterSchema;
+        if (result == null)
+            hasUpdateFromLaterSchema = result = IMutation.super.hasUpdateFromLaterSchema();
+        return result;
     }
 
     public long getApproxCreatedAtNanos()

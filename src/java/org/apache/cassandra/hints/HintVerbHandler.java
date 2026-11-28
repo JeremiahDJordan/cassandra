@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
@@ -44,6 +45,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_HINTS_HANDLER;
 import static org.apache.cassandra.exceptions.RequestFailureReason.INCOMPATIBLE_SCHEMA;
+import static org.apache.cassandra.exceptions.RequestFailureReason.REPLICA_BEHIND_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
 /**
@@ -78,12 +80,12 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         // change makes its tables visible before its version. Endpoint states report the schema version of this node's
         // cluster metadata, and this node doesn't take the schema of such a sender, so the versions only differ when
         // the sender has no endpoint state; otherwise the check is whether the table is known now.
-        if (hint == null)
+        if (message.payload.unknownTableID != null)
         {
             boolean behind = message.epoch().isBefore(Epoch.FIRST)
                              ? !HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
                                || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null
-                             : message.payload.unknownTableEpoch.isBefore(message.epoch());
+                             : message.payload.decodedAtEpoch.isBefore(message.epoch());
             if (behind)
             {
                 NoSpamLogger.log(logger,
@@ -108,15 +110,59 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             return;
         }
 
+        // A hint decoded while this node was behind its sender may be from a later version of a table's schema, which
+        // this node can't decode, validate (the validation would drop it) or apply with the metadata it decoded it with:
+        // it fails, and the sender sends it again once this node has caught up.
+        Epoch decodedAt = message.payload.decodedAtEpoch == null ? ClusterMetadata.current().epoch : message.payload.decodedAtEpoch;
+        if (message.epoch().isAfter(decodedAt))
+        {
+            if (message.epoch().isAfter(ClusterMetadata.current().epoch))
+                ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
+            MessagingService.instance().respondWithFailure(REPLICA_BEHIND_SCHEMA, message);
+            return;
+        }
+
         // We must perform validation before applying the hint, and there is no other place to do it other than here.
+        // The hint can also be from a later version of a table than its sender's epoch, when the sender wrote it from
+        // an update it decoded while it was behind itself, such as a coordinator that was behind committing an accepted
+        // Paxos proposal, and a hint without table versions that doesn't decode or validate is taken as from a later
+        // version (see PartitionUpdate#validateDecoded): it fails too, and this node catches up to the version it
+        // carries. A hint with table versions that doesn't decode never will, and is skipped.
+        boolean behind = false;
         try
         {
-            hint.mutation.getPartitionUpdates().forEach(PartitionUpdate::validate);
+            if (message.payload.decodeFailure == null)
+                hint.mutation.getPartitionUpdates().forEach(PartitionUpdate::validateDecoded);
+            else if (message.payload.decodeFailureWithTableVersions)
+                throw message.payload.decodeFailure;
+            else
+                behind = true;
+        }
+        catch (ReplicaBehindSchemaException e)
+        {
+            behind = true;
         }
         catch (MarshalException e)
         {
             logger.warn("Failed to validate a hint for {}: {} - skipped", address, hostId);
             respond(message);
+            return;
+        }
+        if (behind)
+        {
+            ClusterMetadata current = ClusterMetadata.current();
+            Epoch serializedAt = hint == null ? null : latestSerializedAt(hint);
+            if (serializedAt != null && serializedAt.isAfter(current.epoch))
+                ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(current, message.from(), serializedAt);
+            else if (serializedAt == null)
+                NoSpamLogger.log(logger,
+                                 NoSpamLogger.Level.INFO,
+                                 1,
+                                 TimeUnit.SECONDS,
+                                 "Refused a hint from {} without table versions that doesn't decode or validate with this node's types; " +
+                                 "it is sent again until this node has caught up or the hint expires",
+                                 message.from());
+            MessagingService.instance().respondWithFailure(REPLICA_BEHIND_SCHEMA, message);
             return;
         }
 
@@ -144,8 +190,8 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             {
                 // the common path - the node is both the destination and a valid replica for the hint.
                 // The origin of a replayed hint is the node that held it, which is where the write was
-                // coordinated from and so may well be another datacenter; Mutation.without preserves it across
-                // the truncation filtering Hint.applyFuture does.
+                // coordinated from and so may well be another datacenter; Mutation.filter preserves it across
+                // the filtering Hint.applyFuture does.
                 hint.mutation.withOrigin(WriteOrigin.fromMessage(message));
                 hint.applyFuture().addCallback(
                 o -> {
@@ -162,6 +208,18 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 MessagingService.instance().respondWithFailure(RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM, message);
             }
         }
+    }
+
+    private static Epoch latestSerializedAt(Hint hint)
+    {
+        Epoch latest = null;
+        for (PartitionUpdate update : hint.mutation.getPartitionUpdates())
+        {
+            Epoch serializedAt = update.serializedAtEpoch();
+            if (serializedAt != null && (latest == null || serializedAt.isAfter(latest)))
+                latest = serializedAt;
+        }
+        return latest;
     }
 
     private static void respond(Message<HintMessage> respondTo)

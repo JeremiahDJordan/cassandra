@@ -405,6 +405,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
             for (ColumnData cd : row)
                 cd.validate();
         }
+        validateRangeTombstoneBounds();
     }
 
     /**

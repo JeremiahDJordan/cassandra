@@ -38,6 +38,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
@@ -60,30 +61,55 @@ public final class HintMessage implements SerializableHintMessage
 
     final UUID hostId;
 
-    @Nullable // can be null if we fail do decode the hint because of an unknown table id in it
+    @Nullable // can be null if we fail do decode the hint because of an unknown table id in it, or of its values
     final Hint hint;
 
     @Nullable // will usually be null, unless a hint deserialization fails due to an unknown table id
     final TableId unknownTableID;
 
-    @Nullable // the epoch of this node before it failed to find the table, set with unknownTableID
-    final Epoch unknownTableEpoch;
+    @Nullable // set when the hint doesn't decode with the table metadata of this node
+    final MarshalException decodeFailure;
+
+    // set with decodeFailure: whether the hint carries table versions, in which case it never decodes
+    final boolean decodeFailureWithTableVersions;
+
+    @Nullable // the epoch of this node before it decoded the hint; null for a message built on this node
+    final Epoch decodedAtEpoch;
 
     HintMessage(UUID hostId, Hint hint)
+    {
+        this(hostId, hint, null);
+    }
+
+    HintMessage(UUID hostId, Hint hint, Epoch decodedAtEpoch)
     {
         assert hint != null;
         this.hostId = hostId;
         this.hint = hint;
         this.unknownTableID = null;
-        this.unknownTableEpoch = null;
+        this.decodeFailure = null;
+        this.decodeFailureWithTableVersions = false;
+        this.decodedAtEpoch = decodedAtEpoch;
     }
 
-    HintMessage(UUID hostId, TableId unknownTableID, Epoch unknownTableEpoch)
+    HintMessage(UUID hostId, TableId unknownTableID, Epoch decodedAtEpoch)
     {
         this.hostId = hostId;
         this.hint = null;
         this.unknownTableID = unknownTableID;
-        this.unknownTableEpoch = unknownTableEpoch;
+        this.decodeFailure = null;
+        this.decodeFailureWithTableVersions = false;
+        this.decodedAtEpoch = decodedAtEpoch;
+    }
+
+    HintMessage(UUID hostId, MarshalException decodeFailure, boolean withTableVersions, Epoch decodedAtEpoch)
+    {
+        this.hostId = hostId;
+        this.hint = null;
+        this.unknownTableID = null;
+        this.decodeFailure = decodeFailure;
+        this.decodeFailureWithTableVersions = withTableVersions;
+        this.decodedAtEpoch = decodedAtEpoch;
     }
 
     public UUID hostId()
@@ -207,12 +233,17 @@ public final class HintMessage implements SerializableHintMessage
             Epoch epoch = ClusterMetadata.current().epoch;
             try
             {
-                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion));
+                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, hintVersion), epoch);
             }
             catch (UnknownTableException e)
             {
                 in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
                 return new HintMessage(hostId, e.id, epoch);
+            }
+            catch (MarshalException e)
+            {
+                in.skipBytesFully(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
+                return new HintMessage(hostId, e, MessagingService.isVersion60OrLater(hintVersion), epoch);
             }
             catch (CoordinatorBehindException e)
             {

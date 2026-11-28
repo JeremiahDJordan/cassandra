@@ -415,6 +415,8 @@ public class TriePartitionUpdateStage3 extends TrieBackedPartitionStage3 impleme
             for (ColumnData cd : row)
                 cd.validate();
         }
+        if (trie.hasDeletionBranchAtRoot())
+            validateRangeTombstoneBounds();
     }
 
     /**

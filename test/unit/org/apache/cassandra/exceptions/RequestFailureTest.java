@@ -101,6 +101,7 @@ public class RequestFailureTest
         exceptions.put(new FeatureNeedsIndexRebuildException("feature"), RequestFailureReason.FEATURE_NEEDS_INDEX_REBUILD);
         exceptions.put(new RetryOnDifferentSystemException(), RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM);
         exceptions.put(new TruncateException("truncate"), RequestFailureReason.TRUNCATE_FAILED);
+        exceptions.put(new ReplicaBehindSchemaException(table), RequestFailureReason.REPLICA_BEHIND_SCHEMA);
         return exceptions;
     }
 

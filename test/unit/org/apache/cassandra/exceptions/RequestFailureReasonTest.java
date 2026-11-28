@@ -29,6 +29,7 @@ import org.apache.cassandra.schema.TableId;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
@@ -61,7 +62,8 @@ public class RequestFailureReasonTest
     { 501, "UNKNOWN_TABLE" },
     { 502, "REMOTE_STORAGE_FAILURE" },
     { 503, "INDEX_BUILD_IN_PROGRESS" },
-    { 504, "FEATURE_NEEDS_INDEX_REBUILD" }
+    { 504, "FEATURE_NEEDS_INDEX_REBUILD" },
+    { 505, "REPLICA_BEHIND_SCHEMA" }
     };
 
     @Test
@@ -110,6 +112,14 @@ public class RequestFailureReasonTest
             assertEquals(RequestFailureReason.UNKNOWN_COLUMN, roundTrip(RequestFailureReason.UNKNOWN_COLUMN, version));
             assertEquals(RequestFailureReason.UNKNOWN_TABLE, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));
         }
+    }
+
+    @Test
+    public void testReplicaBehindSchemaBefore60() throws IOException
+    {
+        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_60, VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_21, VERSION_DSE_68 })
+            assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, roundTrip(RequestFailureReason.REPLICA_BEHIND_SCHEMA, version));
+        assertEquals(RequestFailureReason.REPLICA_BEHIND_SCHEMA, roundTrip(RequestFailureReason.REPLICA_BEHIND_SCHEMA, VERSION_DS_30));
     }
 
     private static RequestFailureReason roundTrip(RequestFailureReason reason, int version) throws IOException

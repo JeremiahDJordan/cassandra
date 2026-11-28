@@ -38,7 +38,9 @@ import org.apache.cassandra.tcm.NotCMSException;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 
 public enum RequestFailureReason
 {
@@ -70,6 +72,11 @@ public enum RequestFailureReason
      * Enabling the feature requires setting the right index version and running a sstable upgrade.
      */
     FEATURE_NEEDS_INDEX_REBUILD             (504),
+    /**
+     * The replica received a write from a sender with a later version of the table's schema than its own, see
+     * {@link ReplicaBehindSchemaException}.
+     */
+    REPLICA_BEHIND_SCHEMA                   (505),
     ;
 
     static
@@ -124,6 +131,7 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(FeatureNeedsIndexRebuildException.class, FEATURE_NEEDS_INDEX_REBUILD);
         exceptionToReasonMap.put(RetryOnDifferentSystemException.class, RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM);
         exceptionToReasonMap.put(TruncateException.class, TRUNCATE_FAILED);
+        exceptionToReasonMap.put(ReplicaBehindSchemaException.class, REPLICA_BEHIND_SCHEMA);
 
         EnumSet<RequestFailureReason> actual = EnumSet.copyOf(exceptionToReasonMap.values());
         if (!actual.equals(withExceptions))
@@ -197,10 +205,14 @@ public enum RequestFailureReason
         /**
          * Apache Cassandra nodes (messaging versions below {@code VERSION_DS_10}) don't know
          * {@link #UNKNOWN_COLUMN} and {@link #UNKNOWN_TABLE}, and report their exceptions as {@link #INCOMPATIBLE_SCHEMA}.
+         * Only DataStax 6.0 nodes know {@link #REPLICA_BEHIND_SCHEMA}, which is also an {@link #INCOMPATIBLE_SCHEMA} for
+         * the others.
          */
         private static int codeFor(RequestFailureReason reason, int version)
         {
             if (version < VERSION_DS_10 && (reason == UNKNOWN_COLUMN || reason == UNKNOWN_TABLE))
+                return INCOMPATIBLE_SCHEMA.code;
+            if (reason == REPLICA_BEHIND_SCHEMA && (version < VERSION_DS_30 || version == VERSION_DSE_68))
                 return INCOMPATIBLE_SCHEMA.code;
             return reason.code;
         }

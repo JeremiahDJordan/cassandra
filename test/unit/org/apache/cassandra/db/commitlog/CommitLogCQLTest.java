@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +33,13 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.security.EncryptionContext;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 
 public class CommitLogCQLTest extends CQLTester
@@ -65,6 +73,31 @@ public class CommitLogCQLTest extends CQLTester
         assert active.isEmpty();
     }
     
+    @Test
+    public void testReplayOfUpdateWrittenAtLaterTableEpoch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (idx INT, data TEXT, PRIMARY KEY(idx));");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        // as in a segment written by another node, whose epoch of the same table is after this node's
+        TableMetadata later = cfs.metadata().unbuild().epoch(Epoch.create(cfs.metadata().epoch.getEpoch() + 1)).build();
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(later, 15)
+                                               .timestamp(FBUtilities.timestampMicros());
+        update.row().add("data", "15");
+
+        CommitLogReplayer replayer = new CommitLogReplayer(CommitLog.instance, CommitLogPosition.NONE,
+                                                           Collections.emptyMap(), CommitLogReplayer.ReplayFilter.create());
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(CommitLogDescriptor.CURRENT_VERSION, 1, null,
+                                                                 new EncryptionContext());
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(new Mutation(update.build()), out, descriptor.getMessagingVersion());
+            new CommitLogReader().readMutation(replayer, out.getData(), out.getLength(), CommitLogPosition.NONE, 1, descriptor);
+        }
+        replayer.blockForWrites(ColumnFamilyStore.FlushReason.STARTUP);
+
+        assertRows(execute("SELECT data FROM %s WHERE idx = 15"), row("15"));
+    }
+
     @Test
     public void testSwitchMemtable() throws Throwable
     {

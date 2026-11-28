@@ -20,6 +20,7 @@ package org.apache.cassandra.db.partitions;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Iterator;
 import java.util.List;
 
 import com.google.common.base.Preconditions;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.CellPath;
@@ -50,6 +52,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIteratorSerializer;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
+import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -62,6 +65,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
@@ -135,11 +139,27 @@ public interface PartitionUpdate extends Partition
      */
     default void validate()
     {
+        for (ColumnData cd : staticRow())
+            cd.validate();
         for (Row row : rows())
         {
             metadata().comparator.validate(row.clustering());
             for (ColumnData cd : row)
                 cd.validate();
+        }
+        validateRangeTombstoneBounds();
+    }
+
+    /**
+     * Validates the bounds of the range tombstones of this update, as part of {@link #validate}.
+     */
+    default void validateRangeTombstoneBounds()
+    {
+        for (Iterator<RangeTombstone> it = deletionInfo().rangeIterator(false); it.hasNext();)
+        {
+            Slice slice = it.next().deletedSlice();
+            metadata().comparator.validate(slice.start());
+            metadata().comparator.validate(slice.end());
         }
     }
 
@@ -184,6 +204,72 @@ public interface PartitionUpdate extends Partition
      * metadata for an update built locally.
      */
     Epoch serializedAtEpoch();
+
+    /**
+     * Whether the sender serialized this update with a later version of its table than the one it was deserialized
+     * with: it keeps the values as sent, which this node's version of the table may not decode, so it can't be applied.
+     */
+    default boolean isFromLaterSchema()
+    {
+        Epoch serializedAt = serializedAtEpoch();
+        return serializedAt != null && metadata().epoch != null && serializedAt.isAfter(metadata().epoch);
+    }
+
+    /**
+     * Whether this update, from a later version of its table (see {@link #isFromLaterSchema}), can't be applied: this
+     * node's table is still before that version, or its clustering or column types differ from those of the current
+     * version, which its values as sent may not decode with.
+     */
+    default boolean isIncompatibleWithCurrentSchema()
+    {
+        if (!isFromLaterSchema())
+            return false;
+
+        // a table dropped since is left to the write path, which skips it
+        TableMetadata current = Schema.instance.getTableMetadata(metadata().id);
+        if (current == null)
+            return false;
+        if (current.epoch == null || serializedAtEpoch().isAfter(current.epoch))
+            return true;
+
+        if (!current.comparator.equals(metadata().comparator))
+            return true;
+
+        for (ColumnMetadata column : columns())
+        {
+            ColumnMetadata now = current.getColumn(column.name);
+            if (now == null || !now.type.equals(column.type))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Validates an update decoded from what another node serialized, before it is validated or applied, and throws
+     * {@link ReplicaBehindSchemaException} if it was decoded with older types than its table's current ones: by its
+     * table version where it carries one (see {@link #isIncompatibleWithCurrentSchema}), and by its values not
+     * validating where it carries none, as an update written in a storage compatibility mode before 6.0.
+     *
+     * @throws MarshalException if the values of an update that carries a table version are invalid
+     */
+    default void validateDecoded()
+    {
+        // a table dropped since the decode: hints and batch replay leave its update out
+        if (Schema.instance.getTableMetadata(metadata().id) == null)
+            return;
+        if (isIncompatibleWithCurrentSchema())
+            throw new ReplicaBehindSchemaException(metadata());
+        try
+        {
+            validate();
+        }
+        catch (MarshalException e)
+        {
+            if (serializedAtEpoch() == null)
+                throw new ReplicaBehindSchemaException(metadata(), e);
+            throw e;
+        }
+    }
 
     static Builder builder(TableMetadata metadata, DecoratedKey partitionKey, RegularAndStaticColumns columns, int initialRowCapacity)
     {
@@ -508,6 +594,18 @@ public interface PartitionUpdate extends Partition
             this.tableMetadataResolver = tableMetadataResolver;
         }
 
+        /**
+         * The version of the table the update is written at: the sender's for an update from a later version of the
+         * table than this node's, which a node forwarding it before refusing it sends on, so the next replica also
+         * keeps its values as sent.
+         */
+        private static Epoch serializedEpoch(PartitionUpdate update)
+        {
+            if (update.isFromLaterSchema())
+                return update.serializedAtEpoch();
+            return update.metadata().epoch != null ? update.metadata().epoch : Epoch.EMPTY;
+        }
+
         public void serialize(PartitionUpdate update, DataOutputPlus out, int version) throws IOException
         {
             Preconditions.checkArgument(version != MessagingService.VERSION_DSE_68,
@@ -518,7 +616,7 @@ public interface PartitionUpdate extends Partition
 
                 update.metadata().id.serialize(out);
                 if (MessagingService.isVersion60OrLater(version))
-                    Epoch.serializer.serialize(update.metadata().epoch != null ? update.metadata().epoch : Epoch.EMPTY, out);
+                    Epoch.serializer.serialize(serializedEpoch(update), out);
                 UnfilteredRowIteratorSerializer.serializer.serialize(iter, null, out, version, update.rowCount());
             }
         }
@@ -528,7 +626,7 @@ public interface PartitionUpdate extends Partition
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 tables.serialize(update.metadata(), out);
-                Epoch.serializer.serialize(update.metadata().epoch, out);
+                Epoch.serializer.serialize(serializedEpoch(update), out);
                 SerializationHeader header = new SerializationHeader(false, update.metadata(), iter.columns(), iter.stats());
                 UnfilteredRowIteratorSerializer.serializer.serializeWithoutKey(iter, header, out, version, update.rowCount(), STABLE, null);
             }
@@ -567,23 +665,43 @@ public interface PartitionUpdate extends Partition
 
         public PartitionUpdate deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
-            TableMetadata tableMetadata = tables.deserialize(in);
+            TableMetadata cached = tables.deserialize(in);
             Epoch remoteVersion = Epoch.serializer.deserialize(in);
+            TableMetadata tableMetadata = currentIfCaughtUp(cached, remoteVersion);
             UnfilteredRowIteratorSerializer.Header header = UnfilteredRowIteratorSerializer.serializer.deserializeHeaderWithoutKey(tableMetadata, key.partitionKey(), in, version, flag, STABLE, null);
             return deserialize(header, remoteVersion, tableMetadata, in, version, flag);
         }
 
         public <P> PartitionUpdate deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, int version, DeserializationHelper.Flag flag, SerializationHeader.ParameterizedSerializer<P> headerSerializer, P param) throws IOException
         {
-            TableMetadata tableMetadata = tables.deserialize(in);
+            TableMetadata cached = tables.deserialize(in);
             Epoch remoteVersion = Epoch.serializer.deserialize(in);
+            TableMetadata tableMetadata = currentIfCaughtUp(cached, remoteVersion);
             UnfilteredRowIteratorSerializer.Header header = UnfilteredRowIteratorSerializer.serializer.deserializeHeaderWithoutKey(tableMetadata, key.partitionKey(), in, version, flag, headerSerializer, param);
             return deserialize(header, remoteVersion, tableMetadata, in, version, flag);
         }
 
+        /**
+         * The current version of a table cached before the version an update was serialized with, if this node has
+         * caught up to that version since: Accord decodes the tables of a transaction when it receives it, before it
+         * waits for the transaction's epoch, and its updates when it applies them.
+         */
+        private static TableMetadata currentIfCaughtUp(TableMetadata cached, Epoch remoteVersion)
+        {
+            if (remoteVersion == null || cached.epoch == null || !remoteVersion.isAfter(cached.epoch))
+                return cached;
+            TableMetadata current = Schema.instance.getTableMetadata(cached.id);
+            return current != null && current.epoch != null && !remoteVersion.isAfter(current.epoch) ? current : cached;
+        }
+
         private PartitionUpdate deserialize(UnfilteredRowIteratorSerializer.Header header, Epoch remoteVersion, TableMetadata tableMetadata, DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
-            Factory factory = tableMetadata.partitionUpdateFactory();
+            // A sender with a later version of the table can send values this node's types can't encode, such as a
+            // frozen UDT clustering with a field this node doesn't know: keep them as sent, as a B-tree update does, for
+            // the update to be refused rather than fail here (see isFromLaterSchema).
+            Factory factory = remoteVersion != null && tableMetadata.epoch != null && remoteVersion.isAfter(tableMetadata.epoch)
+                              ? BTreePartitionUpdate.FACTORY
+                              : tableMetadata.partitionUpdateFactory();
             if (header.isEmpty)
                 return factory.emptyUpdate(tableMetadata, header.key);
 
@@ -622,7 +740,7 @@ public interface PartitionUpdate extends Partition
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 return update.metadata().id.serializedSize()
-                       + (MessagingService.isVersion60OrLater(version) ? Epoch.serializer.serializedSize(update.metadata().epoch) : 0)
+                       + (MessagingService.isVersion60OrLater(version) ? Epoch.serializer.serializedSize(serializedEpoch(update)) : 0)
                        + (version == MessagingService.VERSION_DSE_68 ? TypeSizes.LONG_SIZE : 0)
                        + UnfilteredRowIteratorSerializer.serializer.serializedSize(iter, null, version, update.rowCount());
             }
@@ -633,7 +751,7 @@ public interface PartitionUpdate extends Partition
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 long size = tables.serializedSize(update.metadata());
-                size += Epoch.serializer.serializedSize(update.metadata().epoch);
+                size += Epoch.serializer.serializedSize(serializedEpoch(update));
 
                 SerializationHeader header = new SerializationHeader(false, update.metadata(), iter.columns(), iter.stats());
                 return size + UnfilteredRowIteratorSerializer.serializer.serializedSizeWithoutKey(iter, header, version, update.rowCount(), STABLE, null);

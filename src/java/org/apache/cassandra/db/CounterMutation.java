@@ -157,6 +157,12 @@ public class CounterMutation implements IMutation
     }
 
     @Override
+    public boolean hasUpdateFromLaterSchema()
+    {
+        return mutation.hasUpdateFromLaterSchema();
+    }
+
+    @Override
     public boolean hasUpdateForTable(TableId tableId)
     {
         return mutation.hasUpdateForTable(tableId);

@@ -17,8 +17,10 @@
  */
 package org.apache.cassandra.batchlog;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -43,9 +45,12 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
@@ -53,6 +58,11 @@ import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -61,7 +71,9 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -87,6 +99,7 @@ public class BatchlogManagerTest extends CassandraTestBase
     private static final String CF_STANDARD3 = "Standard3";
     private static final String CF_STANDARD4 = "Standard4";
     private static final String CF_STANDARD5 = "Standard5";
+    private static final String DROPPED_AFTER_DECODE = "DroppedAfterDecode";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -536,6 +549,88 @@ public class BatchlogManagerTest extends CassandraTestBase
         {
             HintsService.instance.deleteAllHintsForEndpoint(peer);
             ClusterMetadataTestHelper.removeEndpoint(peer, true);
+        }
+    }
+
+    @Test
+    public void testReplayRemovesBatchWithTableVersionsThatDoesNotValidate() throws Exception
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        // the same version of the table with a text clustering, for a value that isn't ascii
+        TableMetadata text = SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD4, 1, BytesType.instance, AsciiType.instance, UTF8Type.instance)
+                                         .id(cfm.id)
+                                         .epoch(cfm.epoch)
+                                         .build();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000;
+        PartitionUpdate.SimpleBuilder invalid = new SimpleBuilders.PartitionUpdateBuilder(text, ByteBufferUtil.bytes(0)).timestamp(FBUtilities.timestampMicros());
+        invalid.row("\u00e9").add("val", "val0");
+        storeAtVersion(atUnixMillis(timestamp, 0), new Mutation(invalid.build()));
+        storeAtVersion(atUnixMillis(timestamp, 1), new RowUpdateBuilder(cfm, FBUtilities.timestampMicros(), ByteBufferUtil.bytes(1)).clustering("name1").add("val", "val1").build());
+        assertEquals(2, BatchlogManager.instance.countAllBatches() - initialAllBatches);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = 0x00000001", KEYSPACE1, CF_STANDARD4)).size());
+    }
+
+    @Test
+    public void testReplayAppliesLiveTableOfBatchWhoseOtherTableIsDroppedAfterDecode() throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata dropped = SchemaLoader.standardCFMD(KEYSPACE1, DROPPED_AFTER_DECODE, 1, BytesType.instance).build();
+        SchemaTestUtil.announceNewTable(dropped);
+        TableMetadata laterDropped = SchemaLoader.standardCFMD(KEYSPACE1, DROPPED_AFTER_DECODE, 1, BytesType.instance, UTF8Type.instance)
+                                                 .id(dropped.id)
+                                                 .epoch(Epoch.create(Schema.instance.getTableMetadata(dropped.id).epoch.getEpoch() + 1))
+                                                 .build();
+        long now = FBUtilities.timestampMicros();
+        PartitionUpdate.SimpleBuilder fromLaterVersion = new SimpleBuilders.PartitionUpdateBuilder(laterDropped, ByteBufferUtil.bytes(7)).timestamp(now);
+        fromLaterVersion.row("name").add("val", "\u00e9");
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        PartitionUpdate.SimpleBuilder live = new SimpleBuilders.PartitionUpdateBuilder(cfm, ByteBufferUtil.bytes(7)).timestamp(now);
+        live.row("name").add("val", "val");
+        storeAtVersion(atUnixMillis(currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000, 0),
+                       Mutation.merge(Arrays.asList(new Mutation(fromLaterVersion.build()), new Mutation(live.build()))));
+
+        // the table is dropped once the batch is decoded, before its updates are validated
+        Injection drop = Injections.newCustom("drop_after_decode")
+                                   .add(InvokePointBuilder.newInvokePoint()
+                                                          .onClass("org.apache.cassandra.batchlog.BatchlogManager$ReplayingBatch")
+                                                          .onMethod("addMutations")
+                                                          .atInvoke("validateDecoded"))
+                                   .add(ActionBuilder.newActionBuilder().actions()
+                                                     .doAction(Expression.expr(BatchlogManagerTest.class.getName()).method("dropTableAfterDecode").args()))
+                                   .build();
+        Injections.inject(drop);
+        try
+        {
+            BatchlogManager.instance.startBatchlogReplay().get();
+        }
+        finally
+        {
+            drop.disable();
+        }
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = 0x00000007", KEYSPACE1, CF_STANDARD4)).size());
+    }
+
+    /** Called by the injection once a replayed batch is decoded. */
+    public static void dropTableAfterDecode()
+    {
+        if (Schema.instance.getTableMetadata(KEYSPACE1, DROPPED_AFTER_DECODE) != null)
+            SchemaTestUtil.announceTableDrop(KEYSPACE1, DROPPED_AFTER_DECODE);
+    }
+
+    private static void storeAtVersion(TimeUUID id, Mutation mutation) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, MessagingService.VERSION_DS_30);
+            executeInternal(String.format("INSERT INTO %s.%s (id, mutations, version) VALUES (?, ?, ?)", SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES),
+                            id, Collections.singletonList(out.asNewBuffer()), MessagingService.VERSION_DS_30);
         }
     }
 

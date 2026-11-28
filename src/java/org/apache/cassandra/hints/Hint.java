@@ -99,19 +99,18 @@ public final class Hint
     }
 
     /**
-     * Applies the contained mutation unless it's expired, filtering out any updates for truncated tables
+     * Applies the contained mutation unless it's expired, filtering out any updates for tables truncated since its
+     * creation or dropped since its decode
      */
     public Future<?> applyFuture()
     {
         if (isLive())
         {
-            // filter out partition update for tables that have been truncated since hint's creation
-            Mutation filtered = mutation;
-            for (TableId id : mutation.getTableIds())
-                if (creationTime <= SystemKeyspace.getTruncatedAt(id))
-                    filtered = filtered.without(id);
-
-            if (!filtered.isEmpty())
+            // filter out partition update for tables that have been truncated since hint's creation, or dropped
+            // since it was decoded
+            Mutation filtered = mutation.filter(id -> creationTime > SystemKeyspace.getTruncatedAt(id) &&
+                                                      Schema.instance.getTableMetadata(id) != null);
+            if (filtered != null && !filtered.isEmpty())
                 return filtered.applyFuture(WriteOptions.FOR_HINT_REPLAY);
         }
 
