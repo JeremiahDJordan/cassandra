@@ -75,15 +75,14 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         // this node hadn't caught up with its creation yet. A hint is written for a table its writer knows, so a table
         // still unknown at the epoch of the sender was dropped, and there is nothing we can really do, or should do,
         // other than log it and go on. Otherwise the hint fails, and the sender sends it again later. For a sender
-        // without an epoch (before 6.0, or before CMS initialization), the table is taken as dropped if this node has
-        // the schema version the sender gossips and still doesn't know the table. The version goes first, as a schema
-        // change makes its tables visible before its version. Endpoint states report the schema version of this node's
-        // cluster metadata, and this node doesn't take the schema of such a sender, so the versions only differ when
-        // the sender has no endpoint state; otherwise the check is whether the table is known now.
+        // without an epoch (before 6.0, or before CMS initialization), a table still unknown is taken as dropped if
+        // this node was past CMS initialization when it decoded the hint, which fences schema changes made through
+        // gossip, or else if this node has the schema version the sender gossips. The version goes first, as a schema
+        // change makes its tables visible before its version.
         if (message.payload.unknownTableID != null)
         {
             boolean behind = message.epoch().isBefore(Epoch.FIRST)
-                             ? !HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
+                             ? (message.payload.decodedAtEpoch.isBefore(Epoch.FIRST) && !HintsEndpointProvider.instance.isSameSchemaVersion(message.from()))
                                || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null
                              : message.payload.decodedAtEpoch.isBefore(message.epoch());
             if (behind)

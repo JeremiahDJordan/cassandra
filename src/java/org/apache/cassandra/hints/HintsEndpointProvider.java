@@ -54,7 +54,7 @@ public interface HintsEndpointProvider
         UUID hostId = hostForEndpoint(endpoint);
         if (hostId != null)
             return isSameSchemaVersion(hostId);
-        UUID peerVersion = Gossiper.instance.getSchemaVersion(endpoint);
+        UUID peerVersion = Gossiper.instance.getGossipedSchemaVersion(endpoint);
         return peerVersion != null && peerVersion.equals(Schema.instance.getVersion());
     }
 
@@ -102,7 +102,7 @@ public interface HintsEndpointProvider
         public boolean isSameSchemaVersion(UUID hostId)
         {
             InetAddressAndPort peer = this.endpointForHost(hostId);
-            UUID peerVersion = peer == null ? null : Gossiper.instance.getSchemaVersion(peer);
+            UUID peerVersion = peer == null ? null : Gossiper.instance.getGossipedSchemaVersion(peer);
             return peerVersion != null && peerVersion.equals(Schema.instance.getVersion());
         }
 
