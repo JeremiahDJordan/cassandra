@@ -35,6 +35,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -77,6 +78,8 @@ public class GossipSequenceGeneratorTest
         new Options().datacenters(1, 3, 6).tokensPerNode(1),
         new Options().datacenters(2, 2, 4).tokensPerNode(1),
         new Options().datacenters(2, 3, 5).tokensPerNode(8),
+        new Options().datacenters(2, 2, 5).tokensPerNode(4).transientReplicas(),
+        new Options().datacenters(1, 3, 6).tokensPerNode(1).transientReplicas(),
     };
 
     /** What a node announces about itself when it starts. */
@@ -96,6 +99,7 @@ public class GossipSequenceGeneratorTest
     public static void beforeClass()
     {
         ServerTestUtils.prepareServerNoRegister();
+        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
         partitioner = Murmur3Partitioner.instance;
         self = FBUtilities.getBroadcastAddressAndPort();
     }
