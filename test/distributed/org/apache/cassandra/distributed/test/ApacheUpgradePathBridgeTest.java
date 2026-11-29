@@ -34,6 +34,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.recordOwnMessagingVersions;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -61,6 +62,7 @@ public class ApacheUpgradePathBridgeTest extends TestBaseImpl
             cluster.get(1).shutdown().get();
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'pulled from UPGRADING'"), true, cluster.get(2));
             cluster.get(1).startup();
+            recordOwnMessagingVersions(cluster);
             awaitSchemaAgreement(cluster);
             assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT aggregate_name FROM system_schema.aggregates WHERE keyspace_name = '%s'")), row("total"));
             assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT comment FROM system_schema.tables WHERE keyspace_name = '%s'")), row("pulled from UPGRADING"));
@@ -132,7 +134,8 @@ public class ApacheUpgradePathBridgeTest extends TestBaseImpl
     }
 
     /**
-     * Starts a cluster in CASSANDRA_5 and moves node {@code n} to {@code modes[n - 1]} by a restart.
+     * Starts a cluster in CASSANDRA_5 and moves node {@code n} to {@code modes[n - 1]} by a restart. Each node records
+     * the messaging version of each other node as that node's own.
      */
     private static Cluster start(String... modes) throws Exception
     {
@@ -151,6 +154,7 @@ public class ApacheUpgradePathBridgeTest extends TestBaseImpl
                 instance.startup();
             }
         }
+        recordOwnMessagingVersions(cluster);
         return init(cluster);
     }
 

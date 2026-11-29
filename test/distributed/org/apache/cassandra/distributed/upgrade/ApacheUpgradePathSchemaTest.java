@@ -23,6 +23,7 @@ import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.recordOwnMessagingVersions;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -50,6 +51,8 @@ public class ApacheUpgradePathSchemaTest extends ApacheMixedClusterTestBase
             current.startup(cluster);
             assertSchemaAgreement(cluster);
 
+            // the Apache node doesn't push to the node of this build, which pulls each change
+            recordOwnMessagingVersions(cluster);
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"), false, apache);
             cluster.schemaChange(withKeyspace("CREATE TYPE %s.address (street text, zip int)"), false, apache);
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v text, a frozen<address>, m map<int, text>, PRIMARY KEY (pk, ck)) " +
