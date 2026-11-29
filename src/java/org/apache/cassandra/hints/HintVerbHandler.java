@@ -19,6 +19,7 @@
 package org.apache.cassandra.hints;
 
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +36,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.utils.NoSpamLogger;
 
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
@@ -63,8 +65,11 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         // is schema agreement between the sender and the receiver.
         if (hint == null)
         {
-            if (logger.isTraceEnabled())
-                logger.trace("Failed to decode and apply a hint for {}: {} - table with id {} is unknown",
+            NoSpamLogger.log(logger,
+                             NoSpamLogger.Level.INFO,
+                             1,
+                             TimeUnit.SECONDS,
+                             "Failed to decode and apply a hint for {}: {} - table with id {} is unknown; the hint's updates of other tables, if any, are lost",
                              address,
                              hostId,
                              message.payload.unknownTableID);
