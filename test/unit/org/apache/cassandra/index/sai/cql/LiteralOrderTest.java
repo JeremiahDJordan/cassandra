@@ -92,4 +92,22 @@ public class LiteralOrderTest extends SAITester
         assertRows(execute("SELECT pk FROM %s ORDER BY str_val LIMIT 2"), row(1), row(2));
         assertRows(execute("SELECT pk FROM %s ORDER BY str_val DESC LIMIT 2"), row(4), row(3));
     }
+
+    @Test
+    public void testEmptyText() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, str_val text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        execute("INSERT INTO %s (pk, str_val) VALUES (?, ?)", 1, "");
+        execute("INSERT INTO %s (pk, str_val) VALUES (?, ?)", 2, "a");
+        execute("INSERT INTO %s (pk, str_val) VALUES (?, ?)", 3, "b");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s ORDER BY str_val LIMIT 2"), row(1), row(2));
+            assertRows(execute("SELECT pk FROM %s ORDER BY str_val DESC LIMIT 2"), row(3), row(2));
+            assertRows(execute("SELECT pk FROM %s ORDER BY str_val DESC LIMIT 3"), row(3), row(2), row(1));
+        });
+    }
 }
