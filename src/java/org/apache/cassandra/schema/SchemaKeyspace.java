@@ -630,7 +630,7 @@ public final class SchemaKeyspace
      * A node with an UpgradeSourceRecord keeps the layouts of the recorded mode, whatever mode it starts in.
      */
 
-    private static StorageCompatibilityMode layoutMode()
+    public static StorageCompatibilityMode layoutMode()
     {
         StorageCompatibilityMode source = UpgradeSourceRecord.atStartup();
         return source != null ? source : DatabaseDescriptor.getStorageCompatibilityMode();

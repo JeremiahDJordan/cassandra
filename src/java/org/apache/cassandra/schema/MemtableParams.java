@@ -464,6 +464,22 @@ public final class MemtableParams
     }
 
     /**
+     * Whether the schema tables with the HCD_1 layouts can hold this configuration, as a CC4 memtable class.
+     */
+    public boolean hasCC4Form()
+    {
+        try
+        {
+            asSchemaValueMap(StorageCompatibilityMode.HCD_1);
+            return true;
+        }
+        catch (ConfigurationException e)
+        {
+            return false;
+        }
+    }
+
+    /**
      * Returns the memtable value as text for CC5 mode.
      * Used when the schema tables don't have the HCD_1 layouts.
      *

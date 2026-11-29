@@ -369,9 +369,14 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         if (diff.isEmpty())
             return new LocalChange(current, Collections.emptyList());
 
+        GossipSchemaGate.checkValues(SchemaKeyspace.layoutMode(), diff);
         Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(diff, transformation.fixedTimestampMicros().orElse(FBUtilities.timestampMicros()));
-        SchemaKeyspace.fetchKeyspaces(SchemaKeyspace.affectedKeyspaces(mutations), mutations, false);
-        DistributedSchema schema = DistributedSchema.fromSystemTables(after, SchemaKeyspace.calculateSchemaDigest(mutations, false));
+        Set<String> affected = SchemaKeyspace.affectedKeyspaces(mutations);
+        Keyspaces written = SchemaKeyspace.fetchKeyspaces(affected, mutations, false);
+        UUID digest = SchemaKeyspace.calculateSchemaDigest(mutations, false);
+        Keyspaces readBack = DistributedSchema.fromSystemTables(before.without(affected).withAddedOrReplaced(written), digest).getKeyspaces();
+        GossipSchemaGate.checkRoundTrip(after, readBack, affected);
+        DistributedSchema schema = DistributedSchema.fromSystemTables(after, digest);
         ClusterMetadata published = publisher.publish(schema, () -> write(publisher, mutations, false));
         return published == null ? null : new LocalChange(published, mutations);
     }
