@@ -52,7 +52,7 @@ OPTIONS
             Path to the JMX password file
 
         --roll-cycle <roll_cycle>
-            How often to roll the log file (FAST_MINUTELY, FAST_HOURLY,
+            How often to roll the log file (FIVE_MINUTELY, FAST_HOURLY,
             FAST_DAILY).
 
         -u <username>, --username <username>
