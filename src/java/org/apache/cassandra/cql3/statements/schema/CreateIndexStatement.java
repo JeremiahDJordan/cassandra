@@ -205,10 +205,14 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             throw ire("Index %s is a duplicate of existing index %s", index.name, equalIndex.name);
         }
 
-        // SAI ANN indexes are only created on vectors of floats. That's checked before the table is validated, which
-        // would reject a single-dimension vector with cosine similarity first.
+        // SAI can't search the vectors that are the elements of a collection, and SAI ANN indexes are only created on
+        // vectors of floats. Both are checked before the table is validated, which would reject a single-dimension
+        // vector with cosine similarity first.
         if (guardRails == IndexGuardrails.SAI)
-            StorageAttachedIndex.validateVectorElementType(table, index);
+        {
+            for (IndexTarget target : indexTargets)
+                StorageAttachedIndex.validateVectorTarget(table.getColumn(target.column), target.type);
+        }
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);

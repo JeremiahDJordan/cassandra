@@ -136,6 +136,7 @@ import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K
 public class StorageAttachedIndex implements Index
 {
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
+    public static final String VECTOR_ELEMENTS_ERROR = "Cannot create %s() index on column %s, whose %s are vectors";
     public static final String QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE =
     "%s of column %s is too large to be sent to the replicas: %d bytes, the maximum is %d bytes.";
     public static final String MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE =
@@ -327,21 +328,20 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects the creation of an index on vectors whose elements aren't floats ({@link #VECTOR_NON_FLOAT_ERROR}). Such
-     * columns only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked when the index is created, so
-     * that an index created on such a column by an earlier version stays in the schema and doesn't block schema
-     * changes.
+     * Rejects the creation of an index on vectors that SAI can't search: the elements, keys or values of a collection
+     * of vectors ({@link #VECTOR_ELEMENTS_ERROR}), and vectors whose elements aren't floats
+     * ({@link #VECTOR_NON_FLOAT_ERROR}), which only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked
+     * when the index is created, so that an index created on such a column by an earlier version stays in the schema
+     * and doesn't block schema changes.
      */
-    public static void validateVectorElementType(TableMetadata table, IndexMetadata index)
+    public static void validateVectorTarget(ColumnMetadata column, IndexTarget.Type target)
     {
-        // This runs before validateOptions (see CreateIndexStatement), which reports invalid targets
-        String targetColumn = index.options.get(IndexTarget.TARGET_OPTION_NAME);
-        Pair<ColumnMetadata, IndexTarget.Type> target = targetColumn == null ? null : TargetParser.parse(table, targetColumn);
-        if (target == null)
+        AbstractType<?> type = TypeUtil.cellValueType(column, target);
+        if (!type.isVector())
             return;
-
-        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
-        if (type.isVector() && !(((VectorType<?>) type).elementType instanceof FloatType))
+        if (column.type.unwrap().isCollection())
+            throw new InvalidRequestException(String.format(VECTOR_ELEMENTS_ERROR, target, column, target));
+        if (!(((VectorType<?>) type).elementType instanceof FloatType))
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
     }
 
