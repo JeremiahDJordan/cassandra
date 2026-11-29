@@ -30,9 +30,11 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.Versions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
@@ -72,7 +74,8 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                 .nodes(3)
                 .nodesToUpgrade(1, 2)
                 .withConfig((cfg) -> cfg.with(Feature.NETWORK, Feature.GOSSIP)
-                        .set(Constants.KEY_DTEST_FULL_STARTUP, true))
+                        .set(Constants.KEY_DTEST_FULL_STARTUP, true)
+                        .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
                 .upgradesToCurrentFrom(v41)
                 .setup((cluster) -> {
                     cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor':2}"));
@@ -81,17 +84,32 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                 .runAfterClusterUpgrade((cluster) -> {
                     cluster.filters().allVerbs().to(3).drop();
                     cluster.filters().allVerbs().from(3).drop();
-                    restartThroughUpgradingToNone(cluster);
+                    // node 3 is still on Apache 4.1: the other nodes start in UPGRADING and NONE only with the override
+                    IUpgradeableInstance first = cluster.get(1);
+                    first.shutdown().get();
+                    first.config().set("storage_compatibility_mode", "UPGRADING");
+                    assertStartupRefused(first, "Nodes of an earlier release are in the cluster", "/127.0.0.3:7012");
+                    restartThroughUpgradingToNone(cluster, node -> {
+                        try (WithProperties properties = new WithProperties().set(SKIP_OLDER_PEERS_CHECK, true))
+                        {
+                            node.startup();
+                        }
+                    }, 1, 2);
                     cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
                     cluster.get(3).shutdown().get();
                     cluster.filters().reset();
                     cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
-                    // node 3 joins the initialized cluster with the settings of the other nodes, in NONE
+                    // node 3 joins the initialized cluster with the settings of the other nodes, in NONE, after a
+                    // first start in the mode of its upgrade, which records the release it upgrades from
                     for (String setting : new String[]{ "storage_compatibility_mode", "sstable" })
                     {
                         if (cluster.get(1).config().get(setting) != null)
                             cluster.get(3).config().set(setting, cluster.get(1).config().get(setting));
                     }
+                    useUpgradeMode(cluster.get(3).config(), v41);
+                    cluster.get(3).startup();
+                    cluster.get(3).shutdown().get();
+                    cluster.get(3).config().set("storage_compatibility_mode", cluster.get(1).config().get("storage_compatibility_mode"));
                     cluster.get(3).startup();
                     assertEquals(storageCompatibilityMode(cluster.get(1)), storageCompatibilityMode(cluster.get(3)));
                     cluster.schemaChange(withKeyspace("ALTER TABLE " + KEYSPACE + ".tbl with comment = 'test'"));

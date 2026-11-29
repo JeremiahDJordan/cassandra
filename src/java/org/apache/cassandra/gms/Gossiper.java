@@ -2710,6 +2710,16 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         return nodeId != null && metadata.directory.peerState(nodeId) == NodeState.LEFT;
     }
 
+    /**
+     * Adds the state of a peer learnt before gossip starts, as in the shadow round, with the updater of its node
+     * information, which writes the peers tables.
+     */
+    public void addPeerStateBeforeStart(InetAddressAndPort endpoint, @Nonnull EndpointState state)
+    {
+        checkProperThreadForStateMutation();
+        putEndpointState(endpoint, state);
+    }
+
     private EndpointState putEndpointState(InetAddressAndPort endpoint, @Nonnull EndpointState state)
     {
         state.maybeSetUpdater(update -> updateNodeInfo(endpoint, update));

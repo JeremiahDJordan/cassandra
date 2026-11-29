@@ -112,6 +112,7 @@ import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.test.log.TestProcessor;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.hints.DTestSerializer;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -789,6 +790,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             GOSSIP_SETTLE_POLL_INTERVAL_MS.setLong(300);
             CONSISTENT_RANGE_MOVEMENT.setBoolean(false);
             CONSISTENT_SIMULTANEOUS_MOVES_ALLOW.setBoolean(true);
+        }
+        else
+        {
+            // so that a starting node's shadow round gets an answer instead of waiting for its retry to run out
+            NewGossiper.instance.runWithoutGossip();
         }
 
         assert config.networkTopology().contains(config.broadcastAddress()) : String.format("Network topology %s doesn't contain the address %s",

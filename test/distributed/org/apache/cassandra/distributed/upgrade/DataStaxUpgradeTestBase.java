@@ -229,7 +229,8 @@ public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
         IUpgradeableInstance instance = cluster.get(node);
         if (!instance.isShutdown() && !isCurrent(instance))
             assertEarlierMode(instance);
-        instance.shutdown().get();
+        if (!instance.isShutdown())
+            instance.shutdown().get();
         setMode(instance.config(), mode);
         instance.setVersion(version);
         instance.startup();
