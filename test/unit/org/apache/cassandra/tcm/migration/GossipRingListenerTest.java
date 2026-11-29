@@ -17,9 +17,12 @@ package org.apache.cassandra.tcm.migration;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableSet;
@@ -32,6 +35,7 @@ import org.junit.Test;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
@@ -39,11 +43,16 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.ReplicaLayout;
+import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -51,6 +60,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.service.IEndpointLifecycleSubscriber;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -62,6 +72,7 @@ import org.apache.cassandra.tcm.listeners.ClientNotificationListener;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -317,6 +328,104 @@ public class GossipRingListenerTest
         {
             excised.disable();
         }
+    }
+
+    @Test
+    public void testRemovedNodeReplicasRestored() throws Throwable
+    {
+        // this node, between peer2 and peer3, gains the range peer2 replicates with peer1 once peer2 is removed
+        put(FBUtilities.getBroadcastAddressAndPort(), normal(1, new UUID(0, 4), 250));
+        assertEquals(Collections.singleton(peer1 + " " + KEYSPACE.name + " " + Range.normalize(Collections.singleton(new Range<>(t(300), t(100))))),
+                     removePeer2());
+    }
+
+    @Test
+    public void testRemovedNodeWithAdjacentTokens() throws Throwable
+    {
+        // peer2's two ranges become one range this node gains with peer3
+        put(FBUtilities.getBroadcastAddressAndPort(), normal(1, new UUID(0, 4), 400));
+        put(peer2, normal(1, new UUID(0, 2), 200, 210));
+        assertEquals(Collections.singleton(peer3 + " " + KEYSPACE.name + " " + Range.normalize(Collections.singleton(new Range<>(t(100), t(300))))),
+                     removePeer2());
+    }
+
+    /**
+     * Removes peer2 with peer1 as coordinator. The coordinator answers the second confirmation, not the first.
+     *
+     * @return the stream requests, by source, keyspace and ranges
+     */
+    private Set<String> removePeer2() throws Throwable
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        change(self, ApplicationState.STATUS_WITH_PORT);
+        change(peer2, ApplicationState.STATUS_WITH_PORT);
+        Gossiper.instance.getEndpointStateForEndpoint(peer1).markAlive();
+        Gossiper.instance.getEndpointStateForEndpoint(peer2).markDead();
+        DatabaseDescriptor.setRpcTimeout(100);
+        streamRequests.clear();
+        streamThreads.clear();
+
+        List<Message<?>> confirmations = Collections.synchronizedList(new ArrayList<>());
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
+            if (message.verb() != Verb.REPLICATION_DONE_REQ)
+                return true;
+            confirmations.add(message);
+            if (confirmations.size() == 2)
+                MessagingService.instance().callbacks.removeAndRespond(message.id(), to, message.emptyResponse());
+            return false;
+        });
+        Injection requests = Injections.newCustom("stream_requests")
+                                       .add(InvokePointBuilder.newInvokePoint().onClass(StreamPlan.class).onMethod("requestRanges").atEntry())
+                                       .add(ActionBuilder.newActionBuilder().actions().doAction(GossipRingListenerTest.class.getName() + ".streamRequested($1, $2, $3)"))
+                                       .build();
+        Injection executions = Injections.newCustom("stream_executions")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(StreamPlan.class).onMethod("execute").atEntry())
+                                         .add(ActionBuilder.newActionBuilder().actions().doAction(GossipRingListenerTest.class.getName() + ".streamExecuted()"))
+                                         .build();
+        Injections.inject(requests, executions);
+        try
+        {
+            EndpointState removing = withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer2), vvf.removingNonlocal(new UUID(0, 2)));
+            removing.addApplicationState(ApplicationState.REMOVAL_COORDINATOR, vvf.removalCoordinator(new UUID(0, 1)));
+            put(peer2, removing);
+            Gossiper.instance.getEndpointStateForEndpoint(peer2).markDead();
+            change(peer2, ApplicationState.STATUS_WITH_PORT);
+            assertEquals(NodeState.LEAVING, ClusterMetadata.current().directory.peerState(peer2));
+
+            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+            while (confirmations.size() < 2 && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            // streaming fails without the source running, and the coordinator is told all the same, again after a timeout
+            Thread.sleep(100);
+            assertEquals(2, confirmations.size());
+            assertEquals(1, streamThreads.size());
+            assertTrue(streamThreads.toString(), streamThreads.get(0).startsWith("MiscStage"));
+            return new HashSet<>(streamRequests);
+        }
+        finally
+        {
+            requests.disable();
+            executions.disable();
+            MessagingService.instance().outboundSink.clear();
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(self));
+        }
+    }
+
+    // both overloads of requestRanges record the request
+    private static final Set<String> streamRequests = ConcurrentHashMap.newKeySet();
+
+    private static final List<String> streamThreads = Collections.synchronizedList(new ArrayList<>());
+
+    @SuppressWarnings("unused")
+    public static void streamExecuted()
+    {
+        streamThreads.add(Thread.currentThread().getName());
+    }
+
+    @SuppressWarnings("unused")
+    public static void streamRequested(InetAddressAndPort from, String keyspace, RangesAtEndpoint full)
+    {
+        streamRequests.add(from + " " + keyspace + " " + Range.normalize(full.ranges()));
     }
 
     private void change(InetAddressAndPort endpoint, ApplicationState state)
