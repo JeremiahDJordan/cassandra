@@ -20,6 +20,10 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import com.google.common.base.Throwables;
 
 import org.junit.Test;
 
@@ -27,13 +31,19 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_WRITES_KS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class CountersTest extends TestBaseImpl
 {
@@ -80,6 +90,37 @@ public class CountersTest extends TestBaseImpl
                 assertRows(coordinator.execute(select, cl, i), row(-3L));
             }
         }
+    }
+
+    /**
+     * A coordinator that isn't a replica forwards a counter update to one of the replicas, which leads it. The update
+     * fails when the leader fails to apply it.
+     */
+    @Test
+    public void testUpdateCounterFailingOnLeader() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_FAIL_WRITES_KS, "k");
+             Cluster cluster = Cluster.build(3).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL)).start())
+        {
+            cluster.setUncaughtExceptionsFilter(t -> "Testing write failures".equals(Throwables.getRootCause(t).getMessage()));
+            cluster.schemaChange("CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE k.t (k int PRIMARY KEY, total counter)");
+
+            int key = 0;
+            while (endpoints(cluster.get(1), key).contains("127.0.0.1"))
+                key++;
+
+            int notReplicatedOnNode1 = key;
+            assertThatThrownBy(() -> cluster.coordinator(1).execute("UPDATE k.t SET total = total + 1 WHERE k = ?", ConsistencyLevel.ONE, notReplicatedOnNode1))
+                .matches(t -> t.getClass().getName().equals(WriteFailureException.class.getName()), "is a WriteFailureException");
+        }
+    }
+
+    private static List<String> endpoints(IInvokableInstance instance, int key)
+    {
+        NodeToolResult result = instance.nodetoolResult("getendpoints", "k", "t", String.valueOf(key));
+        result.asserts().success();
+        return result.getStdout().trim().lines().collect(Collectors.toList());
     }
 
     @Test
