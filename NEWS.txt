@@ -477,6 +477,8 @@ Upgrading
     - CREATE INDEX of a storage-attached index on the elements, keys or values of a collection whose elements, keys
       or values are vectors is refused: every write of such a column failed once the index existed. An index created
       on such a column by an earlier release still fails those writes; drop it.
+    - An explicit rerank_k smaller than the number of rows an ANN search asks a replica for (when it filters with
+      other restrictions) is raised to that number; such queries failed.
 
 4.0.20
 ======
