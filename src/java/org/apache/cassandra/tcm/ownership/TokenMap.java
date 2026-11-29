@@ -94,6 +94,29 @@ public class TokenMap implements MetadataValue<TokenMap>
         return new TokenMap(lastModified, partitioner, finalisedCopy);
     }
 
+    /**
+     * The token map with each node also given its tokens, as {@link #assignTokens(NodeId, Collection)} for each, with
+     * one copy of the map.
+     */
+    public TokenMap assignTokens(Map<NodeId, ? extends Collection<Token>> tokensByNode)
+    {
+        SortedBiMultiValMap<Token, NodeId> finalisedCopy = SortedBiMultiValMap.create(map);
+        tokensByNode.forEach((id, tokens) -> tokens.forEach(t -> finalisedCopy.putIfAbsent(t, id)));
+        return new TokenMap(lastModified, partitioner, finalisedCopy);
+    }
+
+    /**
+     * The token map with the node owning exactly the tokens, taking them from the nodes that have them.
+     */
+    public TokenMap reassignTokens(NodeId id, Collection<Token> tokens)
+    {
+        SortedBiMultiValMap<Token, NodeId> finalisedCopy = SortedBiMultiValMap.create(map);
+        finalisedCopy.removeValue(id);
+        for (Token token : tokens)
+            finalisedCopy.put(token, id);
+        return new TokenMap(lastModified, partitioner, finalisedCopy);
+    }
+
     public TokenMap unassignTokens(NodeId id)
     {
         SortedBiMultiValMap<Token, NodeId> finalisedCopy = SortedBiMultiValMap.create(map);
@@ -125,6 +148,15 @@ public class TokenMap implements MetadataValue<TokenMap>
     {
         Collection<Token> tokens = map.inverse().get(nodeId);
         return ImmutableList.copyOf(tokens);
+    }
+
+    /**
+     * Whether the node owns exactly the given tokens.
+     */
+    public boolean owns(NodeId id, Collection<Token> tokens)
+    {
+        Collection<Token> owned = map.inverse().get(id);
+        return owned.size() == tokens.size() && owned.containsAll(tokens);
     }
 
     public List<Range<Token>> toRanges()

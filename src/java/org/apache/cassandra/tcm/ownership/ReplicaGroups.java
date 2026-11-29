@@ -355,6 +355,24 @@ public class ReplicaGroups
         return newPlacement.build();
     }
 
+    /**
+     * The given groups, whose ranges are sorted by their left token and don't overlap.
+     */
+    public static ReplicaGroups ofSorted(List<VersionedEndpoints.ForRange> groups)
+    {
+        ImmutableList.Builder<Range<Token>> ranges = ImmutableList.builderWithExpectedSize(groups.size());
+        Range<Token> prev = null;
+        for (VersionedEndpoints.ForRange group : groups)
+        {
+            Range<Token> range = group.range();
+            if (prev != null && prev.right.compareTo(range.left) > 0)
+                throw new IllegalArgumentException("Got overlapping ranges in replica groups: " + prev + " " + range);
+            prev = range;
+            ranges.add(range);
+        }
+        return new ReplicaGroups(ranges.build(), ImmutableList.copyOf(groups));
+    }
+
     public ReplicaGroups changeIp(InetAddressAndPort oldEndpoint, InetAddressAndPort newEndpoint)
     {
         ImmutableList.Builder<Range<Token>> newRanges = ImmutableList.builderWithExpectedSize(ranges.size());

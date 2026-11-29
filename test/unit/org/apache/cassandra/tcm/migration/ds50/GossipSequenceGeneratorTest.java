@@ -17,16 +17,20 @@ package org.apache.cassandra.tcm.migration.ds50;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -36,6 +40,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -43,7 +48,10 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -61,7 +69,9 @@ import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Replay;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Sequence;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.StatesStep;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Step;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.fromEndpointStates;
 import static org.junit.Assert.assertEquals;
@@ -274,14 +284,20 @@ public class GossipSequenceGeneratorTest
 
     /**
      * At every step, the natural replicas of DataStax 5.0 and the read placements of the gossip-mode cluster metadata
-     * are the same, and DataStax 5.0 has no pending replicas without a ring change in flight. The metadata is what the
-     * gossip-mode publisher publishes from one step to the next, and the same as a node starting at that step derives.
-     * An endpoint is evicted from gossip once it is found replaced, when DataStax 5.0 removes it from its ring.
+     * are the same, DataStax 5.0's natural and pending replicas and the write placements are the same, and so are the
+     * write plans made from them: natural and pending replicas, the replicas blocked for, the replicas hinted when down
+     * and the Paxos electorate. DataStax 5.0 has no pending replicas without a ring change in flight. The metadata is
+     * what the gossip-mode publisher publishes from one step to the next, and the same as a node starting at that step
+     * derives. An endpoint is evicted from gossip once it is found replaced, when DataStax 5.0 removes it from its ring.
      */
     @Test
-    public void testNaturalReplicasAtEveryStep() throws Exception
+    public void testPlacementsAtEveryStep() throws Exception
     {
         int compared = 0;
+        int skipped = 0;
+        int promotedInWrites = 0;
+        Set<String> failedPendingRanges = new LinkedHashSet<>();
+        int failedComparisons = 0;
         for (Options options : OPTIONS)
         {
             for (int seed = 0; seed < SEEDS; seed++)
@@ -324,14 +340,31 @@ public class GossipSequenceGeneratorTest
                         ClusterMetadata metadata = log.metadata();
                         assertEquals(GossipRingIdentity.nodes(startup.directory, startup.tokenMap), GossipRingIdentity.nodes(metadata.directory, metadata.tokenMap));
                         assertTrue(startup.placements().equivalentTo(metadata.placements()));
+                        boolean movesInLearntOrder = movesInLearntOrder(replay.follower().tokenMetadata());
+                        skipped += movesInLearntOrder ? 1 : 0;
                         for (KeyspaceMetadata keyspace : replay.keyspaces())
                         {
                             for (Token token : tokensToCompare(replay))
                             {
                                 String where = String.format("Seed %d (%s), step %d, %s, token %s", seed, options, replay.stepIndex(), keyspace.params.replication, token);
-                                Set<InetAddressAndPort> expected = replay.follower().naturalReplicas(keyspace.name, token).endpoints();
-                                assertEquals(where + "\n" + sequence, expected, metadata.placements().get(keyspace.params.replication).reads.forToken(token).get().endpoints());
-                                assertTrue(where, !steady || replay.follower().pendingReplicas(keyspace.name, token).isEmpty());
+                                EndpointsForToken natural = replay.follower().naturalReplicas(keyspace.name, token);
+                                EndpointsForToken pending = replay.follower().pendingReplicas(keyspace.name, token);
+                                DataPlacement placement = metadata.placements().get(keyspace.params.replication);
+                                assertEquals(where + "\n" + sequence, replicas(natural), replicas(placement.reads.forToken(token).get()));
+                                assertTrue(where, !steady || pending.isEmpty());
+                                if (movesInLearntOrder)
+                                    continue;
+                                if (replay.follower().failedPendingRanges().containsKey(keyspace.name))
+                                {
+                                    failedPendingRanges.add(String.format("seed %d (%s), step %d, %s: %s", seed, options, replay.stepIndex(), keyspace.params.replication,
+                                                                          replay.follower().failedPendingRanges().get(keyspace.name)));
+                                    failedComparisons++;
+                                    continue;
+                                }
+                                ReplicaLayout.ForTokenWrite expected = ReplicaLayout.forTokenWrite(keyspace.replicationStrategy, natural, pending);
+                                assertEquals(where + "\n" + sequence, replicas(expected.all()), replicas(placement.writes.forToken(token).get()));
+                                if (compareWritePlans(where, natural, pending, expected, ReplicaLayout.forTokenWriteLiveAndDown(metadata, keyspace, token), replay.isAlive()))
+                                    promotedInWrites++;
                                 compared++;
                             }
                         }
@@ -343,7 +376,25 @@ public class GossipSequenceGeneratorTest
                 }
             }
         }
+        System.out.println(String.format("%d comparisons; %d with a node natural transiently and pending fully, transient in 6.0's write plan; " +
+                                         "%d without DataStax 5.0's pending replicas, which it failed to calculate: %s",
+                                         compared, promotedInWrites, failedComparisons, failedPendingRanges));
         assertTrue(compared > 10000);
+        assertTrue(skipped + " steps with moves in the order DataStax 5.0 learnt them", skipped < 20);
+    }
+
+    /**
+     * Whether DataStax 5.0's order of the moves in flight depends on the order it learnt them: with moves in one bucket
+     * of its hash set, the write placements are compared only where they don't depend on it.
+     */
+    private static boolean movesInLearntOrder(TokenMetadata tm)
+    {
+        List<Pair<Token, InetAddressAndPort>> moves = new ArrayList<>(tm.getMovingEndpoints());
+        if (moves.size() < 2)
+            return false;
+        List<Pair<Token, InetAddressAndPort>> reversed = new ArrayList<>(moves);
+        Collections.reverse(reversed);
+        return !new ArrayList<>(new HashSet<>(moves)).equals(new ArrayList<>(new HashSet<>(reversed)));
     }
 
     /** The states without evicted endpoints, after evicting those the states show replaced. */
@@ -387,12 +438,58 @@ public class GossipSequenceGeneratorTest
         return steady;
     }
 
-    /** Every ring token, the token after it, and the minimum token. */
+    /**
+     * @return whether a node natural transiently and pending fully is transient in 6.0's write plan, which takes the
+     * natural replicas from the read placements, where DataStax 5.0 writes to it fully
+     */
+    private static boolean compareWritePlans(String where, EndpointsForToken natural, EndpointsForToken pending,
+                                             ReplicaLayout.ForTokenWrite expected, ReplicaLayout.ForTokenWrite actual, Predicate<InetAddressAndPort> isAlive)
+    {
+        // DataStax 5.0's replicas are of the wrapping range, 6.0's of the range up to the minimum token
+        Set<String> promoted = new HashSet<>();
+        for (Replica replica : natural)
+        {
+            Replica pendingReplica = pending.byEndpoint().get(replica.endpoint());
+            if (replica.isTransient() && pendingReplica != null && pendingReplica.isFull())
+                promoted.add("Full(" + replica.endpoint() + ')');
+        }
+        assertEquals(where, withTransient(replicas(expected.natural()), promoted), replicas(actual.natural()));
+        assertEquals(where, replicas(expected.pending()), replicas(actual.pending()));
+        assertEquals(where, withTransient(replicas(expected.all()), promoted), replicas(actual.all()));
+        assertEquals(where, expected.all().filter(r -> !isAlive.test(r.endpoint())).endpoints(), actual.all().filter(r -> !isAlive.test(r.endpoint())).endpoints());
+        // the replication factor of a keyspace replicated everywhere is the current metadata's
+        if (expected.replicationStrategy().isPartitioned())
+        {
+            for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM, ConsistencyLevel.ALL })
+                assertEquals(where + ' ' + cl, cl.blockForWrite(expected.replicationStrategy(), expected.pending()), cl.blockForWrite(actual.replicationStrategy(), actual.pending()));
+        }
+        return !promoted.isEmpty();
+    }
+
+    private static Set<String> withTransient(Set<String> replicas, Set<String> fullReplicas)
+    {
+        Set<String> with = new HashSet<>(Sets.difference(replicas, fullReplicas));
+        fullReplicas.forEach(full -> with.add("Transient(" + full.substring(5)));
+        return with;
+    }
+
+    private static Set<String> replicas(EndpointsForToken replicas)
+    {
+        Set<String> endpoints = new HashSet<>();
+        replicas.forEach(replica -> endpoints.add((replica.isFull() ? "Full(" : "Transient(") + replica.endpoint() + ')'));
+        return endpoints;
+    }
+
+    /** Every ring token, bootstrap token and token a node moves to, the token after it, and the minimum token. */
     private static Collection<Token> tokensToCompare(Replay replay)
     {
+        TokenMetadata tm = replay.follower().tokenMetadata();
+        Set<Token> ring = new TreeSet<>(tm.sortedTokens());
+        ring.addAll(tm.getBootstrapTokens().keySet());
+        tm.getMovingEndpoints().forEach(moving -> ring.add(moving.left));
         List<Token> tokens = new ArrayList<>();
         tokens.add(partitioner.getMinimumToken());
-        for (Token token : replay.follower().tokenMetadata().sortedTokens())
+        for (Token token : ring)
         {
             tokens.add(token);
             tokens.add(token.nextValidToken());

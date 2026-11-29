@@ -16,14 +16,17 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 
 import org.junit.After;
@@ -42,6 +45,7 @@ import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
@@ -93,6 +97,7 @@ import org.apache.cassandra.utils.MD5Digest;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -367,6 +372,90 @@ public class GossipModeMetadataConsumersTest
         assertEquals(4321, indexCfs.metadata().params.defaultTimeToLive);
     }
 
+    @Test
+    public void testSettledRangesOfRemoteLeave()
+    {
+        states.put(peer2, normalState(new UUID(0, 3), PEER2_TOKEN));
+        publish(null);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("ring");
+        KeyspaceMetadata keyspace = Keyspace.open(KEYSPACE).getMetadata();
+        Set<Range<Token>> before = ranges(cfs.getDiskBoundaries().getLocalRanges());
+        // peer2's range, which this node gains once peer2 has left
+        Token token = new Murmur3Partitioner.LongToken(PEER2_TOKEN - 1);
+        assertFalse(ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), keyspace, token).all().endpoints().contains(FBUtilities.getBroadcastAddressAndPort()));
+
+        states.put(peer2, leavingState(new UUID(0, 3), PEER2_TOKEN));
+        ClusterMetadata leaving = publish(null);
+        ReplicaLayout.ForTokenWrite layout = ReplicaLayout.forTokenWriteLiveAndDown(leaving, keyspace, token);
+        assertEquals(Collections.singleton(peer2), layout.natural().endpoints());
+        assertEquals(Collections.singleton(FBUtilities.getBroadcastAddressAndPort()), layout.pending().endpoints());
+
+        Set<Range<Token>> settled = ranges(cfs.getDiskBoundaries().getLocalRanges());
+        assertNotEquals(before, settled);
+        states.remove(peer2);
+        ClusterMetadata left = GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, leaving.schema);
+        assertEquals(left.localWriteRanges(keyspace).ranges(), leaving.localWriteRangesAllSettled(keyspace).ranges());
+        assertEquals(new HashSet<>(left.localWriteRanges(keyspace).ranges()), settled);
+    }
+
+    @Test
+    public void testReplicationChangeDuringLeave()
+    {
+        states.put(peer2, leavingState(new UUID(0, 3), PEER2_TOKEN));
+        publish(null);
+        KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE_RF);
+        ClusterMetadata published = publish(withKeyspace(keyspace.withSwapped(KeyspaceParams.simple(2))));
+        try
+        {
+            KeyspaceMetadata altered = published.schema.getKeyspaceMetadata(KEYSPACE_RF);
+            // peer1's range: peer1 and peer2 replicate it, and this node once peer2 has left
+            Token token = new Murmur3Partitioner.LongToken(PEER1_TOKEN - 1);
+            ReplicaLayout.ForTokenWrite layout = ReplicaLayout.forTokenWriteLiveAndDown(published, altered, token);
+            assertEquals(ImmutableSet.of(peer1, peer2), layout.natural().endpoints());
+            assertEquals(Collections.singleton(FBUtilities.getBroadcastAddressAndPort()), layout.pending().endpoints());
+            // with two nodes left, this node replicates the whole ring
+            Token minimum = published.tokenMap.partitioner().getMinimumToken();
+            assertEquals(new Range<>(minimum, minimum), Iterables.getOnlyElement(Range.normalize(published.localWriteRangesAllSettled(altered).ranges())));
+        }
+        finally
+        {
+            publish(withKeyspace(keyspace));
+        }
+    }
+
+    @Test
+    public void testJoinerSortingFirstDuringLeave()
+    {
+        states.put(peer2, normalState(new UUID(0, 3), PEER2_TOKEN));
+        states.put(peer1, leavingState(new UUID(0, 2), PEER1_TOKEN));
+        ClusterMetadata leaving = publish(null);
+        KeyspaceMetadata keyspace = Keyspace.open(KEYSPACE).getMetadata();
+        Token token = new Murmur3Partitioner.LongToken(PEER1_TOKEN - 1);
+        ReplicaLayout.ForTokenWrite before = ReplicaLayout.forTokenWriteLiveAndDown(leaving, keyspace, token);
+        assertEquals(Collections.singleton(peer2), before.pending().endpoints());
+
+        // a new node whose host id sorts first renumbers the others
+        InetAddressAndPort joiner = InetAddressAndPort.getByNameUnchecked("127.0.0.4");
+        EndpointState registered = new EndpointState(new HeartBeatState(1, 0));
+        registered.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(new UUID(0, 0)));
+        registered.addApplicationState(ApplicationState.DC, vvf.datacenter("datacenter1"));
+        registered.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
+        states.put(joiner, registered);
+        ClusterMetadata joined = publish(null);
+        assertNotEquals(leaving.directory.peerId(peer1), joined.directory.peerId(peer1));
+        ReplicaLayout.ForTokenWrite after = ReplicaLayout.forTokenWriteLiveAndDown(joined, keyspace, token);
+        assertEquals(before.natural().endpoints(), after.natural().endpoints());
+        assertEquals(before.pending().endpoints(), after.pending().endpoints());
+        assertEquals(leaving.localWriteRangesAllSettled(keyspace).ranges(), joined.localWriteRangesAllSettled(keyspace).ranges());
+    }
+
+    private static Set<Range<Token>> ranges(SortedLocalRanges localRanges)
+    {
+        Set<Range<Token>> ranges = new HashSet<>();
+        localRanges.getRanges().forEach(range -> ranges.add(range.range()));
+        return ranges;
+    }
+
     private static ReplicaPlan.ForWrite writePlan(ClusterMetadata metadata, Token token)
     {
         Keyspace keyspace = Keyspace.open(KEYSPACE);
@@ -411,6 +500,13 @@ public class GossipModeMetadataConsumersTest
     private static EndpointState normalState(UUID hostId, long token)
     {
         return normalState(hostId, token, "datacenter1");
+    }
+
+    private static EndpointState leavingState(UUID hostId, long token)
+    {
+        EndpointState state = normalState(hostId, token);
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.leaving(Collections.singleton(new Murmur3Partitioner.LongToken(token))));
+        return state;
     }
 
     private static EndpointState normalState(UUID hostId, long token, String datacenter)
