@@ -59,6 +59,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
@@ -397,7 +398,8 @@ public class CompactionsCQLTest extends CQLTester
         int maxSizePre = DatabaseDescriptor.getColumnIndexSizeInKB();
         DatabaseDescriptor.setColumnIndexSizeInKB(1024);
         prepareWide();
-        RowUpdateBuilder rub = new RowUpdateBuilder(getCurrentColumnFamilyStore().metadata(), -1, System.currentTimeMillis() * 1000, 22).clustering(33).delete("b");
+        // the tombstone must not be older than the inserted cell, or the memtable keeps the cell and drops the tombstone
+        RowUpdateBuilder rub = new RowUpdateBuilder(getCurrentColumnFamilyStore().metadata(), -1, ClientState.getTimestamp(), 22).clustering(33).delete("b");
         rub.build().apply();
         flush();
         readAndValidate(true);
