@@ -563,34 +563,25 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
                             var nextPrimaryKey = keysInRange.get(i + keysToSkip);
-                            cmp = nextPrimaryKey.compareTo(ceilingPrimaryKey);
+                            cmp = PrimaryKey.STATIC_BEFORE_ROWS.compare(nextPrimaryKey, ceilingPrimaryKey);
                             if (cmp >= 0)
                                 break;
                         }
                         comparisonsSavedByBsearch.update(keysToSkip - (int) ceil(logBase2(keysInRange.size() - i)));
                         i += keysToSkip;
-                        ceilingPrimaryKeyMatchesKeyInRange = cmp == 0 && isSameRow(keysInRange.get(i), ceilingPrimaryKey);
+                        ceilingPrimaryKeyMatchesKeyInRange = cmp == 0;
                     }
                     else
                     {
                         // Use a sublist to only search the remaining primary keys in range.
-                        // The PK at index i isn't in this sstable, so start after it (it can compare equal to the
-                        // ceiling key when that is the key of the static row of its partition).
+                        // The PK at index i isn't in this sstable, so start after it.
                         List<PrimaryKey> keysRemaining = keysInRange.subList(i + 1, keysInRange.size());
-                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey);
+                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey, PrimaryKey.STATIC_BEFORE_ROWS);
                         if (nextIndexForCeiling < 0)
-                        {
                             // We got the inversion of the insertion point. Invert it to get the insertion point.
                             nextIndexForCeiling = ~nextIndexForCeiling;
-                        }
                         else
-                        {
-                            // Several keys can compare equal to the ceiling key (see isSameRow): go to the first, so
-                            // that none of them is skipped.
-                            while (nextIndexForCeiling > 0 && keysRemaining.get(nextIndexForCeiling - 1).compareTo(ceilingPrimaryKey) == 0)
-                                nextIndexForCeiling--;
-                            ceilingPrimaryKeyMatchesKeyInRange = isSameRow(keysRemaining.get(nextIndexForCeiling), ceilingPrimaryKey);
-                        }
+                            ceilingPrimaryKeyMatchesKeyInRange = true;
 
                         comparisonsSavedByBsearch.update(nextIndexForCeiling + 1 - (int) ceil(logBase2(keysRemaining.size() + 1)));
                         i += nextIndexForCeiling + 1;
@@ -602,7 +593,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     if (ceilingPrimaryKeyMatchesKeyInRange)
                         sstableRowId = ceilingRowId;
                     else
-                        continue; // without incrementing i further. ceilingPrimaryKey is less than the PK at index i.
+                        continue; // without incrementing i further. ceilingPrimaryKey isn't the row of the PK at index i
                 }
                 // Increment here to simplify the sstableRowId < 0 logic.
                 i++;
@@ -628,15 +619,6 @@ public class V2VectorIndexSearcher extends IndexSearcher
             }
         }
         return segmentOrdinalPairs;
-    }
-
-    /**
-     * Whether two keys are the keys of the same row: a static key compares equal to the row keys of its partition, but
-     * matching a row key to the static row's row id would lose the row.
-     */
-    private static boolean isSameRow(PrimaryKey a, PrimaryKey b)
-    {
-        return a.compareTo(b) == 0 && a.hasClustering() == b.hasClustering();
     }
 
     public static double logBase2(double number) {
