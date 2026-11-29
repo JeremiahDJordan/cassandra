@@ -45,6 +45,7 @@ import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.AbstractSSTableIterator;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -366,6 +367,26 @@ public class FilterThenSortBoundsTest extends SAITester
 
         assertTimesOut("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
         assertThat(reads.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testTimedOutPartitionReadClosesTheSSTableIterator() throws Throwable
+    {
+        // one sstable, so that each partition read returns the iterator of that sstable
+        insertPartitionRows();
+        Injections.Counter reads = timeOutAt(FilterThenSortBoundsTest::partitionRead);
+        Injections.Counter opened = Injections.newCounter("opened")
+                                              .add(newInvokePoint().onClass(AbstractSSTableIterator.class).onMethod("<init>"))
+                                              .build();
+        Injections.Counter closed = Injections.newCounter("closed")
+                                              .add(newInvokePoint().onClass(AbstractSSTableIterator.class).onMethod("close"))
+                                              .build();
+        Injections.inject(opened, closed);
+
+        assertTimesOut("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY str_val LIMIT 3" + FILTER_THEN_SORT);
+        assertThat(reads.get()).isEqualTo(1);
+        assertThat(opened.get()).isEqualTo(1);
+        assertThat(closed.get()).isEqualTo(1);
     }
 
     @Test

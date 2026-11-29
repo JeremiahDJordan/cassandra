@@ -1033,8 +1033,10 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         /* add the SSTables on disk */
         view.sstables.sort(SSTableReader.maxTimestampDescending);
         // read sorted sstables
+        int sstablesLeft = view.sstables.size();
         for (SSTableReader sstable : view.sstables)
         {
+            sstablesLeft--;
             // if we've already seen a partition tombstone with a timestamp greater
             // than the most recent update to this sstable, we're done, since the rest of the sstables
             // will also be older
@@ -1091,6 +1093,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 continue;
             }
 
+            // The last sstable to read is the only source of the rows if nothing was found before it: return its
+            // iterator instead of copying it into a partition
+            if (result == null && sstablesLeft == 0)
+                return onlySSTableInTimestampOrder(cfs, view, sstable, rowTransformer, filter, controller, metricsCollector, startTimeNanos);
+
             try (UnfilteredRowIterator iter = makeRowIterator(cfs, sstable, filter, metricsCollector))
             {
                 if (iter.isEmpty())
@@ -1118,6 +1125,46 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         UnfilteredRowIterator iterator = result.unfilteredIterator(columnFilter(), Slices.ALL, clusteringIndexFilter().isReversed());
         return withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
 
+    }
+
+    /**
+     * Returns the rows of the given sstable, the only one with data for a names read in timestamp order.
+     */
+    private UnfilteredRowIterator onlySSTableInTimestampOrder(ColumnFamilyStore cfs,
+                                                              ColumnFamilyStore.ViewFragment view,
+                                                              SSTableReader sstable,
+                                                              Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> rowTransformer,
+                                                              ClusteringIndexNamesFilter filter,
+                                                              ReadExecutionController controller,
+                                                              SSTableReadMetricsCollector metricsCollector,
+                                                              long startTimeNanos)
+    {
+        UnfilteredRowIterator iter = makeRowIterator(cfs, sstable, filter, metricsCollector);
+        try
+        {
+            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), Clock.Global.nanoTime() - startTimeNanos);
+            if (iter.isEmpty())
+            {
+                iter.close();
+                return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
+            }
+
+            if (!sstable.isRepaired())
+                controller.updateMinOldestUnrepairedTombstone(iter.stats().minLocalDeletionTime);
+            cfs.metric.topReadPartitionFrequency.addSample(partitionKey().getKey(), 1);
+            cfs.metric.topReadPartitionSSTableCount.addSample(partitionKey().getKey(), metricsCollector.getMergedSSTables());
+            StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
+
+            UnfilteredRowIterator wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(sstable.getId()))
+                                                                   : iter;
+            return withSSTablesIterated(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.SSTABLE, false),
+                                        controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
+        }
+        catch (Throwable t)
+        {
+            iter.close();
+            throw t;
+        }
     }
 
     private ImmutableBTreePartition add(UnfilteredRowIterator iter, ImmutableBTreePartition result, ClusteringIndexNamesFilter filter, boolean isRepaired, ReadExecutionController controller)
