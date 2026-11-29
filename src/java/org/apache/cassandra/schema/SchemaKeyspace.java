@@ -27,6 +27,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -48,6 +50,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.FieldIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
@@ -58,6 +61,7 @@ import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -68,6 +72,9 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -80,16 +87,21 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.RowIterators;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
@@ -97,6 +109,7 @@ import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Simulate;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -147,6 +160,9 @@ public final class SchemaKeyspace
      * column is cdc is disabled as the columns breaks pre-cdc to post-cdc upgrades (typically, 3.0 -> 3.X).
      */
     private static final Set<String> TABLES_WITH_CDC_ADDED = ImmutableSet.of(SchemaKeyspaceTables.TABLES, SchemaKeyspaceTables.VIEWS);
+
+    // set while keyspaces are fetched from rows merged with mutations that aren't written
+    private static final ThreadLocal<MergedRows> mergedRows = new ThreadLocal<>();
 
     /**
      * The columns some storage compatibility modes write to a schema table that the layouts of other modes lack. Each
@@ -841,7 +857,7 @@ public final class SchemaKeyspace
         makeCreateKeyspaceMutation(schema, timestamp + 1).build().apply();
     }
 
-    static void truncate()
+    public static void truncate()
     {
         logger.debug("Truncating schema tables...");
         ALL.reverse().forEach(table -> getSchemaCFS(table).truncateBlocking());
@@ -871,17 +887,69 @@ public final class SchemaKeyspace
             try (ReadExecutionController executionController = cmd.executionController();
                  PartitionIterator schema = cmd.executeInternal(executionController))
             {
-                while (schema.hasNext())
-                {
-                    try (RowIterator partition = schema.next())
-                    {
-                        if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()) && !isMetadataKeyspaceSchemaPartition(partition.partitionKey()))
-                            RowIterators.digest(partition, digest);
-                    }
-                }
+                digest(schema, digest);
             }
         }
         return UUID.nameUUIDFromBytes(digest.digest());
+    }
+
+    /**
+     * The digest {@link #calculateSchemaDigest} would return after writing {@code mutations}, computed from the current
+     * rows of the schema tables merged in memory with the mutations, or from the mutations alone if {@code replace}.
+     */
+    public static UUID calculateSchemaDigest(Collection<Mutation> mutations, boolean replace)
+    {
+        Digest digest = Digest.forSchema();
+        for (String table : ALL)
+        {
+            ReadCommand cmd = getReadCommandForTableSchema(table);
+            TableMetadata metadata = cmd.metadata();
+            ColumnFilter columns = cmd.columnFilter();
+            SortedMap<DecoratedKey, List<PartitionUpdate>> partitions = new TreeMap<>();
+            if (!replace)
+            {
+                try (ReadExecutionController executionController = cmd.executionController();
+                     UnfilteredPartitionIterator current = cmd.executeLocally(executionController))
+                {
+                    while (current.hasNext())
+                    {
+                        try (UnfilteredRowIterator partition = current.next())
+                        {
+                            partitions.computeIfAbsent(partition.partitionKey(), k -> new ArrayList<>()).add(PartitionUpdate.fromIterator(partition, columns));
+                        }
+                    }
+                }
+            }
+            for (Mutation mutation : mutations)
+            {
+                PartitionUpdate update = mutation.getPartitionUpdate(metadata);
+                if (update != null)
+                    partitions.computeIfAbsent(update.partitionKey(), k -> new ArrayList<>()).add(update);
+            }
+
+            List<UnfilteredPartitionIterator> merged = new ArrayList<>(partitions.size());
+            for (List<PartitionUpdate> updates : partitions.values())
+                merged.add(new SingletonUnfilteredPartitionIterator(PartitionUpdate.merge(updates).unfilteredIterator(columns, Slices.ALL, false)));
+            if (merged.isEmpty())
+                continue;
+            try (PartitionIterator schema = UnfilteredPartitionIterators.filter(UnfilteredPartitionIterators.concat(merged), cmd.nowInSec()))
+            {
+                digest(schema, digest);
+            }
+        }
+        return UUID.nameUUIDFromBytes(digest.digest());
+    }
+
+    private static void digest(PartitionIterator schema, Digest digest)
+    {
+        while (schema.hasNext())
+        {
+            try (RowIterator partition = schema.next())
+            {
+                if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()) && !isMetadataKeyspaceSchemaPartition(partition.partitionKey()))
+                    RowIterators.digest(partition, digest);
+            }
+        }
     }
 
     /**
@@ -903,7 +971,11 @@ public final class SchemaKeyspace
         return PartitionRangeReadCommand.allDataRead(cfs.metadata(), FBUtilities.nowInSeconds());
     }
 
-    static Collection<Mutation> convertSchemaToMutations()
+    /**
+     * The rows of the schema tables as mutations, without those of the local system keyspaces and of the metadata
+     * keyspace, as {@link #calculateSchemaDigest} leaves them out.
+     */
+    public static Collection<Mutation> convertSchemaToMutations()
     {
         Map<DecoratedKey, Mutation.PartitionUpdateCollector> mutationMap = new HashMap<>();
 
@@ -923,7 +995,7 @@ public final class SchemaKeyspace
             {
                 try (UnfilteredRowIterator partition = iter.next())
                 {
-                    if (isSystemKeyspaceSchemaPartition(partition.partitionKey()))
+                    if (isSystemKeyspaceSchemaPartition(partition.partitionKey()) || isMetadataKeyspaceSchemaPartition(partition.partitionKey()))
                         continue;
 
                     DecoratedKey key = partition.partitionKey();
@@ -2047,7 +2119,66 @@ public final class SchemaKeyspace
 
     private static UntypedResultSet query(String query, Object... variables)
     {
-        return executeInternal(query, variables);
+        MergedRows rows = mergedRows.get();
+        return rows == null ? executeInternal(query, variables) : rows.query(query, variables);
+    }
+
+    /**
+     * The rows of the schema tables with mutations merged in memory, read by the queries that read the tables.
+     */
+    private static final class MergedRows
+    {
+        private final Map<DecoratedKey, List<Mutation>> mutations = new HashMap<>();
+        private final boolean replace;
+        private final Map<Pair<TableId, DecoratedKey>, PartitionUpdate> partitions = new HashMap<>();
+
+        private MergedRows(Collection<Mutation> mutations, boolean replace)
+        {
+            for (Mutation mutation : mutations)
+                this.mutations.computeIfAbsent(mutation.key(), k -> new ArrayList<>()).add(mutation);
+            this.replace = replace;
+        }
+
+        private UntypedResultSet query(String query, Object... variables)
+        {
+            SelectStatement select = (SelectStatement) QueryProcessor.prepareInternal(query).statement;
+            long nowInSec = FBUtilities.nowInSeconds();
+            ReadQuery read = select.getQuery(QueryProcessor.makeInternalOptions(select, variables), nowInSec);
+            List<PartitionIterator> results = new ArrayList<>();
+            for (SinglePartitionReadCommand command : ((SinglePartitionReadCommand.Group) read).queries)
+            {
+                assert command.rowFilter().isEmpty() : query;
+                PartitionUpdate partition = partitions.computeIfAbsent(Pair.create(command.metadata().id, command.partitionKey()),
+                                                                       k -> merge(command.metadata(), command.partitionKey(), nowInSec));
+                UnfilteredRowIterator rows = command.clusteringIndexFilter().getUnfilteredRowIterator(command.columnFilter(), partition);
+                results.add(PartitionIterators.singletonIterator(UnfilteredRowIterators.filter(rows, nowInSec)));
+            }
+            return UntypedResultSet.create(select.process(PartitionIterators.concat(results), nowInSec, true, ClientState.forInternalCalls()));
+        }
+
+        private PartitionUpdate merge(TableMetadata table, DecoratedKey key, long nowInSec)
+        {
+            List<PartitionUpdate> updates = new ArrayList<>();
+            if (!replace)
+                updates.add(current(table, key, nowInSec));
+            for (Mutation mutation : mutations.getOrDefault(key, Collections.emptyList()))
+            {
+                PartitionUpdate update = mutation.getPartitionUpdate(table);
+                if (update != null)
+                    updates.add(update);
+            }
+            return updates.isEmpty() ? PartitionUpdate.emptyUpdate(table, key) : PartitionUpdate.merge(updates);
+        }
+
+        private static PartitionUpdate current(TableMetadata table, DecoratedKey key, long nowInSec)
+        {
+            SinglePartitionReadCommand command = SinglePartitionReadCommand.fullPartitionRead(table, nowInSec, key);
+            try (ReadExecutionController executionController = command.executionController();
+                 UnfilteredRowIterator partition = command.queryMemtableAndDisk(getSchemaCFS(table.name), executionController))
+            {
+                return PartitionUpdate.fromIterator(partition, command.columnFilter());
+            }
+        }
     }
 
     /*
@@ -2057,7 +2188,7 @@ public final class SchemaKeyspace
     /**
      * Computes the set of names of keyspaces affected by the provided schema mutations.
      */
-    static Set<String> affectedKeyspaces(Collection<Mutation> mutations)
+    public static Set<String> affectedKeyspaces(Collection<Mutation> mutations)
     {
         // only compare the keyspaces affected by this set of schema mutations
         return mutations.stream()
@@ -2069,6 +2200,26 @@ public final class SchemaKeyspace
     {
         mutations.forEach(Mutation::apply);
         SchemaKeyspace.flush();
+    }
+
+    /**
+     * Fetches the given keyspaces as they would be after writing {@code mutations}, from the current rows of the schema
+     * tables merged in memory with the mutations, or from the mutations alone if {@code replace}, without writing them.
+     */
+    public static Keyspaces fetchKeyspaces(Set<String> toFetch, Collection<Mutation> mutations, boolean replace)
+    {
+        if (toFetch.isEmpty())
+            return org.apache.cassandra.schema.Keyspaces.none();
+
+        mergedRows.set(new MergedRows(mutations, replace));
+        try
+        {
+            return fetchKeyspaces(toFetch);
+        }
+        finally
+        {
+            mergedRows.remove();
+        }
     }
 
     static Keyspaces fetchKeyspaces(Set<String> toFetch)

@@ -22,11 +22,15 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 
 /**
  * Sends it's current schema state in form of mutations in response to the remote node's request.
- * Such a request is made when one of the nodes, by means of Gossip, detects schema disagreement in the ring.
+ * Such a request is made when one of the nodes, by means of Gossip, detects schema disagreement in the ring. Before
+ * the first epoch, it is answered as DataStax 5.0 answers it (see {@link GossipSchemaCoordinator}).
  * @deprecated See CEP-21
  */
 @Deprecated(since = "CEP-21")
@@ -38,6 +42,9 @@ public final class SchemaPullVerbHandler implements IVerbHandler<NoPayload>
 
     public void doVerb(Message<NoPayload> message)
     {
-        logger.warn("Schema pull request from {} ignored - please upgrade", message.from());
+        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+            MessagingService.instance().send(message.responseWith(GossipSchemaCoordinator.instance().schemaMutations()), message.from());
+        else
+            logger.warn("Schema pull request from {} ignored - please upgrade", message.from());
     }
 }

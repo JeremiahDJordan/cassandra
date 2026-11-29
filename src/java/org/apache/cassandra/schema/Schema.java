@@ -46,6 +46,7 @@ import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
 
 import static com.google.common.collect.Iterables.size;
@@ -296,8 +297,19 @@ public final class Schema implements SchemaProvider
         return getTableMetadata(descriptor.ksname, descriptor.cfname);
     }
 
+    /**
+     * Before the metadata service is initialized, a schema change is made through gossip as DataStax 5.0 makes it, and
+     * waits while the metadata service is being initialized; after that, it is committed to the metadata log.
+     */
     @Override
     public ClusterMetadata submit(SchemaTransformation transformation)
+    {
+        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.routes(ClusterMetadata.current()))
+            return GossipSchemaCoordinator.instance().submit(transformation, this::commit);
+        return commit(transformation);
+    }
+
+    private ClusterMetadata commit(SchemaTransformation transformation)
     {
         logger.debug("Submitting schema transformation {}", transformation);
 

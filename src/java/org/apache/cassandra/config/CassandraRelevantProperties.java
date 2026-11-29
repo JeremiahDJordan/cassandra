@@ -728,6 +728,7 @@ public enum CassandraRelevantProperties
     MEMTABLE_TRIE_SIZE_LIMIT("cassandra.trie_size_limit_mb"),
 
     METRICS_REPORTER_CONFIG_FILE("cassandra.metricsReporterConfigFile"),
+    MIGRATION_DELAY("cassandra.migration_delay_ms", "60000"),
     MMAPPED_MAX_SEGMENT_SIZE_IN_MB("cassandra.mmapped_max_segment_size"),
     /**
      * Whether to log detailed execution info when logging slow non-SAI queries.
