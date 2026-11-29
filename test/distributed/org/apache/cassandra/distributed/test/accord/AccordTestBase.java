@@ -84,6 +84,7 @@ import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Metrics;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.distributed.util.QueryResultUtil;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -119,6 +120,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.maxEpoch;
 import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 import static org.junit.Assert.assertArrayEquals;
 
+@RequiresClusterMetadataService
 public abstract class AccordTestBase extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordTestBase.class);

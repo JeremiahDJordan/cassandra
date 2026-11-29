@@ -39,6 +39,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.accord.RouteJournalIndex;
 import org.apache.cassandra.schema.TableMetadata;
@@ -60,6 +61,7 @@ import static org.apache.cassandra.service.accord.AccordService.getBlocking;
 /**
  * This is a specific history of {@link StatefulJournalRestartTest}, which offers a more general way of testing this
  */
+@RequiresClusterMetadataService
 public class JournalAccessRouteIndexOnStartupRaceTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(JournalAccessRouteIndexOnStartupRaceTest.class);

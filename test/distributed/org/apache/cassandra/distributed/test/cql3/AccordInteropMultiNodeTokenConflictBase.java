@@ -23,8 +23,10 @@ import accord.utils.RandomSource;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
+@RequiresClusterMetadataService
 public abstract class AccordInteropMultiNodeTokenConflictBase extends MultiNodeTokenConflictTest
 {
     protected AccordInteropMultiNodeTokenConflictBase(TransactionalMode transactionalMode)

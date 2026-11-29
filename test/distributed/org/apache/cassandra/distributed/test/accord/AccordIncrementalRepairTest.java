@@ -58,6 +58,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.harry.checker.ModelChecker;
@@ -77,6 +78,7 @@ import static java.lang.String.format;
 import static org.apache.cassandra.distributed.test.accord.AccordTestBase.executeWithRetry;
 import static org.apache.cassandra.service.accord.AccordService.getBlocking;
 
+@RequiresClusterMetadataService
 public class AccordIncrementalRepairTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordIncrementalRepairTest.class);

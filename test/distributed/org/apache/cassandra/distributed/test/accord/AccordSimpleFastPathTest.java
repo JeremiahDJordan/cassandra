@@ -36,6 +36,7 @@ import accord.topology.TopologyManager;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -47,6 +48,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 
+@RequiresClusterMetadataService
 public class AccordSimpleFastPathTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordSimpleFastPathTest.class);

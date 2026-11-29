@@ -33,6 +33,7 @@ import accord.primitives.Range;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.log.FuzzTestBase;
 import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.dsl.HistoryBuilder;
@@ -46,6 +47,7 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
 
+@RequiresClusterMetadataService
 public class AccordBounceTest extends FuzzTestBase
 {
     private static final int WRITES = 10;

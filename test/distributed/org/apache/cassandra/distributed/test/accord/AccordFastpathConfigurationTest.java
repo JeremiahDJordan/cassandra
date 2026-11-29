@@ -23,8 +23,10 @@ import java.io.IOException;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 
+@RequiresClusterMetadataService
 public class AccordFastpathConfigurationTest extends TestBaseImpl
 {
     @Test

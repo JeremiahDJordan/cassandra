@@ -29,12 +29,14 @@ import org.apache.cassandra.cql3.ast.Txn;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.tcm.Epoch;
 
 
+@RequiresClusterMetadataService
 public abstract class AccordInteropMultiNodeTableWalkBase extends MultiNodeTableWalkBase
 {
     private final TransactionalMode transactionalMode;
