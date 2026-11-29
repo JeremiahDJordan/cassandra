@@ -65,7 +65,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testRegularColumnIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int PRIMARY KEY, v int)";
-        String createIndex = "CREATE INDEX ON %s (v)";
+        String createIndex = "CREATE INDEX ON %s (v) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v) VALUES (0, 0)";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -74,7 +74,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testPartitionKeyIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int, v int, c text, primary key((k, v)))";
-        String createIndex = "CREATE INDEX ON %s (k)";
+        String createIndex = "CREATE INDEX ON %s (k) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v) VALUES (0, 0)";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -83,7 +83,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testKeysWithStaticIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, primary key(k, v))";
-        String createIndex = "CREATE INDEX ON %s (v)";
+        String createIndex = "CREATE INDEX ON %s (v) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s) VALUES (0, 0, 's')";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -92,7 +92,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testClusteringIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, c bigint, primary key((k, v), c))";
-        String createIndex = "CREATE INDEX ON %s (c)";
+        String createIndex = "CREATE INDEX ON %s (c) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s, c) VALUES (0, 0, 's', 10)";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -101,7 +101,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testCollectionMapKeyIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, c bigint, m map<bigint, text>, l list<text>, st set<int>, primary key((k, v), c))";
-        String createIndex = "CREATE INDEX ON %s (KEYS(m))";
+        String createIndex = "CREATE INDEX ON %s (KEYS(m)) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s, c, m, l, st) VALUES (0, 0, 's', 10, {100:'v'}, ['l1', 'l2'], {1, 2, 3})";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -110,7 +110,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testCollectionMapValueIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, c bigint, m map<bigint, text>, l list<text>, st set<int>, primary key((k, v), c))";
-        String createIndex = "CREATE INDEX ON %s (VALUES(m))";
+        String createIndex = "CREATE INDEX ON %s (VALUES(m)) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s, c, m, l, st) VALUES (0, 0, 's', 10, {100:'v'}, ['l1', 'l2'], {1, 2, 3})";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -119,7 +119,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testCollectionListIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, c bigint, m map<bigint, text>, l list<text>, st set<int>, primary key((k, v), c))";
-        String createIndex = "CREATE INDEX ON %s (l)";
+        String createIndex = "CREATE INDEX ON %s (l) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s, c, m, l, st) VALUES (0, 0, 's', 10, {100:'v'}, ['l1', 'l2'], {1, 2, 3})";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -128,7 +128,7 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
     public void testCollectionSetIndex() throws Throwable
     {
         String createTable = "CREATE TABLE %s (k int , v int, s  text static, c bigint, m map<bigint, text>, l list<text>, st set<int>, primary key((k, v), c))";
-        String createIndex = "CREATE INDEX ON %s (st)";
+        String createIndex = "CREATE INDEX ON %s (st) USING 'legacy_local_table'";
         String insert = "INSERT INTO %s (k, v, s, c, m, l, st) VALUES (0, 0, 's', 10, {100:'v'}, ['l1', 'l2'], {1, 2, 3})";
         indexSstableValidation(createTable, createIndex, insert);
     }
@@ -139,6 +139,9 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
         ColumnFamilyStore cfs = getColumnFamilyStore(KEYSPACE, tableIndex.left);
         assertTrue(cfs.indexManager.hasIndexes());
         assertNotNull(cfs.indexManager.getIndexByName(tableIndex.right));
+        SSTableReader[] exported = cfs.indexManager.getAllIndexColumnFamilyStores().stream()
+                                                   .flatMap(indexCfs -> indexCfs.getLiveSSTables().stream())
+                                                   .toArray(SSTableReader[]::new);
         for (ColumnFamilyStore columnFamilyStore : cfs.indexManager.getAllIndexColumnFamilyStores())
         {
             assertTrue(columnFamilyStore.isIndex());
@@ -169,6 +172,11 @@ public class SecondaryIndexSSTableExportTest extends CQLTester
                 }
             }
         }
+
+        // the tool releases the sstables it opened, so dropping the index releases all of them
+        dropIndex("DROP INDEX %s." + tableIndex.right);
+        for (SSTableReader sstable : exported)
+            assertFalse(sstable.descriptor.toString(), SSTableReader.hasGlobalReference(sstable.descriptor));
     }
 
     private Pair<String, String> generateSstable(String createTableCql, String createIndexCql, String insertCql) throws Throwable
