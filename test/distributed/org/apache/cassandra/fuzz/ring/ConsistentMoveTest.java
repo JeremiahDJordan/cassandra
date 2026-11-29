@@ -35,6 +35,7 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.log.FuzzTestBase;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
@@ -59,6 +60,7 @@ import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+@RequiresClusterMetadataService
 public class ConsistentMoveTest extends FuzzTestBase
 {
     private static final Logger logger = LoggerFactory.getLogger(ConsistentMoveTest.class);

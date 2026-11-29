@@ -28,12 +28,14 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
 
 import static org.apache.cassandra.distributed.shared.ClusterUtils.replaceHostAndStart;
 
+@RequiresClusterMetadataService
 public class EachQuorumDuringReplacementTest extends TestBaseImpl
 {
     @Test

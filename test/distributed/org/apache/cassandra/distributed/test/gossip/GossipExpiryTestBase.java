@@ -41,6 +41,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.GossipExpiryHelper;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -54,6 +55,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.gms.ApplicationState.STATUS_WITH_PORT;
 import static org.apache.cassandra.gms.VersionedValue.STATUS_LEFT;
 
+@RequiresClusterMetadataService
 public abstract class GossipExpiryTestBase extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(GossipExpiryTestBase.class);

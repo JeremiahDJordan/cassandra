@@ -48,6 +48,7 @@ import org.apache.cassandra.distributed.api.IInstanceInitializer;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.distributed.util.Coordinators;
 import org.apache.cassandra.distributed.util.QueryResultUtil;
@@ -68,6 +69,7 @@ import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCommit;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseCommits;
 
+@RequiresClusterMetadataService
 public abstract class DecommissionAvoidTimeouts extends TestBaseImpl
 {
     public static final int DECOM_NODE = 6;

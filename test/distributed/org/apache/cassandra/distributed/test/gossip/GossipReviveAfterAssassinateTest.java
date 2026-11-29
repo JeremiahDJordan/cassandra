@@ -21,6 +21,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.VersionedValue;
@@ -39,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Gossip doesn't revive a node that the cluster metadata has as left, as after its assassination, nor give it a status
  * other than left, which it still sets.
  */
+@RequiresClusterMetadataService
 public class GossipReviveAfterAssassinateTest extends TestBaseImpl
 {
     @Test

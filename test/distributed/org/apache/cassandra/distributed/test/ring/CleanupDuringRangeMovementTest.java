@@ -32,6 +32,7 @@ import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
@@ -45,6 +46,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseCommit
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+@RequiresClusterMetadataService
 public class CleanupDuringRangeMovementTest extends TestBaseImpl
 {
     @Test
