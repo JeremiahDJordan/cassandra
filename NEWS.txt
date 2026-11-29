@@ -132,6 +132,11 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
       cluster name, data paths, tokens and topology, with storage_compatibility_mode NONE,
       uuid_sstable_identifiers_enabled: true and the memtable configurations the schema uses. Delete
       `*-Statistics.hints` and the `metadata_directory`, and start.
+    - When going back, make no schema changes while a node that is the only one at messaging version 13 (no other
+      live node in CASSANDRA_5 and no Apache node in the cluster) is restarted on Apache Cassandra 5.0: wait for
+      schema agreement before stopping it, and make no schema changes until it is back in the ring and schema
+      agreement is reached again. A schema change made while it is down is not sent to it when it restarts.
+      Restarting another node in CASSANDRA_5 first avoids this.
     - An sstable whose SAI indexes are still in a DataStax version, after a return to CASSANDRA_5 from UPGRADING, keeps
       that version for new indexes until `nodetool upgradesstables -a`.
     - A flush builds each vector index graph again from the flushed rows, which takes more heap and CPU than in the
