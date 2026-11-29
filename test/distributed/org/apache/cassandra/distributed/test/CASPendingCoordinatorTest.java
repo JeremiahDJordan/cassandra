@@ -41,6 +41,7 @@ import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
+@RequiresClusterMetadataService
 public class CASPendingCoordinatorTest extends CASTestBase
 {
     /**
