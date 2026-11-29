@@ -80,6 +80,8 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
         try (UpgradeableCluster cluster = startCluster(2, config -> configure(config, "CASSANDRA_5"), from, to))
         {
             createSchema(cluster, 2);
+            // a node of this build streams whole sstables to an Apache node only once it gossips the same schema version
+            assertSchemaAgreement(cluster);
             write(cluster.get(1));
             cluster.get(1).flush(KEYSPACE);
             cluster.get(2).nodetoolResult("rebuild", "dc0").asserts().success();
