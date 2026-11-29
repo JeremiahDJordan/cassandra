@@ -43,6 +43,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
@@ -56,6 +57,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
@@ -298,6 +300,44 @@ public final class GossipPendingRanges
             settled.removeEndpoint(replaced);
         changes.moving.forEach((node, token) -> settled.updateNormalToken(token, node));
         return settled.placements(keyspaces, provider);
+    }
+
+    /**
+     * The replicas each range of a leaving or removed node gains once every leaving node and it are gone, by keyspace
+     * replication, as DataStax 5.0's {@code StorageService.getChangedReplicasForLeaving}: for each of the node's ranges,
+     * the new natural replicas that don't replicate it now, or replicate it transiently and will fully.
+     */
+    public static Map<ReplicationParams, EndpointsByReplica> changedReplicasForLeaving(ClusterMetadata metadata, NodeId node, Keyspaces keyspaces)
+    {
+        Ring base = new Ring(metadata, metadata.directory, metadata.tokenMap);
+        Ring allLeft = base.copy();
+        for (NodeId peer : metadata.directory.peerIds())
+        {
+            if (peer.equals(node) || metadata.directory.peerState(peer) == NodeState.LEAVING)
+                allLeft.removeEndpoint(peer);
+        }
+        InetAddressAndPort endpoint = metadata.directory.endpoint(node);
+
+        Map<ReplicationParams, EndpointsByReplica> changed = new HashMap<>();
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            ReplicationParams params = keyspace.params.replication;
+            if (params.isLocal() || params.isMeta() || changed.containsKey(params))
+                continue;
+            AbstractReplicationStrategy strategy = keyspace.replicationStrategy;
+            EndpointsByReplica.Builder changedRanges = new EndpointsByReplica.Builder();
+            for (Replica replica : base.addressReplicas(strategy, endpoint))
+            {
+                EndpointsForRange currentReplicas = base.replicas(strategy, replica.range().right);
+                EndpointsForRange newReplicas = allLeft.replicas(strategy, replica.range().right).filter(newReplica -> {
+                    Replica currentReplica = currentReplicas.byEndpoint().get(newReplica.endpoint());
+                    return currentReplica == null || (currentReplica.isTransient() && newReplica.isFull());
+                });
+                changedRanges.putAll(replica, newReplicas, ReplicaCollection.Builder.Conflict.NONE);
+            }
+            changed.put(params, changedRanges.build());
+        }
+        return changed;
     }
 
     /**

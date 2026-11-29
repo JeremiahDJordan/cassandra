@@ -15,7 +15,9 @@
  */
 package org.apache.cassandra.tcm.migration;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -92,6 +94,7 @@ public class GossipMetadataPublisher
     // only accessed by tasks
     private boolean frozen;
     private boolean changedWhileFrozen;
+    private final List<Task<?>> afterUnfreeze = new ArrayList<>();
 
     /**
      * A change of the gossip-mode cluster metadata, run on the publisher's thread.
@@ -224,6 +227,17 @@ public class GossipMetadataPublisher
             changedWhileFrozen = false;
             gossipChanged();
         }
+        afterUnfreeze.forEach(this::submit);
+        afterUnfreeze.clear();
+    }
+
+    /**
+     * Runs the task once the publisher is unfrozen, after the derivation the changes recorded while it was frozen queue.
+     */
+    public void afterUnfreeze(Task<?> task)
+    {
+        checkOnPublisherThread();
+        afterUnfreeze.add(task);
     }
 
     public boolean isFrozen()

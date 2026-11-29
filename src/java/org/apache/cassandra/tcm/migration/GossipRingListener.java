@@ -51,8 +51,9 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * Follows the ring of a node in gossip mode, before its first epoch: a change of a gossip state the cluster metadata
  * is derived from queues a derivation, and the gossip side of a ring change runs as DataStax 5.0's handlers run it. The
  * node a replacement replaced, and an endpoint whose tokens a node that started later took over, is removed from
- * gossip and evicted once that node is normal, unless it is alive; an endpoint that left or was removed is removed from
- * gossip, its peers rows are removed and, if it was in the ring, its hints are dropped.
+ * gossip and evicted once that node is normal, unless it is alive; this node restores
+ * the replicas of an endpoint a DataStax 5.0 node removes ({@link GossipReplicaRestoration}); an endpoint that left or
+ * was removed is removed from gossip, its peers rows are removed and, if it was in the ring, its hints are dropped.
  * Address and version changes are handled by {@link GossipCMSListener}.
  */
 public class GossipRingListener extends GossipCMSListener
@@ -101,6 +102,11 @@ public class GossipRingListener extends GossipCMSListener
             case VersionedValue.SHUTDOWN:
                 evictReplaced(endpoint, metadata);
                 ringChanged();
+                break;
+            case VersionedValue.REMOVING_TOKEN:
+                ringChanged();
+                // after the derivation just queued, which shows the node as removing
+                GossipReplicaRestoration.restoreLater(endpoint);
                 break;
             case VersionedValue.STATUS_LEFT:
             case VersionedValue.REMOVED_TOKEN:

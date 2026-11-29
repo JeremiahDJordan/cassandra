@@ -46,10 +46,12 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -58,12 +60,14 @@ import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
+import org.apache.cassandra.tcm.migration.GossipPendingRanges;
 import org.apache.cassandra.tcm.migration.GossipRingIdentity;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.KeyspaceStep;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Kind;
@@ -111,6 +115,7 @@ public class GossipSequenceGeneratorTest
                                                               VersionedValue.STATUS_LEFT, VersionedValue.REMOVED_TOKEN, "");
 
     private static IPartitioner partitioner;
+    private static int gainedReplicasCompared;
     private static InetAddressAndPort self;
 
     @BeforeClass
@@ -320,7 +325,8 @@ public class GossipSequenceGeneratorTest
      * write plans made from them: natural and pending replicas, the replicas blocked for, the replicas hinted when down
      * and the Paxos electorate. DataStax 5.0 has no pending replicas without a ring change in flight. The metadata is
      * what the gossip-mode publisher publishes from one step to the next, and the same as a node starting at that step
-     * derives. An endpoint is evicted from gossip once it is found replaced, when DataStax 5.0 removes it from its ring.
+     * derives. When a node is removed, each node gains the same replicas. An endpoint is evicted from gossip once it is
+     * found replaced, when DataStax 5.0 removes it from its ring.
      */
     @Test
     public void testPlacementsAtEveryStep() throws Exception
@@ -347,6 +353,7 @@ public class GossipSequenceGeneratorTest
                 // the publisher drops the states of removed endpoints whose host id another endpoint has
                 GossipMetadataPublisher publisher = new GossipMetadataPublisher(() -> log, current::get, evicted::contains, () -> false);
                 Keyspaces published = null;
+                int removalsCompared = 0;
                 try
                 {
                     while (replay.hasNext())
@@ -374,6 +381,10 @@ public class GossipSequenceGeneratorTest
                         ClusterMetadata metadata = log.metadata();
                         assertEquals(GossipRingIdentity.nodes(startup.directory, startup.tokenMap), GossipRingIdentity.nodes(metadata.directory, metadata.tokenMap));
                         assertTrue(startup.placements().equivalentTo(metadata.placements()));
+                        List<GossipFollower.Removal> removals = replay.follower().removals();
+                        for (GossipFollower.Removal removal : removals.subList(removalsCompared, removals.size()))
+                            compareGainedReplicas(String.format("Seed %d (%s), step %d", seed, options, replay.stepIndex()), removal, metadata, replay.keyspaces());
+                        removalsCompared = removals.size();
                         boolean movesInLearntOrder = movesInLearntOrder(replay.follower().tokenMetadata());
                         skipped += movesInLearntOrder ? 1 : 0;
                         for (KeyspaceMetadata keyspace : replay.keyspaces())
@@ -414,7 +425,32 @@ public class GossipSequenceGeneratorTest
                                          "%d without DataStax 5.0's pending replicas, which it failed to calculate: %s",
                                          compared, promotedInWrites, failedComparisons, failedPendingRanges));
         assertTrue(compared > 10000);
+        assertTrue(gainedReplicasCompared + " removals compared", gainedReplicasCompared > 100);
         assertTrue(skipped + " steps with moves in the order DataStax 5.0 learnt them", skipped < 20);
+    }
+
+    /**
+     * The replicas DataStax 5.0 and the gossip-mode cluster metadata gain when the node is removed: for each gaining
+     * node, the ranges of the removed node it gains and whether it gains them fully.
+     */
+    private static void compareGainedReplicas(String where, GossipFollower.Removal removal, ClusterMetadata metadata, Keyspaces keyspaces)
+    {
+        Map<ReplicationParams, EndpointsByReplica> gained = GossipPendingRanges.changedReplicasForLeaving(metadata, metadata.directory.peerId(removal.removed), keyspaces);
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            assertEquals(where + ' ' + removal.removed + ' ' + keyspace.params.replication,
+                         gainedRanges(removal.changedReplicas.get(keyspace.name)), gainedRanges(gained.get(keyspace.params.replication)));
+            gainedReplicasCompared++;
+        }
+    }
+
+    private static Map<String, List<Range<Token>>> gainedRanges(EndpointsByReplica changed)
+    {
+        Map<String, List<Range<Token>>> ranges = new HashMap<>();
+        for (Map.Entry<Replica, Replica> entry : changed.flattenEntries())
+            ranges.computeIfAbsent((entry.getValue().isFull() ? "Full(" : "Transient(") + entry.getValue().endpoint() + ')', e -> new ArrayList<>()).add(entry.getKey().range());
+        ranges.replaceAll((replica, gainedRanges) -> Range.normalize(gainedRanges));
+        return ranges;
     }
 
     /**
