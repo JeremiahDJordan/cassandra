@@ -48,6 +48,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -70,12 +71,14 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
@@ -83,8 +86,10 @@ import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.CMSMembership;
@@ -105,6 +110,7 @@ import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
@@ -400,6 +406,154 @@ public class GossipSchemaCoordinatorTest
         coordinator.reportEndpointVersion(datastax50, version);
         coordinator.reportEndpointVersion(datastax60, version).get(10, TimeUnit.SECONDS);
         pushes.captureMessageOut().get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testSchemaTheLayoutHolds()
+    {
+        execute("CREATE TYPE %s.address (street text, zip int)");
+        execute("CREATE TABLE %s.held (k int, c int, v text, a frozen<address>, l list<int>, PRIMARY KEY (k, c)) " +
+                "WITH CLUSTERING ORDER BY (c DESC) AND comment = 'held' AND gc_grace_seconds = 100 AND default_time_to_live = 10 " +
+                "AND compaction = {'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4'} AND caching = {'keys': 'NONE'} " +
+                "AND speculative_retry = '99p' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 32}");
+        execute("CREATE INDEX held_v ON %s.held(v) USING 'sai'");
+        execute("CREATE INDEX held_l ON %s.held(VALUES(l)) USING 'sai'");
+        execute("ALTER TABLE %s.held ADD w int");
+        execute("ALTER TABLE %s.held WITH comment = 'altered'");
+        execute("CREATE FUNCTION %s.twice (input int) CALLED ON NULL INPUT RETURNS int DETERMINISTIC LANGUAGE java AS 'return input == null ? null : input * 2;'");
+        execute("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1} AND durable_writes = false");
+        execute("ALTER KEYSPACE system_auth WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+
+        ClusterMetadata current = ClusterMetadata.current();
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), current.schema.getVersion());
+        assertEquals(current.schema.getKeyspaces(), DistributedSchema.fromSystemTables().getKeyspaces());
+        assertEquals("altered", current.schema.getTableMetadata(KEYSPACE, "held").params.comment);
+    }
+
+    @Test
+    public void testFeaturesBeforeInitialization()
+    {
+        execute("CREATE TABLE %s.features (k int PRIMARY KEY, v int, fm frozen<map<int, int>>)");
+
+        // need the metadata service whatever the layout
+        assertRefused("ALTER TABLE %s.features WITH transactional_mode = 'full'", "transactional_mode");
+        assertRefused("CREATE TABLE %s.constrained (k int PRIMARY KEY, v int CHECK v > 0)", "CHECK");
+        assertRefused("ALTER KEYSPACE %s WITH fast_path = {'size': 2}", "fast_path");
+        assertRefused("CREATE INDEX features_fm ON %s.features(KEYS(fm)) USING 'sai'", "frozen");
+
+        // stored, but not loaded by the release of a layout before 6.0
+        String[] features = { "ALTER TABLE %s.features WITH compression = {'class': 'ZstdDictionaryCompressor'}",
+                              "CREATE INDEX features_v ON %s.features(v) USING 'sai' WITH OPTIONS = {'shards': '2'}" };
+        String[] names = { "ZstdDictionaryCompressor", "shards" };
+        for (int i = 0; i < features.length; i++)
+        {
+            if (SchemaKeyspace.layoutMode().isBefore(6))
+            {
+                assertRefused(features[i], names[i]);
+            }
+            else
+            {
+                execute(features[i]);
+                assertEquals(SchemaKeyspace.calculateSchemaDigest(), ClusterMetadata.current().schema.getVersion());
+            }
+        }
+    }
+
+    private static void assertRefused(String feature, String name)
+    {
+        ClusterMetadata before = ClusterMetadata.current();
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        assertThatThrownBy(() -> execute(feature)).as(feature)
+                                                  .isInstanceOf(InvalidRequestException.class)
+                                                  .hasMessageContaining(name);
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+    }
+
+    @Test
+    public void testValuesTheSourceReleaseCantLoad()
+    {
+        TableMetadata.Builder table = TableMetadata.builder(KEYSPACE, "values")
+                                                   .addPartitionKeyColumn("k", Int32Type.instance)
+                                                   .addRegularColumn("v", Int32Type.instance)
+                                                   .addRegularColumn("fm", MapType.getInstance(Int32Type.instance, Int32Type.instance, false));
+        String sai = StorageAttachedIndex.class.getName();
+        TableMetadata dictionary = table.build().unbuild().compression(CompressionParams.fromMap(Map.of("class", "ZstdDictionaryCompressor"))).build();
+        TableMetadata shards = withIndex(table.build(), Map.of("class_name", sai, "target", "v", "shards", "2"));
+        TableMetadata frozenKeys = withIndex(table.build(), Map.of("class_name", sai, "target", "keys(fm)"));
+        TableMetadata sharded = table.build().unbuild().memtable(MemtableParams.get("skiplist_sharded")).build();
+
+        TableMetadata fastPath = table.build().unbuild().params(table.build().params.unbuild().fastPath(FastPathStrategy.simple()).build()).build();
+
+        for (StorageCompatibilityMode family : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.NONE })
+        {
+            assertCheckRefused(family, frozenKeys, "frozen collection");
+            assertCheckRefused(family, fastPath, "fast_path");
+        }
+        for (StorageCompatibilityMode family : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.HCD_1 })
+        {
+            assertCheckRefused(family, dictionary, "ZstdDictionaryCompressor");
+            assertCheckRefused(family, shards, "shards");
+        }
+        assertCheckRefused(StorageCompatibilityMode.HCD_1, sharded, "skiplist_sharded");
+        for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")) })
+            GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_1, created(accepted));
+        GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(sharded));
+        for (TableMetadata accepted : new TableMetadata[]{ dictionary, shards, sharded })
+            GossipSchemaGate.checkValues(StorageCompatibilityMode.NONE, created(accepted));
+    }
+
+    @Test
+    public void testDroppedColumns()
+    {
+        execute("CREATE TABLE %s.drops (k int PRIMARY KEY, v int, w int)");
+        execute("ALTER TABLE %s.drops DROP v");
+        execute("ALTER TABLE %s.drops DROP w USING TIMESTAMP 1500000000000001");
+
+        TableMetadata table = ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "drops");
+        assertNull(table.getColumn(UTF8Type.instance.decompose("v")));
+        assertEquals(1500000000000001L, table.droppedColumns.get(UTF8Type.instance.decompose("w")).droppedTime);
+        // the schema tables keep drop times in milliseconds
+        TableMetadata reloaded = DistributedSchema.fromSystemTables().getTableMetadata(KEYSPACE, "drops");
+        assertEquals(1500000000000000L, reloaded.droppedColumns.get(UTF8Type.instance.decompose("w")).droppedTime);
+    }
+
+    @Test
+    public void testValueOfDroppedColumnAfterReadd()
+    {
+        execute("CREATE TABLE %s.readded (k int PRIMARY KEY, v int)");
+        QueryProcessor.executeInternal(String.format("INSERT INTO %s.readded (k, v) VALUES (1, 77) USING TIMESTAMP 1500000000000001", KEYSPACE));
+        Keyspace.open(KEYSPACE).getColumnFamilyStore("readded").forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        execute("ALTER TABLE %s.readded DROP v USING TIMESTAMP 1500000000000002");
+        execute("ALTER TABLE %s.readded ADD v int");
+        UntypedResultSet.Row row = QueryProcessor.executeInternal(String.format("SELECT v FROM %s.readded WHERE k = 1", KEYSPACE)).one();
+        assertFalse(row.has("v"));
+    }
+
+    @Test
+    public void testCdcWhereCdcIsDisabled()
+    {
+        assertFalse(DatabaseDescriptor.isCDCEnabled());
+        execute("CREATE TABLE %s.with_cdc (k int PRIMARY KEY, v int) WITH cdc = true");
+        assertTrue(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "with_cdc").params.cdc);
+        execute("CREATE MATERIALIZED VIEW %s.with_cdc_view AS SELECT * FROM %<s.with_cdc WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        execute("ALTER MATERIALIZED VIEW %s.with_cdc_view WITH cdc = true");
+        assertTrue(ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).views.getNullable("with_cdc_view").metadata.params.cdc);
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), ClusterMetadata.current().schema.getVersion());
+    }
+
+    private static void assertCheckRefused(StorageCompatibilityMode family, TableMetadata table, String name)
+    {
+        assertThatThrownBy(() -> GossipSchemaGate.checkValues(family, created(table))).as("%s in %s", name, family)
+                                                                                    .isInstanceOf(InvalidRequestException.class)
+                                                                                    .hasMessageContaining(name)
+                                                                                    .hasMessageContaining("until the metadata service is initialized");
+    }
+
+    private static Keyspaces.KeyspacesDiff created(TableMetadata table)
+    {
+        KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE);
+        return Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(keyspace.withSwapped(keyspace.tables.with(table))));
     }
 
     @Test
@@ -890,6 +1044,13 @@ public class GossipSchemaCoordinatorTest
             }
         };
         return coordinator.submit(transformation, t -> { throw new AssertionError("committed to the metadata log"); });
+    }
+
+    private static ClusterMetadata execute(String cql)
+    {
+        ClientState state = ClientState.forInternalCalls();
+        SchemaTransformation statement = (SchemaTransformation) QueryProcessor.getStatement(String.format(cql, KEYSPACE), state);
+        return coordinator.submit(statement, t -> { throw new AssertionError("committed to the metadata log"); });
     }
 
     /** The table with its regular column of another type. */
