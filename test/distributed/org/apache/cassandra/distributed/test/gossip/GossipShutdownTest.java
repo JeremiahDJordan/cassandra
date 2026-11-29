@@ -19,17 +19,27 @@
 package org.apache.cassandra.distributed.test.gossip;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.util.concurrent.CountDownLatch;
 
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Verb;
+
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /** Tests that we can shutdown gossip with the {@link org.apache.cassandra.tools.nodetool.DisableGossip} command. */
 public class GossipShutdownTest extends TestBaseImpl
@@ -102,6 +112,40 @@ public class GossipShutdownTest extends TestBaseImpl
             IInvokableInstance n3 = ClusterUtils.addInstance(cluster, n1.config(), c -> {});
 
             n3.startup();
+        }
+    }
+
+    @Test
+    public void shutdownLearnedFromAnotherNode() throws IOException
+    {
+        try (Cluster cluster = init(builder().withNodes(3)
+                                             .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK))
+                                             .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+
+            IInvokableInstance n1 = cluster.get(1);
+            IInvokableInstance n2 = cluster.get(2);
+            InetSocketAddress address = n1.broadcastAddress();
+            assertTrue(n2.callOnInstance(() -> Gossiper.instance.getLiveMembers().contains(InetAddressAndPort.getByAddress(address))));
+
+            // n2 can only learn n1's shutdown from n3
+            cluster.filters().verbs(Verb.GOSSIP_SHUTDOWN.id,
+                                    Verb.GOSSIP_DIGEST_SYN.id,
+                                    Verb.GOSSIP_DIGEST_ACK.id,
+                                    Verb.GOSSIP_DIGEST_ACK2.id)
+                   .from(1)
+                   .to(2)
+                   .drop();
+            ClusterUtils.stopUnchecked(n1);
+            ClusterUtils.awaitGossipStatus(n2, n1, "shutdown");
+
+            // the status and the liveness change in the same gossip stage task
+            n2.runOnInstance(() -> Gossiper.runInGossipStageBlocking(() -> {}));
+            assertFalse(n2.callOnInstance(() -> FailureDetector.instance.isAlive(InetAddressAndPort.getByAddress(address))));
+            assertFalse(n2.callOnInstance(() -> Gossiper.instance.getLiveMembers().contains(InetAddressAndPort.getByAddress(address))));
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT * FROM %s.tbl"), ConsistencyLevel.QUORUM), row(1, 1));
         }
     }
 }

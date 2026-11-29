@@ -1227,7 +1227,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 {
                     runInGossipStageBlocking(() -> {
                         EndpointState epState = inflightEcho.remove(addr);
-                        if (epState != null)
+                        // the state can become shutdown while the echo is in flight
+                        if (epState != null && !isShutdown(epState))
                             realMarkAlive(addr, epState);
                     });
                 }
@@ -1337,7 +1338,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 subscriber.onRestart(ep, localEpState);
         }
 
-        if (!isDeadState(epState))
+        if (isShutdown(epState))
+        {
+            markDead(ep, epState);
+            FailureDetector.instance.forceConviction(ep);
+        }
+        else if (!isDeadState(epState))
             markAlive(ep, epState);
         else
         {
@@ -1346,9 +1352,6 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         }
         for (IEndpointStateChangeSubscriber subscriber : subscribers)
             subscriber.onJoin(ep, epState);
-        // check this at the end so nodes will learn about the endpoint
-        if (isShutdown(ep))
-            markAsShutdown(ep);
 
         GossiperDiagnostics.majorStateChangeHandled(this, ep, epState);
     }
@@ -1527,7 +1530,16 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                     else if (logger.isTraceEnabled())
                         logger.trace("Ignoring remote version {} <= {} for {}", remoteMaxVersion, localMaxVersion, ep);
 
-                    if (!localEpStatePtr.isAlive() && !isDeadState(localEpStatePtr)) // unless of course, it was dead
+                    if (isShutdown(localEpStatePtr))
+                    {
+                        // a shutdown this node didn't get in a GOSSIP_SHUTDOWN
+                        if (localEpStatePtr.isAlive() || liveEndpoints.contains(ep))
+                        {
+                            markDead(ep, localEpStatePtr);
+                            FailureDetector.instance.forceConviction(ep);
+                        }
+                    }
+                    else if (!localEpStatePtr.isAlive() && !isDeadState(localEpStatePtr)) // unless of course, it was dead
                         markAlive(ep, localEpStatePtr);
                 }
                 else
