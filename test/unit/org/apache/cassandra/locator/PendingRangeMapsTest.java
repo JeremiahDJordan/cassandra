@@ -170,4 +170,27 @@ public class PendingRangeMapsTest
         assertTrue(pendingRangeMaps.isTokenInLocalPendingRange(new BigIntegerToken("55")));
         assertTrue(pendingRangeMaps.isTokenInLocalPendingRange(new BigIntegerToken("65")));
     }
+
+    @Test
+    public void testPendingEndpointsForOverlappingRangesOfOneEndpoint() throws UnknownHostException
+    {
+        PendingRangeMaps pendingRangeMaps = new PendingRangeMaps();
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName("127.0.0.1");
+        InetAddressAndPort transientEndpoint = InetAddressAndPort.getByName("127.0.0.2");
+
+        pendingRangeMaps.addPendingRange(genRange("5", "15"), Replica.transientReplica(endpoint, genRange("5", "15")));
+        pendingRangeMaps.addPendingRange(genRange("10", "20"), Replica.fullReplica(endpoint, genRange("10", "20")));
+        pendingRangeMaps.addPendingRange(genRange("65", "12"), Replica.fullReplica(endpoint, genRange("65", "12")));
+        pendingRangeMaps.addPendingRange(genRange("0", "25"), Replica.transientReplica(transientEndpoint, genRange("0", "25")));
+
+        EndpointsForToken replicas = pendingRangeMaps.pendingEndpointsFor(new BigIntegerToken("8"));
+        assertEquals(2, replicas.size());
+        assertTrue(replicas.byEndpoint().get(endpoint).isFull());
+        assertTrue(replicas.byEndpoint().get(transientEndpoint).isTransient());
+
+        replicas = pendingRangeMaps.pendingEndpointsFor(new BigIntegerToken("14"));
+        assertEquals(2, replicas.size());
+        assertTrue(replicas.byEndpoint().get(endpoint).isFull());
+        assertTrue(replicas.byEndpoint().get(transientEndpoint).isTransient());
+    }
 }
