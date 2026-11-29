@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import org.agrona.collections.Int2ObjectHashMap;
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.vector.OnDiskOrdinalsMap;
 import org.apache.cassandra.index.sai.disk.vector.OrdinalsView;
 import org.apache.cassandra.index.sai.disk.vector.RowIdsView;
@@ -253,7 +254,7 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
         }
 
         @Override
-        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
+        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException
         {
             long startOffset = max(rowToOrdinalOffset, rowToOrdinalOffset + (long) startRowId * 8);
             if (startOffset >= segmentEnd - 8)
@@ -261,8 +262,10 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
 
             reader.seek(startOffset);
 
-            while (reader.getFilePointer() < segmentEnd - 8)
+            for (int rows = 0; reader.getFilePointer() < segmentEnd - 8; rows++)
             {
+                if ((rows & 1023) == 0)
+                    context.checkpoint();
                 int rowId = reader.readInt();
                 int ordinal = reader.readInt();
 
@@ -331,12 +334,14 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
         }
 
         @Override
-        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
+        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException
         {
             int rawIndex = Arrays.binarySearch(extraRowIds, startRowId);
             int extraIndex = rawIndex >= 0 ? rawIndex : ~rawIndex;
             for (int rowId = max(0, startRowId); rowId <= min(endRowId, maxRowId); rowId++)
             {
+                if ((rowId & 1023) == 0)
+                    context.checkpoint();
                 if (extraIndex < extraRowIds.length && extraRowIds[extraIndex] == rowId)
                 {
                     consumer.accept(extraRowIds[extraIndex], extraOrdinals[extraIndex]);

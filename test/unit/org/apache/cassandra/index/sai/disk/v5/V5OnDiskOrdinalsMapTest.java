@@ -39,6 +39,7 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.cql.VectorTester;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -297,7 +298,7 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
                     // neither min nor max rowId has to actually exist in the postings
                     int minRowId = randomInt(vectorValues.size());
                     int maxRowId = minRowId + randomInt(vectorValues.size());
-                    var bits = ordinalsView.buildOrdinalBits(minRowId, maxRowId, SparseBits::new);
+                    var bits = ordinalsView.buildOrdinalBits(minRowId, maxRowId, SparseBits::new, new QueryContext());
 
                     var expectedBits = new SparseBits();
                     for (var vp : postingsMap.values())

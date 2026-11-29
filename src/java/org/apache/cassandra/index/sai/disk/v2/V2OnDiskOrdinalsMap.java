@@ -30,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.util.Bits;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter.Structure;
 import org.apache.cassandra.index.sai.disk.vector.BitsUtil;
 import org.apache.cassandra.index.sai.disk.vector.OnDiskOrdinalsMap;
@@ -259,7 +260,7 @@ public class V2OnDiskOrdinalsMap implements OnDiskOrdinalsMap
         }
 
         @Override
-        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
+        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException
         {
             long start = DiskBinarySearch.searchFloor(0, high, startRowId, i -> {
                 try
@@ -282,6 +283,8 @@ public class V2OnDiskOrdinalsMap implements OnDiskOrdinalsMap
             // binary search for starting offset of min rowid >= startRowId unlikely to be faster
             for (long idx = start; idx < high; idx ++)
             {
+                if ((idx & 1023) == 0)
+                    context.checkpoint();
                 int rowId = reader.readInt();
                 if (rowId > endRowId)
                     break;
