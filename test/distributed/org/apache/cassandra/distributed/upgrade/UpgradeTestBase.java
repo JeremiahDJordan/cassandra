@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -41,6 +44,7 @@ import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -62,10 +66,12 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_ACCORD_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_GC_INSPECTOR;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.shared.Versions.Version;
 import static org.apache.cassandra.distributed.shared.Versions.find;
 import static org.apache.cassandra.utils.SimpleGraph.sortedVertices;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
@@ -352,6 +358,65 @@ public class UpgradeTestBase extends DistributedTestBase
             return this;
         }
 
+        /**
+         * The upgrade from DataStax 4.0 along the upgrade procedure, if this test case upgrades from Apache Cassandra
+         * 4.0 to CURRENT and the DataStax 4.0 dtest jar is configured: a rolling restart to CURRENT in HCD_1, then, if
+         * every node is upgraded, rolling restarts to UPGRADING and to NONE, each followed by
+         * {@link #runAfterNodeUpgrade}, before {@link #runAfterClusterUpgrade}.
+         */
+        private List<TestVersions> withDataStax40(List<TestVersions> upgrades)
+        {
+            Semver current = versions.getLatest(CURRENT).version;
+            if (!fromDataStax40
+                || upgrades.stream().anyMatch(u -> !u.restartModes.isEmpty())
+                || upgrades.stream().noneMatch(u -> sameMinor(u.initial.version, v40) && u.upgradeVersions.contains(current)))
+                return upgrades;
+
+            String jarDir = TEST_DATASTAX_40_DTEST_JAR_DIR.getString();
+            if (jarDir == null || jarDir.isEmpty())
+            {
+                logger.info("Not testing the upgrade from DataStax 4.0 without -D{}", TEST_DATASTAX_40_DTEST_JAR_DIR.getKey());
+                return upgrades;
+            }
+
+            List<TestVersions> withDataStax40 = new ArrayList<>(upgrades);
+            withDataStax40.add(dataStax40Upgrade());
+            return withDataStax40;
+        }
+
+        /**
+         * Upgrades from DataStax 4.0 only, for a test whose upgrades from Apache Cassandra 4.0 fail on purpose, which
+         * ends {@link #run} before the upgrade from DataStax 4.0. Skips the test without a DataStax 4.0 dtest jar.
+         */
+        public TestCase upgradesToCurrentFromDataStax40()
+        {
+            this.upgrade.add(dataStax40Upgrade());
+            return this;
+        }
+
+        private TestVersions dataStax40Upgrade()
+        {
+            Version dataStax40;
+            try
+            {
+                dataStax40 = DataStaxUpgradeTestBase.dataStax40Version();
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+            return new TestVersions(dataStax40,
+                                    Collections.singletonList(versions.getLatest(CURRENT)),
+                                    Collections.singletonList(HCD_1),
+                                    Arrays.asList(UPGRADING, NONE),
+                                    DataStaxUpgradeTestBase.SHARED_CLASSES);
+        }
+
+        private static boolean sameMinor(Semver a, Semver b)
+        {
+            return a.getMajor().equals(b.getMajor()) && a.getMinor().equals(b.getMinor());
+        }
+
         public TestCase setup(RunOnCluster setup)
         {
             this.setup = setup;
@@ -432,7 +497,7 @@ public class UpgradeTestBase extends DistributedTestBase
                 for (int n = 1; n <= nodeCount; n++)
                     nodesToUpgrade.add(n);
 
-            List<TestVersions> upgrades = this.upgrade;
+            List<TestVersions> upgrades = withDataStax40(this.upgrade);
             int offset = 0;
             for (TestVersions upgrade : upgrades)
             {
@@ -442,7 +507,11 @@ public class UpgradeTestBase extends DistributedTestBase
                     if (builderConsumer != null)
                         builderConsumer.accept(b);
                 };
-                Consumer<IInstanceConfig> config = configConsumer;
+                Consumer<IInstanceConfig> config = upgrade.modes.get(0) != HCD_1 ? configConsumer : c -> {
+                    if (configConsumer != null)
+                        configConsumer.accept(c);
+                    DataStaxUpgradeTestBase.removeSettings40Rejects(c);
+                };
                 try (UpgradeableCluster cluster = init(UpgradeableCluster.create(nodeCount, upgrade.initial, config, builder, tokenSupplier, nodeIdTopology)))
                 {
                     setup.run(cluster);
@@ -550,6 +619,34 @@ public class UpgradeTestBase extends DistributedTestBase
                              .upgradesToCurrentFrom(OLDEST)
                              .withConfig(c -> c.with(Feature.GOSSIP))
                              .nodesToUpgrade(toUpgrade);
+    }
+
+    /**
+     * The single dtest jar in the directory named by {@code property}. Skips the test without the property.
+     */
+    protected static File dtestJar(CassandraRelevantProperties property)
+    {
+        String dir = property.getString();
+        Assume.assumeTrue("No dtest jar directory set with -D" + property.getKey(), dir != null);
+
+        File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
+        if (jars == null || jars.length != 1)
+            throw new IllegalStateException("Expected one dtest jar in " + dir + ", found " + (jars == null ? 0 : jars.length));
+        return jars[0];
+    }
+
+    /** The version of the jar of {@link #dtestJar}, the one its file name names. */
+    protected static Version dtestJarVersion(CassandraRelevantProperties property)
+    {
+        File jar = dtestJar(property);
+        return Versions.find(jar.getParentFile()).get(versionInName(jar));
+    }
+
+    /** The version in the name of a dtest jar. */
+    protected static String versionInName(File jar)
+    {
+        String name = jar.getName();
+        return name.substring("dtest-".length(), name.length() - ".jar".length());
     }
 
     /**

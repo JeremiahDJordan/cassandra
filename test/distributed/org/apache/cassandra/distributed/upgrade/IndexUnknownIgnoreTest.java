@@ -62,6 +62,13 @@ public class IndexUnknownIgnoreTest extends UpgradeTestBase
         testIndexUnknownNoopNeedsAllowFiltering(new TestCase().upgradesToCurrentFrom(OLDEST));
     }
 
+    // the upgrades from Apache Cassandra 4.0 fail on purpose, which ends the test case before the one from DataStax 4.0
+    @Test
+    public void testIndexUnknownNoopNeedsAllowFilteringFromDataStax40() throws Throwable
+    {
+        testIndexUnknownNoopNeedsAllowFiltering(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
     private void testIndexUnknownNoopNeedsAllowFiltering(TestCase testCase) throws Throwable
     {
         try
@@ -96,6 +103,12 @@ public class IndexUnknownIgnoreTest extends UpgradeTestBase
     public void testIndexUnknownFails() throws Throwable
     {
         testIndexUnknownFails(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testIndexUnknownFailsFromDataStax40() throws Throwable
+    {
+        testIndexUnknownFails(new TestCase().upgradesToCurrentFromDataStax40());
     }
 
     private void testIndexUnknownFails(TestCase testCase) throws Throwable

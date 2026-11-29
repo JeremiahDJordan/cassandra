@@ -1277,6 +1277,8 @@ public enum CassandraRelevantProperties
     TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
     /** The directory of the single dtest jar of a DataStax 5.0 build, for upgrade tests from DataStax 5.0. */
     TEST_DATASTAX_50_DTEST_JAR_DIR("cassandra.test.datastax_50_dtest_jar_dir"),
+    /** The directory of the single dtest jar of a DataStax 5.0 build with its patch for the upgrade to 6.0. */
+    TEST_DATASTAX_50_PATCHED_DTEST_JAR_DIR("cassandra.test.datastax_50_patched_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DEBUG_REF_EVENTS("cassandra.debug.refevents"),
     /**

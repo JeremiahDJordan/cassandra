@@ -17,7 +17,10 @@ package org.apache.cassandra.distributed.upgrade;
 
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.shared.Versions.Version;
+
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
+import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 
 /**
  * Byte paging along the upgrade from DataStax 4.0, whose dtest jar is in the directory named by
@@ -25,25 +28,13 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATAS
  */
 public class BytePagingDataStax40UpgradeTest extends BytePagingUpgradeTestBase
 {
-    private static final String DATASTAX_40 = "4.0";
-
-    @Override
-    protected String earlierMode()
-    {
-        return null;
-    }
-
-    @Override
-    protected String earlierName()
-    {
-        return DATASTAX_40;
-    }
-
     @Test
     public void testUpgradeAndRollback() throws Throwable
     {
-        run(version(TEST_DATASTAX_40_DTEST_JAR_DIR),
-            3, "HCD_1", 2, "HCD_1", 1, "HCD_1",
-            3, DATASTAX_40, 2, DATASTAX_40, 1, DATASTAX_40);
+        Version earlier = version(TEST_DATASTAX_40_DTEST_JAR_DIR, BytePagingReads.class);
+        run(earlier, cluster -> {
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_1", this::restarted);
+            rollBack(cluster, earlier, this::restarted);
+        });
     }
 }

@@ -17,7 +17,10 @@ package org.apache.cassandra.distributed.upgrade;
 
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.shared.Versions.Version;
+
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_DTEST_JAR_DIR;
+import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 
 /**
  * Byte paging along the upgrade from DataStax 5.0, whose dtest jar is in the directory named by
@@ -25,34 +28,20 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATAS
  */
 public class BytePagingDataStax50UpgradeTest extends BytePagingUpgradeTestBase
 {
-    private static final String DATASTAX_50 = "5.0";
-
-    @Override
-    protected String earlierMode()
-    {
-        return "NONE";
-    }
-
-    @Override
-    protected String earlierName()
-    {
-        return DATASTAX_50;
-    }
-
     @Test
     public void testUpgrade() throws Throwable
     {
-        run(version(TEST_DATASTAX_50_DTEST_JAR_DIR),
-            3, "HCD_2", 2, "HCD_2", 1, "HCD_2",
-            3, "UPGRADING", 2, "UPGRADING", 1, "UPGRADING",
-            3, "NONE", 2, "NONE", 1, "NONE");
+        Version earlier = version(TEST_DATASTAX_50_DTEST_JAR_DIR, BytePagingReads.class);
+        run(earlier, cluster -> upgrade(cluster, earlier, this::restarted));
     }
 
     @Test
     public void testRollback() throws Throwable
     {
-        run(version(TEST_DATASTAX_50_DTEST_JAR_DIR),
-            3, "HCD_2", 2, "HCD_2", 1, "HCD_2",
-            3, DATASTAX_50, 2, DATASTAX_50, 1, DATASTAX_50);
+        Version earlier = version(TEST_DATASTAX_50_DTEST_JAR_DIR, BytePagingReads.class);
+        run(earlier, cluster -> {
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_2", this::restarted);
+            rollBack(cluster, earlier, this::restarted);
+        });
     }
 }
