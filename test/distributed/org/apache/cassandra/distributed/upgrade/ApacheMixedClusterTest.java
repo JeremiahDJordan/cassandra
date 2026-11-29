@@ -37,7 +37,12 @@ public class ApacheMixedClusterTest extends ApacheMixedClusterTestBase
     public void testReadAndWriteAcrossNodeKinds() throws Throwable
     {
         Version apache = apacheVersion();
-        try (UpgradeableCluster cluster = startCluster(3, config -> {}, apache, CURRENT_VERSION))
+        try (UpgradeableCluster cluster = startCluster(3,
+                                                       config -> {
+                                                           if (config.num() > 1)
+                                                               config.set("storage_compatibility_mode", "CASSANDRA_5");
+                                                       },
+                                                       apache, CURRENT_VERSION))
         {
             assertTrue(cluster.get(1).getReleaseVersionString().startsWith(apache.version.getValue()));
             assertEquals(FBUtilities.getReleaseVersionString(), cluster.get(2).getReleaseVersionString());
