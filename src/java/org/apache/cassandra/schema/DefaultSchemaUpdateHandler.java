@@ -94,7 +94,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         SchemaPushVerbHandler.instance.register(msg -> {
             synchronized (this)
             {
-                if (requestedReset == null)
+                if (!isResetRequested())
                     applyMutations(msg.payload);
             }
         });
@@ -342,7 +342,10 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
      * anything is written, nothing is cleared, the flag is reset and the returned future fails with the reason.
      * <p>
      * This way the clear is postponed until we really fetch any schema we can use as a replacement. Otherwise, nothing
-     * will happen. We will simply reset the flag after the timeout and throw exceptions to the caller.
+     * will happen. The caller cancels the returned future when it stops waiting after the timeout or an interrupt,
+     * which resets the flag unless the mutations are already being applied, and throws exceptions to its caller.
+     * Mutations that are being applied when the caller stops waiting can still replace the schema afterwards.
+     * Overlapping callers share the future.
      *
      * @return
      */
@@ -351,18 +354,31 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     {
         synchronized (this)
         {
-            if (requestedReset == null)
+            if (!isResetRequested())
             {
-                requestedReset = new AsyncPromise<>();
+                AsyncPromise<Void> reset = new AsyncPromise<>();
+                // the coordinator compares the peers' versions with the local one again when the caller gives up the
+                // reset (see Schema#resetLocalSchema)
+                reset.addListener(() -> {
+                    if (reset.isCancelled())
+                        migrationCoordinator.reset();
+                });
+                requestedReset = reset;
                 migrationCoordinator.reset();
             }
             return requestedReset;
         }
     }
 
+    private boolean isResetRequested()
+    {
+        AsyncPromise<Void> reset = requestedReset;
+        return reset != null && !reset.isCancelled();
+    }
+
     private UUID getSchemaVersionForCoordinator()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return SchemaConstants.emptyVersion;
         else
             return schema.getVersion();
@@ -370,13 +386,13 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private synchronized void applyMutationsFromCoordinator(InetAddressAndPort from, Collection<Mutation> mutations)
     {
-        if (requestedReset == null || mutations.isEmpty())
+        AsyncPromise<Void> reset = requestedReset;
+        if (reset == null || mutations.isEmpty() || !reset.setUncancellable())
         {
             applyMutations(mutations, false);
             return;
         }
 
-        AsyncPromise<Void> reset = requestedReset;
         try
         {
             applyMutations(mutations, true);
@@ -392,7 +408,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private synchronized Collection<Mutation> getSchemaMutations()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return Collections.emptyList();
         else
             return SchemaKeyspace.convertSchemaToMutations();

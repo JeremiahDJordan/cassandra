@@ -41,6 +41,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -221,6 +222,22 @@ public class SchemaTest extends TestBaseImpl
     public void unknownIndexClassFromPeer() throws Throwable
     {
         assertChangeFromPeerRefused(true, "Unable to find Index class");
+    }
+
+    @Test
+    public void resetWithoutSchemaFromPeers() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS, TimeUnit.SECONDS.toMillis(10));
+             Cluster cluster = init(Cluster.build(2).withConfig(cfg -> cfg.with(Feature.GOSSIP, Feature.NETWORK)).start()))
+        {
+            cluster.filters().verbs(Verb.SCHEMA_PULL_REQ.id).from(2).to(1).drop();
+            Assertions.assertThatThrownBy(() -> cluster.get(2).runOnInstance(() -> Schema.instance.resetLocalSchema()))
+                      .hasMessageContaining("no schema received from other nodes");
+
+            // the node isn't resetting anymore, so it applies a push
+            cluster.coordinator(1).execute(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY)", KEYSPACE, TABLE_ONE), ConsistencyLevel.ONE);
+            await(30).until(() -> cluster.get(2).callOnInstance(() -> Schema.instance.getTableMetadata(KEYSPACE, TABLE_ONE) != null));
+        }
     }
 
     private void assertChangeFromPeerRefused(boolean unknownIndexClass, String error) throws Throwable
