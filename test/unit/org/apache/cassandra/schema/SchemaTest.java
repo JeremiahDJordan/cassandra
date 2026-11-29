@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
@@ -130,6 +131,8 @@ public class SchemaTest
         TableMetadata t1 = table(keyspace, "t1", Int32Type.instance).build();
         TableMetadata t2 = table(keyspace, "t2", Int32Type.instance).build();
         Schema.instance.transform(schema -> schema.withAddedOrUpdated(KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1), Tables.of(t1, t2))));
+        // later than the creation's mutations
+        long timestamp = FBUtilities.timestampMicros() + 1;
         try
         {
             KeyspaceMetadata before = Schema.instance.getKeyspaceMetadata(keyspace);
@@ -137,12 +140,13 @@ public class SchemaTest
 
             // the second table's column changes to a type it can't load over the current one
             TableMetadata t2Incompatible = table(keyspace, "t2", UTF8Type.instance).id(t2.id).build();
-            assertNotApplied(before, changes(before, t1Altered, t2Incompatible));
+            assertNotApplied(before, changes(before, timestamp, t1Altered, t2Incompatible));
 
             // the second table's row has a compaction class that doesn't exist
-            PartitionUpdate.SimpleBuilder unknownClass = PartitionUpdate.simpleBuilder(SchemaKeyspace.metadata().getTableOrViewNullable(SchemaKeyspaceTables.TABLES), keyspace);
+            PartitionUpdate.SimpleBuilder unknownClass = PartitionUpdate.simpleBuilder(SchemaKeyspace.metadata().getTableOrViewNullable(SchemaKeyspaceTables.TABLES), keyspace)
+                                                                     .timestamp(timestamp);
             unknownClass.row(t2.name).add("compaction", ImmutableMap.of("class", "NoSuchCompactionStrategy"));
-            Collection<Mutation> mutations = new ArrayList<>(changes(before, t1Altered, t2));
+            Collection<Mutation> mutations = new ArrayList<>(changes(before, timestamp, t1Altered, t2));
             mutations.add(unknownClass.buildAsMutation());
             assertNotApplied(before, mutations);
 
@@ -150,7 +154,7 @@ public class SchemaTest
             IndexMetadata unknownClassIndex = IndexMetadata.fromSchemaMetadata("unknown_class_idx", IndexMetadata.Kind.CUSTOM,
                                                                                ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, "org.apache.cassandra.index.NoSuchIndex",
                                                                                                IndexTarget.TARGET_OPTION_NAME, "v"));
-            assertNotApplied(before, changes(before, t1Altered, t2.unbuild().indexes(Indexes.of(unknownClassIndex)).build()));
+            assertNotApplied(before, changes(before, timestamp, t1Altered, t2.unbuild().indexes(Indexes.of(unknownClassIndex)).build()));
 
             // the second table gets an index whose class can't be created
             IndexMetadata noConstructorIndex = IndexMetadata.fromSchemaMetadata("no_constructor_idx", IndexMetadata.Kind.CUSTOM,
@@ -159,14 +163,25 @@ public class SchemaTest
             assertNotApplied(before, changes(before, timestamp, t1Altered, t2.unbuild().indexes(Indexes.of(noConstructorIndex)).build()));
 
             TableMetadata t2Altered = t2.unbuild().addRegularColumn("w", Int32Type.instance).build();
-            handler().applyMutations(changes(before, t1Altered, t2Altered));
+            handler().applyMutations(changes(before, timestamp, t1Altered, t2Altered));
             assertThat(Schema.instance.getTableMetadata(keyspace, "t1")).isEqualTo(t1Altered);
             assertThat(Schema.instance.getTableMetadata(keyspace, "t2")).isEqualTo(t2Altered);
             assertEquals(SchemaKeyspace.calculateSchemaDigest(), Schema.instance.getVersion());
         }
         finally
         {
-            Schema.instance.transform(schema -> schema.without(keyspace));
+            Schema.instance.transform(new SchemaTransformation()
+            {
+                public Keyspaces apply(Keyspaces current)
+                {
+                    return current.without(keyspace);
+                }
+
+                public Optional<Long> fixedTimestampMicros()
+                {
+                    return Optional.of(timestamp + 1);
+                }
+            });
         }
     }
 
@@ -175,9 +190,9 @@ public class SchemaTest
         return TableMetadata.builder(keyspace, name).addPartitionKeyColumn("pk", Int32Type.instance).addRegularColumn("v", type);
     }
 
-    private static Collection<Mutation> changes(KeyspaceMetadata keyspace, TableMetadata... tables)
+    private static Collection<Mutation> changes(KeyspaceMetadata keyspace, long timestamp, TableMetadata... tables)
     {
-        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(tables)));
+        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(tables)), timestamp);
     }
 
     private static void assertNotApplied(KeyspaceMetadata keyspace, Collection<Mutation> mutations)
@@ -211,20 +226,26 @@ public class SchemaTest
     public void testSchemaManagerMocking()
     {
         Keyspace.unsetInitialized();
+        try
+        {
+            SchemaUpdateHandler updateHandler = mock(SchemaUpdateHandler.class);
+            Schema schemaManager = new Schema(false, Keyspaces.of(SchemaKeyspace.metadata(), SystemKeyspace.metadata()), updateHandler);
+            assertThat(schemaManager.getKeyspaceMetadata("ks")).isNull();
 
-        SchemaUpdateHandler updateHandler = mock(SchemaUpdateHandler.class);
-        Schema schemaManager = new Schema(false, Keyspaces.of(SchemaKeyspace.metadata(), SystemKeyspace.metadata()), updateHandler);
-        assertThat(schemaManager.getKeyspaceMetadata("ks")).isNull();
+            KeyspaceMetadata newKs = KeyspaceMetadata.create("ks", KeyspaceParams.simple(1));
+            DistributedSchema before = new DistributedSchema(schemaManager.distributedKeyspaces(), schemaManager.getVersion());
+            DistributedSchema after = new DistributedSchema(schemaManager.distributedKeyspaces().withAddedOrUpdated(newKs), UUID.randomUUID());
+            KeyspacesDiff diff = Keyspaces.diff(before.getKeyspaces(), after.getKeyspaces());
+            SchemaTransformationResult transformation = new SchemaTransformationResult(before, after, diff);
+            schemaManager.mergeAndUpdateVersion(transformation, true);
 
-        KeyspaceMetadata newKs = KeyspaceMetadata.create("ks", KeyspaceParams.simple(1));
-        DistributedSchema before = new DistributedSchema(schemaManager.distributedKeyspaces(), schemaManager.getVersion());
-        DistributedSchema after = new DistributedSchema(schemaManager.distributedKeyspaces().withAddedOrUpdated(newKs), UUID.randomUUID());
-        KeyspacesDiff diff = Keyspaces.diff(before.getKeyspaces(), after.getKeyspaces());
-        SchemaTransformationResult transformation = new SchemaTransformationResult(before, after, diff);
-        schemaManager.mergeAndUpdateVersion(transformation, true);
-
-        assertThat(schemaManager.getKeyspaceMetadata("ks")).isEqualTo(newKs);
-        assertThat(schemaManager.getKeyspaceInstance("ks")).isNull(); // means that we didn't open the keyspace, which is expected since Keyspace is uninitialized
+            assertThat(schemaManager.getKeyspaceMetadata("ks")).isEqualTo(newKs);
+            assertThat(schemaManager.getKeyspaceInstance("ks")).isNull(); // means that we didn't open the keyspace, which is expected since Keyspace is uninitialized
+        }
+        finally
+        {
+            Keyspace.setInitialized();
+        }
     }
 
     @Test

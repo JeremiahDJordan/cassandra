@@ -66,9 +66,9 @@ public class SchemaTestUtil
     /**
      * The schema mutations of the change of a keyspace from {@code before} to {@code after}, as a peer sends them.
      */
-    public static Collection<Mutation> changeMutations(KeyspaceMetadata before, KeyspaceMetadata after)
+    public static Collection<Mutation> changeMutations(KeyspaceMetadata before, KeyspaceMetadata after, long timestamp)
     {
-        return SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(before), Keyspaces.of(after)), FBUtilities.timestampMicros());
+        return SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(before), Keyspaces.of(after)), timestamp);
     }
 
     /**

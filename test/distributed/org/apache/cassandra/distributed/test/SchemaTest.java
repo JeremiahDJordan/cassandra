@@ -59,6 +59,7 @@ import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionFactory;
@@ -298,7 +299,7 @@ public class SchemaTest extends TestBaseImpl
                                                   .addPartitionKeyColumn("pk", Int32Type.instance)
                                                   .addRegularColumn("v", UTF8Type.instance)
                                                   .build();
-        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(oneAltered, twoInvalid)));
+        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(oneAltered, twoInvalid)), FBUtilities.timestampMicros());
     }
 
     private static IndexMetadata unknownClassIndex()
