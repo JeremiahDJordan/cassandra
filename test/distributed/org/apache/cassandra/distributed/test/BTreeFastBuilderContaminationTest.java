@@ -31,6 +31,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class BTreeFastBuilderContaminationTest extends TestBaseImpl
 {
     // 4200 columns * ~18 bytes/name > 64KB large-message threshold

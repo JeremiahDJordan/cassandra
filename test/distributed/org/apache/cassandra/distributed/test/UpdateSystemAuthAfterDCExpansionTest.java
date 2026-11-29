@@ -70,6 +70,7 @@ import static org.junit.Assert.fail;
  * Remove the dc2 node
  * Check the keyspace can be altered again to remove it
  */
+@RequiresClusterMetadataService
 public class UpdateSystemAuthAfterDCExpansionTest extends TestBaseImpl
 {
     static final Logger logger = LoggerFactory.getLogger(UpdateSystemAuthAfterDCExpansionTest.class);

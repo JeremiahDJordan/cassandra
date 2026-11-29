@@ -56,6 +56,7 @@ import static org.junit.Assert.fail;
  * class declared in a test method captures the test instance, which makes the enclosing
  * runOnInstance closure unserializable.
  */
+@RequiresClusterMetadataService
 public class DecommissionHookTest extends TestBaseImpl
 {
     /**

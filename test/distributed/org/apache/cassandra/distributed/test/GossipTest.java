@@ -89,6 +89,7 @@ import static org.junit.Assert.fail;
  * @see org.apache.cassandra.tools.nodetool.EnableGossip
  * @see org.apache.cassandra.tools.nodetool.DisableGossip
  */
+@RequiresClusterMetadataService
 public class GossipTest extends TestBaseImpl
 {
     @Test

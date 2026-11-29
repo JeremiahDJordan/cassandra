@@ -41,6 +41,7 @@ import static org.junit.Assert.assertFalse;
  * A provider is set on a running node here, as there is none on the class path of the tests. A node which is restarted
  * gets a new class loader, so it starts without that provider, as if its jar was removed.
  */
+@RequiresClusterMetadataService
 public class CustomConstraintProviderRemovalTest extends TestBaseImpl
 {
     private static final String TABLE = KEYSPACE + ".tbl";

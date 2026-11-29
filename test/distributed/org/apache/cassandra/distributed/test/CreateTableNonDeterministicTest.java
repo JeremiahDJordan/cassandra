@@ -36,6 +36,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
 
+@RequiresClusterMetadataService
 public class CreateTableNonDeterministicTest extends TestBaseImpl
 {
     @Test

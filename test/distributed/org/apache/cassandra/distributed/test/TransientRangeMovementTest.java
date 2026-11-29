@@ -60,6 +60,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 @SuppressWarnings("unchecked")
+@RequiresClusterMetadataService
 public class TransientRangeMovementTest extends TestBaseImpl
 {
     @Test

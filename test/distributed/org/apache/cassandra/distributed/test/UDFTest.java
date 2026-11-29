@@ -170,7 +170,9 @@ public class UDFTest extends TestBaseImpl
     @Test
     public void testDeterministicFunctionsFromMetadataSnapshot() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.create(1, config -> config.set("enable_user_defined_functions", "true")
+        // the cluster metadata snapshot needs the cluster metadata service
+        try (Cluster cluster = init(Cluster.create(1, config -> config.set("storage_compatibility_mode", StorageCompatibilityMode.NONE.toString())
+                                                                      .set("enable_user_defined_functions", "true")
                                                                       .set("user_defined_functions_threads_enabled", false)
                                                                       .set("allow_insecure_udfs", true)
                                                                       .set("sstable", Map.of("selected_format", "big")))))

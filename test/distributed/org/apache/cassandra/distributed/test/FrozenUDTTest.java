@@ -38,6 +38,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
+@RequiresClusterMetadataService
 public class FrozenUDTTest extends TestBaseImpl
 {
     @Test

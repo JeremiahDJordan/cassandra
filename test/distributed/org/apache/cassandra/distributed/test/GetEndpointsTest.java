@@ -36,6 +36,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.tools.nodetool.PrintPortMixin.PRINT_PORT_SHORT;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class GetEndpointsTest extends TestBaseImpl
 {
     @Test

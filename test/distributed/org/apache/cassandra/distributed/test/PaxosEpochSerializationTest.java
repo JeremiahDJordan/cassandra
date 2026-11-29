@@ -31,6 +31,7 @@ import org.apache.cassandra.tcm.transformations.CustomTransformation;
 
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 
+@RequiresClusterMetadataService
 public class PaxosEpochSerializationTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(PaxosEpochSerializationTest.class);

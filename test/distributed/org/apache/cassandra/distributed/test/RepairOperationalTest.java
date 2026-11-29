@@ -40,6 +40,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class RepairOperationalTest extends TestBaseImpl
 {
     @Test

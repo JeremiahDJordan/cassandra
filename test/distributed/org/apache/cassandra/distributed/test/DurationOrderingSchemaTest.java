@@ -46,6 +46,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Tables with a duration in a sorted position, which CREATE TABLE rejects but Apache Cassandra and nodes before
  * CNDB-9753 accept, must apply when another node commits them to the metadata log, take data and survive a restart.
  */
+@RequiresClusterMetadataService
 public class DurationOrderingSchemaTest extends TestBaseImpl
 {
     private static final List<String> TABLES = Arrays.asList(

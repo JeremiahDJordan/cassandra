@@ -37,6 +37,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * written to the column before the drop stays dropped on every replica, whatever its memtable, before and after the
  * behind replica catches up and flushes, and the writes it refused don't appear on it.
  */
+@RequiresClusterMetadataService
 public class DroppedColumnReplicaBehindTest extends TestBaseImpl
 {
     private static final String[] MEMTABLES = { "skiplist", "trie" };

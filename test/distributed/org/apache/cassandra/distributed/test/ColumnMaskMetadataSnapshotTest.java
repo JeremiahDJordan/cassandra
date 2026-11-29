@@ -42,6 +42,7 @@ import static org.junit.Assert.assertTrue;
  * {@link ClusterMetadata}, which happens for cluster metadata snapshots. Those snapshots are read back when a node
  * replays its persisted log at startup, and when a lagging peer catches up from the CMS.
  */
+@RequiresClusterMetadataService
 public class ColumnMaskMetadataSnapshotTest extends TestBaseImpl
 {
     private static final String TABLE = "masked";

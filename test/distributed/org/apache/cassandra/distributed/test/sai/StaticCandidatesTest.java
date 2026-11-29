@@ -30,6 +30,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
@@ -50,6 +51,7 @@ import static org.junit.Assert.assertTrue;
  * counted in the replica's limits (see {@link ReadCommand#returnsStaticCandidates()}). Node 1 is in its own
  * datacenter, and nodes 2 and 3 in another.
  */
+@RequiresClusterMetadataService
 public class StaticCandidatesTest extends TestBaseImpl
 {
     /** One replica per node */

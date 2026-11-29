@@ -113,6 +113,7 @@ import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_RSP;
 import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 
+@RequiresClusterMetadataService
 public class PaxosRepairTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(PaxosRepairTest.class);

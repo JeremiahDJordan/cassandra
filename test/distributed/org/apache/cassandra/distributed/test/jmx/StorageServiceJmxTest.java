@@ -20,7 +20,6 @@ package org.apache.cassandra.distributed.test.jmx;
 
 import java.io.IOException;
 import java.util.HashMap;
-import java.util.List;
 
 import javax.management.InstanceNotFoundException;
 import javax.management.MBeanException;
@@ -48,29 +47,41 @@ public class StorageServiceJmxTest extends TestBaseImpl
         try (Cluster cluster = Cluster.build(3).withConfig(c -> c.with(Feature.values())).start())
         {
             fixDistributedSchemas(cluster); // Converts system_auth & system_traces to NetworkTopologyStrategy
+            assertRangeToEndpointMaps(cluster, "system", // LocalStrategy
+                                      "system_distributed", // SimpleStrategy
+                                      "system_auth"); // NetworkTopologyStrategy
+        }
+    }
 
-            IInvokableInstance instance = cluster.get(1);
-            JMXConnector connector = JMXUtil.getJmxConnector(instance.config());
-            MBeanServerConnection mbsc = connector.getMBeanServerConnection();
+    @Test
+    public void testGetRangeToEndpointMapForMetaStrategy() throws IOException, MalformedObjectNameException, ReflectionException, InstanceNotFoundException, MBeanException
+    {
+        // system_cluster_metadata exists once the cluster metadata service does
+        try (Cluster cluster = Cluster.build(3).withConfig(c -> c.with(Feature.values()).set("storage_compatibility_mode", "NONE")).start())
+        {
+            assertRangeToEndpointMaps(cluster, "system_cluster_metadata"); // MetaStrategy
+        }
+    }
 
-            ObjectName objectName = ObjectName.getInstance("org.apache.cassandra.db:type=StorageService");
-            String[] operations = { "getRangeToEndpointMap", "getRangeToEndpointWithPortMap",
-                                    "getRangeToRpcaddressMap", "getRangeToNativeaddressWithPortMap" };
-            List<Object[]> paramsList = List.of(new Object[]{ "system" }, // LocalStrategy
-                                                new Object[]{ "system_distributed" }, // SimpleStrategy
-                                                new Object[]{ "system_auth" }, // NetworkTopologyStrategy
-                                                new Object[]{ "system_cluster_metadata" }); // MetaStrategy
-            String[] signature = new String[]{ String.class.getName() };
+    private static void assertRangeToEndpointMaps(Cluster cluster, String... keyspaces) throws IOException, MalformedObjectNameException, ReflectionException, InstanceNotFoundException, MBeanException
+    {
+        IInvokableInstance instance = cluster.get(1);
+        JMXConnector connector = JMXUtil.getJmxConnector(instance.config());
+        MBeanServerConnection mbsc = connector.getMBeanServerConnection();
 
-            for (String operationName : operations)
+        ObjectName objectName = ObjectName.getInstance("org.apache.cassandra.db:type=StorageService");
+        String[] operations = { "getRangeToEndpointMap", "getRangeToEndpointWithPortMap",
+                                "getRangeToRpcaddressMap", "getRangeToNativeaddressWithPortMap" };
+        String[] signature = new String[]{ String.class.getName() };
+
+        for (String operationName : operations)
+        {
+            for (String keyspace : keyspaces)
             {
-                for (Object[] params : paramsList)
-                {
-                    Object resp = mbsc.invoke(objectName, operationName, params, signature);
-                    assertThat(resp).isNotNull();
-                    HashMap hashMap = (HashMap) resp;
-                    assertThat(hashMap).size().isGreaterThan(0);
-                }
+                Object resp = mbsc.invoke(objectName, operationName, new Object[]{ keyspace }, signature);
+                assertThat(resp).isNotNull();
+                HashMap hashMap = (HashMap) resp;
+                assertThat(hashMap).size().isGreaterThan(0);
             }
         }
     }

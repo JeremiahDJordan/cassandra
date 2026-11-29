@@ -50,6 +50,7 @@ import static org.junit.Assert.assertEquals;
 /**
  * Tests around removing and adding nodes from and to a cluster while hints are still outstanding.
  */
+@RequiresClusterMetadataService
 public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
 {
     @SuppressWarnings("Convert2MethodRef")

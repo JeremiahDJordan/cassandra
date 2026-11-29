@@ -55,6 +55,7 @@ import static org.junit.Assert.assertTrue;
  * version of the type, and the hints of the writes too while it is behind; once it has caught up, the hints give it
  * every row, which a flush and a scrub keep.
  */
+@RequiresClusterMetadataService
 public class FrozenUDTDivergentSchemasTest extends TestBaseImpl
 {
     private static final String[] MEMTABLES = { "SkipListMemtable", "TrieMemtable", "TrieMemtableStage3" };

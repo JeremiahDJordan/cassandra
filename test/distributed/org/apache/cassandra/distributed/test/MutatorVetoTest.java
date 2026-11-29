@@ -91,6 +91,7 @@ import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
  * Uses the {@link CASTestBase} choreography (paxos v2, self-execution via messaging so that
  * commit messages — self included — can be dropped with filters).
  */
+@RequiresClusterMetadataService
 public class MutatorVetoTest extends CASTestBase
 {
     private static final String REQUEST_TIMEOUT = "2000ms";
