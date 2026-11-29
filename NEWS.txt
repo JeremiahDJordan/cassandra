@@ -474,6 +474,9 @@ Upgrading
       partitions left with their static row alone whose earlier rows were deleted or expired, until the sstable is
       compacted. Unless every sstable of the table has been compacted since the upgrade, rebuild such indexes with
       nodetool rebuild_index once every node runs this release, one node at a time.
+    - CREATE INDEX of a storage-attached index on the elements, keys or values of a collection whose elements, keys
+      or values are vectors is refused: every write of such a column failed once the index existed. An index created
+      on such a column by an earlier release still fails those writes; drop it.
 
 4.0.20
 ======
