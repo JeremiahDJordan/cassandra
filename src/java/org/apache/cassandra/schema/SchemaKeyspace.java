@@ -1899,13 +1899,14 @@ public final class SchemaKeyspace
      */
     private static final class MergedRows
     {
-        private final Collection<Mutation> mutations;
+        private final Map<DecoratedKey, List<Mutation>> mutations = new HashMap<>();
         private final boolean replace;
         private final Map<Pair<TableId, DecoratedKey>, PartitionUpdate> partitions = new HashMap<>();
 
         private MergedRows(Collection<Mutation> mutations, boolean replace)
         {
-            this.mutations = mutations;
+            for (Mutation mutation : mutations)
+                this.mutations.computeIfAbsent(mutation.key(), k -> new ArrayList<>()).add(mutation);
             this.replace = replace;
         }
 
@@ -1931,9 +1932,9 @@ public final class SchemaKeyspace
             List<PartitionUpdate> updates = new ArrayList<>();
             if (!replace)
                 updates.add(current(table, key, nowInSec));
-            for (Mutation mutation : mutations)
+            for (Mutation mutation : mutations.getOrDefault(key, Collections.emptyList()))
             {
-                PartitionUpdate update = mutation.key().equals(key) ? mutation.getPartitionUpdate(table) : null;
+                PartitionUpdate update = mutation.getPartitionUpdate(table);
                 if (update != null)
                     updates.add(update);
             }
