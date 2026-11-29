@@ -66,12 +66,18 @@ public final class GossipRingIdentity
 {
     private static final Logger logger = LoggerFactory.getLogger(GossipRingIdentity.class);
 
+    // the statuses of nodes that own their tokens: leaving, removed and moving nodes keep them until they are gone
     private static final Set<String> RING_MEMBER_STATUSES = ImmutableSet.of(VersionedValue.STATUS_NORMAL,
                                                                             VersionedValue.SHUTDOWN,
-                                                                            VersionedValue.HIBERNATE);
+                                                                            VersionedValue.HIBERNATE,
+                                                                            VersionedValue.STATUS_LEAVING,
+                                                                            VersionedValue.REMOVING_TOKEN,
+                                                                            VersionedValue.STATUS_MOVING);
 
     /** The endpoints that are nodes, one per host id, with their states. */
     public final Map<InetAddressAndPort, EndpointState> endpoints;
+    /** The state an endpoint without a status keeps: the one it had in the ring, as after a restart. */
+    private final Map<InetAddressAndPort, NodeState> statelessRingMembers;
     /** Endpoints whose host id an endpoint that started later has. */
     public final Set<InetAddressAndPort> duplicates;
     /** Ring members whose tokens all belong to ring members that started later. */
@@ -79,11 +85,13 @@ public final class GossipRingIdentity
     private final Map<InetAddressAndPort, List<Token>> tokens;
 
     private GossipRingIdentity(Map<InetAddressAndPort, EndpointState> endpoints,
+                               Map<InetAddressAndPort, NodeState> statelessRingMembers,
                                Set<InetAddressAndPort> duplicates,
                                Set<InetAddressAndPort> replaced,
                                Map<InetAddressAndPort, List<Token>> tokens)
     {
         this.endpoints = Collections.unmodifiableMap(endpoints);
+        this.statelessRingMembers = statelessRingMembers;
         this.duplicates = Collections.unmodifiableSet(duplicates);
         this.replaced = Collections.unmodifiableSet(replaced);
         this.tokens = tokens;
@@ -94,16 +102,45 @@ public final class GossipRingIdentity
      */
     public static GossipRingIdentity of(Map<InetAddressAndPort, EndpointState> states, IPartitioner partitioner, Directory previous)
     {
+        return of(states, partitioner, previous, Collections.emptyMap());
+    }
+
+    /**
+     * An endpoint without a status keeps the state the previous directory has for its host id at that endpoint, if it
+     * was in the ring, as a DataStax 5.0 node keeps a restarting node in its ring, with a move in flight, until its
+     * status arrives. Without a previous directory, as when this node starts, such an endpoint is in the
+     * ring if {@code stored} has it, as DataStax 5.0 loads its ring from the peers tables when it starts.
+     *
+     * @param states the gossip states of endpoints with a host id
+     * @param stored the host ids of the peers stored with tokens
+     */
+    public static GossipRingIdentity of(Map<InetAddressAndPort, EndpointState> states, IPartitioner partitioner, Directory previous, Map<InetAddressAndPort, UUID> stored)
+    {
         Set<InetAddressAndPort> duplicates = new HashSet<>();
         Map<InetAddressAndPort, EndpointState> endpoints = withoutDuplicateHostIds(states, previous, duplicates);
-
+        Map<InetAddressAndPort, NodeState> statelessRingMembers = new HashMap<>();
         Map<Token, InetAddressAndPort> owners = new HashMap<>();
         Map<InetAddressAndPort, List<Token>> announced = new HashMap<>();
         for (Map.Entry<InetAddressAndPort, EndpointState> entry : endpoints.entrySet())
         {
             InetAddressAndPort endpoint = entry.getKey();
-            if (!isRingMember(entry.getValue()))
+            String status = entry.getValue().getStatus();
+            if (status.isEmpty())
+            {
+                UUID hostId = UUID.fromString(entry.getValue().getApplicationState(ApplicationState.HOST_ID).value);
+                NodeId id = previous.nodeIdFromHostId(hostId);
+                NodeState state = id == null ? null : previous.peerState(id);
+                if (id != null && previous.endpoint(id).equals(endpoint) && (state == NodeState.JOINED || state == NodeState.LEAVING || state == NodeState.MOVING))
+                    statelessRingMembers.put(endpoint, state);
+                else if (previous.isEmpty() && hostId.equals(stored.get(endpoint)))
+                    statelessRingMembers.put(endpoint, NodeState.JOINED);
+                else
+                    continue;
+            }
+            else if (!RING_MEMBER_STATUSES.contains(status))
+            {
                 continue;
+            }
             Collection<Token> endpointTokens = entry.getValue().getTokens(partitioner);
             announced.put(endpoint, endpointTokens == null ? Collections.emptyList() : new ArrayList<>(endpointTokens));
             for (Token token : announced.get(endpoint))
@@ -130,7 +167,7 @@ public final class GossipRingIdentity
             }
         }
         endpoints.keySet().removeAll(replaced);
-        return new GossipRingIdentity(endpoints, duplicates, replaced, tokens);
+        return new GossipRingIdentity(endpoints, statelessRingMembers, duplicates, replaced, tokens);
     }
 
     /**
@@ -141,9 +178,13 @@ public final class GossipRingIdentity
         return tokens.getOrDefault(endpoint, Collections.emptyList());
     }
 
-    private static boolean isRingMember(EndpointState state)
+    /**
+     * The state the endpoint keeps without a status, null if it has a status or wasn't in the ring.
+     */
+    @Nullable
+    public NodeState stateWithoutStatus(InetAddressAndPort endpoint)
     {
-        return RING_MEMBER_STATUSES.contains(state.getStatus());
+        return statelessRingMembers.get(endpoint);
     }
 
     /**

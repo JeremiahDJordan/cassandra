@@ -216,15 +216,29 @@ public class GossipHelper
         assert epState != null;
 
         String status = epState.getStatus();
-        if (status.equals(VersionedValue.STATUS_NORMAL) ||
-            status.equals(VersionedValue.SHUTDOWN) ||
-            status.equals(VersionedValue.HIBERNATE))
-            return NodeState.JOINED;
-        if (status.equals(VersionedValue.STATUS_LEFT))
-            return NodeState.LEFT;
-        if (status.isEmpty())
-            return NodeState.REGISTERED;
-        throw new IllegalStateException("Can't upgrade the first node when STATUS = " + status + " for node " + endpoint);
+        switch (status)
+        {
+            case "":
+                return NodeState.REGISTERED;
+            case VersionedValue.STATUS_BOOTSTRAPPING:
+                return NodeState.BOOTSTRAPPING;
+            case VersionedValue.STATUS_BOOTSTRAPPING_REPLACE:
+                return NodeState.BOOT_REPLACING;
+            case VersionedValue.STATUS_NORMAL:
+            case VersionedValue.SHUTDOWN:
+            case VersionedValue.HIBERNATE:
+                return NodeState.JOINED;
+            case VersionedValue.STATUS_LEAVING:
+            case VersionedValue.REMOVING_TOKEN:
+                return NodeState.LEAVING;
+            case VersionedValue.STATUS_MOVING:
+                return NodeState.MOVING;
+            case VersionedValue.STATUS_LEFT:
+            case VersionedValue.REMOVED_TOKEN:
+                return NodeState.LEFT;
+            default:
+                throw new IllegalStateException("Unknown gossip status " + status + " for node " + endpoint);
+        }
     }
 
     public static NodeAddresses getAddressesFromEndpointState(InetAddressAndPort endpoint, EndpointState epState)
@@ -414,7 +428,7 @@ public class GossipHelper
         Directory directory = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP);
         TokenMap tokenMap = new TokenMap(partitioner).withLastModified(Epoch.UPGRADE_GOSSIP);
 
-        GossipRingIdentity identity = GossipRingIdentity.of(withoutStaleHibernatingPeers(withNodeStates(epStates)), partitioner, previous);
+        GossipRingIdentity identity = ringIdentity(epStates, partitioner, previous, new TokenMap(partitioner));
         List<InetAddressAndPort> sortedEps = sortEndpointsByHostId(identity.endpoints);
         Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions = new HashMap<>();
         for (InetAddressAndPort endpoint : sortedEps)
@@ -426,16 +440,20 @@ public class GossipHelper
             UUID hostId = UUID.fromString(hostIdString);
             NodeAddresses nodeAddresses = getAddressesFromEndpointState(endpoint, epState);
             NodeVersion nodeVersion = getVersionFromEndpointState(endpoint, epState, hostId, previous);
-            NodeState nodeState = toNodeState(endpoint, epState);
+            NodeState kept = identity.stateWithoutStatus(endpoint);
+            NodeState nodeState = kept != null ? kept : toNodeState(endpoint, epState);
             directory = directory.withNonUpgradedNode(nodeAddresses,
                                                       new Location(dc, rack),
                                                       nodeVersion,
                                                       nodeState,
                                                       hostId);
-            if (nodeState == NodeState.JOINED)
+            if (nodeState == NodeState.JOINED || nodeState == NodeState.LEAVING || nodeState == NodeState.MOVING)
             {
                 NodeId nodeId = directory.peerId(endpoint);
                 tokenMap = tokenMap.assignTokens(nodeId, identity.tokens(endpoint));
+                // withNonUpgradedNode places only joined nodes by datacenter and rack
+                if (nodeState != NodeState.JOINED)
+                    directory = directory.withRackAndDC(nodeId);
             }
         }
 
@@ -467,6 +485,91 @@ public class GossipHelper
                                    ConsensusMigrationState.EMPTY,
                                    extensions,
                                    CMSMembership.EMPTY);
+    }
+
+    /**
+     * Which endpoints are nodes, from the endpoint states with a host id, datacenter and rack, without old, removed
+     * hibernating peers; without a previous directory, the stored peers are the ring of endpoints without a status. A
+     * ring member without a status keeps the datacenter, rack and tokens it has in the previous directory and tokens,
+     * or without a previous directory in the stored peers, until gossip has them: a restarting DataStax 5.0 node
+     * announces its host id and tokens before its datacenter and rack.
+     */
+    public static GossipRingIdentity ringIdentity(Map<InetAddressAndPort, EndpointState> epStates, IPartitioner partitioner, Directory previous, TokenMap previousTokens)
+    {
+        Map<InetAddressAndPort, UUID> stored = new HashMap<>();
+        Map<InetAddressAndPort, Collection<Token>> storedTokens = Collections.emptyMap();
+        if (previous.isEmpty())
+        {
+            Map<InetAddressAndPort, UUID> hostIds = SystemKeyspace.loadHostIds();
+            storedTokens = SystemKeyspace.loadTokens().asMap();
+            for (InetAddressAndPort endpoint : storedTokens.keySet())
+            {
+                if (hostIds.containsKey(endpoint))
+                    stored.put(endpoint, hostIds.get(endpoint));
+            }
+        }
+        Map<InetAddressAndPort, EndpointState> states = withRingStatesKept(epStates, partitioner, previous, previousTokens, stored, storedTokens);
+        return GossipRingIdentity.of(withoutStaleHibernatingPeers(withNodeStates(states)), partitioner, previous, stored);
+    }
+
+    private static Map<InetAddressAndPort, EndpointState> withRingStatesKept(Map<InetAddressAndPort, EndpointState> epStates,
+                                                                            IPartitioner partitioner,
+                                                                            Directory previous,
+                                                                            TokenMap previousTokens,
+                                                                            Map<InetAddressAndPort, UUID> stored,
+                                                                            Map<InetAddressAndPort, Collection<Token>> storedTokens)
+    {
+        Map<InetAddressAndPort, EndpointState> kept = null;
+        Map<InetAddressAndPort, Map<String, String>> storedLocations = null;
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : epStates.entrySet())
+        {
+            InetAddressAndPort endpoint = entry.getKey();
+            EndpointState epState = entry.getValue();
+            VersionedValue hostIdValue = epState.getApplicationState(HOST_ID);
+            if (hostIdValue == null
+                || (epState.getApplicationState(DC) != null && epState.getApplicationState(RACK) != null && epState.getApplicationState(TOKENS) != null)
+                || !epState.getStatus().isEmpty())
+                continue;
+
+            UUID hostId = UUID.fromString(hostIdValue.value);
+            Location location;
+            Collection<Token> tokens;
+            if (previous.isEmpty())
+            {
+                if (!hostId.equals(stored.get(endpoint)))
+                    continue;
+                if (storedLocations == null)
+                    storedLocations = SystemKeyspace.loadDcRackInfo();
+                Map<String, String> dcRack = storedLocations.get(endpoint);
+                if (dcRack == null || dcRack.get("data_center") == null || dcRack.get("rack") == null)
+                    continue;
+                location = new Location(dcRack.get("data_center"), dcRack.get("rack"));
+                tokens = storedTokens.get(endpoint);
+            }
+            else
+            {
+                NodeId id = previous.nodeIdFromHostId(hostId);
+                NodeState state = id == null ? null : previous.peerState(id);
+                if (id == null || !previous.endpoint(id).equals(endpoint)
+                    || (state != NodeState.JOINED && state != NodeState.LEAVING && state != NodeState.MOVING))
+                    continue;
+                location = previous.location(id);
+                tokens = previousTokens.tokens(id);
+            }
+
+            VersionedValue.VersionedValueFactory values = new VersionedValue.VersionedValueFactory(partitioner);
+            EndpointState completed = new EndpointState(epState);
+            if (epState.getApplicationState(DC) == null)
+                completed.addApplicationState(DC, values.datacenter(location.datacenter));
+            if (epState.getApplicationState(RACK) == null)
+                completed.addApplicationState(RACK, values.rack(location.rack));
+            if (epState.getApplicationState(TOKENS) == null && tokens != null && !tokens.isEmpty())
+                completed.addApplicationState(TOKENS, values.tokens(tokens));
+            if (kept == null)
+                kept = new HashMap<>(epStates);
+            kept.put(endpoint, completed);
+        }
+        return kept == null ? epStates : kept;
     }
 
     private static PlacementProvider placementProvider()

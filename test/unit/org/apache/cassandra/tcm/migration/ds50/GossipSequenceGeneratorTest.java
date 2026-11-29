@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -33,6 +35,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
@@ -42,9 +45,13 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 import org.apache.cassandra.tcm.migration.GossipRingIdentity;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.KeyspaceStep;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Kind;
@@ -60,7 +67,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 public class GossipSequenceGeneratorTest
 {
@@ -80,7 +86,8 @@ public class GossipSequenceGeneratorTest
                                                                        ApplicationState.SCHEMA, ApplicationState.TOKENS,
                                                                        ApplicationState.STATUS_WITH_PORT, ApplicationState.STATUS);
 
-    private static final Set<String> STEADY = ImmutableSet.of(VersionedValue.STATUS_NORMAL, VersionedValue.SHUTDOWN, VersionedValue.STATUS_LEFT, "");
+    private static final Set<String> STEADY = ImmutableSet.of(VersionedValue.STATUS_NORMAL, VersionedValue.SHUTDOWN, VersionedValue.HIBERNATE,
+                                                              VersionedValue.STATUS_LEFT, VersionedValue.REMOVED_TOKEN, "");
 
     private static IPartitioner partitioner;
     private static InetAddressAndPort self;
@@ -262,12 +269,13 @@ public class GossipSequenceGeneratorTest
     }
 
     /**
-     * At every step without a ring change in flight, the natural replicas of DataStax 5.0 and the read placements of
-     * the gossip-mode cluster metadata are the same. An endpoint is evicted from gossip once it is found replaced, when
-     * DataStax 5.0 removes it from its ring.
+     * At every step, the natural replicas of DataStax 5.0 and the read placements of the gossip-mode cluster metadata
+     * are the same, and DataStax 5.0 has no pending replicas without a ring change in flight. The metadata is what the
+     * gossip-mode publisher publishes from one step to the next, and the same as a node starting at that step derives.
+     * An endpoint is evicted from gossip once it is found replaced, when DataStax 5.0 removes it from its ring.
      */
     @Test
-    public void testNaturalReplicasAtSteadySteps()
+    public void testNaturalReplicasAtEveryStep() throws Exception
     {
         int compared = 0;
         for (Options options : OPTIONS)
@@ -277,29 +285,57 @@ public class GossipSequenceGeneratorTest
                 Sequence sequence = GossipSequenceGenerator.generate(new Random(seed), options, self, partitioner);
                 Replay replay = new Replay(sequence);
                 Set<InetAddressAndPort> evicted = new HashSet<>();
-                while (replay.hasNext())
+                AtomicReference<Map<InetAddressAndPort, EndpointState>> current = new AtomicReference<>();
+                LocalLog log = LocalLog.logSpec()
+                                       .withInitialState(new ClusterMetadata(partitioner).forceEpoch(Epoch.UPGRADE_STARTUP))
+                                       .createLog();
+                log.readyUnchecked();
+                // the publisher drops the states of removed endpoints whose host id another endpoint has
+                GossipMetadataPublisher publisher = new GossipMetadataPublisher(() -> log, current::get, evicted::contains, () -> false);
+                Keyspaces published = null;
+                try
                 {
-                    replay.next();
-                    Map<InetAddressAndPort, EndpointState> states = withoutEvicted(replay.endpointStates(), evicted);
-                    assertEquals(String.format("seed %d (%s), step %d%n%s", seed, options, replay.stepIndex(), sequence),
-                                 replay.replaced(), Sets.intersection(evicted, replay.endpointStates().keySet()));
-                    if (!isSteady(states, replay))
-                        continue;
-
-                    ClusterMetadata metadata = fromEndpointStates(states, partitioner, new DistributedSchema(replay.keyspaces()));
-                    for (KeyspaceMetadata keyspace : replay.keyspaces())
+                    while (replay.hasNext())
                     {
-                        for (Token token : tokensToCompare(replay))
+                        replay.next();
+                        Map<InetAddressAndPort, EndpointState> states = withoutEvicted(replay.endpointStates(), evicted);
+                        assertEquals(String.format("seed %d (%s), step %d%n%s", seed, options, replay.stepIndex(), sequence),
+                                     replay.replaced(), Sets.intersection(evicted, replay.endpointStates().keySet()));
+                        boolean steady = isSteady(states, replay);
+                        recordHibernatingPeers(states);
+
+                        // what a node starting now derives, and what a running node publishes from the previous step
+                        ClusterMetadata startup = fromEndpointStates(states, partitioner, new DistributedSchema(replay.keyspaces()));
+                        current.set(states);
+                        if (published == null)
                         {
-                            Set<InetAddressAndPort> expected = replay.follower().naturalReplicas(keyspace.name, token).endpoints();
-                            Set<InetAddressAndPort> actual = metadata.placements().get(keyspace.params.replication).reads.forToken(token).get().endpoints();
-                            if (!expected.equals(actual))
-                                fail(String.format("Seed %d (%s), step %d, %s, token %s: expected %s, got %s%n%s",
-                                                   seed, options, replay.stepIndex(), keyspace.params.replication, token, expected, actual, sequence));
-                            assertTrue(replay.follower().pendingReplicas(keyspace.name, token).isEmpty());
-                            compared++;
+                            log.unsafeSetCommittedFromGossip(startup);
+                        }
+                        else
+                        {
+                            DistributedSchema schema = published == replay.keyspaces() ? null : new DistributedSchema(replay.keyspaces());
+                            publisher.runBlocking(p -> p.publish(schema, () -> {}));
+                        }
+                        published = replay.keyspaces();
+                        ClusterMetadata metadata = log.metadata();
+                        assertEquals(GossipRingIdentity.nodes(startup.directory, startup.tokenMap), GossipRingIdentity.nodes(metadata.directory, metadata.tokenMap));
+                        assertTrue(startup.placements().equivalentTo(metadata.placements()));
+                        for (KeyspaceMetadata keyspace : replay.keyspaces())
+                        {
+                            for (Token token : tokensToCompare(replay))
+                            {
+                                String where = String.format("Seed %d (%s), step %d, %s, token %s", seed, options, replay.stepIndex(), keyspace.params.replication, token);
+                                Set<InetAddressAndPort> expected = replay.follower().naturalReplicas(keyspace.name, token).endpoints();
+                                assertEquals(where + "\n" + sequence, expected, metadata.placements().get(keyspace.params.replication).reads.forToken(token).get().endpoints());
+                                assertTrue(where, !steady || replay.follower().pendingReplicas(keyspace.name, token).isEmpty());
+                                compared++;
+                            }
                         }
                     }
+                }
+                finally
+                {
+                    publisher.shutdownAndWait(1, TimeUnit.MINUTES);
                 }
             }
         }
@@ -315,6 +351,18 @@ public class GossipSequenceGeneratorTest
         evicted.addAll(GossipRingIdentity.of(nodes, partitioner, Directory.EMPTY).replaced);
         states.keySet().removeAll(evicted);
         return states;
+    }
+
+    /**
+     * A peer that hibernates replaces a node at its own address, so system.peers_v2 has it, as the derivation expects.
+     */
+    private static void recordHibernatingPeers(Map<InetAddressAndPort, EndpointState> states)
+    {
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : states.entrySet())
+        {
+            if (!entry.getKey().equals(self) && entry.getValue().getStatus().equals(VersionedValue.HIBERNATE))
+                SystemKeyspace.updateTokens(entry.getKey(), entry.getValue().getTokens(partitioner));
+        }
     }
 
     /**

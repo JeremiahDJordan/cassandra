@@ -167,7 +167,17 @@ public class EndpointState
 
         if (!allUpdates.isEmpty())
         {
+            String hostId = null;
+            for (Map.Entry<ApplicationState, VersionedValue> entry : entries)
+            {
+                if (entry.getKey() == ApplicationState.HOST_ID)
+                    hostId = entry.getValue().value;
+            }
+            String newHostId = hostId;
             updater.accept(info -> {
+                // the tokens, datacenter and rack a peer's row has are of the node that had the address before
+                if (newHostId != null && !(info instanceof LocalInfo) && info.getHostId() != null && !info.getHostId().equals(UUID.fromString(newHostId)))
+                    info.setTokens(Collections.emptySet()).setDataCenter(null).setRack(null);
                 allUpdates.forEach(update -> {
                     try
                     {
