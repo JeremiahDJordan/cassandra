@@ -261,6 +261,14 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
+     * Whether the target is the elements, keys or values of a collection of vectors, which SAI can't search.
+     */
+    public static boolean indexesVectorElements(ColumnMetadata column, IndexTarget.Type target)
+    {
+        return column.type.unwrap().isCollection() && TypeUtil.cellValueType(column, target).isVector();
+    }
+
+    /**
      * Used via reflection in {@link IndexMetadata}
      */
     @SuppressWarnings({ "unused" })

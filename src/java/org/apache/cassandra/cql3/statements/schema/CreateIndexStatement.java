@@ -48,6 +48,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -93,6 +94,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public static final String NON_COLLECTION_SIMPLE_INDEX = "Cannot create %s() index on %s. Non-collection columns only support simple indexes";
     public static final String CREATE_WITH_NON_MAP_TYPE = "Cannot create index on %s of column %s with non-map type";
     public static final String CREATE_ON_NON_FROZEN_UDT = "Cannot create index on non-frozen UDT column %s";
+    public static final String CREATE_ON_VECTOR_ELEMENTS = "Cannot create %s() index on column %s, whose %s are vectors";
     public static final String INDEX_ALREADY_EXISTS = "Index '%s' already exists";
     public static final String INDEX_DUPLICATE_OF_EXISTING = "Index %s is a duplicate of existing index %s";
     public static final String KEYSPACE_DOES_NOT_MATCH_TABLE = "Keyspace name '%s' doesn't match table name '%s'";
@@ -257,6 +259,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                 return schema;
 
             throw ire(INDEX_DUPLICATE_OF_EXISTING, index.name, equalIndex.name);
+        }
+
+        // SAI can't search the vectors that are the elements of a collection
+        if (guardRails == IndexGuardrails.SAI)
+        {
+            for (IndexTarget target : indexTargets)
+            {
+                ColumnMetadata column = table.getColumn(target.column);
+                if (StorageAttachedIndex.indexesVectorElements(column, target.type))
+                    throw ire(CREATE_ON_VECTOR_ELEMENTS, target.type, column, target.type);
+            }
         }
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
