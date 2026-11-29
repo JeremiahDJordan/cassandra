@@ -66,6 +66,7 @@ public class GossipFollower
     private final Predicate<InetAddressAndPort> isAlive;
     private final Map<InetAddressAndPort, EndpointState> endpointStates = new HashMap<>();
     private final Map<String, ReplicationStrategy> keyspaces = new HashMap<>();
+    private final Map<String, String> failedPendingRanges = new HashMap<>();
     private final TokenMetadata tokenMetadata;
     private final Set<InetAddressAndPort> quarantined = new HashSet<>();
     private final List<Removal> removals = new ArrayList<>();
@@ -492,10 +493,44 @@ public class GossipFollower
         calculatePendingRanges();
     }
 
+    /**
+     * As {@code PendingRangeCalculatorService}, which logs a keyspace's failure to calculate its pending ranges and
+     * keeps the ones it had: with a node gaining a range fully and the same range transiently, as a moving node can,
+     * {@code PendingRangeMaps.addPendingRange} throws "Conflicting replica added".
+     */
     private void calculatePendingRanges()
     {
         for (Map.Entry<String, ReplicationStrategy> keyspace : keyspaces.entrySet())
-            tokenMetadata.calculatePendingRanges(keyspace.getValue(), keyspace.getKey());
+        {
+            try
+            {
+                tokenMetadata.calculatePendingRanges(keyspace.getValue(), keyspace.getKey());
+                failedPendingRanges.remove(keyspace.getKey());
+            }
+            catch (IllegalArgumentException e)
+            {
+                if (!e.getMessage().startsWith("Conflicting replica added") || !isPendingRangeInsertion(e))
+                    throw e;
+                failedPendingRanges.put(keyspace.getKey(), e.getMessage());
+            }
+        }
+    }
+
+    // thrown by the replica builder that PendingRangeMaps.addToMap adds to, not by another one
+    private static boolean isPendingRangeInsertion(IllegalArgumentException e)
+    {
+        for (StackTraceElement frame : e.getStackTrace())
+        {
+            if (!frame.getClassName().startsWith("org.apache.cassandra.locator."))
+                return frame.getClassName().equals(PendingRangeMaps.class.getName()) && frame.getMethodName().equals("addToMap");
+        }
+        return false;
+    }
+
+    /** The keyspaces whose pending ranges failed to be calculated last time, as DataStax 5.0 fails to, and why. */
+    public Map<String, String> failedPendingRanges()
+    {
+        return Collections.unmodifiableMap(failedPendingRanges);
     }
 
     /**

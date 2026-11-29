@@ -68,6 +68,7 @@ public class GossipSequenceGenerator
         public int tokensPerNode = 1;
         public int steps = 60;
         public int maxConcurrentOperations = 3;
+        public boolean transientReplicas;
 
         public Options datacenters(int datacenters, int racksPerDatacenter, int initialNodesPerDatacenter)
         {
@@ -90,11 +91,18 @@ public class GossipSequenceGenerator
             return this;
         }
 
+        /** Keyspaces with transient replicas too. */
+        public Options transientReplicas()
+        {
+            this.transientReplicas = true;
+            return this;
+        }
+
         @Override
         public String toString()
         {
-            return String.format("datacenters=%d, racksPerDatacenter=%d, initialNodesPerDatacenter=%d, tokensPerNode=%d, steps=%d, maxConcurrentOperations=%d",
-                                 datacenters, racksPerDatacenter, initialNodesPerDatacenter, tokensPerNode, steps, maxConcurrentOperations);
+            return String.format("datacenters=%d, racksPerDatacenter=%d, initialNodesPerDatacenter=%d, tokensPerNode=%d, steps=%d, maxConcurrentOperations=%d, transientReplicas=%s",
+                                 datacenters, racksPerDatacenter, initialNodesPerDatacenter, tokensPerNode, steps, maxConcurrentOperations, transientReplicas);
         }
     }
 
@@ -430,6 +438,16 @@ public class GossipSequenceGenerator
             }
         }
         createKeyspace(Kind.INITIAL, KeyspaceParams.simple(1 + random.nextInt(3)), ntsParams(), KeyspaceParams.everywhere());
+        if (options.transientReplicas)
+        {
+            List<Object> args = new ArrayList<>();
+            for (int dc = 1; dc <= options.datacenters; dc++)
+            {
+                args.add("dc" + dc);
+                args.add("3/1");
+            }
+            createKeyspace(Kind.INITIAL, KeyspaceParams.simple("3/1"), KeyspaceParams.nts(args.toArray()));
+        }
 
         while (steps.size() < options.steps)
         {
