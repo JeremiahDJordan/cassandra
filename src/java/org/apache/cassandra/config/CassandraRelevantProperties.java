@@ -537,6 +537,8 @@ public enum CassandraRelevantProperties
     ENABLE_NODELOCAL_QUERIES("cassandra.enable_nodelocal_queries"),
     EXPIRATION_DATE_OVERFLOW_POLICY("cassandra.expiration_date_overflow_policy"),
     EXPIRATION_OVERFLOW_WARNING_INTERVAL_MINUTES("cassandra.expiration_overflow_warning_interval_minutes", "5"),
+    /** The milliseconds before the gossip state of a silent bootstrapping node is removed, -1 never; before the first epoch. */
+    FAILED_BOOTSTRAP_TIMEOUT("cassandra.failed_bootstrap_timeout_ms"),
     FAILURE_LOGGING_INTERVAL_SECONDS("cassandra.request_failure_log_interval_seconds", "60"),
     FAIL_ON_MISSING_CRYPTO_PROVIDER("cassandra.fail_on_missing_crypto_provider", "false"),
 

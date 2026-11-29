@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -35,6 +36,8 @@ import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.tcm.listeners.ClientNotificationListener.ChangeType.LEAVE;
 import static org.apache.cassandra.tcm.membership.NodeState.BOOTSTRAPPING;
+import static org.apache.cassandra.tcm.membership.NodeState.JOINED;
+import static org.apache.cassandra.tcm.membership.NodeState.LEAVING;
 import static org.apache.cassandra.tcm.membership.NodeState.MOVING;
 import static org.apache.cassandra.tcm.membership.NodeState.REGISTERED;
 
@@ -51,12 +54,14 @@ public class ClientNotificationListener implements ChangeListener
     @Override
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
-        List<Pair<NodeId, ChangeType>> diff = diff(prev.directory, next.directory);
+        List<Pair<InetAddressAndPort, ChangeType>> diff = next.epoch.is(Epoch.UPGRADE_GOSSIP)
+                                                          ? gossipModeDiff(prev.directory, next.directory)
+                                                          : diff(prev.directory, next.directory);
         logger.debug("Maybe notify listeners about {}", diff);
 
-        for (Pair<NodeId, ChangeType> change : diff)
+        for (Pair<InetAddressAndPort, ChangeType> change : diff)
         {
-            InetAddressAndPort endpoint = next.directory.endpoint(change.left);
+            InetAddressAndPort endpoint = change.left;
             switch (change.right)
             {
                 case JOIN:
@@ -79,22 +84,53 @@ public class ClientNotificationListener implements ChangeListener
         LEAVE
     }
 
-    private static List<Pair<NodeId, ChangeType>> diff(Directory prev, Directory next)
+    @Override
+    public boolean followsGossipMode()
+    {
+        return true;
+    }
+
+    private static List<Pair<InetAddressAndPort, ChangeType>> diff(Directory prev, Directory next)
     {
         if (!prev.lastModified().equals(next.lastModified()))
         {
-            List<Pair<NodeId, ChangeType>> changes = new ArrayList<>();
+            List<Pair<InetAddressAndPort, ChangeType>> changes = new ArrayList<>();
             for (NodeId node : next.peerIds())
             {
                 NodeState prevState = prev.peerState(node);
                 NodeState nextState = next.peerState(node);
                 ChangeType ct = fromNodeStateTransition(prevState, nextState);
                 if (ct != null)
-                    changes.add(Pair.create(node, ct));
+                    changes.add(Pair.create(next.endpoint(node), ct));
             }
             return changes;
         }
         return Collections.emptyList();
+    }
+
+    /**
+     * Before the first epoch, node ids are assigned again by every publication, so nodes are compared by endpoint, and
+     * as DataStax 5.0 notifies: a node joins when it becomes normal, moves when a move completes, and leaves when it
+     * leaves the ring or is removed from it.
+     */
+    private static List<Pair<InetAddressAndPort, ChangeType>> gossipModeDiff(Directory prev, Directory next)
+    {
+        List<Pair<InetAddressAndPort, ChangeType>> changes = new ArrayList<>();
+        for (NodeId node : next.peerIds())
+        {
+            InetAddressAndPort endpoint = next.endpoint(node);
+            NodeId prevNode = prev.peerId(endpoint);
+            NodeState prevState = prevNode == null ? null : prev.peerState(prevNode);
+            NodeState nextState = next.peerState(node);
+            boolean wasInRing = prevState == JOINED || prevState == LEAVING || prevState == MOVING;
+            if (nextState == JOINED && prevState == MOVING)
+                changes.add(Pair.create(endpoint, ChangeType.MOVE));
+            else if (nextState == JOINED && !wasInRing)
+                changes.add(Pair.create(endpoint, ChangeType.JOIN));
+            else if (nextState == NodeState.LEFT && wasInRing)
+                changes.add(Pair.create(endpoint, LEAVE));
+        }
+        return changes;
     }
 
     static ChangeType fromNodeStateTransition(NodeState prev, NodeState next)

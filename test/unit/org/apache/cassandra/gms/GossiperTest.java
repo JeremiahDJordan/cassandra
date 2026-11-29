@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -67,13 +68,23 @@ import org.apache.cassandra.net.OutboundSink;
 import org.apache.cassandra.net.RequestCallbacks;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Commit;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.StubClusterMetadataService;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.CassandraGenerators;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
 import static org.apache.cassandra.net.MockMessagingService.verb;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -683,6 +694,59 @@ public class GossiperTest
             assert(false);
             return new ArrayList<>();
         }
+    }
+
+    @Test
+    public void testSilentBootstrappingNodeKeptLongerInGossipMode() throws UnknownHostException
+    {
+        InetAddressAndPort joining = InetAddressAndPort.getByName("127.0.0.12");
+        InetAddressAndPort registered = InetAddressAndPort.getByName("127.0.0.13");
+        Token token = partitioner.getRandomToken();
+        VersionedValueFactory values = new VersionedValueFactory(partitioner);
+        EndpointState joiningState = nodeState(UUID.randomUUID());
+        joiningState.addApplicationState(ApplicationState.TOKENS, values.tokens(Collections.singleton(token)));
+        joiningState.addApplicationState(ApplicationState.STATUS_WITH_PORT, values.bootstrapping(Collections.singleton(token)));
+        EndpointState registeredState = nodeState(UUID.randomUUID());
+        Map<InetAddressAndPort, EndpointState> states = ImmutableMap.of(joining, joiningState, registered, registeredState);
+        LocalLog log = LocalLog.logSpec()
+                               .withInitialState(new ClusterMetadata(partitioner).forceEpoch(Epoch.UPGRADE_STARTUP))
+                               .createLog();
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(new ClusterMetadataService(new UniformRangePlacement(),
+                                                                      MetadataSnapshots.NO_OP,
+                                                                      log,
+                                                                      new AtomicLongBackedProcessor(log, true),
+                                                                      Commit.Replicator.NO_OP,
+                                                                      false));
+        log.readyUnchecked();
+        log.unsafeSetCommittedFromGossip(GossipHelper.fromEndpointStates(states, partitioner, DistributedSchema.empty()));
+        try
+        {
+            // silent for longer than a fat client may be, not as long as a bootstrapping node may be
+            long silence = TimeUnit.MILLISECONDS.toNanos(Gossiper.QUARANTINE_DELAY);
+            for (Map.Entry<InetAddressAndPort, EndpointState> entry : states.entrySet())
+            {
+                entry.getValue().unsafeSetUpdateTimestamp(nanoTime() - silence);
+                Gossiper.instance.endpointStateMap.put(entry.getKey(), entry.getValue());
+            }
+            Gossiper.instance.doStatusCheck();
+            assertNotNull(Gossiper.instance.getEndpointStateForEndpoint(joining));
+            assertNull(Gossiper.instance.getEndpointStateForEndpoint(registered));
+        }
+        finally
+        {
+            Gossiper.instance.endpointStateMap.clear();
+            Gossiper.instance.clearQuarantinedEndpoints();
+        }
+    }
+
+    private EndpointState nodeState(UUID hostId)
+    {
+        EndpointState state = new EndpointState(new HeartBeatState(1, 1));
+        state.addApplicationState(ApplicationState.HOST_ID, factory.hostId(hostId));
+        state.addApplicationState(ApplicationState.DC, factory.datacenter("dc1"));
+        state.addApplicationState(ApplicationState.RACK, factory.rack("rack1"));
+        return state;
     }
 
     @Test

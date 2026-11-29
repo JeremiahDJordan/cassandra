@@ -180,7 +180,7 @@ public class GossipMetadataPublisher
         deriving = true;
         try
         {
-            Map<InetAddressAndPort, EndpointState> states = withoutRemovedDuplicates(endpointStates.get());
+            Map<InetAddressAndPort, EndpointState> states = withoutRemovedDuplicates(endpointStates.get(), removed);
             return log.get().publishFromGossip(current -> derive(current, schema == null ? current.schema : schema, states),
                                                beforePublish);
         }
@@ -257,7 +257,7 @@ public class GossipMetadataPublisher
      * the address a node moved from, or the one {@link GossipCMSListener} refused for a host id collision. Gossip keeps
      * their states, and with equal generations the derivation couldn't tell which address the node has.
      */
-    private Map<InetAddressAndPort, EndpointState> withoutRemovedDuplicates(Map<InetAddressAndPort, EndpointState> current)
+    static Map<InetAddressAndPort, EndpointState> withoutRemovedDuplicates(Map<InetAddressAndPort, EndpointState> current, Predicate<InetAddressAndPort> removed)
     {
         Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
         for (Map.Entry<InetAddressAndPort, EndpointState> entry : current.entrySet())

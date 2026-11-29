@@ -728,7 +728,9 @@ public class GossipSequenceGenerator
 
         old.operation = Kind.REPLACE;
         Node node = new Node(nextAddress(), old.dc, old.rack, uuid(), old.tokens);
-        node.generation = nextStart();
+        // sometimes the replaced node's generation is ahead of the replacement's, as with a clock that was ahead
+        int order = random.nextInt(6);
+        node.generation = order == 0 ? Math.max(1, old.generation - 1) : order == 1 ? old.generation : nextStart();
         node.operation = Kind.REPLACE;
         ring.put(node.endpoint, node);
         Map<ApplicationState, VersionedValue> states = identityStates(node);
@@ -830,10 +832,45 @@ public class GossipSequenceGenerator
             stop(node);
             return;
         }
+        // a node that starts announces its own states and tokens first, then its datacenter and rack, and its status
+        // once it has joined the ring; it can stop before that
         node.generation = nextStart();
-        states(Kind.RESTART, node, normalStates(node, true));
+        node.operation = Kind.RESTART;
+        Map<ApplicationState, VersionedValue> states = identityStates(node);
+        states.remove(ApplicationState.DC);
+        states.remove(ApplicationState.RACK);
+        states.put(ApplicationState.TOKENS, values.tokens(node.tokens));
+        states(Kind.RESTART, node, states);
         steps.add(new LivenessStep(Kind.RESTART, node.endpoint, true));
         node.alive = true;
+        inFlight.add(new Operation()
+        {
+            boolean located;
+
+            public boolean step()
+            {
+                if (!located)
+                {
+                    located = true;
+                    Map<ApplicationState, VersionedValue> location = new EnumMap<>(ApplicationState.class);
+                    location.put(ApplicationState.DC, values.datacenter(node.dc));
+                    location.put(ApplicationState.RACK, values.rack(node.rack));
+                    states(Kind.RESTART, node, location);
+                    return true;
+                }
+                if (random.nextInt(4) == 0)
+                {
+                    steps.add(new LivenessStep(Kind.RESTART, node.endpoint, false));
+                    node.alive = false;
+                }
+                else
+                {
+                    states(Kind.RESTART, node, normalStates(node, false));
+                }
+                node.operation = null;
+                return false;
+            }
+        });
     }
 
     private KeyspaceParams ntsParams()
