@@ -57,6 +57,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.CC4UpgradeNodesPersistence;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -118,7 +119,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                   Function<Processor, Processor> wrapProcessor,
                                   Runnable initMessaging) throws InterruptedException, ExecutionException, IOException, StartupException
     {
-        switch (StartupMode.get(seeds))
+        StartupMode mode = StartupMode.get(seeds);
+        // the other modes are admitted once their peers are seen
+        if (mode != StartupMode.VOTE && mode != StartupMode.UPGRADE)
+            CC4UpgradeNodesPersistence.archiveIfDue();
+        switch (mode)
         {
             case FIRST_CMS:
                 logger.info("Initializing as first CMS node in a new cluster");
@@ -180,6 +185,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         try
                         {
                             Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE));
+                            CC4UpgradeNodesPersistence.archiveIfDue();
                         }
                         catch (StartupException e)
                         {
@@ -570,6 +576,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             admitted = Admission.reclassify(admission, local, admitted);
         else
             admitted = Admission.admit(admission, local);
+        CC4UpgradeNodesPersistence.archiveIfDue();
 
         Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
                                                           ? GossipHelper.storedEpstate(generation)

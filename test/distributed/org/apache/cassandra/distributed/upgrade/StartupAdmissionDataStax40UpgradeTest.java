@@ -25,6 +25,7 @@ import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.upgrade.StartupAdmissionDataStaxUpgradeTest.OLDER_PEERS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -49,6 +50,13 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
             assertThat(StartupAdmissionDataStaxUpgradeTest.record(node)).isEqualTo("HCD_1");
+
+            // with the record, a start in UPGRADING next to the DataStax 4.0 node keeps the 4.0 node files too
+            node.shutdown().get();
+            node.config().set("storage_compatibility_mode", "UPGRADING");
+            assertStartupRefused(node, OLDER_PEERS, "/127.0.0.1:7012");
+
+            restart(cluster, 2, CURRENT_VERSION, "HCD_1");
             node.nodetoolResult("drain").asserts().success();
             restart(cluster, 2, earlier, earlierMode(earlier));
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 1"), ALL), row(1, 1));
