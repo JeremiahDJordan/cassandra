@@ -802,7 +802,9 @@ public class IndexContext
                    && !(column.type instanceof InetAddressType  // Possible, but need to add decoding logic based on
                                                                  // SAI's TypeUtil.encode method.
                          || column.type instanceof DecimalType   // Currently truncates to 24 bytes
-                         || column.type instanceof IntegerType); // Currently truncates to 20 bytes
+                         || column.type instanceof IntegerType   // Currently truncates to 20 bytes
+                         || TypeUtil.isCompositeOrFrozen(column.type)); // Terms don't sort in the type's order,
+                                                                        // or differ from the cell value
 
         Expression.Op operator = Expression.Op.valueOf(op);
         if (isNonFrozenCollection())
