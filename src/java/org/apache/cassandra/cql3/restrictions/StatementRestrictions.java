@@ -847,7 +847,7 @@ public class StatementRestrictions
                 {
                     var type = column.type.asCQL3Type().getType();
                     // This is a slight hack, but once we support a way to order these types, we can remove it.
-                    if (type instanceof IntegerType || type instanceof DecimalType)
+                    if (type instanceof IntegerType || type instanceof DecimalType || type.isTuple() || type.isUDT())
                         throw new InvalidRequestException(String.format("SAI based ordering on column %s of type %s is not supported",
                                                                         column,
                                                                         column.type.asCQL3Type()));
