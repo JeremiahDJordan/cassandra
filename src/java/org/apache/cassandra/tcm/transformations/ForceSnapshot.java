@@ -44,6 +44,11 @@ public class ForceSnapshot implements Transformation
         this.baseState = baseState;
     }
 
+    public ClusterMetadata baseState()
+    {
+        return baseState;
+    }
+
     public Kind kind()
     {
         return Kind.FORCE_SNAPSHOT;

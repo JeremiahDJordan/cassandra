@@ -65,7 +65,6 @@ import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.log.LogStorage;
-import org.apache.cassandra.tcm.log.SystemKeyspaceStorage;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -74,6 +73,8 @@ import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.migration.CMSInitializationException;
 import org.apache.cassandra.tcm.migration.CMSInitializationRequest;
 import org.apache.cassandra.tcm.migration.Election;
+import org.apache.cassandra.tcm.migration.IncompleteLocalLog;
+import org.apache.cassandra.tcm.migration.StartupAdmission;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
@@ -524,6 +525,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         {
             throw new RuntimeException(e);
         }
+        checkLocalLogAfterReplay();
         // the shadow round contacts the peers the node information knows, which the replay may have changed
         Nodes.getInstance().reload();
 
@@ -600,6 +602,21 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             cmGossip.dumpDiff(initial);
             throw new AssertionError("Issue when populating gossip from cluster metadata");
         }
+    }
+
+    /**
+     * Stops a start without a local metadata log if the commit log replay restored entries of one, as from an
+     * initialization of the metadata service whose first entry wasn't flushed.
+     */
+    private static void checkLocalLogAfterReplay() throws StartupException
+    {
+        IncompleteLocalLog.Contents replayed = IncompleteLocalLog.read();
+        if (replayed.log == StartupAdmission.LocalLog.INCOMPLETE)
+            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE, IncompleteLocalLog.refusal(replayed));
+        if (replayed.log == StartupAdmission.LocalLog.COMPLETE)
+            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                       "The commit log replay restored the local cluster metadata log, which the start read without it; " +
+                                       "start the node again");
     }
 
     public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws IOException, StartupException
@@ -813,7 +830,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
          */
         BOOT_WITH_CLUSTERMETADATA;
 
-        static StartupMode get(Set<InetAddressAndPort> seeds)
+        static StartupMode get(Set<InetAddressAndPort> seeds) throws StartupException
         {
             if (CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.isPresent())
             {
@@ -822,7 +839,18 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             }
             if (seeds.isEmpty())
                 throw new IllegalArgumentException("Can not initialize CMS without any seeds");
-            boolean hasAnyEpoch = SystemKeyspaceStorage.hasAnyEpoch();
+            IncompleteLocalLog.Contents log = IncompleteLocalLog.read();
+            if (CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION.getBoolean())
+            {
+                IncompleteLocalLog.discard(log);
+                log = IncompleteLocalLog.read();
+            }
+            else if (log.log == StartupAdmission.LocalLog.INCOMPLETE)
+            {
+                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                           IncompleteLocalLog.refusal(log));
+            }
+            boolean hasAnyEpoch = log.log != StartupAdmission.LocalLog.NONE;
 
             // For CCM and local dev clusters
             boolean isOnlySeed = DatabaseDescriptor.getSeeds().size() == 1

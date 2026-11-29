@@ -86,31 +86,17 @@ public class SystemKeyspaceStorage implements LogStorage
         }
     }
 
+    /**
+     * Whether the local log holds any entry or snapshot. Changes nothing: an incomplete log is refused at startup.
+     */
     public synchronized static boolean hasAnyEpoch()
     {
         // a node may apply the initialization from a snapshot alone, and snapshots are of epochs after it
         if (org.apache.cassandra.db.SystemKeyspace.findLastSnapshot() != null)
             return true;
 
-        String query = String.format("SELECT epoch, kind FROM %s.%s LIMIT 2", SchemaConstants.SYSTEM_KEYSPACE_NAME, NAME);
-
-        int count = 0;
-        long preInitializeEpoch = -1;
-        for (UntypedResultSet.Row row : executeInternal(query))
-        {
-            count++;
-            if (Transformation.Kind.fromId(row.getInt("kind")) == Transformation.Kind.PRE_INITIALIZE_CMS)
-                preInitializeEpoch = row.getLong("epoch");
-        }
-        if (count == 1 && preInitializeEpoch != -1)
-        {
-            logger.warn("Cleaning up orphaned PreInitialize at epoch {} - restarting in gossip mode", preInitializeEpoch);
-            String cleanupQuery = String.format("DELETE from %s.%s where epoch = %d", SchemaConstants.SYSTEM_KEYSPACE_NAME, NAME, preInitializeEpoch);
-            executeInternal(cleanupQuery);
-            return false;
-        }
-
-        return count > 0;
+        String query = String.format("SELECT epoch FROM %s.%s LIMIT 1", SchemaConstants.SYSTEM_KEYSPACE_NAME, NAME);
+        return !executeInternal(query).isEmpty();
     }
 
     @Override
