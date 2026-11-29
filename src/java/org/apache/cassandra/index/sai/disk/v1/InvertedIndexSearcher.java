@@ -75,7 +75,6 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 import static org.apache.cassandra.index.sai.disk.PostingList.END_OF_STREAM;
-import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOTAL_TERM_COUNT;
 
 /**
  * Executes {@link Expression}s against the trie-based terms dictionary for an individual index segment.
@@ -275,8 +274,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                                        queryTerms,
                                        orderer.bm25stats,
                                        indexContext,
-                                       sstable.descriptor.id,
-                                       metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
+                                       sstable.descriptor.id);
     }
 
     /**
@@ -349,8 +347,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                                        queryTerms,
                                        orderer.bm25stats,
                                        indexContext,
-                                       sstable.descriptor.id,
-                                       metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
+                                       sstable.descriptor.id);
     }
 
     @Override

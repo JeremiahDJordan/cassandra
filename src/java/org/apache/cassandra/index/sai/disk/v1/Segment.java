@@ -34,6 +34,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -42,6 +43,7 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.CloseableIterator;
 
@@ -125,6 +127,25 @@ public class Segment implements Closeable
     public boolean intersects(AbstractBounds<PartitionPosition> keyRange)
     {
         return RangeUtil.intersects(minKeyBound, maxKeyBound, keyRange);
+    }
+
+    /**
+     * @return the number of terms in the segment, summed from the document lengths if the segment doesn't store it
+     */
+    public long getTotalTermCount(QueryContext context) throws IOException
+    {
+        if (metadata.totalTermCount != SegmentMetadata.INVALID_TOTAL_TERM_COUNT)
+            return metadata.totalTermCount;
+
+        SegmentMetadata.ComponentMetadata docLengthsMeta = metadata.componentMetadatas.getOptional(IndexComponentType.DOC_LENGTHS);
+        if (docLengthsMeta == null)
+            return 0;
+
+        try (FileHandle docLengths = indexFiles.docLengths();
+             DocLengthsReader reader = new DocLengthsReader(docLengths, docLengthsMeta, indexFiles.usedPerIndexComponents().version()))
+        {
+            return reader.sum(Math.toIntExact(metadata.maxSSTableRowId - metadata.segmentRowIdOffset), context);
+        }
     }
 
     public long indexFileCacheSize()

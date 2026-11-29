@@ -654,9 +654,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /**
      * Whether a filter-then-sort plan reads the rows of the WHERE keys and keeps the best of them by their live data,
      * instead of sorting the keys with the ordering index. ANN keeps the index path, because scoring rows would read
-     * the full vector of every candidate. BM25 needs the query-wide average document length, which indexes written
-     * before {@link Version#ED} don't have. Static, partition key, clustering and multi-cell ordering columns keep it
-     * too.
+     * the full vector of every candidate. BM25 keeps it if an index was written before {@link Version#BM25_EARLIEST},
+     * which doesn't support BM25. Static, partition key, clustering and multi-cell ordering columns keep it too.
      */
     boolean sortsRows()
     {
@@ -669,7 +668,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             throw new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                                       orderer.context.getIndexName()));
         for (SSTableIndex index : getQueryView(orderer.context).sstableIndexes)
-            if (!index.getVersion().onOrAfter(Version.ED))
+            if (!index.getVersion().onOrAfter(Version.BM25_EARLIEST))
                 return false;
         return true;
     }
@@ -691,18 +690,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             termAndExpressions.add(Pair.create(term, termExpression));
         }
 
-        // If any sstable index was written before Version.ED it lacks a serialized totalTermCount,
-        // so the global avgDocLength cannot be computed reliably. Flag this so that every segment
-        // falls back to computing its own local average from the DOC_LENGTHS data.
-        for (SSTableIndex index : view.sstableIndexes)
-        {
-            if (!index.getVersion().onOrAfter(Version.ED))
-            {
-                orderer.bm25stats.setHasOldFormatIndex();
-                break;
-            }
-        }
-
         for (MemtableIndex index : view.memtableIndexes)
             orderer.bm25stats.add(index.getRowCount(),
                                   index.getApproximateTermCount(),
@@ -710,7 +697,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                   termExpression -> index.estimateMatchingRowsCount(termExpression));
         for (SSTableIndex index : view.sstableIndexes)
             orderer.bm25stats.add(index.getRowCount(),
-                                  index.getApproximateTermCount(),
+                                  index.getApproximateTermCount(queryContext),
                                   termAndExpressions,
                                   termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
         return orderer.bm25stats.getDocCount() > 0;

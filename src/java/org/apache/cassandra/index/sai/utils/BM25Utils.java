@@ -135,37 +135,24 @@ public class BM25Utils
                                                                          List<ByteBuffer> queryTerms,
                                                                          DocBm25Stats docStats,
                                                                          IndexContext indexContext,
-                                                                         Object source,
-                                                                         boolean isOldFormat)
+                                                                         Object source)
     {
         assert source instanceof Memtable || source instanceof SSTableId : "Invalid source " + source.getClass();
 
         // data structures for document stats and frequencies
         ArrayList<DocTF> documents = new ArrayList<>();
-        double totalTermCount = 0;
 
         // Compute TF within each document
         try
         {
             while (docIterator.hasNext())
-            {
-                var tf = docIterator.next();
-                documents.add(tf);
-                if (isOldFormat)
-                    totalTermCount += tf.termCount();
-            }
+                documents.add(docIterator.next());
         }
         catch (Throwable t)
         {
             FileUtils.closeQuietly(docIterator);
             throw t;
         }
-
-        // An index format before {@link Version#ED} doesn't store the total term count
-        // on the disk to read it back. Thus, for the old format version it is calculated in the old way.
-        double avgDocLength = (isOldFormat && !documents.isEmpty())
-                              ? totalTermCount / documents.size()
-                              : docStats.getAvgDocLength();
 
         if (documents.isEmpty())
         {
@@ -196,7 +183,7 @@ public class BM25Utils
             public float topScore() {
                 // Compute BM25 for the current document
                 return scoreDoc(documents.get(current),
-                                docStats.getFrequencies(), docStats.getDocCount(), avgDocLength,
+                                docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(),
                                 queryTerms);
             }
         };
@@ -215,8 +202,7 @@ public class BM25Utils
     }
 
     /**
-     * Scores one document with the query-wide statistics, as {@link #computeScores} does for an index written in
-     * version {@link org.apache.cassandra.index.sai.disk.format.Version#ED} or later.
+     * Scores one document with the query-wide statistics, as {@link #computeScores} does.
      */
     public static float score(DocTF doc, DocBm25Stats docStats, List<ByteBuffer> queryTerms)
     {

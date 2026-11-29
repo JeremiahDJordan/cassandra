@@ -479,8 +479,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                        queryTerms,
                                        orderer.bm25stats,
                                        indexContext,
-                                       memtable,
-                                       orderer.bm25stats.hasOldFormatIndex());
+                                       memtable);
     }
 
 

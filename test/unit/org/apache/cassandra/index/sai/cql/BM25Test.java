@@ -458,6 +458,21 @@ public class BM25Test extends SAITester
     }
 
     @Test
+    public void testDocumentLengthAcrossSSTables() throws Throwable
+    {
+        createSimpleTable();
+        // Documents with the same term frequency, each the only match in its sstable
+        execute("INSERT INTO %s (k, v) VALUES (1, 'test other words here to make it longer')");
+        flush();
+        execute("INSERT INTO %s (k, v) VALUES (2, 'test')");
+        flush();
+
+        // Lengths are compared with the average over every sstable
+        var result = execute("SELECT k FROM %s ORDER BY v BM25 OF 'test' LIMIT 2");
+        assertRows(result, row(2), row(1));
+    }
+
+    @Test
     public void testMultiTermQueryScoring() throws Throwable
     {
         createSimpleTable();
@@ -854,10 +869,6 @@ public class BM25Test extends SAITester
     // ID 17: total words = 14, climate occurrences = 1
     private static final List<Integer> CLIMATE_QUERY_RESULTS = Arrays.asList(10, 18, 0, 15, 5, 11, 17);
     private static final List<Integer> CLIMATE_QUERY_SCORE_5_RESULTS = Arrays.asList(10, 18, 0);
-    // When the corpus is split across sources that each compute a local avgDocLength (EC with mixed-version
-    // sources), ids 5 and 15 swap because they have the same term frequency but their relative length
-    // normalization changes depending on which half of the dataset each source sees.
-    private static final List<Integer> CLIMATE_QUERY_RESULTS_EC = Arrays.asList(10, 18, 0, 5, 15, 11, 17);
 
     @Test
     public void testCollections() throws Throwable
@@ -926,21 +937,15 @@ public class BM25Test extends SAITester
         flush();
         insertPrimitiveData(10, 20);
 
-        // The same result as in testCollections above, except for EC which uses per-source local
-        // avgDocLength when sources span different index versions, slightly reordering docs with the
-        // same term frequency (ids 5 and 15 both have 2 climate occurrences but different lengths).
-        executeQuery(CLIMATE_QUERY_RESULTS,
-                     CLIMATE_QUERY_RESULTS_EC,
-                     "SELECT * FROM %s  ORDER BY body BM25 OF ? LIMIT 10",
+        // The same result as in testCollections above
+        executeQuery(CLIMATE_QUERY_RESULTS, "SELECT * FROM %s  ORDER BY body BM25 OF ? LIMIT 10",
                      "climate");
         executeQuery(CLIMATE_QUERY_SCORE_5_RESULTS,
                      "SELECT * FROM %s WHERE score = 5 ORDER BY body BM25 OF ? LIMIT 10",
                      "climate");
 
         flush();
-        executeQuery(CLIMATE_QUERY_RESULTS,
-                     CLIMATE_QUERY_RESULTS_EC,
-                     "SELECT * FROM %s  ORDER BY body BM25 OF ? LIMIT 10",
+        executeQuery(CLIMATE_QUERY_RESULTS, "SELECT * FROM %s  ORDER BY body BM25 OF ? LIMIT 10",
                      "climate");
         executeQuery(CLIMATE_QUERY_SCORE_5_RESULTS, "SELECT * FROM %s WHERE score = 5 ORDER BY body BM25 OF ? LIMIT 10",
                      "climate");
@@ -1059,14 +1064,6 @@ public class BM25Test extends SAITester
         assertResult(execute(query, values), expected);
         prepare(query);
         assertResult(execute(query, values), expected);
-    }
-
-    private void executeQuery(List<Integer> expected, List<Integer> expectedEC, String query, Object... values) throws Throwable
-    {
-        if (testVersion == Version.EC)
-            executeQuery(expectedEC, query, values);
-        else
-            executeQuery(expected, query, values);
     }
 
     private void assertResult(UntypedResultSet result, List<Integer> expected)

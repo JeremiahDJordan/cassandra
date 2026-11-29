@@ -34,7 +34,6 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
-import org.apache.cassandra.index.sai.disk.v1.InvertedIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
@@ -157,6 +156,21 @@ public class FilterThenSortBoundsTest extends SAITester
             if (i == 100)
                 flush();
         }
+        flush();
+    }
+
+    /**
+     * {@link #ROWS} rows in one sstable with an index written in version EC, which doesn't store the term count of
+     * its segments; {@code val = 0} matches the even pks.
+     */
+    private void insertOldDocumentRows()
+    {
+        SAIUtil.setCurrentVersion(Version.EC);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, doc text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(doc) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (int i = 0; i < ROWS; i++)
+            execute("INSERT INTO %s (pk, val, doc) VALUES (?, ?, ?)", i, i % 2, "apple " + i);
         flush();
     }
 
@@ -330,20 +344,16 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
-    public void testBm25DocumentReadsStopAtTimeout() throws Throwable
+    public void testBm25TermCountStopsAtTimeout() throws Throwable
     {
-        // indexes written before ED sort the keys per sstable
-        SAIUtil.setCurrentVersion(Version.EC);
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, doc text)");
-        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(doc) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
-        for (int i = 0; i < ROWS; i++)
-            execute("INSERT INTO %s (pk, val, doc) VALUES (?, ?, ?)", i, i % 2, "apple " + i);
-        flush();
-        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(InvertedIndexSearcher.class).onMethod("readColumn"));
+        insertOldDocumentRows();
+        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(DocLengthsReader.class)
+                                                                    .onMethod("sum")
+                                                                    .at("INVOKE IndexInputReader.readInt"));
 
+        // the document lengths are summed with a timeout check every 1024 rows
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT " + LIMIT + FILTER_THEN_SORT);
-        assertThat(reads.get()).isEqualTo(1);
+        assertThat(reads.get()).isEqualTo(1024);
     }
 
     @Test
