@@ -63,19 +63,21 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
     @Test
     public void testEntireSSTableStreamingFromApache() throws Throwable
     {
-        testEntireSSTableStreaming(apacheVersion(), CURRENT_VERSION, "NONE");
+        testEntireSSTableStreaming(apacheVersion(), CURRENT_VERSION);
     }
 
     @Test
     public void testEntireSSTableStreamingToApache() throws Throwable
     {
-        // whole sstables go to an Apache node from a node with the same schema version, in CASSANDRA_5
-        testEntireSSTableStreaming(CURRENT_VERSION, apacheVersion(), "CASSANDRA_5");
+        testEntireSSTableStreaming(CURRENT_VERSION, apacheVersion());
     }
 
-    private static void testEntireSSTableStreaming(Version from, Version to, String mode) throws Throwable
+    /**
+     * Streams whole sstables between an Apache node and a node of this build in CASSANDRA_5.
+     */
+    private static void testEntireSSTableStreaming(Version from, Version to) throws Throwable
     {
-        try (UpgradeableCluster cluster = startCluster(2, config -> configure(config, mode), from, to))
+        try (UpgradeableCluster cluster = startCluster(2, config -> configure(config, "CASSANDRA_5"), from, to))
         {
             createSchema(cluster, 2);
             write(cluster.get(1));
