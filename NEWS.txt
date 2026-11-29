@@ -80,6 +80,12 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - SAI indexes on varint columns, and on varint list or set elements and map keys or values, now index and
+      search varints without their redundant leading sign bytes, so a value written with them, such as
+      blobAsVarint(0x0003), is found by queries on an equal value, such as 3. CQL literals and the drivers
+      write varints without them. Indexes built by earlier versions hold such values with their sign bytes,
+      which equality, CONTAINS and CONTAINS KEY queries and some range queries don't find until the SSTables
+      are compacted or the index is rebuilt with nodetool rebuild_index. (CASSANDRA-XXXXX)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       5.0.10 or later. Earlier versions do not recognize the option. When one of them coordinates a schema change
       that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table
