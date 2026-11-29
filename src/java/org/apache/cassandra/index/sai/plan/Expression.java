@@ -303,13 +303,14 @@ public abstract class Expression
             return false;
         }
 
-        Value value = new Value(columnValue, indexTermType);
+        // The encoded form of a literal isn't used to check it, and can be costly (the canonical form of a frozen value)
+        Value value = indexTermType.isLiteral() ? null : new Value(columnValue, indexTermType);
 
         if (lower != null)
         {
             // suffix check
             if (indexTermType.isLiteral())
-                return validateStringValue(value.raw, lower.value.raw);
+                return validateStringValue(columnValue, lower.value.raw);
             else
             {
                 // IN packs all candidate values into a single list-encoded buffer in lower.value, and
@@ -333,7 +334,7 @@ public abstract class Expression
         {
             // string (prefix or suffix) check
             if (indexTermType.isLiteral())
-                return validateStringValue(value.raw, upper.value.raw);
+                return validateStringValue(columnValue, upper.value.raw);
             else
             {
                 // range - mainly for numeric values
@@ -417,6 +418,18 @@ public abstract class Expression
                 }
         }
         return isMatch;
+    }
+
+    /**
+     * Returns the value of an equality expression as written if its index term is a canonical form that differs from
+     * it (see {@link IndexTermType#hasNonUniqueSerialization()}), or {@code null}. Indexes written by earlier versions
+     * hold the values as written.
+     */
+    public ByteBuffer asWrittenTerm()
+    {
+        if (!indexTermType.hasNonUniqueSerialization() || !operator.isEquality())
+            return null;
+        return lower.value.raw.equals(lower.value.encoded) ? null : lower.value.raw;
     }
 
     private boolean hasLower()

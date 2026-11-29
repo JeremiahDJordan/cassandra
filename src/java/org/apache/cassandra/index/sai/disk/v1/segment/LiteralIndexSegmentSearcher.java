@@ -19,6 +19,8 @@
 package org.apache.cassandra.index.sai.disk.v1.segment;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Map;
 
 import com.google.common.base.MoreObjects;
@@ -35,6 +37,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.v1.PerColumnIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -85,8 +88,20 @@ public class LiteralIndexSegmentSearcher extends IndexSegmentSearcher
         if (!expression.getIndexOperator().isEquality())
             throw new IllegalArgumentException(index.identifier().logMessage("Unsupported expression: " + expression));
 
-        ByteComparable term = v -> index.termType().asComparableBytes(expression.lower().value.encoded, v);
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+        KeyRangeIterator iterator = exactMatch(expression.lower().value.encoded, listener, queryContext);
+
+        // Indexes written by earlier versions hold frozen values and the entries of frozen maps as written. The entries
+        // of other maps are held in byte-comparable form, which is the same for all their serializations.
+        ByteBuffer asWritten = expression.asWrittenTerm();
+        if (asWritten == null || !index.termType().isFrozen())
+            return iterator;
+        return KeyRangeUnionIterator.build(List.of(iterator, exactMatch(asWritten, listener, queryContext)));
+    }
+
+    private KeyRangeIterator exactMatch(ByteBuffer value, QueryEventListener.TrieIndexEventListener listener, QueryContext queryContext) throws IOException
+    {
+        ByteComparable term = v -> index.termType().asComparableBytes(value, v);
         return toPrimaryKeyIterator(reader.exactMatch(term, listener, queryContext), queryContext);
     }
 
