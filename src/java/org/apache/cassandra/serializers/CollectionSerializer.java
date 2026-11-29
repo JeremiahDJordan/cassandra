@@ -266,9 +266,9 @@ public abstract class CollectionSerializer<T> extends TypeSerializer<T>
                 offset += sizeOfValue(key, ByteBufferAccessor.instance, version);
             }
 
-            // read the value
+            // read the value (a list from a bound value can hold null elements)
             ByteBuffer value = readValue(collection, ByteBufferAccessor.instance, offset, version);
-            if (!getKeys && elementType.compare(value, element) == 0)
+            if (!getKeys && value != null && elementType.compare(value, element) == 0)
                 return true;
             offset += sizeOfValue(value, ByteBufferAccessor.instance, version);
         }
