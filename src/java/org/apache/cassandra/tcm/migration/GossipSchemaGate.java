@@ -240,6 +240,6 @@ public final class GossipSchemaGate
 
     private static InvalidRequestException refused(String feature)
     {
-        return new InvalidRequestException(feature + " is not available until the metadata service is initialized");
+        return new InvalidRequestException(String.format(UpgradeFeatures.REFUSED_BEFORE_METADATA_SERVICE, feature));
     }
 }

@@ -547,7 +547,7 @@ public class GossipSchemaCoordinatorTest
         assertThatThrownBy(() -> GossipSchemaGate.checkValues(family, created(table))).as("%s in %s", name, family)
                                                                                     .isInstanceOf(InvalidRequestException.class)
                                                                                     .hasMessageContaining(name)
-                                                                                    .hasMessageContaining("until the metadata service is initialized");
+                                                                                    .hasMessageContaining("until the cluster metadata service is initialized");
     }
 
     private static Keyspaces.KeyspacesDiff created(TableMetadata table)
