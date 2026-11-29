@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -81,34 +82,46 @@ public class BtiSSTableVersionTest extends TestBaseImpl
 
     /**
      * A node restarted in HCD_1 reads the "da" sstables written in NONE and warns that a downgrade isn't possible while
-     * they exist, until nodetool upgradesstables -a rewrites them as "cc".
+     * they exist, until nodetool upgradesstables -a rewrites them as "cc". It also reads the compaction history written
+     * in NONE, from sstables and from the commit log.
      */
     @Test
     public void testRewriteForDowngrade() throws Exception
     {
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
         try (Cluster cluster = init(Cluster.build(1)
+                                           .withDataDirCount(1)
                                            .withConfig(config -> config.set("storage_compatibility_mode", StorageCompatibilityMode.NONE.toString())
                                                                        .set("sstable", Map.of("selected_format", "bti")))
                                            .start()))
         {
             IInvokableInstance node = cluster.get(1);
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
+            node.nodetool("disableautocompaction", KEYSPACE);
             node.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"));
             node.flush(KEYSPACE);
+            node.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (2, 2)"));
+            node.flush(KEYSPACE);
+            node.forceCompact(KEYSPACE, "tbl");
+            node.flush(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+            node.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (2, 2)"));
+            node.flush(KEYSPACE);
+            node.forceCompact(KEYSPACE, "tbl");
             assertThat(liveVersions(node)).containsExactly("bti-da");
+            assertThat(compactionHistoryRows(node)).isEqualTo(2);
 
             restart(node, StorageCompatibilityMode.HCD_1);
             assertThat(liveVersions(node)).containsExactly("bti-da");
             assertThat(node.logs().grep(NEWER_VERSIONS_WARNING).getResult()).hasSize(1);
-            assertRows(node.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1));
+            assertRows(node.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1), row(2, 2));
+            assertThat(compactionHistoryRows(node)).isEqualTo(2);
 
             assertThat(node.nodetool("upgradesstables", "-a", KEYSPACE, "tbl")).isZero();
             assertThat(liveVersions(node)).containsExactly("bti-cc");
             long mark = node.logs().mark();
             restart(node, StorageCompatibilityMode.HCD_1);
             assertThat(node.logs().grep(mark, NEWER_VERSIONS_WARNING).getResult()).isEmpty();
-            assertRows(node.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1));
+            assertRows(node.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1), row(2, 2));
         }
     }
 
@@ -117,6 +130,11 @@ public class BtiSSTableVersionTest extends TestBaseImpl
         node.shutdown().get();
         node.config().set("storage_compatibility_mode", mode.toString());
         node.startup();
+    }
+
+    private static int compactionHistoryRows(IInvokableInstance node)
+    {
+        return node.executeInternal("SELECT id FROM system.compaction_history WHERE keyspace_name = ? AND columnfamily_name = 'tbl' ALLOW FILTERING", KEYSPACE).length;
     }
 
     private static List<String> liveVersions(IInvokableInstance node)
