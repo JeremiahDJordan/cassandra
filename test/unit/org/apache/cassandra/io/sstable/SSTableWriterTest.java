@@ -19,6 +19,8 @@
 package org.apache.cassandra.io.sstable;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.Test;
 
@@ -32,6 +34,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.util.File;
@@ -40,9 +43,17 @@ import org.apache.cassandra.utils.TimeUUID;
 import static org.apache.cassandra.service.ActiveRepairService.NO_PENDING_REPAIR;
 import static org.apache.cassandra.service.ActiveRepairService.UNREPAIRED_SSTABLE;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class SSTableWriterTest extends SSTableWriterTestBase
 {
@@ -240,6 +251,51 @@ public class SSTableWriterTest extends SSTableWriterTestBase
             txn.abort();
             LifecycleTransaction.waitForDeletions();
         }
+    }
+
+    @Test
+    public void testAbortAbortsEveryObserver()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        truncate(cfs);
+
+        File dir = cfs.getDirectories().getDirectoryForNewSSTables();
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
+        RuntimeException failure = new RuntimeException("observer failed to abort");
+
+        RuntimeException cause = new RuntimeException("cause of the abort");
+        SSTableFlushObserver observer = mock(SSTableFlushObserver.class);
+        SSTableWriter writer = getWriter(cfs, dir, txn, failingObserver(failure), observer);
+        assertThat(writer.abort(cause)).isSameAs(cause).hasSuppressedException(failure);
+        verify(observer).abort(cause);
+
+        SSTableFlushObserver otherObserver = mock(SSTableFlushObserver.class);
+        SSTableWriter otherWriter = getWriter(cfs, dir, txn, failingObserver(failure), otherObserver);
+        assertThatThrownBy(otherWriter::abort).isSameAs(failure);
+        verify(otherObserver).abort(null);
+
+        txn.abort();
+        LifecycleTransaction.waitForDeletions();
+    }
+
+    private static SSTableFlushObserver failingObserver(RuntimeException failure)
+    {
+        SSTableFlushObserver observer = mock(SSTableFlushObserver.class);
+        doThrow(failure).when(observer).abort(any());
+        return observer;
+    }
+
+    private static SSTableWriter getWriter(ColumnFamilyStore cfs, File directory, LifecycleTransaction txn, SSTableFlushObserver... observers)
+    {
+        List<Index.Group> indexGroups = new ArrayList<>();
+        for (SSTableFlushObserver observer : observers)
+        {
+            Index.Group indexGroup = mock(Index.Group.class);
+            when(indexGroup.getFlushObserver(any(), any(), any(), anyLong())).thenReturn(observer);
+            indexGroups.add(indexGroup);
+        }
+        return getWriter(cfs, directory, txn, 0, null, false, indexGroups);
     }
 
     private static void assertValidRepairMetadata(long repairedAt, TimeUUID pendingRepair, boolean isTransient)
