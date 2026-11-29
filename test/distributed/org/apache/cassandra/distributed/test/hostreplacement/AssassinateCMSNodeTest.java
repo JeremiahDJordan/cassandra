@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutionException;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
@@ -32,6 +33,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertTrue;
 
+@RequiresClusterMetadataService
 public class AssassinateCMSNodeTest extends TestBaseImpl
 {
     @Test

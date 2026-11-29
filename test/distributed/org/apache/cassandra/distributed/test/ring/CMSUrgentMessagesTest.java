@@ -25,11 +25,13 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.impl.Instance;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.log.FuzzTestBase;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.sequences.AddToCMS;
 
+@RequiresClusterMetadataService
 public class CMSUrgentMessagesTest extends FuzzTestBase
 {
     @Test

@@ -45,6 +45,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.Uninterruptibles;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
@@ -69,6 +70,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.replaceHostAn
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class HostReplacementTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(HostReplacementTest.class);

@@ -31,12 +31,14 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.statements.schema.CreateKeyspaceStatement;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.log.FuzzTestBase;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 
+@RequiresClusterMetadataService
 public class StopProcessingExceptionTest extends FuzzTestBase
 {
     @Test
