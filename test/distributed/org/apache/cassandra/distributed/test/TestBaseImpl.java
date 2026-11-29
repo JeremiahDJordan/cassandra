@@ -41,6 +41,9 @@ import net.openhft.chronicle.core.util.SerializablePredicate;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
+import org.junit.rules.TestRule;
+import org.junit.runners.model.Statement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,6 +64,7 @@ import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageSink;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.util.ColumnTypeUtil;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -71,12 +75,14 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.execution.AccordCache;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.System.currentTimeMillis;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.RESET_BOOTSTRAP_PROGRESS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_GC_INSPECTOR;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
 import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.assertj.core.api.Assertions.fail;
@@ -94,6 +100,23 @@ public class TestBaseImpl extends DistributedTestBase
 
     public static final Object[][] EMPTY_ROWS = new Object[0][];
     public static final boolean[] BOOLEANS = new boolean[]{ false, true };
+
+    @ClassRule
+    public static final TestRule requiresClusterMetadataService = (statement, description) -> {
+        if (description.getAnnotation(RequiresClusterMetadataService.class) == null)
+            return statement;
+        return new Statement()
+        {
+            @Override
+            public void evaluate() throws Throwable
+            {
+                try (WithProperties properties = new WithProperties().set(TEST_STORAGE_COMPATIBILITY_MODE, StorageCompatibilityMode.NONE.toString()))
+                {
+                    statement.evaluate();
+                }
+            }
+        };
+    };
 
     private static final AtomicLong ZERO = new AtomicLong();
     protected static final Map<Verb, AtomicLong> messageCounts = new ConcurrentHashMap<>();
