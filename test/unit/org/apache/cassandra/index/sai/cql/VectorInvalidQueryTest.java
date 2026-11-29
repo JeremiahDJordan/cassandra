@@ -68,6 +68,24 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void cannotIndexVectorElementsOfCollections()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, l list<vector<float, 2>>, s set<vector<float, 2>>, " +
+                    "k map<vector<float, 2>, int>, v map<int, vector<float, 2>>)");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'", "values", "l");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(VALUES(s)) USING 'StorageAttachedIndex'", "values", "s");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(KEYS(k)) USING 'StorageAttachedIndex'", "keys", "k");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(VALUES(v)) USING 'StorageAttachedIndex'", "values", "v");
+    }
+
+    private void assertVectorElementsIndexRefused(String query, String target, String column)
+    {
+        assertThatThrownBy(() -> createIndex(query))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format("Cannot create %s() index on column %s, whose %s are vectors", target, column, target));
+    }
+
+    @Test
     public void cannotQueryEmptyVectorColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
