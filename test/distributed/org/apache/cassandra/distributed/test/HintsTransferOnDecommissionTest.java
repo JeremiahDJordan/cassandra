@@ -51,6 +51,7 @@ import static org.junit.Assert.assertEquals;
  * through the hints node 1 hands over. Node 4 is a new replica of system_distributed (RF 3), but that keyspace is
  * empty here, so the stream session to the down node 4 has no task and completes without connecting.
  */
+@RequiresClusterMetadataService
 public class HintsTransferOnDecommissionTest extends TestBaseImpl
 {
     private static final String TABLE = "tbl";

@@ -88,8 +88,10 @@ public class AuthTest extends TestBaseImpl
                                         .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(2, 1))
                                         .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
                                                                     .set("authenticator", "PasswordAuthenticator")
-                                                                    // Test drops all TCM communication, which precludes topology discovery
+                                                                    // node 2 starts while the filters below let only TCM messages through: it
+                                                                    // needs the metadata service, and Accord can't discover the topology
                                                                     .set("accord.enabled", false)
+                                                                    .set("storage_compatibility_mode", "NONE")
                                                                     .set("credentials_validity", "2s")) // revert to OSS default
                                         .start())
         {

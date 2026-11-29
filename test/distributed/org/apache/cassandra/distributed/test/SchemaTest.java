@@ -42,6 +42,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseEnactm
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.junit.Assert.assertTrue;
 
+@RequiresClusterMetadataService
 public class SchemaTest extends TestBaseImpl
 {
     public static final String TABLE_ONE = "tbl_one";

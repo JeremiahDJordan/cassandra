@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 
 import static org.apache.cassandra.distributed.Cluster.build;
@@ -36,6 +37,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * cluster. The guardrail applies unless the requested CMS size already uses every joined node (the cluster cannot
  * host more replicas), so multiple nodes are required to trigger it.
  */
+@RequiresClusterMetadataService
 public class GuardrailCmsSizeReconfigurationTest extends TestBaseImpl
 {
     private static final int THRESHOLD = 3;

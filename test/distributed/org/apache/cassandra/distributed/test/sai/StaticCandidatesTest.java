@@ -40,6 +40,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.ClientState;
@@ -68,6 +69,7 @@ import static org.junit.Assert.fail;
  * counted in the replica's limits (see {@link ReadCommand#returnsStaticCandidates()}). Node 1 is in its own
  * datacenter, and nodes 2 and 3 in another.
  */
+@RequiresClusterMetadataService
 public class StaticCandidatesTest extends TestBaseImpl
 {
     /** One replica per node */

@@ -60,6 +60,7 @@ import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
+@RequiresClusterMetadataService
 public class QueriesTableTest extends TestBaseImpl
 {
     private static Cluster SHARED_CLUSTER;

@@ -48,6 +48,7 @@ import static org.junit.Assert.assertTrue;
  * @see org.apache.cassandra.tools.nodetool.RemoveNode.Abort
  * @see RemoveNode.Status
  */
+@RequiresClusterMetadataService
 public class RemoveNodeTest extends TestBaseImpl
 {
     @Test

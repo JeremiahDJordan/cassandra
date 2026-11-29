@@ -45,6 +45,7 @@ import static org.apache.cassandra.distributed.test.TransientRangeMovementTest.l
 import static org.apache.cassandra.distributed.test.TransientRangeMovementTest.populate;
 
 @SuppressWarnings("unchecked")
+@RequiresClusterMetadataService
 public class TransientRangeMovement2Test extends TestBaseImpl
 {
     @Test

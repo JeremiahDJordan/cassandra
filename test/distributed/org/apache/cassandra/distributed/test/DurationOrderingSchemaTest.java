@@ -47,6 +47,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * CNDB-9753 accept, must apply when another node commits them to the metadata log, take data, survive a restart and
  * accept ALTER.
  */
+@RequiresClusterMetadataService
 public class DurationOrderingSchemaTest extends TestBaseImpl
 {
     private static final List<String> TABLES = Arrays.asList(

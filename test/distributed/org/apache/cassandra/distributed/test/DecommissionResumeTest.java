@@ -53,6 +53,7 @@ import static org.junit.Assert.assertTrue;
  * pending replicas, and the retry may skip the ranges it already streamed instead of resetting
  * system.transferred_ranges_v2.
  */
+@RequiresClusterMetadataService
 public class DecommissionResumeTest extends TestBaseImpl
 {
     @Test

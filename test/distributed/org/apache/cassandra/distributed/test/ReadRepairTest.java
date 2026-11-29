@@ -92,6 +92,7 @@ import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeConditio
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class ReadRepairTest extends TestBaseImpl
 {
     private static int tableNum = 0;

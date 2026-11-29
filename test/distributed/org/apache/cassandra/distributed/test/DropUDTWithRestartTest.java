@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -61,6 +62,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInstance;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
@@ -104,9 +106,14 @@ public class DropUDTWithRestartTest extends TestBaseImpl
 
     private Cluster startCluster() throws IOException
     {
-        Cluster cluster = Cluster.build(1).withConfig(config -> config.set("auto_snapshot", "false")
-                                                                      .set("uuid_sstable_identifiers_enabled", "false")
-                                                                      .with(NATIVE_PROTOCOL)).start();
+        return startCluster(config -> {});
+    }
+
+    private Cluster startCluster(Consumer<IInstanceConfig> configUpdater) throws IOException
+    {
+        Cluster cluster = Cluster.build(1).withConfig(config -> configUpdater.accept(config.set("auto_snapshot", "false")
+                                                                                          .set("uuid_sstable_identifiers_enabled", "false")
+                                                                                          .with(NATIVE_PROTOCOL))).start();
         cluster.setUncaughtExceptionsFilter(t -> {
             String cause = Optional.ofNullable(t.getCause()).map(c -> c.getClass().getName()).orElse("");
             return t.getClass().getName().equals(FSWriteError.class.getName()) && cause.equals(AccessDeniedException.class.getName());
@@ -196,7 +203,8 @@ public class DropUDTWithRestartTest extends TestBaseImpl
     @Test
     public void replayCommitLogWithDroppedColumnAfterMetadataSnapshotTest() throws Throwable
     {
-        try (Cluster cluster = startCluster())
+        // the cluster metadata snapshot needs the cluster metadata service
+        try (Cluster cluster = startCluster(config -> config.set("storage_compatibility_mode", StorageCompatibilityMode.NONE.toString())))
         {
             // the writes to the dropped columns are only in the commit log, and the node loads the dropped column
             // records from a cluster metadata snapshot

@@ -25,6 +25,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.service.ClientState;
@@ -41,6 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A full SAI index of a non-frozen collection, which Apache Cassandra commits to the metadata log and DataStax SAI can't
  * serve, is unavailable on every node, which tells its peers so, also after a restart.
  */
+@RequiresClusterMetadataService
 public class UnavailableIndexTest extends TestBaseImpl
 {
     @Test

@@ -58,6 +58,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
  * avoid short reads that might happen when a limit is used and reconciliation accepts less rows than such limit.
  */
 @RunWith(Parameterized.class)
+@RequiresClusterMetadataService
 public class ShortReadProtectionTest extends TestBaseImpl
 {
     private static final int NUM_NODES = 3;
