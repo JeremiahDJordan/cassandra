@@ -66,6 +66,7 @@ import org.apache.cassandra.db.compaction.CompactionHistoryTabularData;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -355,6 +356,7 @@ public final class SystemKeyspace
                 + "rows_merged map<int, bigint>,"
                 + "PRIMARY KEY ((id)))")
                 .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
+                .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
                 .build();
 
     private static final TableMetadata LegacySSTableActivity =
