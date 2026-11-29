@@ -25,6 +25,7 @@ import java.util.regex.Pattern;
 import org.junit.Test;
 
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -38,11 +39,7 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_DTEST_JAR_DIR;
-import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
-import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
-import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDICATE;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,9 +50,9 @@ import static org.awaitility.Awaitility.await;
  * whose dtest jar is in the directory named by {@code cassandra.test.datastax_50_dtest_jar_dir}: the version DataStax
  * 5.0 computes is the expected value, in gossip, in {@code system.local} and {@code system.peers_v2}, and in answers
  * to schema version requests, along the upgrade to 6.0 in HCD_2, a restart of a 6.0 node that had stored another
- * version, and a rollback of one node to DataStax 5.0.
+ * version, a rollback of one node to DataStax 5.0 and its return, and the rolling restarts to UPGRADING and NONE.
  */
-public class GossipSchemaDataStax50UpgradeTest extends UpgradeTestBase
+public class GossipSchemaDataStax50UpgradeTest extends DataStaxUpgradeTestBase
 {
     private static final int NODES = 3;
     private static final Pattern GOSSIPED_SCHEMA = Pattern.compile("^\\s*SCHEMA:\\d+:(\\S+)$", Pattern.MULTILINE);
@@ -63,18 +60,14 @@ public class GossipSchemaDataStax50UpgradeTest extends UpgradeTestBase
     @Test
     public void testSchemaVersionOfDataStax50() throws Throwable
     {
-        Version datastax50 = ApacheMixedClusterTestBase.dtestJarVersion(TEST_DATASTAX_50_DTEST_JAR_DIR);
-        try (UpgradeableCluster cluster = UpgradeableCluster.build(NODES)
-                                                           .withVersion(datastax50)
-                                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
-                                                                                       .set("user_defined_functions_enabled", true)
-                                                                                       .set("user_defined_functions_threads_enabled", false)
-                                                                                       .set("allow_insecure_udfs", true)
-                                                                                       .set("storage_compatibility_mode", "NONE"))
-                                                           // the JNA wrapper of the earlier builds has other method signatures than this build's
-                                                           .withSharedClasses(s -> !s.startsWith("org.apache.cassandra.utils.NativeLibrary") && SHARED_PREDICATE.test(s))
-                                                           .start())
+        Version datastax50 = dataStax50Version();
+        try (UpgradeableCluster cluster = builder(NODES, datastax50, config -> config.set("user_defined_functions_enabled", true)
+                                                                                    .set("user_defined_functions_threads_enabled", false)
+                                                                                    .set("allow_insecure_udfs", true)
+                                                                                    .set(Constants.KEY_DTEST_FULL_STARTUP, false))
+                                          .start())
         {
+            ClusterUtils.recordOwnMessagingVersions(cluster);
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}"));
             cluster.schemaChange(withKeyspace("CREATE TYPE %s.address (street text, zip int)"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, a frozen<address>, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC) AND comment = 't'"));
@@ -88,33 +81,23 @@ public class GossipSchemaDataStax50UpgradeTest extends UpgradeTestBase
 
             String expected = localSchemaVersion(cluster.get(1));
             assertSchemaVersion(cluster, expected);
-
-            for (int n = NODES; n >= 1; n--)
-            {
-                IUpgradeableInstance node = cluster.get(n);
-                node.shutdown().get();
-                node.config().set("storage_compatibility_mode", "HCD_2");
-                node.setVersion(CURRENT_VERSION);
-                node.startup();
-                cluster.forEach(ClusterUtils::awaitRingHealthy);
-                assertSchemaVersion(cluster, expected);
-            }
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_2", (c, n) -> assertSchemaVersion(c, expected));
 
             // a stored version that isn't the digest of the rows
             IInvokableInstance restarted = (IInvokableInstance) cluster.get(2);
             restarted.runOnInstance(() -> SystemKeyspace.updateSchemaVersion(UUID.randomUUID()));
-            restarted.shutdown().get();
-            restarted.startup();
-            cluster.forEach(ClusterUtils::awaitRingHealthy);
+            restart(cluster, 2, CURRENT_VERSION, "HCD_2");
             assertSchemaVersion(cluster, expected);
 
-            IUpgradeableInstance rolledBack = cluster.get(1);
-            rolledBack.shutdown().get();
-            rolledBack.config().set("storage_compatibility_mode", "NONE");
-            rolledBack.setVersion(datastax50);
-            rolledBack.startup();
-            cluster.forEach(ClusterUtils::awaitRingHealthy);
+            restart(cluster, 1, datastax50, earlierMode(datastax50));
             assertSchemaVersion(cluster, expected);
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 3"), ConsistencyLevel.ALL), row(3, 3));
+            restart(cluster, 1, CURRENT_VERSION, "HCD_2");
+            assertSchemaVersion(cluster, expected);
+
+            // the nodes keep the layout of the release they upgrade from, whatever their mode
+            for (String mode : new String[]{ "UPGRADING", "NONE" })
+                rollingRestart(cluster, CURRENT_VERSION, mode, (c, n) -> assertSchemaVersion(c, expected));
             assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 3"), ConsistencyLevel.ALL), row(3, 3));
         }
     }
