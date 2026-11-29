@@ -315,6 +315,31 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testAnnSwitchKeepsExplicitRerankK() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int pk = 0; pk < 200; pk++)
+            execute("INSERT INTO %s (pk, val, vec) VALUES (?, ?, ?)", pk, pk % 4, vector((float) pk, 1f));
+        Injections.Counter switches = Injections.newCounter("switches")
+                                                .add(newInvokePoint().onClass(QueryController.class).onMethod("switchToSortThenFilter"))
+                                                .build();
+        Injections.inject(switches);
+        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT +
+                       " AND ann_options = {'rerank_k': 3}";
+
+        // 50 matching keys
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(200);
+        assertRows(execute(query), row(0), row(4), row(8));
+        assertThat(switches.get()).isEqualTo(0);
+
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(20);
+        assertRows(execute(query), row(0), row(4), row(8));
+        assertThat(switches.get()).isEqualTo(1);
+    }
+
+    @Test
     public void testFailedAnnSwitchReleasesIndexesOnce() throws Throwable
     {
         String valIndex = insertVectorRows();

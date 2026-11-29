@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -866,8 +867,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Use the configured {@link Orderer} to sort the rows from the given source iterator.
+     * @param sortThenFilterSoftLimit gives the soft limit of the ANN search over the whole table from the key cap, if
+     * there are too many keys to sort
      */
-    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit)
+    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit, IntUnaryOperator sortThenFilterSoftLimit)
     {
         List<PrimaryKey> primaryKeys;
         try
@@ -890,7 +893,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         // The source is closed here, outside the try, so that a failing switch doesn't close it again.
         FileUtils.closeQuietly(source);
-        return primaryKeys == null ? switchToSortThenFilter(softLimit) : CloseableIterator.emptyIterator();
+        return primaryKeys == null ? switchToSortThenFilter(sortThenFilterSoftLimit) : CloseableIterator.emptyIterator();
     }
 
     /**
@@ -933,15 +936,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Runs the ordered ANN search instead of sorting the keys produced by the WHERE clause, when these are too many
      * to be kept in memory. The rows are post-filtered with the whole WHERE clause.
      */
-    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(int softLimit)
+    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(IntUnaryOperator softLimit)
     {
-        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter",
-                            CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt());
+        int maxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
+        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter", maxKeys);
         Plan.KeysSort keysSort = optimizedPlan.firstNodeOfType(Plan.KeysSort.class);
         optimizedPlan = (Plan.RowsIteration) optimizedPlan.replaceNode(keysSort.id, keysSort.sortThenFilterScan());
         queryContext.recordQueryPlan(originalPlan, optimizedPlan);
         queryContext.checkpoint();
-        return getTopKRows((Expression) null, softLimit);
+        return getTopKRows((Expression) null, softLimit.applyAsInt(maxKeys));
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
