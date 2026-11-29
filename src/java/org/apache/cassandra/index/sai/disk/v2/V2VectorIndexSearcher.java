@@ -558,7 +558,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     // we find one at least as large as the ceiling key
                     if (preferSeqScanToBsearch)
                     {
-                        int keysToSkip = 1; // We already know that the PK at index i is not equal to the ceiling PK.
+                        int keysToSkip = 1; // The PK at index i isn't in this sstable, so it isn't the ceiling row.
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {

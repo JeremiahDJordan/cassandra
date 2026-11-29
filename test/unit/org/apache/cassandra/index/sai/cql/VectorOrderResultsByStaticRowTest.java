@@ -60,4 +60,33 @@ public class VectorOrderResultsByStaticRowTest extends SAITester
         flush();
         assertRowsIgnoringOrder(execute(QUERY), row(3, 3, 2), row(4, 0, 5));
     }
+
+    @Test
+    public void testRowsAlternatingBetweenSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, st int static, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        disableCompaction();
+
+        // the key of each row of the second sstable is missing from the first, where its ceiling is the static row of
+        // the next partition, which compares equal to both keys of that partition; after ten such keys they are
+        // skipped by a sequential scan instead of a binary search
+        Object[][] rows = new Object[40][];
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, st, vec) VALUES (?, 0, 1, [?, 1])", pk, (float) pk);
+            rows[2 * pk] = row(pk, 0);
+        }
+        flush();
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, vec) VALUES (?, 1, [?, 1])", pk, (float) pk);
+            rows[2 * pk + 1] = row(pk, 1);
+        }
+        flush();
+
+        assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000 " +
+                                        "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}"), rows);
+    }
 }
