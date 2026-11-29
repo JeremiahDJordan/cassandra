@@ -116,6 +116,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * SAI indexes on frozen values and map entries find decimals and varints written with another serialization (CASSANDRA-XXXXX)
  * SAI indexes on varints find values written with redundant sign bytes (CASSANDRA-XXXXX)
  * Fix IllegalStateException "complete already" when a repair prepare message times out or is answered after the prepare phase has failed (CASSANDRA-XXXXX)
  * Reject GRANT and REVOKE on a function that does not exist with an invalid request instead of an AssertionError (CASSANDRA-XXXXX)
