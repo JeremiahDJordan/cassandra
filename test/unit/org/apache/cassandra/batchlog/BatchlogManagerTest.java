@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.batchlog;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -48,10 +51,13 @@ import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -77,6 +83,7 @@ public class BatchlogManagerTest extends CassandraTestBase
     private static final String CF_STANDARD3 = "Standard3";
     private static final String CF_STANDARD4 = "Standard4";
     private static final String CF_STANDARD5 = "Standard5";
+    private static final String DROPPED_BEFORE_DECODE = "DroppedBeforeDecode";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -265,6 +272,55 @@ public class BatchlogManagerTest extends CassandraTestBase
             assertEquals("name" + i, result.one().getString("name"));
             assertEquals("val" + i, result.one().getString("val"));
         }
+    }
+
+    @Test
+    public void testReplaySkipsMutationOfTableDroppedBeforeDecode() throws Throwable
+    {
+        testReplaySkipsMutationOfTableDroppedBeforeDecode(MessagingService.current_version, 21);
+    }
+
+    @Test
+    public void testReplaySkipsMutationOfTableDroppedBeforeDecodeWithoutTableVersions() throws Throwable
+    {
+        testReplaySkipsMutationOfTableDroppedBeforeDecode(MessagingService.VERSION_50, 41);
+    }
+
+    private static void testReplaySkipsMutationOfTableDroppedBeforeDecode(int version, int key) throws Throwable
+    {
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        TableMetadata dropped = SchemaLoader.standardCFMD(KEYSPACE1, DROPPED_BEFORE_DECODE, 1, BytesType.instance).build();
+        SchemaTestUtil.announceNewTable(dropped);
+        dropped = Schema.instance.getTableMetadata(dropped.id);
+        TableMetadata live = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD4).metadata();
+        long now = FBUtilities.timestampMicros();
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout() - 1000;
+        Mutation twoTables = Mutation.merge(Arrays.asList(new RowUpdateBuilder(dropped, now, ByteBufferUtil.bytes(key)).clustering("name").add("val", "val").build(),
+                                                          new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(key)).clustering("name").add("val", "val").build()));
+        storeAtVersion(atUnixMillis(timestamp, 0), version, twoTables, new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(key + 2)).clustering("name").add("val", "val").build());
+        storeAtVersion(atUnixMillis(timestamp, 1), version, new RowUpdateBuilder(live, now, ByteBufferUtil.bytes(key + 1)).clustering("name").add("val", "val").build());
+        SchemaTestUtil.announceTableDrop(KEYSPACE1, DROPPED_BEFORE_DECODE);
+
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+        for (int k : new int[]{ key + 1, key + 2 })
+            assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = ?", KEYSPACE1, CF_STANDARD4), ByteBufferUtil.bytes(k)).size());
+    }
+
+    private static void storeAtVersion(TimeUUID id, int version, Mutation... mutations) throws IOException
+    {
+        List<ByteBuffer> serialized = new ArrayList<>(mutations.length);
+        for (Mutation mutation : mutations)
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                Mutation.serializer.serialize(mutation, out, version);
+                serialized.add(out.asNewBuffer());
+            }
+        }
+        executeInternal(String.format("INSERT INTO %s.%s (id, mutations, version) VALUES (?, ?, ?)", SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES),
+                        id, serialized, version);
     }
 
     @Test
