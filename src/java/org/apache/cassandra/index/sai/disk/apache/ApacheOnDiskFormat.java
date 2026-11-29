@@ -195,12 +195,15 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
 
     /**
      * Whether the min and max terms of an Apache index of the type compare with our query bounds. Not for reversed
-     * columns (Apache doesn't reverse inet, varint, decimal and bigint, CASSANDRA-20100) and decimals, whose terms are
-     * encoded differently.
+     * columns (Apache doesn't reverse inet, varint, decimal and bigint, CASSANDRA-20100), decimals, whose terms are
+     * encoded differently, and frozen values other than map entries, whose min and max terms Apache Cassandra 6.0
+     * orders by type and 5.0 by bytes (CASSANDRA-18492).
      */
     public static boolean canPruneByTermRange(AbstractType<?> type)
     {
-        return !type.isReversed() && !(type.unwrap() instanceof DecimalType);
+        return !type.isReversed()
+               && !(type.unwrap() instanceof DecimalType)
+               && (!TypeUtil.isFrozen(type) || TypeUtil.isComposite(type));
     }
 
     @Override
