@@ -38,6 +38,7 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.guardrails.Threshold;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.schema.*;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -201,6 +202,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                 return schema;
 
             throw ire("Index %s is a duplicate of existing index %s", index.name, equalIndex.name);
+        }
+
+        // SAI can't search the vectors that are the elements of a collection
+        if (guardRails == IndexGuardrails.SAI)
+        {
+            for (IndexTarget target : indexTargets)
+            {
+                ColumnMetadata column = table.getColumn(target.column);
+                if (StorageAttachedIndex.indexesVectorElements(column, target.type))
+                    throw ire("Cannot create %s() index on column %s, whose %s are vectors", target.type, column, target.type);
+            }
         }
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
