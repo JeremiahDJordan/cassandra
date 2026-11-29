@@ -20,7 +20,9 @@ package org.apache.cassandra.index.sai.view;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import com.google.common.base.MoreObjects;
 import org.slf4j.Logger;
@@ -54,9 +56,19 @@ public class RangeTermTree
         ByteBuffer minTerm = e.lower() == null ? min : e.lower().value.encoded;
         ByteBuffer maxTerm = e.upper() == null ? max : e.upper().value.encoded;
 
-        return rangeTree.search(Interval.create(new Term(minTerm, indexTermType),
-                                                new Term(maxTerm, indexTermType),
-                                                null));
+        List<SSTableIndex> indexes = rangeTree.search(Interval.create(new Term(minTerm, indexTermType),
+                                                                      new Term(maxTerm, indexTermType),
+                                                                      null));
+
+        // The min and max terms of indexes written by earlier versions are those of the values as written
+        ByteBuffer asWritten = e.asWrittenTerm();
+        if (asWritten != null)
+        {
+            Set<SSTableIndex> all = new LinkedHashSet<>(indexes);
+            all.addAll(rangeTree.search(new Term(asWritten, indexTermType)));
+            return new ArrayList<>(all);
+        }
+        return indexes;
     }
 
     static class Builder

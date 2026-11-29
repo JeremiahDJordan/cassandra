@@ -80,6 +80,16 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - SAI indexes on frozen values (tuples, UDTs and frozen collections, as columns or as collection elements) and on
+      map entries now find the values equal to the queried one whatever the serialization of the decimals and varints in
+      them, as filtering does: [2.5] finds [2.50], and m[1] = 2.5 finds {1: 2.50}. They hold such values in a canonical
+      form (that of 2.5 is 2.50, that of 100 is 1E+2). Indexes built by earlier versions hold the values as written:
+      queries still find in them the values written as the query value or in its canonical form, and can miss those
+      written another way until the SSTables are compacted or, once every node runs this version, the index is rebuilt
+      with nodetool rebuild_index. Earlier versions, including after a downgrade, don't find the values whose canonical
+      form differs from the query value in indexes built by this version. The canonical form can be larger than the
+      value as written, which is what the coordinator checks against the SAI term size guardrails, so a value just below
+      the failure threshold can be left out of the index. (CASSANDRA-XXXXX)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       5.0.10 or later. Earlier versions do not recognize the option. When one of them coordinates a schema change
       that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table

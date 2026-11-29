@@ -107,7 +107,8 @@ public class IndexTermType
         COLLECTION,
         NON_FROZEN_COLLECTION,
         COMPOSITE,
-        COMPOSITE_PARTITION
+        COMPOSITE_PARTITION,
+        NON_UNIQUE_SERIALIZATION
     }
 
     private final ColumnMetadata columnMetadata;
@@ -515,9 +516,6 @@ public class IndexTermType
         // Expression, so it is correct to compare with the base/unwrapped type
         else if (isLong() || isBigDecimal() || isBigInteger())
             return indexType.unwrap().compare(requestedValue, columnValue);
-        // Override comparisons for frozen collections and composite types (map entries)
-        else if (isComposite() || isFrozen())
-            return FastByteOperations.compareUnsigned(requestedValue, columnValue);
 
         // Reversed types are treated as such by Expression here, so we cannot blindly compare with the unwrapped type.
         // In the future, we might consider simplifying things to have SAI ignore reversed types altogether, but this
@@ -581,6 +579,8 @@ public class IndexTermType
             return encodeBigInteger(value);
         else if (isBigDecimal())
             return encodeDecimal(value);
+        else if (hasNonUniqueSerialization())
+            return isComposite() ? canonicalizeComponents(value) : canonicalize(value, indexType);
         return value;
     }
 
@@ -719,6 +719,11 @@ public class IndexTermType
         if (reversed)
             capabilities.add(Capability.REVERSED);
 
+        if ((capabilities.contains(Capability.FROZEN) || capabilities.contains(Capability.COMPOSITE))
+            && !capabilities.contains(Capability.VECTOR)
+            && hasNonUniqueSerialization(indexType))
+            capabilities.add(Capability.NON_UNIQUE_SERIALIZATION);
+
         return capabilities;
     }
 
@@ -823,6 +828,89 @@ public class IndexTermType
     private boolean isLong()
     {
         return capabilities.contains(Capability.LONG);
+    }
+
+    /**
+     * Returns <code>true</code> if the index type is a frozen or composite type whose equal values can have different
+     * serializations, so that their terms are in canonical form (see {@link #canonicalize(ByteBuffer, AbstractType)}).
+     */
+    public boolean hasNonUniqueSerialization()
+    {
+        return capabilities.contains(Capability.NON_UNIQUE_SERIALIZATION);
+    }
+
+    /**
+     * Whether equal values of the given type can have different serializations: decimals (2.5 and 2.50 differ by their
+     * scale), varints (0x0001 and 0x01), and the tuples, UDTs, collections and composites that contain them.
+     */
+    private static boolean hasNonUniqueSerialization(AbstractType<?> type)
+    {
+        type = type.unwrap();
+        if (type instanceof DecimalType || type instanceof IntegerType)
+            return true;
+        for (AbstractType<?> subType : type.subTypes())
+        {
+            if (hasNonUniqueSerialization(subType))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Returns the canonical serialization of the given value: the one its byte-comparable form decodes to, which is
+     * the same for all the values equal to it (2.5, 2.50 and 2.500 give 2.50, and (2.5, 1) gives (2.50, 1)). A value
+     * that isn't valid for the type, or whose canonical form isn't, is returned as it is.
+     */
+    private static ByteBuffer canonicalize(ByteBuffer value, AbstractType<?> type)
+    {
+        type = type.unwrap();
+        try
+        {
+            type.validate(value);
+            ByteSource bytes = type.asComparableBytes(value, ByteComparable.Version.OSS50);
+            if (bytes == null)
+                return value;
+            ByteBuffer canonical = type.fromComparableBytes(ByteSource.peekable(bytes), ByteComparable.Version.OSS50);
+            if (canonical.equals(value))
+                return value;
+            // An empty element, such as blobAsDecimal(0x), has the byte-comparable form of a null, which a collection
+            // can't hold.
+            type.validate(canonical);
+            return canonical;
+        }
+        catch (RuntimeException e)
+        {
+            // Indexing and searching must not fail on a value the index type can't read, such as a UDT value with the
+            // fields an ALTER TYPE added after the index was created.
+            return value;
+        }
+    }
+
+    /**
+     * Returns the map entry with its key and value in canonical form, or as it is if it can't be read or rebuilt with
+     * them, such as a key or value too large for a {@link CompositeType} component.
+     */
+    private ByteBuffer canonicalizeComponents(ByteBuffer value)
+    {
+        CompositeType type = (CompositeType) indexType;
+        try
+        {
+            ByteBuffer[] components = type.split(value);
+            boolean changed = false;
+            for (int i = 0; i < components.length; i++)
+            {
+                if (!hasNonUniqueSerialization(type.types.get(i)))
+                    continue;
+                ByteBuffer canonical = canonicalize(components[i], type.types.get(i));
+                changed |= canonical != components[i];
+                components[i] = canonical;
+            }
+            return changed ? CompositeType.build(ByteBufferAccessor.instance, components) : value;
+        }
+        catch (RuntimeException e)
+        {
+            return value;
+        }
     }
 
     /**
