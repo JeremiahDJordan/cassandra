@@ -134,24 +134,57 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         }
     }
 
-    static final void addIntersections(EndpointsForToken.Builder replicasToAdd,
-                                       NavigableMap<Range<Token>, EndpointsForRange.Builder> smallerMap,
-                                       NavigableMap<Range<Token>, EndpointsForRange.Builder> biggerMap)
+    static final List<Replica> addIntersections(EndpointsForToken.Builder replicasToAdd,
+                                                NavigableMap<Range<Token>, EndpointsForRange.Builder> smallerMap,
+                                                NavigableMap<Range<Token>, EndpointsForRange.Builder> biggerMap)
     {
+        List<Replica> transientReplicas = null;
         // find the intersection of two sets
         for (Range<Token> range : smallerMap.keySet())
         {
             EndpointsForRange.Builder replicas = biggerMap.get(range);
             if (replicas != null)
             {
-                replicasToAdd.addAll(replicas);
+                transientReplicas = addFullReplicas(replicasToAdd, transientReplicas, replicas);
             }
         }
+        return transientReplicas;
+    }
+
+    /**
+     * Adds the full replicas to the builder and returns the transient ones, appended to the given list or to a new one
+     * if it is null.
+     */
+    private static List<Replica> addFullReplicas(EndpointsForToken.Builder replicasToAdd,
+                                                 List<Replica> transientReplicas,
+                                                 EndpointsForRange.Builder replicas)
+    {
+        for (int i = 0; i < replicas.size(); i++)
+        {
+            Replica replica = replicas.get(i);
+            if (replica.isFull())
+            {
+                replicasToAdd.add(replica, Conflict.ALL);
+            }
+            else
+            {
+                if (transientReplicas == null)
+                    transientReplicas = new ArrayList<>();
+                transientReplicas.add(replica);
+            }
+        }
+        return transientReplicas;
     }
 
     public EndpointsForToken pendingEndpointsFor(Token token)
     {
+        if (ascendingMap.isEmpty() && ascendingMapForWrapAround.isEmpty())
+            return EndpointsForToken.empty(token);
+
+        // an endpoint can be pending for several ranges that contain the token: keep one replica of it,
+        // full over transient
         EndpointsForToken.Builder replicas = EndpointsForToken.builder(token);
+        List<Replica> transientReplicas;
 
         Range<Token> searchRange = new Range<>(token, token);
 
@@ -162,11 +195,11 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         // add intersections of two maps
         if (ascendingTailMap.size() < descendingTailMap.size())
         {
-            addIntersections(replicas, ascendingTailMap, descendingTailMap);
+            transientReplicas = addIntersections(replicas, ascendingTailMap, descendingTailMap);
         }
         else
         {
-            addIntersections(replicas, descendingTailMap, ascendingTailMap);
+            transientReplicas = addIntersections(replicas, descendingTailMap, ascendingTailMap);
         }
 
         // search for wrap-around sets
@@ -176,13 +209,15 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         // add them since they are all necessary.
         for (Map.Entry<Range<Token>, EndpointsForRange.Builder> entry : ascendingTailMap.entrySet())
         {
-            replicas.addAll(entry.getValue());
+            transientReplicas = addFullReplicas(replicas, transientReplicas, entry.getValue());
         }
         for (Map.Entry<Range<Token>, EndpointsForRange.Builder> entry : descendingTailMap.entrySet())
         {
-            replicas.addAll(entry.getValue());
+            transientReplicas = addFullReplicas(replicas, transientReplicas, entry.getValue());
         }
 
+        if (transientReplicas != null)
+            replicas.addAll(transientReplicas, Conflict.ALL);
         return replicas.build();
     }
 
