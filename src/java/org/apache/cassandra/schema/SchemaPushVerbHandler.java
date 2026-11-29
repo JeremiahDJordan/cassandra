@@ -25,12 +25,15 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 
 /**
  * Called when node receives updated schema state from the schema migration coordinator node.
  * Such happens when user makes local schema migration on one of the nodes in the ring
  * (which is going to act as coordinator) and that node sends (pushes) it's updated schema state
- * (in form of mutations) to all the alive nodes in the cluster.
+ * (in form of mutations) to all the alive nodes in the cluster. Before the first epoch, the schema is applied as
+ * DataStax 5.0 applies it (see {@link GossipSchemaCoordinator}).
  * @deprecated See CEP-21
  */
 @Deprecated(since = "CEP-21")
@@ -42,6 +45,9 @@ public final class SchemaPushVerbHandler implements IVerbHandler<Collection<Muta
 
     public void doVerb(final Message<Collection<Mutation>> message)
     {
-        logger.warn("Ignoring schema push request from {}, please upgrade", message.from());
+        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+            GossipSchemaCoordinator.instance().applyPushed(message.from(), message.payload);
+        else
+            logger.warn("Ignoring schema push request from {}, please upgrade", message.from());
     }
 }

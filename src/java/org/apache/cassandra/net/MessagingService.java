@@ -451,7 +451,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return versionOrdinalMap.containsKey(version);
     }
 
-    private static boolean isDataStax(int version)
+    /**
+     * Whether the given messaging version is spoken by DataStax nodes: {@link #VERSION_DS_10} or a later DataStax
+     * version, not {@link #VERSION_DSE_68}.
+     */
+    public static boolean isDataStax(int version)
     {
         return version >= VERSION_DS_10 && version != VERSION_DSE_68;
     }

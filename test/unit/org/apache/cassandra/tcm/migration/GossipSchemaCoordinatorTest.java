@@ -1,0 +1,957 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.tcm.migration;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+import com.google.common.util.concurrent.Uninterruptibles;
+
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessageDelivery;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.MockMessagingService;
+import org.apache.cassandra.net.MockMessagingSpy;
+import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Indexes;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
+import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
+import org.apache.cassandra.tcm.CMSMembership;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Commit;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.StubClusterMetadataService;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.listeners.PlacementsChangeListener;
+import org.apache.cassandra.tcm.listeners.SchemaListener;
+import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.ownership.DataPlacements;
+import org.apache.cassandra.tcm.ownership.TokenMap;
+import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.tcm.sequences.InProgressSequences;
+import org.apache.cassandra.tcm.sequences.LockedRanges;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.Future;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.MIGRATION_DELAY;
+import static org.apache.cassandra.net.MockMessagingService.all;
+import static org.apache.cassandra.net.MockMessagingService.to;
+import static org.apache.cassandra.net.MockMessagingService.verb;
+import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
+import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Schema changes of a node before its first epoch: local changes and changes from peers are written to the schema
+ * tables and published all or nothing, local changes are pushed to the peers this node exchanges schema with, and a
+ * DataStax 5.0 peer whose schema version still differs after a pull gets the whole schema pushed.
+ */
+public class GossipSchemaCoordinatorTest
+{
+    private static final String KEYSPACE = "gossip_mode_schema";
+    private static final String TABLE = "t";
+    private static final long LOCAL_TOKEN = 0;
+
+    private static VersionedValue.VersionedValueFactory vvf;
+    private static final Map<InetAddressAndPort, EndpointState> states = new ConcurrentHashMap<>();
+    private static final AtomicBoolean fenced = new AtomicBoolean();
+    private static GossipMetadataPublisher publisher;
+    private static GossipSchemaCoordinator coordinator;
+    private static InetAddressAndPort datastax50;
+    private static InetAddressAndPort datastax60;
+    private static InetAddressAndPort apache50;
+
+    @BeforeClass
+    public static void setUpClass() throws Exception
+    {
+        ServerTestUtils.daemonInitialization();
+        StorageService.instance.setPartitionerUnsafe(Murmur3Partitioner.instance);
+        ServerTestUtils.prepareServer();
+        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+        MIGRATION_DELAY.setInt(0);
+
+        vvf = new VersionedValue.VersionedValueFactory(Murmur3Partitioner.instance);
+        states.put(FBUtilities.getBroadcastAddressAndPort(), normalState(new UUID(0, 1), LOCAL_TOKEN));
+        datastax50 = peer("127.0.0.2", MessagingService.VERSION_DS_20, 1);
+        datastax60 = peer("127.0.0.3", MessagingService.VERSION_DS_30, 2);
+        apache50 = peer("127.0.0.4", MessagingService.VERSION_50, 3);
+
+        // the node in gossip mode, as it starts, with the listeners that follow it
+        DistributedSchema schema = DistributedSchema.fromSystemTables();
+        LocalLog log = LocalLog.logSpec()
+                               .withInitialState(new ClusterMetadata(Epoch.UPGRADE_STARTUP,
+                                                                     Murmur3Partitioner.instance,
+                                                                     schema,
+                                                                     Directory.EMPTY,
+                                                                     new TokenMap(Murmur3Partitioner.instance),
+                                                                     DataPlacements.empty(),
+                                                                     AccordNodeInfos.EMPTY,
+                                                                     LockedRanges.EMPTY,
+                                                                     InProgressSequences.EMPTY,
+                                                                     ConsensusMigrationState.EMPTY,
+                                                                     Collections.emptyMap(),
+                                                                     CMSMembership.EMPTY))
+                               .withPreviousState(ClusterMetadata.current())
+                               .withListener(new SchemaListener(true))
+                               .withListener(new PlacementsChangeListener())
+                               .createLog();
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(new ClusterMetadataService(new UniformRangePlacement(),
+                                                                      MetadataSnapshots.NO_OP,
+                                                                      log,
+                                                                      new AtomicLongBackedProcessor(log, true),
+                                                                      Commit.Replicator.NO_OP,
+                                                                      false));
+        log.readyUnchecked();
+        log.unsafeSetCommittedFromGossip(GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, schema));
+        publisher = new GossipMetadataPublisher(() -> log, () -> states, endpoint -> false, fenced::get);
+        coordinator = new GossipSchemaCoordinator(MessagingService.instance(), () -> publisher, 3);
+    }
+
+    @After
+    public void tearDown() throws Exception
+    {
+        fenced.set(false);
+        // pushes and pulls a test queued are sent before the next test
+        Stage.MIGRATION.submit(() -> {}).get(30, TimeUnit.SECONDS);
+        publisher.runBlocking(p -> null);
+        MockMessagingService.cleanup();
+    }
+
+    @Test
+    public void testLocalChange() throws Exception
+    {
+        MockMessagingSpy toDataStax50 = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax50))).dontReply();
+        MockMessagingSpy toDataStax60 = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax60))).dontReply();
+        MockMessagingSpy toApache50 = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(apache50))).dontReply();
+        TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "created").build();
+
+        ClusterMetadata published = submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table)));
+
+        assertSame(published, ClusterMetadata.current());
+        assertEquals(Epoch.UPGRADE_GOSSIP, published.epoch);
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), published.schema.getVersion());
+        assertEquals(Epoch.UPGRADE_GOSSIP, published.schema.getTableMetadata(KEYSPACE, "created").epoch);
+        assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("created"));
+        assertNotNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("created"));
+
+        for (MockMessagingSpy pushes : new MockMessagingSpy[]{ toDataStax50, toDataStax60 })
+        {
+            @SuppressWarnings("unchecked")
+            Collection<Mutation> mutations = (Collection<Mutation>) pushes.captureMessageOut().get(10, TimeUnit.SECONDS).payload;
+            assertEquals(SchemaKeyspace.affectedKeyspaces(mutations), Collections.singleton(KEYSPACE));
+        }
+        assertThat(toApache50.interceptNoMsg(200, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    public void testInvalidChangeFromPeerChangesNothing()
+    {
+        ClusterMetadata before = ClusterMetadata.current();
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        TableMetadata table = before.schema.getTableMetadata(KEYSPACE, TABLE);
+        TableMetadata created = SchemaLoader.standardCFMD(KEYSPACE, "from_peer").build();
+
+        // a new table and an incompatible change of a column type
+        TableMetadata incompatible = withValueType(table, Int32Type.instance);
+        assertThatThrownBy(() -> coordinator.applyMutations(peerChange(before, created, incompatible), false)).isInstanceOf(ConfigurationException.class);
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+        assertNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("from_peer"));
+
+        TableMetadata compatible = table.unbuild().addRegularColumn("added", UTF8Type.instance).build();
+        ClusterMetadata published = coordinator.applyMutations(peerChange(before, created, compatible), false);
+        assertSame(published, ClusterMetadata.current());
+        assertNotNull(published.schema.getTableMetadata(KEYSPACE, "from_peer"));
+        assertNotNull(published.schema.getTableMetadata(KEYSPACE, TABLE).getColumn(UTF8Type.instance.decompose("added")));
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), published.schema.getVersion());
+    }
+
+    @Test
+    public void testPeerChangeThatFailsNotPulledAgain() throws Exception
+    {
+        ClusterMetadata before = ClusterMetadata.current();
+        TableMetadata table = before.schema.getTableMetadata(KEYSPACE, TABLE);
+        TableMetadata created = SchemaLoader.standardCFMD(KEYSPACE, "pulled").build();
+        Collection<Mutation> invalid = peerChange(before, created, withValueType(table, Int32Type.instance));
+        Collection<Mutation> valid = peerChange(before, created, table);
+
+        MockMessagingSpy pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> request.responseWith(invalid));
+        UUID invalidVersion = UUID.randomUUID();
+        coordinator.reportEndpointVersion(datastax60, invalidVersion).get(10, TimeUnit.SECONDS);
+        pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
+        assertSame(before, awaitPull(before));
+        coordinator.pullUnreceivedSchemaVersions();
+        assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+        assertSame(before, ClusterMetadata.current());
+
+        MockMessagingService.cleanup();
+        pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> request.responseWith(valid));
+        coordinator.reportEndpointVersion(datastax60, UUID.randomUUID()).get(10, TimeUnit.SECONDS);
+        pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
+        assertNotNull(awaitPull(before).schema.getTableMetadata(KEYSPACE, "pulled"));
+    }
+
+    @Test
+    public void testQueuedChangesUseCurrentSchema() throws Exception
+    {
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        publisher.submit(p -> {
+            held.countDown();
+            Uninterruptibles.awaitUninterruptibly(release);
+            return null;
+        });
+        held.await();
+
+        List<Thread> threads = new ArrayList<>();
+        List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+        for (String column : new String[]{ "first", "second" })
+        {
+            Thread thread = new Thread(() -> {
+                try
+                {
+                    submit(metadata -> {
+                        TableMetadata table = metadata.schema.getTableMetadata(KEYSPACE, TABLE);
+                        return metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table.unbuild().addRegularColumn(column, UTF8Type.instance).build()));
+                    });
+                }
+                catch (Throwable t)
+                {
+                    failures.add(t);
+                }
+            });
+            thread.start();
+            threads.add(thread);
+        }
+        // both changes wait for the publisher
+        FBUtilities.sleepQuietly(500);
+        release.countDown();
+        for (Thread thread : threads)
+            thread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(failures).isEmpty();
+
+        for (TableMetadata table : new TableMetadata[]{ ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, TABLE),
+                                                        SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable(TABLE) })
+        {
+            assertNotNull(table.getColumn(UTF8Type.instance.decompose("first")));
+            assertNotNull(table.getColumn(UTF8Type.instance.decompose("second")));
+        }
+    }
+
+    @Test
+    public void testFencedChangeWaits() throws Exception
+    {
+        TableMetadata waiting = SchemaLoader.standardCFMD(KEYSPACE, "waiting").build();
+        fenced.set(true);
+        List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+        Thread thread = new Thread(() -> {
+            try
+            {
+                submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, waiting)));
+            }
+            catch (Throwable t)
+            {
+                failures.add(t);
+            }
+        });
+        thread.start();
+        FBUtilities.sleepQuietly(500);
+        assertTrue(thread.isAlive());
+        assertNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "waiting"));
+        fenced.set(false);
+        thread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(failures).isEmpty();
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "waiting"));
+
+        long timeout = DatabaseDescriptor.getRpcTimeout(TimeUnit.MILLISECONDS);
+        DatabaseDescriptor.setRpcTimeout(500);
+        fenced.set(true);
+        try
+        {
+            TableMetadata refused = SchemaLoader.standardCFMD(KEYSPACE, "refused").build();
+            assertThatThrownBy(() -> submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, refused))))
+            .isInstanceOf(OverloadedException.class);
+            assertNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("refused"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setRpcTimeout(timeout);
+        }
+    }
+
+    @Test
+    public void testWholeSchemaPushedToDataStax50Peer() throws Exception
+    {
+        UntypedResultSet written = QueryProcessor.executeInternal(String.format("SELECT writetime(durable_writes) AS ts FROM %s.%s WHERE keyspace_name = ?",
+                                                                                SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES),
+                                                                  KEYSPACE);
+        long timestamp = written.one().getLong("ts");
+
+        MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax50))).respond((request, to) -> request.responseWith(Collections.<Mutation>emptyList()));
+        MockMessagingSpy pushes = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax50))).dontReply();
+        coordinator.reportEndpointVersion(datastax50, UUID.randomUUID()).get(10, TimeUnit.SECONDS);
+
+        @SuppressWarnings("unchecked")
+        Collection<Mutation> mutations = (Collection<Mutation>) pushes.captureMessageOut().get(10, TimeUnit.SECONDS).payload;
+        assertEquals(SchemaKeyspace.convertSchemaToMutations().size(), mutations.size());
+        Mutation keyspace = null;
+        for (Mutation mutation : mutations)
+        {
+            String name = UTF8Type.instance.compose(mutation.key().getKey());
+            assertThat(name).isNotEqualTo(SchemaConstants.METADATA_KEYSPACE_NAME);
+            if (name.equals(KEYSPACE))
+                keyspace = mutation;
+        }
+        assertNotNull(keyspace);
+        PartitionUpdate keyspaceRow = keyspace.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.KEYSPACES));
+        assertEquals(timestamp, keyspaceRow.maxTimestamp());
+    }
+
+    @Test
+    public void testResetLocalSchema() throws Exception
+    {
+        Collection<Mutation> peerSchema = SchemaKeyspace.convertSchemaToMutations();
+        UUID peerVersion = SchemaKeyspace.calculateSchemaDigest();
+        TableMetadata localOnly = SchemaLoader.standardCFMD(KEYSPACE, "local_only").build();
+        submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, localOnly)));
+        for (InetAddressAndPort peer : new InetAddressAndPort[]{ datastax50, datastax60 })
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA, vvf.schema(peerVersion)));
+
+        // a peer schema that can't be applied fails the reset and changes nothing
+        ClusterMetadata before = ClusterMetadata.current();
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        TableMetadata table = before.schema.getTableMetadata(KEYSPACE, TABLE);
+        Collection<Mutation> invalid = new ArrayList<>(peerSchema);
+        invalid.addAll(peerChange(before, SchemaLoader.standardCFMD(KEYSPACE, "reset").build(), withValueType(table, Int32Type.instance)));
+        MockMessagingService.when(verb(SCHEMA_PULL_REQ)).respond((request, to) -> request.responseWith(invalid));
+        Future<Void> failed = coordinator.requestReset();
+        assertThatThrownBy(() -> failed.get(10, TimeUnit.SECONDS)).hasRootCauseInstanceOf(ConfigurationException.class);
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+
+        // the peer's schema replaces this node's
+        MockMessagingService.cleanup();
+        MockMessagingService.when(verb(SCHEMA_PULL_REQ)).respond((request, to) -> request.responseWith(peerSchema));
+        coordinator.requestReset().get(10, TimeUnit.SECONDS);
+        assertEquals(peerVersion, SchemaKeyspace.calculateSchemaDigest());
+        assertEquals(peerVersion, ClusterMetadata.current().schema.getVersion());
+        assertNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "local_only"));
+    }
+
+    @Test
+    public void testResetGivenUpWithoutSchemaFromPeers() throws Exception
+    {
+        for (InetAddressAndPort peer : new InetAddressAndPort[]{ datastax50, datastax60 })
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID())));
+        MockMessagingService.when(verb(SCHEMA_PULL_REQ)).dontReply();
+        assertThatThrownBy(() -> coordinator.resetLocalSchema(500)).hasMessageContaining("no schema received");
+
+        // the node takes pushes and answers pulls with its schema again
+        assertThat(coordinator.schemaMutations()).isNotEmpty();
+        KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE);
+        KeyspaceMetadata withTable = keyspace.withSwapped(keyspace.tables.with(SchemaLoader.standardCFMD(KEYSPACE, "pushed_after_reset").build()));
+        coordinator.applyPushed(datastax60, SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(withTable)), FBUtilities.timestampMicros()));
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "pushed_after_reset"));
+    }
+
+    @Test
+    public void testPullResponsesDuringReset() throws Exception
+    {
+        for (Delivery delivery : Delivery.values())
+        {
+            ClusterMetadata base = ClusterMetadata.current();
+            Collection<Mutation> schemaA = SchemaKeyspace.convertSchemaToMutations();
+            TableMetadata onlyB = SchemaLoader.standardCFMD(KEYSPACE, "only_b_" + delivery.ordinal()).build();
+            List<Mutation> schemaB = new ArrayList<>(schemaA);
+            schemaB.addAll(peerChange(base, onlyB, base.schema.getTableMetadata(KEYSPACE, TABLE)));
+            TableMetadata localOnly = SchemaLoader.standardCFMD(KEYSPACE, "reset_local_" + delivery.ordinal()).build();
+            submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, localOnly)));
+            Gossiper.runInGossipStageBlocking(() -> {
+                Gossiper.instance.injectApplicationState(datastax50, ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID()));
+                Gossiper.instance.injectApplicationState(datastax60, ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID()));
+            });
+
+            CountDownLatch respondedB = new CountDownLatch(1);
+            CountDownLatch completedA = new CountDownLatch(1);
+            CountDownLatch completed = new CountDownLatch(2);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean claimed = new AtomicBoolean();
+            GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, completedA, completed, () -> {
+                // the response claiming the reset is held until the other response is in, when they arrive together
+                if (delivery == Delivery.MERGE_DURING_REPLACE && claimed.compareAndSet(false, true))
+                {
+                    Uninterruptibles.awaitUninterruptibly(respondedB, 10, TimeUnit.SECONDS);
+                    FBUtilities.sleepQuietly(500);
+                }
+                return publisher;
+            });
+            MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax50))).respond((request, to) -> request.responseWith(schemaA));
+            MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> {
+                if (delivery == Delivery.SEQUENTIAL)
+                    Uninterruptibles.awaitUninterruptibly(completedA, 10, TimeUnit.SECONDS);
+                else
+                    FBUtilities.sleepQuietly(300);
+                respondedB.countDown();
+                return request.responseWith(schemaB);
+            });
+            if (delivery == Delivery.APPLIED_TOGETHER)
+                holdPublisher(release);
+            try
+            {
+                Future<Void> reset = resetting.requestReset();
+                if (delivery == Delivery.APPLIED_TOGETHER)
+                {
+                    assertTrue(respondedB.await(10, TimeUnit.SECONDS));
+                    FBUtilities.sleepQuietly(500);
+                    release.countDown();
+                }
+                reset.get(20, TimeUnit.SECONDS);
+            }
+            finally
+            {
+                release.countDown();
+                // both callbacks have run, also when the test fails
+                assertTrue(completed.await(30, TimeUnit.SECONDS));
+            }
+
+            ClusterMetadata after = ClusterMetadata.current();
+            assertEquals(delivery.name(), SchemaKeyspace.calculateSchemaDigest(), after.schema.getVersion());
+            assertNull(delivery.name(), after.schema.getTableMetadata(KEYSPACE, localOnly.name));
+            assertNotNull(delivery.name(), after.schema.getTableMetadata(KEYSPACE, onlyB.name));
+            assertNotNull(delivery.name(), SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable(onlyB.name));
+            assertNull(delivery.name(), resetting.rejectedVersion(datastax50));
+            assertNull(delivery.name(), resetting.rejectedVersion(datastax60));
+            MockMessagingService.cleanup();
+        }
+    }
+
+    /** How the two responses of a reset reach the coordinator. */
+    private enum Delivery
+    {
+        // the other response arrives while the one replacing the schema is yet to be applied
+        MERGE_DURING_REPLACE,
+        // both are being applied together, behind a held publisher
+        APPLIED_TOGETHER,
+        // the other one arrives once the first has been handled
+        SEQUENTIAL
+    }
+
+    @Test
+    public void testResetWaitsForSchemaBeingApplied() throws Exception
+    {
+        Collection<Mutation> peerSchema = SchemaKeyspace.convertSchemaToMutations();
+        UUID peerVersion = SchemaKeyspace.calculateSchemaDigest();
+        TableMetadata localOnly = SchemaLoader.standardCFMD(KEYSPACE, "applying_local").build();
+        submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, localOnly)));
+        for (InetAddressAndPort peer : new InetAddressAndPort[]{ datastax50, datastax60 })
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID())));
+        MockMessagingService.when(verb(SCHEMA_PULL_REQ)).respond((request, to) -> request.responseWith(peerSchema));
+
+        // the response claiming the reset is applied behind a held task, past the caller's first wait
+        CountDownLatch claimed = new CountDownLatch(1);
+        CountDownLatch completed = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, new CountDownLatch(1), completed, () -> {
+            claimed.countDown();
+            return publisher;
+        });
+        holdPublisher(release);
+        List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+        Thread caller = new Thread(() -> {
+            try
+            {
+                resetting.resetLocalSchema(3000);
+            }
+            catch (Throwable t)
+            {
+                failures.add(t);
+            }
+        });
+        boolean waiting;
+        try
+        {
+            long start = System.nanoTime();
+            caller.start();
+            assertTrue(claimed.await(10, TimeUnit.SECONDS));
+            FBUtilities.sleepQuietly(3500 - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+            waiting = caller.isAlive();
+        }
+        finally
+        {
+            release.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(30));
+            assertTrue(completed.await(30, TimeUnit.SECONDS));
+        }
+        assertFalse(caller.isAlive());
+        assertTrue(waiting);
+        assertThat(failures).isEmpty();
+        assertEquals(peerVersion, ClusterMetadata.current().schema.getVersion());
+    }
+
+    @Test
+    public void testResetRefusedWithoutLiveNodes()
+    {
+        InetAddressAndPort[] peers = { datastax50, datastax60, apache50 };
+        Gossiper.runInGossipStageBlocking(() -> {
+            for (InetAddressAndPort peer : peers)
+                Gossiper.instance.markDead(peer, Gossiper.instance.getEndpointStateForEndpoint(peer));
+        });
+        try
+        {
+            long start = System.nanoTime();
+            assertThatThrownBy(() -> coordinator.resetLocalSchema(10000)).isInstanceOf(InvalidRequestException.class)
+                                                                          .hasMessageContaining("no other live nodes");
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(5000);
+            assertThat(coordinator.schemaMutations()).isNotEmpty();
+        }
+        finally
+        {
+            Gossiper.runInGossipStageBlocking(() -> {
+                for (InetAddressAndPort peer : peers)
+                    Gossiper.instance.realMarkAlive(peer, Gossiper.instance.getEndpointStateForEndpoint(peer));
+            });
+        }
+    }
+
+    @Test
+    public void testReloadLocalSchema()
+    {
+        KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE);
+        TableMetadata written = SchemaLoader.standardCFMD(KEYSPACE, "written").build();
+        KeyspaceMetadata after = keyspace.withSwapped(keyspace.tables.with(written));
+        SchemaKeyspace.applyChanges(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(after)), FBUtilities.timestampMicros()));
+        assertNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "written"));
+
+        coordinator.reloadLocalSchema();
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "written"));
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), ClusterMetadata.current().schema.getVersion());
+    }
+
+    @Test
+    public void testChangeFromPeerWithIndexThatCantBeLoaded()
+    {
+        ClusterMetadata before = ClusterMetadata.current();
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        KeyspaceMetadata keyspace = before.schema.getKeyspaceMetadata(KEYSPACE);
+        TableMetadata valid = SchemaLoader.standardCFMD(KEYSPACE, "peer_valid").build();
+        TableMetadata unknownIndex = withIndex(SchemaLoader.standardCFMD(KEYSPACE, "peer_indexed").build(),
+                                               Map.of("class_name", "org.apache.cassandra.index.NonexistentIndex", "target", "val"));
+        Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(keyspace.withSwapped(keyspace.tables.with(valid).with(unknownIndex)))),
+                                                                                     FBUtilities.timestampMicros());
+
+        assertThatThrownBy(() -> coordinator.applyMutations(mutations, false)).isInstanceOf(ConfigurationException.class);
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+        assertNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("peer_valid"));
+        for (ColumnFamilyStore store : Keyspace.open(KEYSPACE).getColumnFamilyStores())
+            assertThat(store.name).isNotIn("peer_valid", "peer_indexed");
+
+        // the same table in a keyspace the change creates
+        KeyspaceMetadata created = KeyspaceMetadata.create("peer_keyspace", KeyspaceParams.simple(1),
+                                                           Tables.of(withIndex(SchemaLoader.standardCFMD("peer_keyspace", "peer_indexed").build(),
+                                                                               Map.of("class_name", "org.apache.cassandra.index.NonexistentIndex", "target", "val"))));
+        Collection<Mutation> withKeyspace = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(created)), FBUtilities.timestampMicros());
+        assertThatThrownBy(() -> coordinator.applyMutations(withKeyspace, false)).isInstanceOf(ConfigurationException.class);
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+        assertNull(Schema.instance.getKeyspaceInstance("peer_keyspace"));
+
+        // an index class without the constructor creating the index uses
+        TableMetadata noConstructor = withIndex(SchemaLoader.standardCFMD(KEYSPACE, "peer_indexed").build(),
+                                                Map.of("class_name", NoConstructorIndex.class.getName(), "target", "val"));
+        Collection<Mutation> withNoConstructor = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(keyspace.withSwapped(keyspace.tables.with(valid).with(noConstructor)))),
+                                                                                            FBUtilities.timestampMicros());
+        assertThatThrownBy(() -> coordinator.applyMutations(withNoConstructor, false)).isInstanceOf(ConfigurationException.class)
+                                                                                       .hasMessageContaining("constructor");
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+
+        TableMetadata indexed = withIndex(SchemaLoader.standardCFMD(KEYSPACE, "peer_indexed").build(),
+                                          Map.of("class_name", StorageAttachedIndex.class.getName(), "target", "val"));
+        Collection<Mutation> corrected = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(keyspace.withSwapped(keyspace.tables.with(valid).with(indexed)))),
+                                                                                     FBUtilities.timestampMicros());
+        ClusterMetadata published = coordinator.applyMutations(corrected, false);
+        assertSame(published, ClusterMetadata.current());
+        assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("peer_valid"));
+        assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("peer_indexed"));
+        assertEquals(SchemaKeyspace.calculateSchemaDigest(), published.schema.getVersion());
+    }
+
+    @Test
+    public void testChangeFromPeerNextToIgnoredIndex()
+    {
+        boolean ignore = INDEX_UNKNOWN_IGNORE.getBoolean();
+        INDEX_UNKNOWN_IGNORE.setBoolean(true);
+        try
+        {
+            KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE);
+            TableMetadata legacy = withIndex(SchemaLoader.standardCFMD(KEYSPACE, "legacy_index").build(),
+                                             Map.of("class_name", "org.apache.cassandra.index.NonexistentIndex", "target", "val"));
+            KeyspaceMetadata withLegacy = keyspace.withSwapped(keyspace.tables.with(legacy));
+            SchemaKeyspace.applyChanges(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(withLegacy)), FBUtilities.timestampMicros()));
+            coordinator.reloadLocalSchema();
+            assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("legacy_index"));
+
+            KeyspaceMetadata withAdded = withLegacy.withSwapped(withLegacy.tables.with(SchemaLoader.standardCFMD(KEYSPACE, "next_to_legacy").build()));
+            coordinator.applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(withLegacy), Keyspaces.of(withAdded)), FBUtilities.timestampMicros()), false);
+            assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("next_to_legacy"));
+
+            // a peer's table with an index of an unknown class, which the installer replaces with a no-op index
+            TableMetadata unknownIndex = withIndex(SchemaLoader.standardCFMD(KEYSPACE, "unknown_index_ignored").build(),
+                                                   Map.of("class_name", "org.apache.cassandra.index.NonexistentIndex", "target", "val"));
+            KeyspaceMetadata withUnknown = withAdded.withSwapped(withAdded.tables.with(unknownIndex));
+            coordinator.applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(withAdded), Keyspaces.of(withUnknown)), FBUtilities.timestampMicros()), false);
+            assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("unknown_index_ignored"));
+        }
+        finally
+        {
+            INDEX_UNKNOWN_IGNORE.setBoolean(ignore);
+        }
+    }
+
+    @Test
+    public void testChangeFromPeerWithDatacentersThisNodeDoesNotKnow()
+    {
+        // a keyspace replicated to a datacenter this node hasn't seen yet
+        KeyspaceMetadata unseen = KeyspaceMetadata.create("unseen_dc", KeyspaceParams.nts("datacenter1", "1", "other_dc", "3"),
+                                                          Tables.of(SchemaLoader.standardCFMD("unseen_dc", "t").build()));
+        coordinator.applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(unseen)), FBUtilities.timestampMicros()), false);
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata("unseen_dc", "t"));
+
+        // a table added to a keyspace still replicated to a datacenter with no nodes left
+        KeyspaceMetadata removed = KeyspaceMetadata.create("removed_dc", KeyspaceParams.nts("datacenter1", "1", "removed_dc", "3"));
+        SchemaKeyspace.applyChanges(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(removed)), FBUtilities.timestampMicros()));
+        coordinator.reloadLocalSchema();
+        KeyspaceMetadata loaded = ClusterMetadata.current().schema.getKeyspaceMetadata("removed_dc");
+        KeyspaceMetadata withTable = loaded.withSwapped(loaded.tables.with(SchemaLoader.standardCFMD("removed_dc", "t").build()));
+        coordinator.applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(loaded), Keyspaces.of(withTable)), FBUtilities.timestampMicros()), false);
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata("removed_dc", "t"));
+    }
+
+    @Test
+    public void testDropFromPeerBeforeItsCreate()
+    {
+        long createTime = FBUtilities.timestampMicros();
+        KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE);
+        KeyspaceMetadata withTable = keyspace.withSwapped(keyspace.tables.with(SchemaLoader.standardCFMD(KEYSPACE, "dropped_first").build()));
+        Collection<Mutation> create = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(withTable)), createTime);
+        Collection<Mutation> drop = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(withTable), Keyspaces.of(keyspace)), createTime + 1);
+        // a later change of the keyspace, whose row shadows the keyspace rows of both
+        TableMetadata later = SchemaLoader.standardCFMD(KEYSPACE, "created_later").build();
+        submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, later)));
+
+        ClusterMetadata before = ClusterMetadata.current();
+        UUID digest = SchemaKeyspace.calculateSchemaDigest();
+        assertSame(before, coordinator.applyMutations(drop, false));
+        assertSame(before, ClusterMetadata.current());
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+
+        coordinator.applyMutations(create, false);
+        assertNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "dropped_first"));
+        assertNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("dropped_first"));
+        assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
+    }
+
+    @Test
+    public void testLostPushToDataStax50PeerRepeated() throws Exception
+    {
+        coordinator.reportEndpointVersion(datastax50, Schema.instance.getVersion()).get(10, TimeUnit.SECONDS);
+        MockMessagingSpy pushes = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax50))).dontReply();
+        TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "pushed_again").build();
+        submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table)));
+        // the change's push, which the peer doesn't get
+        pushes.captureMessageOut().get(10, TimeUnit.SECONDS);
+
+        for (int i = 0; i < 5; i++)
+            coordinator.checkPeers();
+        List<Message<?>> wholeSchema = pushes.captureMessageOut(3).get(10, TimeUnit.SECONDS);
+        assertEquals(SchemaKeyspace.convertSchemaToMutations().size(), ((Collection<?>) wholeSchema.get(0).payload).size());
+        assertThat(pushes.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    public void testNoPullOrPushOnceTheLogHasAnEpoch() throws Exception
+    {
+        coordinator.reportEndpointVersion(datastax50, Schema.instance.getVersion()).get(10, TimeUnit.SECONDS);
+        MockMessagingSpy pushes = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax50))).dontReply();
+        TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "behind_peer").build();
+        submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table)));
+        // the change's push
+        pushes.captureMessageOut().get(10, TimeUnit.SECONDS);
+
+        ClusterMetadataService service = ClusterMetadataService.unsetInstance();
+        try
+        {
+            StubClusterMetadataService initialized = StubClusterMetadataService.forTesting(service.metadata().forceEpoch(Epoch.EMPTY));
+            initialized.setMetadata(service.metadata().forceEpoch(Epoch.create(3)));
+            ClusterMetadataService.setInstance(initialized);
+            coordinator.checkPeers();
+            MockMessagingSpy pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).dontReply();
+            coordinator.reportEndpointVersion(datastax60, UUID.randomUUID()).get(10, TimeUnit.SECONDS);
+            assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+        }
+        finally
+        {
+            ClusterMetadataService.unsetInstance();
+            ClusterMetadataService.setInstance(service);
+        }
+        assertThat(pushes.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+
+        // the same check in gossip mode pushes the whole schema to the peer that is behind
+        coordinator.checkPeers();
+        pushes.captureMessageOut().get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testRouting()
+    {
+        ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance);
+        assertTrue(GossipSchemaCoordinator.routes(metadata.forceEpoch(Epoch.UPGRADE_GOSSIP)));
+        assertTrue(GossipSchemaCoordinator.routes(metadata.forceEpoch(Epoch.UPGRADE_STARTUP)));
+        assertFalse(Election.instance.isMigrating());
+        assertFalse(GossipSchemaCoordinator.routes(metadata.forceEpoch(Epoch.FIRST)));
+        assertFalse(GossipSchemaCoordinator.routes(metadata.forceEpoch(Epoch.EMPTY)));
+        assertFalse(GossipSchemaCoordinator.routes(metadata.forceEpoch(Epoch.create(2))));
+    }
+
+    /**
+     * A coordinator on the test's publisher, through {@code publisher}, whose pull callbacks count down
+     * {@code completed} once they have returned, and {@code completedFirst} for those of {@code first}.
+     */
+    private static GossipSchemaCoordinator coordinatorCounting(InetAddressAndPort first, CountDownLatch completedFirst, CountDownLatch completed,
+                                                               Supplier<GossipMetadataPublisher> publisher)
+    {
+        MessageDelivery messaging = (MessageDelivery) Proxy.newProxyInstance(MessageDelivery.class.getClassLoader(), new Class<?>[]{ MessageDelivery.class }, (proxy, method, args) -> {
+            if (method.getName().equals("sendWithCallback"))
+                args[2] = counting((InetAddressAndPort) args[1], (RequestCallback<?>) args[2], first, completedFirst, completed);
+            try
+            {
+                return method.invoke(MessagingService.instance(), args);
+            }
+            catch (InvocationTargetException e)
+            {
+                throw e.getCause();
+            }
+        });
+        return new GossipSchemaCoordinator(messaging, publisher, 3);
+    }
+
+    private static <T> RequestCallback<T> counting(InetAddressAndPort to, RequestCallback<T> callback, InetAddressAndPort first, CountDownLatch completedFirst, CountDownLatch completed)
+    {
+        Runnable done = () -> {
+            if (to.equals(first))
+                completedFirst.countDown();
+            completed.countDown();
+        };
+        return new RequestCallback<T>()
+        {
+            public void onResponse(Message<T> message)
+            {
+                try
+                {
+                    callback.onResponse(message);
+                }
+                finally
+                {
+                    done.run();
+                }
+            }
+
+            public void onFailure(InetAddressAndPort from, RequestFailure failure)
+            {
+                try
+                {
+                    callback.onFailure(from, failure);
+                }
+                finally
+                {
+                    done.run();
+                }
+            }
+
+            public boolean invokeOnFailure()
+            {
+                return callback.invokeOnFailure();
+            }
+        };
+    }
+
+    private static void holdPublisher(CountDownLatch release) throws InterruptedException
+    {
+        CountDownLatch held = new CountDownLatch(1);
+        publisher.submit(p -> {
+            held.countDown();
+            Uninterruptibles.awaitUninterruptibly(release);
+            return null;
+        });
+        held.await();
+    }
+
+    /** An index class without the constructor that creating an index uses. */
+    public static class NoConstructorIndex extends StubIndex
+    {
+        private NoConstructorIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+    }
+
+    private static ClusterMetadata awaitPull(ClusterMetadata before)
+    {
+        // a pull applies through the publisher, after which the publisher has no task queued from it
+        FBUtilities.sleepQuietly(200);
+        publisher.runBlocking(p -> null);
+        return ClusterMetadata.current();
+    }
+
+    private static TableMetadata withIndex(TableMetadata table, Map<String, String> options)
+    {
+        return table.unbuild().indexes(Indexes.of(IndexMetadata.fromSchemaMetadata(table.name + "_idx", IndexMetadata.Kind.CUSTOM, options))).build();
+    }
+
+    private static ClusterMetadata submit(Function<ClusterMetadata, Keyspaces> change)
+    {
+        SchemaTransformation transformation = new SchemaTransformation()
+        {
+            public Keyspaces apply(ClusterMetadata metadata)
+            {
+                return change.apply(metadata);
+            }
+
+            public boolean compatibleWith(ClusterMetadata metadata)
+            {
+                return true;
+            }
+        };
+        return coordinator.submit(transformation, t -> { throw new AssertionError("committed to the metadata log"); });
+    }
+
+    /** The table with its regular column of another type. */
+    private static TableMetadata withValueType(TableMetadata table, AbstractType<?> type)
+    {
+        return SchemaLoader.standardCFMD(KEYSPACE, TABLE, 1, AsciiType.instance, type).id(table.id).build();
+    }
+
+    private static KeyspaceMetadata withTable(ClusterMetadata metadata, TableMetadata table)
+    {
+        KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(KEYSPACE);
+        return keyspace.withSwapped(keyspace.tables.getNullable(table.name) != null ? keyspace.tables.withSwapped(table) : keyspace.tables.with(table));
+    }
+
+    /** The schema mutations of a peer that creates {@code created} and has {@code altered}. */
+    private static Collection<Mutation> peerChange(ClusterMetadata metadata, TableMetadata created, TableMetadata altered)
+    {
+        KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(KEYSPACE);
+        KeyspaceMetadata after = keyspace.withSwapped(keyspace.tables.with(created).withSwapped(altered));
+        return SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(after)), FBUtilities.timestampMicros());
+    }
+
+    /** A live ring member on the given messaging version. */
+    private static InetAddressAndPort peer(String address, int messagingVersion, int n) throws Exception
+    {
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
+        UUID hostId = new UUID(0, n + 1);
+        states.put(endpoint, normalState(hostId, LOCAL_TOKEN + n * 1_000_000_000L));
+        Gossiper.instance.initializeNodeUnsafe(endpoint, hostId, messagingVersion, 1);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.realMarkAlive(endpoint, Gossiper.instance.getEndpointStateForEndpoint(endpoint)));
+        MessagingService.instance().versions.set(endpoint, messagingVersion);
+        return endpoint;
+    }
+
+    private static EndpointState normalState(UUID hostId, long token)
+    {
+        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
+        Token t = new Murmur3Partitioner.LongToken(token);
+        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
+        state.addApplicationState(ApplicationState.DC, vvf.datacenter("datacenter1"));
+        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
+        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion());
+        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion());
+        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(t)));
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(Collections.singleton(t)));
+        return state;
+    }
+}

@@ -194,6 +194,25 @@ public class GossipMetadataPublisher
     }
 
     /**
+     * Runs {@code write} under the log's lock, as a publication runs its {@code beforePublish}, without publishing
+     * anything: for a change of what the metadata is derived from that doesn't change the metadata.
+     *
+     * @return false, without running it, if the log has enacted an epoch
+     * @throws FencedException if the publisher is frozen
+     */
+    public boolean writeWithoutPublishing(Runnable write)
+    {
+        checkOnPublisherThread();
+        if (frozen)
+            throw new FencedException("Cluster metadata changes wait while the metadata service is being initialized");
+
+        return log.get().publishFromGossip(current -> {
+            write.run();
+            return current;
+        }, () -> {}) != null;
+    }
+
+    /**
      * Whether a derivation may be about to publish endpoint states older than the current ones: a gossip change that
      * matches the committed metadata still needs a derivation then.
      */
