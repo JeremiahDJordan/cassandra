@@ -34,6 +34,7 @@ import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -354,5 +355,11 @@ public class ListType<T> extends CollectionType<List<T>>
         int idx = ByteBufferUtil.toInt(index);
         checkFalse(idx < 0, "Invalid negative list index %d", idx);
         return idx;
+    }
+
+    @Override
+    public boolean contains(ByteBuffer list, ByteBuffer element)
+    {
+        return CollectionSerializer.contains(getElementsType(), list, element, false, false);
     }
 }

@@ -37,7 +37,6 @@ import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.MultiElementType;
-import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.dht.IPartitioner;
@@ -382,20 +381,8 @@ public enum Operator
             if (leftOperand == null)
                 return false;
 
-            AbstractType<?> unwrapped = type.unwrap();
-            switch(((CollectionType<?>) unwrapped).kind)
-            {
-                case LIST:
-                    ListType<?> listType = (ListType<?>) unwrapped;
-                    return listType.compose(leftOperand).contains(listType.getElementsType().compose(rightOperand));
-                case SET:
-                    SetType<?> setType = (SetType<?>) unwrapped;
-                    return setType.compose(leftOperand).contains(setType.getElementsType().compose(rightOperand));
-                case MAP:
-                    MapType<?, ?> mapType = (MapType<?, ?>) unwrapped;
-                    return mapType.compose(leftOperand).containsValue(mapType.getValuesType().compose(rightOperand));
-            }
-            throw new AssertionError();
+            CollectionType<?> collectionType = (CollectionType<?>) type.unwrap();
+            return collectionType.contains(leftOperand, rightOperand);
         }
 
         @Override
@@ -436,7 +423,7 @@ public enum Operator
         {
             checkTrue(rightOperand != null, "Invalid comparison with null for operator \"%s\"", this);
             MapType<?, ?> mapType = (MapType<?, ?>) type.unwrap();
-            return leftOperand != null && mapType.compose(leftOperand).containsKey(mapType.getKeysType().compose(rightOperand));
+            return leftOperand != null && mapType.containsKey(leftOperand, rightOperand);
         }
 
         @Override

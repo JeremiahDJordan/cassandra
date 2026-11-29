@@ -1094,6 +1094,30 @@ public class FrozenCollectionsTest extends CQLTester
         );
     }
 
+    /**
+     * CONTAINS and CONTAINS KEY compare the elements of frozen collections with the element type, so 2.50 matches 2.5.
+     */
+    @Test
+    public void testContainsWithEqualDecimals() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k frozen<list<decimal>>, c frozen<map<decimal, decimal>>, l frozen<list<decimal>>, " +
+                    "s frozen<set<decimal>>, m frozen<map<decimal, decimal>>, t frozen<list<tuple<decimal>>>, i int, " +
+                    "PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (i) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, l, s, m, t, i) VALUES ([2.5], {2.5: 2.5}, [2.5], {2.5}, {2.5: 2.5}, [(2.5)], 0)");
+
+        beforeAndAfterFlush(() -> {
+            for (String restriction : Arrays.asList("k CONTAINS 2.50", "c CONTAINS 2.50", "c CONTAINS KEY 2.50",
+                                                    "l CONTAINS 2.50", "s CONTAINS 2.50", "m CONTAINS 2.50",
+                                                    "m CONTAINS KEY 2.50", "t CONTAINS (2.50)"))
+            {
+                assertRows(execute("SELECT i FROM %s WHERE " + restriction + " ALLOW FILTERING"), row(0));
+                assertRows(execute("SELECT i FROM %s WHERE i = 0 AND " + restriction + " ALLOW FILTERING"), row(0));
+                assertEmpty(execute("SELECT i FROM %s WHERE " + restriction.replace("CONTAINS", "NOT CONTAINS") + " ALLOW FILTERING"));
+            }
+        });
+    }
+
     @Test
     public void testFrozenListInMap() throws Throwable
     {
