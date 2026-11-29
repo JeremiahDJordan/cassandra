@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -30,16 +31,31 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.Throwables;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 public class RangeAwareSSTableWriterTest
 {
@@ -119,5 +135,47 @@ public class RangeAwareSSTableWriterTest
         Throwables.maybeFail(writer.commit(txn.commit(null)));
 
         assertEquals(1, writer.finished().size());
+    }
+
+    @Test
+    public void testAbortAfterFailedWriterSwitch() throws IOException
+    {
+        ColumnFamilyStore store = spy(cfs);
+        DecoratedKey[] keys = { Util.dk("key1"), Util.dk("key2") };
+        Arrays.sort(keys);
+        Directories.DataDirectory directory = store.getDirectories().getWriteableLocations()[0];
+        DiskBoundaries boundaries = new DiskBoundaries(store,
+                                                       new Directories.DataDirectory[]{ directory, directory },
+                                                       Arrays.asList(keys[0].getToken(), store.getPartitioner().getMaximumTokenForSplitting()),
+                                                       null,
+                                                       0);
+        doReturn(boundaries).when(store).getDiskBoundaries();
+        SSTableMultiWriter firstWriter = mock(SSTableMultiWriter.class);
+        RuntimeException failure = new RuntimeException("failed to create the writer");
+        doReturn(firstWriter).doThrow(failure).when(store).createSSTableMultiWriter(any(), anyLong(), anyLong(), any(), anyBoolean(), any(), anyInt(), any(), any());
+
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, store.metadata);
+        RangeAwareSSTableWriter writer = new RangeAwareSSTableWriter(store,
+                                                                     2,
+                                                                     0,
+                                                                     null,
+                                                                     false,
+                                                                     DatabaseDescriptor.getSelectedSSTableFormat(),
+                                                                     IntervalSet.empty(),
+                                                                     0,
+                                                                     0,
+                                                                     txn,
+                                                                     SerializationHeader.makeWithoutStats(store.metadata()));
+        writer.append(partition(store, keys[0]));
+        assertThatThrownBy(() -> writer.append(partition(store, keys[1]))).isSameAs(failure);
+
+        assertThat(writer.abort(null)).isNull();
+        verify(firstWriter).abort(any());
+        txn.abort();
+    }
+
+    private static UnfilteredRowIterator partition(ColumnFamilyStore cfs, DecoratedKey key)
+    {
+        return new RowUpdateBuilder(cfs.metadata(), 0, key.getKey()).clustering("c").add("val", "v").build().getPartitionUpdate(cfs.metadata()).unfilteredIterator();
     }
 }
