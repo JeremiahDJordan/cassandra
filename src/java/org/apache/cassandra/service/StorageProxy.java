@@ -2622,9 +2622,17 @@ public class StorageProxy implements StorageProxyMBean
 
             ReplicaPlan.ForWrite forWrite = ReplicaPlans.forForwardingCounterWrite(metadata, keyspace, tk,
                                                                                    clm -> ReplicaPlans.findCounterLeaderReplica(clm, cm.getKeyspaceName(), cm.key(), localDataCenter, cm.consistency()));
-            // Forward the actual update to the chosen leader replica
+            // Forward the actual update to the chosen leader replica. The plan lists all the replicas, so that a plan
+            // of a later epoch with another leader doesn't count as a ring change, but the leader is the only candidate.
             AbstractWriteResponseHandler<IMutation> responseHandler = new WriteResponseHandler<>(forWrite,
-                                                                                                 WriteType.COUNTER, null, requestTime);
+                                                                                                 WriteType.COUNTER, null, requestTime)
+            {
+                @Override
+                public int candidateReplicaCount()
+                {
+                    return replicaPlan.contacts().size();
+                }
+            };
 
             Tracing.trace("Enqueuing counter update to {}", replicas.left);
             Message message = Message.outWithFlag(Verb.COUNTER_MUTATION_REQ, cm, MessageFlag.CALL_BACK_ON_FAILURE);
