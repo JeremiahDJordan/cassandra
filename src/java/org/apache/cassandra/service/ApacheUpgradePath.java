@@ -52,9 +52,9 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
  * <p>
  * A node is on the path, refusing schema changes Apache doesn't accept and keeping off the features it doesn't have,
  * while it runs in CASSANDRA_5, or runs in UPGRADING after CASSANDRA_5 and a ring member runs Apache Cassandra 5.0 or
- * CASSANDRA_5 (messaging version 13 and a 5.x release) or has an unknown version. While it is on the path or a ring
- * member runs at 13, it computes its schema version over Apache's schema columns and writes none of the DataStax-only
- * ones, so that every node agrees on it.
+ * CASSANDRA_5 at messaging version 13 (see {@link #isApacheAt13}) or has an unknown version. While it is on the path
+ * or such a member runs, it computes its schema version over Apache's schema columns and writes none of the
+ * DataStax-only ones, so that every node agrees on it.
  * <p>
  * Each node records in {@link #FILE} of its metadata directory the last of CASSANDRA_4, HCD_1 and CASSANDRA_5 it
  * started in, keeps it in UPGRADING and removes it in NONE. It advertises its mode and that record in
@@ -121,10 +121,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     private volatile StorageCompatibilityMode lastCompatibilityMode;
     private volatile boolean recordChanged;
 
-    // whether a ring member runs at messaging version 13 with a 5.x release
+    // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13
     private volatile boolean apachePeer;
 
-    // whether a ring member runs at 13 with a 5.x release, or has an unknown version
+    // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at 13, or has an unknown version
     private volatile boolean apacheOrUnknownPeer;
 
     private ApacheUpgradePath()
@@ -133,7 +133,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     /**
      * Whether this node is on the path: it runs in CASSANDRA_5, or in UPGRADING after CASSANDRA_5 beside a ring member
-     * that runs at messaging version 13 with a 5.x release, or has an unknown version.
+     * that runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13, or has an unknown version.
      */
     public static boolean isActive()
     {
@@ -143,7 +143,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     /**
      * Whether this node computes its schema version over Apache's schema columns and writes none of the DataStax-only
-     * ones: it is on the path, or a ring member runs at messaging version 13 with a 5.x release.
+     * ones: it is on the path, or a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13.
      */
     public static boolean usesApacheSchemaColumns()
     {
@@ -165,13 +165,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         if (peer == null)
             return false;
 
+        if (version == MessagingService.VERSION_50)
+            return isApacheAt13(peer);
         Modes modes = Modes.parse(value(peer, GOSSIP_STATE));
-        if (version != MessagingService.VERSION_50)
-            return modes != null && UPGRADING.name().equals(modes.mode) && CASSANDRA_5.name().equals(modes.compat);
-        if (modes != null)
-            return CASSANDRA_5.name().equals(modes.mode);
-        String release = value(peer, ApplicationState.RELEASE_VERSION);
-        return release != null && release.startsWith(TARGET + '.');
+        return modes != null && UPGRADING.name().equals(modes.mode) && CASSANDRA_5.name().equals(modes.compat);
     }
 
     /**
@@ -209,7 +206,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     /**
      * Whether schema changes are checked against Apache Cassandra 5.0: this node is on the path, or a ring member runs
-     * at messaging version 13 with a 5.x release, whatever this node's mode.
+     * Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13, whatever this node's mode.
      */
     public static boolean checksSchemaChanges()
     {
@@ -295,7 +292,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * Checks the nodes seen in the shadow round of a starting node in CASSANDRA_5, apart from those that have left or
      * been removed. It doesn't start beside a peer above messaging version 13 that doesn't run in UPGRADING after
      * CASSANDRA_5, beside a peer of a 4.x release that speaks 13, or when nodes run above 13 and none, this node's last
-     * start included, runs at 13 with a 5.x release: the path has ended.
+     * start included, runs Apache Cassandra 5.0 or CASSANDRA_5 at 13: the path has ended.
      */
     public void onShadowRound(Map<InetAddressAndPort, EndpointState> peers)
     {
@@ -315,7 +312,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
             Integer version = messagingVersion(peer);
             String release = value(peer, ApplicationState.RELEASE_VERSION);
-            if (version != null && version == MessagingService.VERSION_50 && release != null && release.startsWith(TARGET + '.'))
+            if (version != null && version == MessagingService.VERSION_50 && isApacheAt13(peer))
                 apache = true;
             if (entry.getKey().equals(local))
                 continue;
@@ -404,8 +401,8 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Decides, from the versions of the ring members other than {@code removed}, whether a member runs at messaging
-     * version 13 with a 5.x release, and whether one does or has an unknown version.
+     * Decides, from the versions of the ring members other than {@code removed}, whether a member runs Apache
+     * Cassandra 5.0 or CASSANDRA_5 at messaging version 13, and whether one does or has an unknown version.
      */
     private void decide(@Nullable InetAddressAndPort removed)
     {
@@ -422,11 +419,24 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
             String release = peer == null ? null : value(peer, ApplicationState.RELEASE_VERSION);
             if (version == null || release == null)
                 unknown = true;
-            else if (version == MessagingService.VERSION_50 && release.startsWith(TARGET + '.'))
+            else if (version == MessagingService.VERSION_50 && isApacheAt13(peer))
                 apache = true;
         }
         apachePeer = apache;
         apacheOrUnknownPeer = apache || unknown;
+    }
+
+    /**
+     * Whether {@code peer}, at messaging version 13, runs Apache Cassandra 5.0, with no modes in gossip and a 5.x
+     * release, or runs in CASSANDRA_5; a node of this version pinned to 13 outside the mode doesn't.
+     */
+    private static boolean isApacheAt13(EndpointState peer)
+    {
+        Modes modes = Modes.parse(value(peer, GOSSIP_STATE));
+        if (modes != null)
+            return CASSANDRA_5.name().equals(modes.mode);
+        String release = value(peer, ApplicationState.RELEASE_VERSION);
+        return release != null && release.startsWith(TARGET + '.');
     }
 
     private static StorageCompatibilityMode mode()

@@ -113,8 +113,6 @@ public class ANNSyntheticScoreDistributedTest extends TestBaseImpl
                                            .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
                                                if (generation > 0)
                                                    SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 2).accept(classLoader, node);
-                                               else
-                                                   SAIUtil.ignoreApachePeers(classLoader, node);
                                            })
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), 1))
