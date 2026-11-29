@@ -392,6 +392,7 @@ public class GossipSequenceGenerator
     private final Map<String, KeyspaceMetadata> keyspaces = new LinkedHashMap<>();
     private final UUID schemaVersion;
     private int nextAddress = 0;
+    private int lastStart = 1;
 
     private GossipSequenceGenerator(Random random, Options options, InetAddressAndPort self, IPartitioner partitioner)
     {
@@ -577,10 +578,21 @@ public class GossipSequenceGenerator
         return "rack" + (1 + random.nextInt(options.racksPerDatacenter + (random.nextInt(4) == 0 ? 1 : 0)));
     }
 
+    /**
+     * The generation of a node that starts now: a node's generation is the time it started, and a removal coordinator
+     * only adds one to a removed node's generation.
+     */
+    private int nextStart()
+    {
+        lastStart += 1000;
+        return lastStart;
+    }
+
     private void startBootstrap()
     {
         String dc = "dc" + (1 + random.nextInt(options.datacenters));
         Node node = new Node(nextAddress(), dc, randomRack(), uuid(), newTokens());
+        node.generation = nextStart();
         node.operation = random.nextInt(5) == 0 ? Kind.BOOTSTRAP_ABORTED : Kind.BOOTSTRAP;
         Kind kind = node.operation;
         ring.put(node.endpoint, node);
@@ -681,7 +693,7 @@ public class GossipSequenceGenerator
         if (sameAddress)
         {
             old.operation = Kind.REPLACE_SAME_ADDRESS;
-            old.generation++;
+            old.generation = nextStart();
             Map<ApplicationState, VersionedValue> states = identityStates(old);
             states.put(ApplicationState.TOKENS, values.tokens(old.tokens));
             states.putAll(statusStates(VersionedValue.HIBERNATE, values.hibernate(true)));
@@ -698,6 +710,7 @@ public class GossipSequenceGenerator
 
         old.operation = Kind.REPLACE;
         Node node = new Node(nextAddress(), old.dc, old.rack, uuid(), old.tokens);
+        node.generation = nextStart();
         node.operation = Kind.REPLACE;
         ring.put(node.endpoint, node);
         Map<ApplicationState, VersionedValue> states = identityStates(node);
@@ -799,7 +812,7 @@ public class GossipSequenceGenerator
             stop(node);
             return;
         }
-        node.generation++;
+        node.generation = nextStart();
         states(Kind.RESTART, node, normalStates(node, true));
         steps.add(new LivenessStep(Kind.RESTART, node.endpoint, true));
         node.alive = true;
