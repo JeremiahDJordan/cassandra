@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -42,6 +43,9 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.migration.GossipRingIdentity;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.KeyspaceStep;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Kind;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Options;
@@ -259,7 +263,8 @@ public class GossipSequenceGeneratorTest
 
     /**
      * At every step without a ring change in flight, the natural replicas of DataStax 5.0 and the read placements of
-     * the gossip-mode cluster metadata are the same.
+     * the gossip-mode cluster metadata are the same. An endpoint is evicted from gossip once it is found replaced, when
+     * DataStax 5.0 removes it from its ring.
      */
     @Test
     public void testNaturalReplicasAtSteadySteps()
@@ -271,10 +276,13 @@ public class GossipSequenceGeneratorTest
             {
                 Sequence sequence = GossipSequenceGenerator.generate(new Random(seed), options, self, partitioner);
                 Replay replay = new Replay(sequence);
+                Set<InetAddressAndPort> evicted = new HashSet<>();
                 while (replay.hasNext())
                 {
                     replay.next();
-                    Map<InetAddressAndPort, EndpointState> states = replay.endpointStates();
+                    Map<InetAddressAndPort, EndpointState> states = withoutEvicted(replay.endpointStates(), evicted);
+                    assertEquals(String.format("seed %d (%s), step %d%n%s", seed, options, replay.stepIndex(), sequence),
+                                 replay.replaced(), Sets.intersection(evicted, replay.endpointStates().keySet()));
                     if (!isSteady(states, replay))
                         continue;
 
@@ -298,9 +306,19 @@ public class GossipSequenceGeneratorTest
         assertTrue(compared > 10000);
     }
 
+    /** The states without evicted endpoints, after evicting those the states show replaced. */
+    static Map<InetAddressAndPort, EndpointState> withoutEvicted(Map<InetAddressAndPort, EndpointState> states, Set<InetAddressAndPort> evicted)
+    {
+        states.keySet().removeAll(evicted);
+        Map<InetAddressAndPort, EndpointState> nodes = new HashMap<>(states);
+        nodes.values().removeIf(state -> !GossipHelper.hasNodeStates(state));
+        evicted.addAll(GossipRingIdentity.of(nodes, partitioner, Directory.EMPTY).replaced);
+        states.keySet().removeAll(evicted);
+        return states;
+    }
+
     /**
-     * No endpoint is in a transitional state, and every endpoint in the ring by its status is in DataStax 5.0's ring,
-     * except a replaced endpoint, which keeps its {@code NORMAL} state until it is evicted.
+     * No endpoint is in a transitional state, and every endpoint in the ring by its status is in DataStax 5.0's ring.
      */
     private static boolean isSteady(Map<InetAddressAndPort, EndpointState> states, Replay replay)
     {
@@ -310,13 +328,9 @@ public class GossipSequenceGeneratorTest
             String status = entry.getValue().getStatus();
             if (!STEADY.contains(status))
                 steady = false;
-            else if ((status.equals(VersionedValue.STATUS_NORMAL) || status.equals(VersionedValue.SHUTDOWN))
-                     && !replay.follower().tokenMetadata().isMember(entry.getKey()))
-            {
+            else if (status.equals(VersionedValue.STATUS_NORMAL) || status.equals(VersionedValue.SHUTDOWN))
                 assertTrue(String.format("step %d: %s is %s but not in DataStax 5.0's ring%n%s", replay.stepIndex(), entry.getKey(), status, replay.sequence),
-                           replay.replaced().contains(entry.getKey()));
-                steady = false;
-            }
+                           replay.follower().tokenMetadata().isMember(entry.getKey()));
         }
         return steady;
     }

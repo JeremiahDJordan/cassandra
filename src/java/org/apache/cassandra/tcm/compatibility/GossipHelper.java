@@ -18,9 +18,6 @@
 
 package org.apache.cassandra.tcm.compatibility;
 
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
-import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -30,7 +27,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import javax.annotation.Nullable;
@@ -49,7 +45,6 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
-import org.apache.cassandra.gms.TokenSerializer;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -73,6 +68,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.GossipRingIdentity;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.ownership.TokenMap;
@@ -213,25 +209,6 @@ public class GossipHelper
 
         throw new IllegalArgumentException(String.format("Extracting tokens from %s sequence is neither necessary nor supported here",
                                                          sequence.kind()));
-    }
-
-    private static Collection<Token> getTokensIn(IPartitioner partitioner, EndpointState epState)
-    {
-        try
-        {
-            if (epState == null)
-                return Collections.emptyList();
-
-            VersionedValue versionedValue = epState.getApplicationState(TOKENS);
-            if (versionedValue == null)
-                return Collections.emptyList();
-
-            return TokenSerializer.deserialize(partitioner, new DataInputStream(new ByteArrayInputStream(versionedValue.toBytes())));
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
     }
 
     private static NodeState toNodeState(InetAddressAndPort endpoint, EndpointState epState)
@@ -425,8 +402,9 @@ public class GossipHelper
     }
 
     /**
-     * The cluster metadata of a node in gossip mode, derived from the gossip states of the nodes. The release version
-     * of a node whose state doesn't have one comes from the {@code previous} directory.
+     * The cluster metadata of a node in gossip mode, derived from the gossip states of the nodes, with the nodes and
+     * their tokens as {@link GossipRingIdentity} tells them. The release version of a node whose state doesn't have one
+     * comes from the {@code previous} directory.
      */
     public static ClusterMetadata fromEndpointStates(Map<InetAddressAndPort, EndpointState> epStates,
                                                      IPartitioner partitioner,
@@ -436,30 +414,18 @@ public class GossipHelper
         Directory directory = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP);
         TokenMap tokenMap = new TokenMap(partitioner).withLastModified(Epoch.UPGRADE_GOSSIP);
 
-        // gossip can contain old hosts with duplicate host ids during upgrades from pre-TCM versions. We need to clean
-        // those up during upgrades since TCM is more strict. Here we simply keep the host with the newest gossip
-        // generation if there is a duplicate hostid.
-        epStates = withNodeStates(epStates);
-        if (containsDuplicateHostIds(epStates))
-            epStates = cleanupDuplicateHostIds(epStates, previous);
-        List<InetAddressAndPort> sortedEps = sortEndpointsByHostId(epStates);
+        GossipRingIdentity identity = GossipRingIdentity.of(withoutStaleHibernatingPeers(withNodeStates(epStates)), partitioner, previous);
+        List<InetAddressAndPort> sortedEps = sortEndpointsByHostId(identity.endpoints);
         Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions = new HashMap<>();
         for (InetAddressAndPort endpoint : sortedEps)
         {
-            EndpointState epState = epStates.get(endpoint);
+            EndpointState epState = identity.endpoints.get(endpoint);
             String dc = epState.getApplicationState(DC).value;
             String rack = epState.getApplicationState(RACK).value;
             String hostIdString = epState.getApplicationState(HOST_ID).value;
             UUID hostId = UUID.fromString(hostIdString);
             NodeAddresses nodeAddresses = getAddressesFromEndpointState(endpoint, epState);
             NodeVersion nodeVersion = getVersionFromEndpointState(endpoint, epState, hostId, previous);
-            // some clusters have old, removed hibernating endpoints in gossip, ignore these if they don't exist in our system.peers_v2 table
-            if (!endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) && Gossiper.isHibernate(epState) && !SystemKeyspace.loadTokens().containsKey(endpoint))
-            {
-                logger.info("Ignoring endpoint {} with endpoint states {} since it is missing from system.peers_v2", endpoint, epState);
-                continue;
-            }
-
             NodeState nodeState = toNodeState(endpoint, epState);
             directory = directory.withNonUpgradedNode(nodeAddresses,
                                                       new Location(dc, rack),
@@ -469,7 +435,7 @@ public class GossipHelper
             if (nodeState == NodeState.JOINED)
             {
                 NodeId nodeId = directory.peerId(endpoint);
-                tokenMap = tokenMap.assignTokens(nodeId, getTokensIn(partitioner, epState));
+                tokenMap = tokenMap.assignTokens(nodeId, identity.tokens(endpoint));
             }
         }
 
@@ -516,13 +482,6 @@ public class GossipHelper
         return epState.getApplicationState(HOST_ID) != null && epState.getApplicationState(DC) != null && epState.getApplicationState(RACK) != null;
     }
 
-    @Nullable
-    private static InetAddressAndPort previousEndpoint(Directory previous, String hostId)
-    {
-        NodeId id = previous.nodeIdFromHostId(UUID.fromString(hostId));
-        return id == null ? null : previous.endpoint(id);
-    }
-
     /** The endpoint states with a host id, datacenter and rack; gossip can hold nodes that haven't announced them yet. */
     private static Map<InetAddressAndPort, EndpointState> withNodeStates(Map<InetAddressAndPort, EndpointState> epStates)
     {
@@ -536,6 +495,20 @@ public class GossipHelper
                 logger.debug("Ignoring endpoint {} without a host id, datacenter or rack: {}", entry.getKey(), epState);
         }
         return withNodeStates;
+    }
+
+    /** Without old, removed hibernating peers some clusters have in gossip: those missing from system.peers_v2. */
+    private static Map<InetAddressAndPort, EndpointState> withoutStaleHibernatingPeers(Map<InetAddressAndPort, EndpointState> epStates)
+    {
+        Map<InetAddressAndPort, EndpointState> withoutStale = new HashMap<>(epStates);
+        withoutStale.entrySet().removeIf(entry -> {
+            InetAddressAndPort endpoint = entry.getKey();
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !Gossiper.isHibernate(entry.getValue()) || SystemKeyspace.loadTokens().containsKey(endpoint))
+                return false;
+            logger.info("Ignoring endpoint {} with endpoint states {} since it is missing from system.peers_v2", endpoint, entry.getValue());
+            return true;
+        });
+        return withoutStale;
     }
 
     public static boolean isValidForClusterMetadata(Map<InetAddressAndPort, EndpointState> epstates)
@@ -554,56 +527,5 @@ public class GossipHelper
                 }
         }
         return true;
-    }
-
-    private static boolean containsDuplicateHostIds(Map<InetAddressAndPort, EndpointState> epstates)
-    {
-        Set<String> hostIds = new HashSet<>();
-        for (EndpointState epstate : epstates.values())
-        {
-            VersionedValue vv = epstate.getApplicationState(HOST_ID);
-            if (vv == null)
-                continue;
-            String hostIdString = vv.value;
-            if (hostIds.contains(hostIdString))
-                return true;
-            hostIds.add(hostIdString);
-        }
-        return false;
-    }
-
-    private static Map<InetAddressAndPort, EndpointState> cleanupDuplicateHostIds(Map<InetAddressAndPort, EndpointState> epstates, Directory previous)
-    {
-        Map<InetAddressAndPort, EndpointState> cleanEpstates = new HashMap<>();
-        Map<String, InetAddressAndPort> seenHostIds = new HashMap<>();
-        for (Map.Entry<InetAddressAndPort, EndpointState> entry : epstates.entrySet())
-        {
-            InetAddressAndPort endpoint = entry.getKey();
-            EndpointState epstate = entry.getValue();
-            String hostIdString = epstate.getApplicationState(HOST_ID).value;
-            if (seenHostIds.containsKey(hostIdString))
-            {
-                int thisGeneration = epstate.getHeartBeatState().getGeneration();
-
-                InetAddressAndPort seenHost = seenHostIds.get(hostIdString);
-                int seenGeneration = epstates.get(seenHost).getHeartBeatState().getGeneration();
-                logger.warn("Duplicate host id {} found: {} with generation {} and {} with generation {}, keeping the one with the newest generation",
-                            hostIdString, seenHost, seenGeneration, endpoint, thisGeneration);
-                // with equal generations, the endpoint the node had
-                if (thisGeneration > seenGeneration
-                    || (thisGeneration == seenGeneration && endpoint.equals(previousEndpoint(previous, hostIdString))))
-                {
-                    cleanEpstates.remove(seenHost);
-                    cleanEpstates.put(endpoint, epstate);
-                    seenHostIds.put(hostIdString, endpoint);
-                }
-            }
-            else
-            {
-                seenHostIds.put(hostIdString, endpoint);
-                cleanEpstates.put(endpoint, epstate);
-            }
-        }
-        return cleanEpstates;
     }
 }
