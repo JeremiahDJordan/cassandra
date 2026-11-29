@@ -143,6 +143,27 @@ public class WalkerTest extends AbstractTrieTestBase
     }
 
     @Test
+    public void testIteratorWithEmptyKey() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = newTrieWriter(serializer, buf);
+        builder.add(source(""), 13);
+        for (Map.Entry<String, Integer> entry : memoryTrieEntryMap.entrySet())
+            builder.add(source(entry.getKey()), entry.getValue());
+        long rootPos = builder.complete();
+
+        ByteBuffer buffer = buf.asNewBuffer();
+        Rebufferer source = new ByteBufRebufferer(buffer);
+        int[] expected = IntStream.concat(IntStream.of(13), IntStream.range(1, 13)).toArray();
+        ValueIterator<?> it = new ValueIterator<>(source, rootPos, version);
+        checkReturns("Forward", it::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+
+        ReverseValueIterator<?> rit = new ReverseValueIterator<>(source, rootPos, version);
+        reverse(expected);
+        checkReturns("Reverse", rit::nextPayloadedNode, pos -> getPayloadFlags(buffer, (int) pos), expected);
+    }
+
+    @Test
     public void testIteratorWithBoundsGreater() throws IOException
     {
         DataOutputBuffer buf = new DataOutputBufferPaged();
