@@ -1160,6 +1160,21 @@ public class FrozenCollectionsTest extends CQLTester
         );
     }
 
+    /**
+     * CONTAINS on a frozen list that holds a null element, which a bound list value can have.
+     */
+    @Test
+    public void testContainsWithNullElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>)");
+        execute("INSERT INTO %s (k, l) VALUES (0, ?)", CollectionSerializer.pack(Arrays.asList(null, Int32Type.instance.decompose(1)), 2));
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE l CONTAINS 1 ALLOW FILTERING"), row(0));
+            assertEmpty(execute("SELECT k FROM %s WHERE l CONTAINS 2 ALLOW FILTERING"));
+        });
+    }
+
     @Test
     public void testFrozenListInMap() throws Throwable
     {
