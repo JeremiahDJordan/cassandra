@@ -217,6 +217,38 @@ public class PendingRangesTest
     }
 
     @Test
+    public void testConcurrentLeaveAndMoveWithOverlappingPendingRanges()
+    {
+        TokenMetadata tm = new TokenMetadata();
+        AbstractReplicationStrategy strategy = simpleStrategy(tm, 1);
+
+        Token token1 = token(10);
+        Token token2 = token(20);
+        Token token3 = token(30);
+        Token token4 = token(40);
+        Token token5 = token(50);
+
+        InetAddressAndPort node1 = peer(1);
+        InetAddressAndPort node2 = peer(2);
+        InetAddressAndPort node3 = peer(3);
+        InetAddressAndPort node4 = peer(4);
+        InetAddressAndPort node5 = peer(5);
+
+        addNode(tm, node1, token1);
+        addNode(tm, node2, token2);
+        addNode(tm, node3, token3);
+        addNode(tm, node4, token4);
+        addNode(tm, node5, token5);
+
+        // node3 is pending for (token1, token2] as node2 leaves and for (token5, token2] as node1 moves away
+        tm.addLeavingEndpoint(node2);
+        tm.addMovingEndpoint(token(45), node1);
+
+        tm.calculatePendingRanges(strategy, KEYSPACE);
+        assertEquals(Collections.singleton(node3), tm.pendingEndpointsForToken(token(15), KEYSPACE).endpoints());
+    }
+
+    @Test
     public void testConcurrentAdjacentLeavingNodes()
     {
         TokenMetadata tm = new TokenMetadata();
