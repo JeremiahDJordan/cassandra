@@ -88,8 +88,8 @@ public class StatusChangeListener
     @Shared
     public static class Hooks implements AutoCloseable
     {
-        public static final TwoWay leaving = new TwoWay();
-        public static final TwoWay leave = new TwoWay();
+        public final TwoWay leaving = new TwoWay();
+        public final TwoWay leave = new TwoWay();
 
         @Override
         public void close()
