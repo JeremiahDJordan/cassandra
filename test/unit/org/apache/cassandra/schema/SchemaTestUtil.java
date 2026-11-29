@@ -50,6 +50,14 @@ public class SchemaTestUtil
         Schema.instance.transform(schema -> schema.withAddedOrUpdated(ksm));
     }
 
+    /**
+     * The schema mutations of the change of a keyspace from {@code before} to {@code after}, as a peer sends them.
+     */
+    public static Collection<Mutation> changeMutations(KeyspaceMetadata before, KeyspaceMetadata after, long timestamp)
+    {
+        return SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(before), Keyspaces.of(after)), timestamp);
+    }
+
     public static void announceNewTable(TableMetadata cfm)
     {
         announceNewTable(cfm, true);
@@ -145,5 +153,10 @@ public class SchemaTestUtil
     public static UUID calculateSchemaDigest()
     {
         return SchemaKeyspace.calculateSchemaDigest();
+    }
+
+    public static Keyspaces fetchNonSystemKeyspaces()
+    {
+        return SchemaKeyspace.fetchNonSystemKeyspaces();
     }
 }

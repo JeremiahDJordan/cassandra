@@ -662,9 +662,13 @@ public class Schema implements SchemaProvider
         {
             clearCompletion.get(StorageService.SCHEMA_DELAY_MILLIS, TimeUnit.MILLISECONDS);
         }
-        catch (TimeoutException | ExecutionException e)
+        catch (TimeoutException e)
         {
             throw new RuntimeException("Schema reset failed - no schema received from other nodes");
+        }
+        catch (ExecutionException e)
+        {
+            throw new RuntimeException("Schema reset failed - the schema received from other nodes can't be applied", e.getCause());
         }
         catch (InterruptedException e)
         {

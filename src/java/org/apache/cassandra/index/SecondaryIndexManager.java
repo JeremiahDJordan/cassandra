@@ -105,6 +105,7 @@ import org.apache.cassandra.db.rows.RowDiffListener;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -882,6 +883,30 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public Index getIndexByName(String indexName)
     {
         return indexes.get(indexName);
+    }
+
+    /**
+     * Checks that the class of the given index can be found and has the constructor that creating the index uses.
+     */
+    public static void validateIndexClass(IndexMetadata indexDef)
+    {
+        if (!indexDef.isCustom())
+            return;
+
+        String className = indexDef.getIndexClassName();
+        Class<?> indexClass = FBUtilities.classForName(className, "Index");
+        if (!Index.class.isAssignableFrom(indexClass))
+            throw new ConfigurationException(String.format("Invalid Index class '%s': must extend or implement %s", className, Index.class.getName()));
+
+        try
+        {
+            indexClass.getConstructor(ColumnFamilyStore.class, IndexMetadata.class);
+        }
+        catch (NoSuchMethodException e)
+        {
+            throw new ConfigurationException(String.format("Index class '%s' has no public constructor taking a ColumnFamilyStore and an IndexMetadata",
+                                                           indexClass.getName()), e);
+        }
     }
 
     private Index createInstance(IndexMetadata indexDef)
