@@ -453,6 +453,8 @@ Upgrading
       empty value of a fixed-length type (e.g. blobAsInt(0x)) in a field of a tuple or UDT clustering column: SAI
       can't tell such a field from a null one, and such rows failed the flushes and compactions of the table. Rows
       written before keep failing them, now with an error that names the row; delete them with a range deletion.
+    - SAI ORDER BY on a tuple or UDT column is refused, as on varint and decimal columns: with a LIMIT it returned
+      rows out of the order of the type. So is SAI ORDER BY on custom CompositeType and DynamicCompositeType columns.
 
 4.0.20
 ======
