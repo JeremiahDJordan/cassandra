@@ -86,18 +86,32 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
 
     public DistributedSchema(Keyspaces keyspaces, Epoch epoch)
     {
+        this(keyspaces, epoch, new UUID(0, epoch.getEpoch()));
+        Preconditions.checkArgument(!isGossipMode(epoch), "A schema before the first epoch is read from the schema tables");
+    }
+
+    private DistributedSchema(Keyspaces keyspaces, Epoch epoch, UUID version)
+    {
         Objects.requireNonNull(keyspaces);
         this.keyspaces = keyspaces;
         this.epoch = epoch;
-        this.version = new UUID(0, epoch.getEpoch());
+        this.version = version;
         this.tables = keyspacesToTableMap(keyspaces);
         validate();
     }
 
+    /**
+     * A copy at a gossip-mode epoch keeps this schema's version.
+     */
     @Override
     public DistributedSchema withLastModified(Epoch epoch)
     {
-        return new DistributedSchema(keyspaces, epoch);
+        return isGossipMode(epoch) ? new DistributedSchema(keyspaces, epoch, version) : new DistributedSchema(keyspaces, epoch);
+    }
+
+    private static boolean isGossipMode(Epoch epoch)
+    {
+        return epoch.isBefore(Epoch.EMPTY);
     }
 
     @Override
@@ -148,16 +162,36 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
                                 Pair.create(AuthKeyspace.metadata(),AuthKeyspace.GENERATION));
     }
 
-    public static DistributedSchema fromSystemTables(Keyspaces keyspaces)
+    /**
+     * The schema of a node in gossip mode, read from the schema tables, whose digest is its version.
+     */
+    public static DistributedSchema fromSystemTables()
+    {
+        return fromSystemTables(SchemaKeyspace.fetchNonSystemKeyspaces(), SchemaKeyspace.calculateSchemaDigest());
+    }
+
+    /**
+     * The schema of a node in gossip mode: the keyspaces of the schema tables, with the distributed system keyspaces'
+     * tables they don't have, and the digest of the schema tables as its version. If this node was upgraded before,
+     * failed to initialize the metadata service or was downgraded, the schema tables may hold the metadata keyspace;
+     * it is left out, as {@link SchemaKeyspace#calculateSchemaDigest} leaves it out, since it would be configured with
+     * the global partitioner. The metadata service creates it afresh from
+     * {@link DistributedMetadataLogKeyspace#initialMetadata}.
+     */
+    public static DistributedSchema fromSystemTables(Keyspaces keyspaces, UUID digest)
     {
         Keyspaces kss = Keyspaces.none();
         for (Pair<KeyspaceMetadata, Long> ksmGen : distributedKeyspacesWithGeneration())
             kss = kss.with(ksmGen.left);
         for (KeyspaceMetadata ksm : keyspaces) // on disk keyspaces
+        {
+            if (ksm.name.equals(SchemaConstants.METADATA_KEYSPACE_NAME))
+                continue;
             kss = kss.withAddedOrUpdated(kss.get(ksm.name)
                                             .map(k -> merged(ksm, k))
                                             .orElse(ksm));
-        return new DistributedSchema(kss, Epoch.UPGRADE_GOSSIP);
+        }
+        return new DistributedSchema(kss, Epoch.UPGRADE_GOSSIP, digest);
     }
 
     /**
