@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Set;
 
 import com.google.common.collect.ListMultimap;
@@ -52,11 +51,24 @@ public class FilterTree
     protected final ListMultimap<ColumnMetadata, Expression> expressions;
     protected final List<FilterTree> children = new ArrayList<>();
 
+    // The expressions by column, each column's in reverse order, so that checking a row allocates nothing
+    private final ColumnMetadata[] columns;
+    private final Expression[][] columnExpressions;
+
     FilterTree(OperationType operation,
                ListMultimap<ColumnMetadata, Expression> expressions)
     {
         this.op = operation;
         this.expressions = expressions;
+        this.columns = expressions.keySet().toArray(new ColumnMetadata[0]);
+        this.columnExpressions = new Expression[columns.length][];
+        for (int i = 0; i < columns.length; i++)
+        {
+            List<Expression> filters = expressions.get(columns[i]);
+            columnExpressions[i] = new Expression[filters.size()];
+            for (int j = 0; j < filters.size(); j++)
+                columnExpressions[i][j] = filters.get(filters.size() - 1 - j);
+        }
     }
 
     void addChild(FilterTree child)
@@ -89,23 +101,17 @@ public class FilterTree
         final long now = FBUtilities.nowInSeconds();
         boolean result = op == OperationType.AND;
 
-        Iterator<ColumnMetadata> columnIterator = expressions.keySet().iterator();
-        while(columnIterator.hasNext())
+        for (int i = 0; i < columns.length; i++)
         {
-            ColumnMetadata column = columnIterator.next();
+            ColumnMetadata column = columns[i];
             Row row = column.kind == Kind.STATIC ? staticRow : (Row)currentCluster;
 
             // If there is a column with multiple expressions that can mean an OR or (in the case of map
             // collections) it can mean different map indexes.
-            List<Expression> filters = expressions.get(column);
-
-            // We do a reverse iteration over the filters because NOT_EQ operations will be at the end
+            // The filters are stored in reverse order because NOT_EQ operations will be at the end
             // of the filter list and we want to check them first.
-            ListIterator<Expression> filterIterator = filters.listIterator(filters.size());
-            while(filterIterator.hasPrevious())
+            for (Expression filter : columnExpressions[i])
             {
-                Expression filter = filterIterator.previous();
-
                 if (TypeUtil.isNonFrozenCollection(column.type))
                 {
                     Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
