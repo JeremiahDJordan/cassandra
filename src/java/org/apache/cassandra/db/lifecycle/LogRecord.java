@@ -107,6 +107,8 @@ final class LogRecord
     public final long updateTime;
     // for sstable records, the total number of files (may not be accurate for NEW records)
     public final int numFiles;
+    // for sstable records made from the files on disk, those files; empty for records read from a log file
+    public final List<File> files;
     // the raw string as written or read from a file
     public final String raw;
     // the checksum of this record, written at the end of the record string
@@ -123,7 +125,7 @@ final class LogRecord
         {
             Matcher matcher = REGEX.matcher(line);
             if (!matcher.matches())
-                return new LogRecord(Type.UNKNOWN, null, 0, 0, 0, line)
+                return new LogRecord(Type.UNKNOWN, null, 0, 0, Collections.emptyList(), 0, line)
                        .setError(String.format("Failed to parse [%s]", line));
 
             Type type = Type.fromPrefix(matcher.group(1));
@@ -131,12 +133,13 @@ final class LogRecord
                                  matcher.group(2),
                                  Long.parseLong(matcher.group(3)),
                                  Integer.parseInt(matcher.group(4)),
+                                 Collections.emptyList(),
                                  Long.parseLong(matcher.group(5)),
                                  line);
         }
         catch (IllegalArgumentException e)
         {
-            return new LogRecord(Type.UNKNOWN, null, 0, 0, 0, line)
+            return new LogRecord(Type.UNKNOWN, null, 0, 0, Collections.emptyList(), 0, line)
                    .setError(String.format("Failed to parse line: %s", e.getMessage()));
         }
     }
@@ -189,26 +192,28 @@ final class LogRecord
         // changed on disk since getExistingFiles() was called
         List<Long> positiveModifiedTimes = files.stream().map(File::lastModified).filter(lm -> lm > 0).collect(Collectors.toList());
         long lastModified = positiveModifiedTimes.stream().reduce(0L, Long::max);
-        return new LogRecord(type, absolutePath, lastModified, Math.max(minFiles, positiveModifiedTimes.size()));
+        return new LogRecord(type, absolutePath, lastModified, Math.max(minFiles, positiveModifiedTimes.size()), files);
     }
 
     private LogRecord(Type type, long updateTime)
     {
-        this(type, null, updateTime, 0, 0, null);
-    }
-
-    private LogRecord(Type type,
-                      String absolutePath,
-                      long updateTime,
-                      int numFiles)
-    {
-        this(type, absolutePath, updateTime, numFiles, 0, null);
+        this(type, null, updateTime, 0, Collections.emptyList(), 0, null);
     }
 
     private LogRecord(Type type,
                       String absolutePath,
                       long updateTime,
                       int numFiles,
+                      List<File> files)
+    {
+        this(type, absolutePath, updateTime, numFiles, files, 0, null);
+    }
+
+    private LogRecord(Type type,
+                      String absolutePath,
+                      long updateTime,
+                      int numFiles,
+                      List<File> files,
                       long checksum,
                       String raw)
     {
@@ -218,6 +223,7 @@ final class LogRecord
         this.absolutePath = type.hasFile() ? Optional.of(absolutePath) : Optional.<String>empty();
         this.updateTime = type == Type.REMOVE ? updateTime : 0;
         this.numFiles = type.hasFile() ? numFiles : 0;
+        this.files = files;
         this.status = new Status();
         if (raw == null)
         {
@@ -390,6 +396,6 @@ final class LogRecord
 
     LogRecord asType(Type type)
     {
-        return new LogRecord(type, absolutePath.orElse(null), updateTime, numFiles);
+        return new LogRecord(type, absolutePath.orElse(null), updateTime, numFiles, files);
     }
 }
