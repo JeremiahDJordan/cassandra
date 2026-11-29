@@ -26,13 +26,9 @@ import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.ReadTimeoutException;
 import org.apache.cassandra.Util;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
-import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.plan.QueryController;
-import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 
@@ -41,8 +37,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests that an ORDER BY query executed as filter-then-sort is bounded: it does not materialize more keys than
- * {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} and it stops when the query times out.
+ * Tests that an ORDER BY query executed as filter-then-sort returns the same rows as sort-then-filter and stops
+ * when the query times out while reading the candidate rows.
  */
 public class FilterThenSortBoundsTest extends SAITester
 {
@@ -54,14 +50,12 @@ public class FilterThenSortBoundsTest extends SAITester
     private static final int TIMEOUT = 2000;
     private static final int DELAY = TIMEOUT + (TIMEOUT / 2);
 
-    private int defaultMaxKeys;
     private long defaultRangeTimeout;
     private long defaultReadTimeout;
 
     @Before
     public void setup()
     {
-        defaultMaxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
         defaultRangeTimeout = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS);
         defaultReadTimeout = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MILLISECONDS);
 
@@ -74,7 +68,6 @@ public class FilterThenSortBoundsTest extends SAITester
     public void restoreDefaults()
     {
         Injections.deleteAll();
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(defaultMaxKeys);
         DatabaseDescriptor.setRangeRpcTimeout(defaultRangeTimeout);
         DatabaseDescriptor.setReadRpcTimeout(defaultReadTimeout);
     }
@@ -103,120 +96,98 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
-    public void testSwitchToSortThenFilterAboveTheCap() throws Throwable
+    public void testFilterThenSortResults()
     {
         insertRows(false);
-
-        Injections.Counter switches = Injections.newCounter("switch_to_sort_then_filter")
-                                                .add(newInvokePoint().onClass(QueryController.class)
-                                                                     .onMethod("switchToSortThenFilter"))
-                                                .build();
-        Injections.inject(switches);
 
         String asc = "SELECT pk FROM %s WHERE val = 0 ORDER BY str_val ASC LIMIT " + LIMIT;
         String desc = "SELECT pk FROM %s WHERE val = 0 ORDER BY str_val DESC LIMIT " + LIMIT;
 
-        // under the cap: the keys are materialized and sorted
         assertRows(execute(asc + FILTER_THEN_SORT), expectedRows(true));
         assertRows(execute(desc + FILTER_THEN_SORT), expectedRows(false));
-        assertThat(switches.get()).isEqualTo(0);
+        assertRows(execute(asc + SORT_THEN_FILTER), expectedRows(true));
+        assertRows(execute(desc + SORT_THEN_FILTER), expectedRows(false));
 
-        // exactly at the cap
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(ROWS / 2);
-        assertRows(execute(asc + FILTER_THEN_SORT), expectedRows(true));
-        assertThat(switches.get()).isEqualTo(0);
+        // overwritten rows are ordered by their live value
+        execute("UPDATE %s SET str_val = '000000' WHERE pk = 0");
+        execute("UPDATE %s SET val = 1 WHERE pk = 2998");
+        flush();
+        // after these updates pk 2998, the first row, doesn't match, and pk 0 sorts first
+        Object[][] expected = expectedRows(true);
+        expected[0] = row(0);
+        assertRows(execute(asc + FILTER_THEN_SORT), expected);
+        assertRows(execute(asc + SORT_THEN_FILTER), expected);
 
-        // above the cap: same results as sort-then-filter, through the ordered scan
-        for (int cap : new int[]{ ROWS / 2 - 1, 100, 1 })
-        {
-            switches.reset();
-            CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(cap);
-            assertRows(execute(asc + FILTER_THEN_SORT), expectedRows(true));
-            assertRows(execute(desc + FILTER_THEN_SORT), expectedRows(false));
-            assertThat(switches.get()).isEqualTo(2);
-        }
-
-        // a filter under the cap is not affected
-        switches.reset();
         assertRows(execute("SELECT pk FROM %s WHERE val = 0 AND pk = 4 ORDER BY str_val ASC LIMIT " + LIMIT + FILTER_THEN_SORT),
                    row(4));
-        assertThat(switches.get()).isEqualTo(0);
-
-        // sort-then-filter never materializes the keys
-        assertRows(execute(asc + SORT_THEN_FILTER), expectedRows(true));
-        assertThat(switches.get()).isEqualTo(0);
-
-        // no cap
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(0);
-        assertRows(execute(asc + FILTER_THEN_SORT), expectedRows(true));
-        assertThat(switches.get()).isEqualTo(0);
     }
 
     @Test
-    public void testTimeoutWhileMaterializingKeys() throws Throwable
+    public void testFilterThenSortWithDeletions()
     {
-        insertRows(false);
-        setTimeouts();
+        // ten partitions of 250 rows, str_val decreasing with the primary key, val = 0 for even clustering keys, so
+        // that each partition has more matching keys than a partition read batch
+        createTable("CREATE TABLE %s (pk int, ck int, val int, str_val text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        for (int pk = 0; pk < 10; pk++)
+        {
+            for (int ck = 0; ck < 250; ck++)
+                execute("INSERT INTO %s (pk, ck, val, str_val) VALUES (?, ?, ?, ?)", pk, ck, ck % 2, String.format("%06d", 100000 - 250 * pk - ck));
+            if (pk == 4)
+                flush();
+        }
+        flush();
 
-        Injection delay = Injections.newPause("materialize_keys_delay", DELAY)
-                                    .add(newInvokePoint().onClass(QueryController.class)
-                                                         .onMethod("materializeKeys")
-                                                         .at("INVOKE QueryContext.checkpoint"))
-                                    .build();
-        Injections.inject(delay);
+        // the 100th matching key of a partition is ck 198
+        execute("UPDATE %s SET str_val = '000000' WHERE pk = 0 AND ck = 2");
+        execute("DELETE FROM %s WHERE pk = 9 AND ck = 248");
+        execute("DELETE FROM %s WHERE pk = 9 AND ck >= 190 AND ck < 210");
+        flush();
+        execute("DELETE FROM %s WHERE pk = 8");
+        execute("UPDATE %s SET val = 1 WHERE pk = 9 AND ck = 188");
+        execute("INSERT INTO %s (pk, ck, val, str_val) VALUES (7, 1, 0, '000001')");
 
-        assertThatThrownBy(() -> executeNet("SELECT pk FROM %s WHERE val = 0 ORDER BY str_val ASC LIMIT " + LIMIT + FILTER_THEN_SORT))
-        .isInstanceOf(ReadTimeoutException.class);
+        for (String order : new String[]{ FILTER_THEN_SORT, SORT_THEN_FILTER })
+        {
+            assertRows(execute("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY str_val ASC LIMIT 5" + order),
+                       row(0, 2), row(7, 1), row(9, 246), row(9, 244), row(9, 242));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY str_val DESC LIMIT 5" + order),
+                       row(0, 0), row(0, 4), row(0, 6), row(0, 8), row(0, 10));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 9 AND val = 0 ORDER BY str_val ASC LIMIT 3" + order),
+                       row(9, 246), row(9, 244), row(9, 242));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 9 AND ck < 212 AND val = 0 ORDER BY str_val ASC LIMIT 3" + order),
+                       row(9, 210), row(9, 186), row(9, 184));
+            assertEmpty(execute("SELECT pk, ck FROM %s WHERE pk = 8 AND val = 0 ORDER BY str_val ASC LIMIT 3" + order));
+        }
     }
 
     @Test
-    public void testTimeoutWhileSortingMemtableKeys() throws Throwable
-    {
-        for (int i = 0; i < ROWS; i++)
-            execute("INSERT INTO %s (pk, val, str_val) VALUES (?, ?, ?)", i, i % 2, String.format("%06d", i));
-
-        testTimeoutWhileSortingKeys(TrieMemtableIndex.class, "getCellForKey");
-    }
-
-    @Test
-    public void testTimeoutWhileSortingSSTableKeys() throws Throwable
+    public void testTimeoutWhileReadingRows() throws Throwable
     {
         insertRows(true);
-        testTimeoutWhileSortingKeys(IndexSearcher.class, "encode");
-    }
-
-    /**
-     * Delays the lookup of the sort value of each key for longer than the timeout. The query must stop at the next
-     * key instead of looking up all of them.
-     */
-    private void testTimeoutWhileSortingKeys(Class<?> clazz, String perKeyMethod) throws Throwable
-    {
-        setTimeouts();
-
-        Injection delay = Injections.newPause("sort_keys_delay", DELAY)
-                                    .add(newInvokePoint().onClass(clazz).onMethod(perKeyMethod))
-                                    .build();
-        // A sort key is created for each key that has been looked up. Its public constructors delegate to a private
-        // one, so each key counts twice.
-        Injections.Counter lookups = Injections.newCounter("sort_keys_lookups")
-                                               .add(newInvokePoint().onClass(PrimaryKeyWithByteComparable.class)
-                                                                    .onMethod("<init>"))
-                                               .build();
-        Injections.inject(delay, lookups);
-
-        assertThatThrownBy(() -> executeNet("SELECT pk FROM %s WHERE val = 0 ORDER BY str_val ASC LIMIT " + LIMIT + FILTER_THEN_SORT))
-        .isInstanceOf(ReadTimeoutException.class);
-        // The client gets the timeout while the first lookup is still delayed. Without a timeout check per key
-        // the second lookup would complete one more delay after the first.
-        Util.spinAssertEquals(null, 2L, lookups::get, 2 * DELAY, TimeUnit.MILLISECONDS);
-        Thread.sleep(DELAY + 1000);
-        assertThat(lookups.get()).isEqualTo(2);
-    }
-
-    private void setTimeouts()
-    {
         requireNetwork();
         DatabaseDescriptor.setRangeRpcTimeout(TIMEOUT);
         DatabaseDescriptor.setReadRpcTimeout(TIMEOUT);
+
+        Injection delay = Injections.newPause("read_rows_delay", DELAY)
+                                    .add(newInvokePoint().onClass(QueryController.class)
+                                                         .onMethod("getPartition", "java.util.List", "org.apache.cassandra.db.ColumnFamilyStore$ViewFragment",
+                                                                   "org.apache.cassandra.db.ReadExecutionController"))
+                                    .build();
+        Injections.Counter reads = Injections.newCounter("row_reads")
+                                             .add(newInvokePoint().onClass(QueryController.class)
+                                                                  .onMethod("getPartition", "java.util.List", "org.apache.cassandra.db.ColumnFamilyStore$ViewFragment",
+                                                                            "org.apache.cassandra.db.ReadExecutionController"))
+                                             .build();
+        Injections.inject(delay, reads);
+
+        assertThatThrownBy(() -> executeNet("SELECT pk FROM %s WHERE val = 0 ORDER BY str_val ASC LIMIT " + LIMIT + FILTER_THEN_SORT))
+        .isInstanceOf(ReadTimeoutException.class);
+        // the delayed read is followed by a timeout check that stops the query
+        Util.spinAssertEquals(null, 1L, reads::get, 2 * DELAY, TimeUnit.MILLISECONDS);
+        Thread.sleep(DELAY + 1000);
+        assertThat(reads.get()).isEqualTo(1);
     }
 }

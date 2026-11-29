@@ -1544,6 +1544,14 @@ abstract public class Plan
             return executor.getTopKRows(sourceIterator, softLimit);
         }
 
+        /**
+         * Returns the keys matching the WHERE clause, in primary key order, without sorting them.
+         */
+        KeyRangeIterator executeSource(Executor executor)
+        {
+            return (KeyRangeIterator) source.execute(executor);
+        }
+
         @Override
         protected KeysSort withAccess(Access access)
         {

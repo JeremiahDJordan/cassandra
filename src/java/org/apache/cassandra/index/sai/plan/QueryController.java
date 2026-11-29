@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -98,6 +99,7 @@ import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -108,7 +110,6 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 
 import static java.lang.Math.max;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 public class QueryController implements Plan.Executor, Plan.CostEstimator
@@ -331,14 +332,56 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (keys.isEmpty())
             throw new IllegalArgumentException("At least one primary key is required!");
 
-        SinglePartitionReadCommand partition = SinglePartitionReadCommand.create(cfs.metadata(),
-                                                                                 command.nowInSec(),
-                                                                                 command.columnFilter(),
-                                                                                 RowFilter.REJECT_NONE,
-                                                                                 DataLimits.NONE,
-                                                                                 keys.get(0).partitionKey(),
-                                                                                 makeFilter(keys));
-        return partition.queryMemtableAndDisk(cfs, executionController);
+        return getPartitionReadCommand(keys).queryMemtableAndDisk(cfs, executionController);
+    }
+
+    /**
+     * Get an iterator over the rows for these primary keys of one partition. Restrict the search to the specified view.
+     */
+    public UnfilteredRowIterator getPartition(List<PrimaryKey> keys, ColumnFamilyStore.ViewFragment view, ReadExecutionController executionController)
+    {
+        if (keys.isEmpty())
+            throw new IllegalArgumentException("At least one primary key is required!");
+
+        SinglePartitionReadCommand partition = getPartitionReadCommand(keys);
+        return partition.queryMemtableAndDisk(cfs, sstablesHolding(view, partition.partitionKey()), null, executionController);
+    }
+
+    /**
+     * Returns the memtables of the view and those of its sstables whose key range holds the given key, as
+     * {@link org.apache.cassandra.db.lifecycle.View#select} does for a read of the live view. Returns the view itself
+     * if every sstable holds the key; the read sorts its sstables in place, as for the reads of the score-ordered
+     * retriever, which also read through the query's view.
+     */
+    private static ColumnFamilyStore.ViewFragment sstablesHolding(ColumnFamilyStore.ViewFragment view, DecoratedKey key)
+    {
+        List<SSTableReader> sstables = null;
+        for (int i = 0; i < view.sstables.size(); i++)
+        {
+            SSTableReader sstable = view.sstables.get(i);
+            boolean holds = sstable.getFirst().compareTo(key) <= 0 && sstable.getLast().compareTo(key) >= 0;
+            if (sstables == null && !holds)
+            {
+                sstables = new ArrayList<>(Math.min(view.sstables.size(), 4));
+                sstables.addAll(view.sstables.subList(0, i));
+            }
+            else if (sstables != null && holds)
+            {
+                sstables.add(sstable);
+            }
+        }
+        return sstables == null ? view : new ColumnFamilyStore.ViewFragment(sstables, view.memtables);
+    }
+
+    private SinglePartitionReadCommand getPartitionReadCommand(List<PrimaryKey> keys)
+    {
+        return SinglePartitionReadCommand.create(cfs.metadata(),
+                                                 command.nowInSec(),
+                                                 command.columnFilter(),
+                                                 RowFilter.REJECT_NONE,
+                                                 DataLimits.NONE,
+                                                 keys.get(0).partitionKey(),
+                                                 makeFilter(keys));
     }
 
     /**
@@ -524,7 +567,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        switch (optimizerOptions.hybridSortOrder())
+        OptimizerOptions.HybridSortOrder hybridSortOrder = optimizerOptions.hybridSortOrder();
+        if (hybridSortOrder == OptimizerOptions.HybridSortOrder.AUTO && CassandraRelevantProperties.SAI_TEST_FORCE_FILTER_THEN_SORT.getBoolean())
+            hybridSortOrder = OptimizerOptions.HybridSortOrder.FILTER_THEN_SORT;
+        switch (hybridSortOrder)
         {
             case SORT_THEN_FILTER:
             {
@@ -574,6 +620,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             Plan.KeysIteration keysIteration = plan.firstNodeOfType(Plan.KeysIteration.class);
             assert keysIteration != null : "No index scan found";
+            if (keysIteration instanceof Plan.KeysSort && sortsRows())
+                return ((Plan.KeysSort) keysIteration).executeSource(this);
             return keysIteration.execute(this);
         }
         finally
@@ -583,6 +631,71 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             // Let's close them here, so they don't hold the resources.
             closeUnusedIterators();
         }
+    }
+
+    /**
+     * Whether a filter-then-sort plan reads the rows of the WHERE keys and keeps the best of them by their live data,
+     * instead of sorting the keys with the ordering index. ANN keeps the index path, because scoring rows would read
+     * the full vector of every candidate. BM25 needs the query-wide average document length, which indexes written
+     * before {@link Version#ED} don't have. Static, partition key, clustering and multi-cell ordering columns keep it
+     * too.
+     */
+    boolean sortsRows()
+    {
+        ColumnMetadata column = orderer.context.getDefinition();
+        if (orderer.isANN() || !column.isRegular() || column.type.isMultiCell())
+            return false;
+        if (!orderer.isBM25())
+            return true;
+        if (!orderer.context.version().onOrAfter(Version.BM25_EARLIEST))
+            throw new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
+                                                                      orderer.context.getIndexName()));
+        for (SSTableIndex index : getQueryView(orderer.context).sstableIndexes)
+            if (!index.getVersion().onOrAfter(Version.ED))
+                return false;
+        return true;
+    }
+
+    /**
+     * Gathers the BM25 statistics of the queried indexes into the orderer.
+     *
+     * @return false if no document is indexed
+     */
+    boolean computeBm25Statistics()
+    {
+        QueryView view = getQueryView(orderer.context);
+        // Pre-calculate term expressions
+        List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
+        for (ByteBuffer term : orderer.getQueryTerms())
+        {
+            Expression termExpression = new Expression(orderer.context)
+                                        .add(Operator.ANALYZER_MATCHES, term);
+            termAndExpressions.add(Pair.create(term, termExpression));
+        }
+
+        // If any sstable index was written before Version.ED it lacks a serialized totalTermCount,
+        // so the global avgDocLength cannot be computed reliably. Flag this so that every segment
+        // falls back to computing its own local average from the DOC_LENGTHS data.
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.ED))
+            {
+                orderer.bm25stats.setHasOldFormatIndex();
+                break;
+            }
+        }
+
+        for (MemtableIndex index : view.memtableIndexes)
+            orderer.bm25stats.add(index.getRowCount(),
+                                  index.getApproximateTermCount(),
+                                  termAndExpressions,
+                                  termExpression -> index.estimateMatchingRowsCount(termExpression));
+        for (SSTableIndex index : view.sstableIndexes)
+            orderer.bm25stats.add(index.getRowCount(),
+                                  index.getApproximateTermCount(),
+                                  termAndExpressions,
+                                  termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
+        return orderer.bm25stats.getDocCount() > 0;
     }
 
     /**
@@ -846,43 +959,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         try
         {
             QueryView view = getQueryView(orderer.context);
-            if (orderer.isBM25())
-            {
-                // Pre-calculate term expressions
-                List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
-                for (ByteBuffer term : orderer.getQueryTerms())
-                {
-                    Expression termExpression = new Expression(orderer.context)
-                                                .add(Operator.ANALYZER_MATCHES, term);
-                    termAndExpressions.add(Pair.create(term, termExpression));
-                }
-
-                // If any sstable index was written before Version.ED it lacks a serialized totalTermCount,
-                // so the global avgDocLength cannot be computed reliably. Flag this so that every segment
-                // falls back to computing its own local average from the DOC_LENGTHS data.
-                for (SSTableIndex index : view.sstableIndexes)
-                {
-                    if (!index.getVersion().onOrAfter(Version.ED))
-                    {
-                        orderer.bm25stats.setHasOldFormatIndex();
-                        break;
-                    }
-                }
-
-                for (MemtableIndex index : view.memtableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.estimateMatchingRowsCount(termExpression));
-                for (SSTableIndex index : view.sstableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
-                // No documents indexed, the iterator will be empty
-                if (orderer.bm25stats.getDocCount() == 0)
-                    return CloseableIterator.emptyIterator();
-            }
+            // No documents indexed, the iterator will be empty
+            if (orderer.isBM25() && !computeBm25Statistics())
+                return CloseableIterator.emptyIterator();
 
             for (MemtableIndex index : view.memtableIndexes)
                 memtableResults.addAll(memtableSearcher.search(index));

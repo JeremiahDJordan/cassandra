@@ -127,11 +127,7 @@ public class TopKProcessor
         // original iterator is closed to prevent leaking resources, which could compound the effect of an exception.
         try (partitions)
         {
-            Comparator<Triple<PartitionInfo, Row, ?>> comparator = comparator()
-                   .thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
-                   .thenComparing(Triple::getMiddle, command.metadata().comparator);
-
-            TopKSelector<Triple<PartitionInfo, Row, ?>> topK = new TopKSelector<>(comparator, limit);
+            TopKSelector<Triple<PartitionInfo, Row, ?>> topK = new TopKSelector<>(rowComparator(), limit);
             while (partitions.hasNext())
             {
                 try (BaseRowIterator<?> partitionRowIterator = partitions.next())
@@ -196,6 +192,15 @@ public class TopKProcessor
 
             return new InMemoryUnfilteredPartitionIterator(command, unfilteredByPartition);
         }
+    }
+
+    /**
+     * The order of the rows returned to the client: by {@link #comparator()}, then by primary key.
+     */
+    Comparator<Triple<PartitionInfo, Row, ?>> rowComparator()
+    {
+        return comparator().thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
+                           .thenComparing(Triple::getMiddle, command.metadata().comparator);
     }
 
     /**

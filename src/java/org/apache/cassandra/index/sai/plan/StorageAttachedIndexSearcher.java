@@ -19,9 +19,11 @@
 package org.apache.cassandra.index.sai.plan;
 
 import java.io.IOError;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -30,6 +32,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
@@ -40,10 +45,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.util.concurrent.FastThreadLocal;
+import org.apache.commons.lang3.tuple.Triple;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
@@ -56,6 +63,7 @@ import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BTreeComplexColumn;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
@@ -67,9 +75,13 @@ import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
+import org.apache.cassandra.index.sai.utils.InMemoryUnfilteredPartitionIterator;
+import org.apache.cassandra.index.sai.utils.PartitionInfo;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -82,6 +94,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.TopKSelector;
 import org.apache.cassandra.utils.btree.BTree;
 
 public class StorageAttachedIndexSearcher implements Index.Searcher
@@ -167,7 +180,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (ordering == null)
                 {
                     assert keysIterator instanceof KeyRangeIterator;
-                    result = new ResultRetriever((KeyRangeIterator) keysIterator, filterTree, executionController);
+                    // Ensure we don't fetch larger batches than the provided LIMIT to avoid fetching keys we won't use:
+                    int partitionRowBatchSize = Math.min(PARTITION_ROW_BATCH_SIZE, command.limits().count());
+                    result = new ResultRetriever((KeyRangeIterator) keysIterator, filterTree, partitionRowBatchSize, null, executionController);
+                }
+                else if (keysIterator instanceof KeyRangeIterator)
+                {
+                    result = selectTopRows((KeyRangeIterator) keysIterator, filterTree, executionController);
                 }
                 else
                 {
@@ -268,12 +287,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final ReadExecutionController executionController;
         private final PrimaryKey.Factory keyFactory;
         private final int partitionRowBatchSize;
+        @Nullable
+        private final ColumnFamilyStore.ViewFragment view;
         private final CountFetchedTransformation fetchedRowsCounter;
 
         private PrimaryKey lastKey;
 
         private ResultRetriever(KeyRangeIterator operation,
                                 FilterTree filterTree,
+                                int partitionRowBatchSize,
+                                @Nullable ColumnFamilyStore.ViewFragment view,
                                 ReadExecutionController executionController)
         {
             this.keyRanges = controller.dataRanges().iterator();
@@ -281,14 +304,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
             this.operation = operation;
             this.filterTree = filterTree;
+            this.partitionRowBatchSize = partitionRowBatchSize;
+            this.view = view;
             this.executionController = executionController;
             this.keyFactory = controller.primaryKeyFactory();
             this.fetchedRowsCounter = new CountFetchedTransformation(queryContext, command.nowInSec());
 
             this.firstPrimaryKey = controller.firstPrimaryKey();
-
-            // Ensure we don't fetch larger batches than the provided LIMIT to avoid fetching keys we won't use:
-            this.partitionRowBatchSize = Math.min(PARTITION_ROW_BATCH_SIZE, command.limits().count());
         }
 
         @Override
@@ -539,7 +561,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         public UnfilteredRowIterator apply(List<PrimaryKey> keys)
         {
             long startTimeNanos = Clock.Global.nanoTime();
-            UnfilteredRowIterator partition = controller.getPartition(keys, executionController);
+            UnfilteredRowIterator partition = view == null ? controller.getPartition(keys, executionController)
+                                                           : controller.getPartition(keys, view, executionController);
             UnfilteredRowIterator counted = fetchedRowsCounter.apply(partition);
             queryContext.checkpoint();
 
@@ -625,12 +648,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.pendingRows = new ArrayDeque<>(limit);
             this.softLimit = limit;
 
-            // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
-            // even in a 'SELECT *' because WCF is not capable of representing synthetic columns.
             // This can be simplified when we remove ANN_USE_SYNTHETIC_SCORE
-            var tempColumn = ColumnMetadata.syntheticScoreColumn(orderedColumn, FloatType.instance);
-            var isScoreFetched = controller.command().columnFilter().fetchesExplicitly(tempColumn);
-            this.syntheticScoreColumn = isScoreFetched ? tempColumn : null;
+            this.syntheticScoreColumn = fetchedScoreColumn(orderedColumn);
         }
 
         @Override
@@ -855,26 +874,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     return;
                 }
 
-                // Clone the original Row
                 Row originalRow = (Row) content;
-                ArrayList<ColumnData> columnData = new ArrayList<>(originalRow.columnCount() + 1);
-
-                for (var cd : originalRow)
-                    columnData.add(cd instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) cd) : cd);
-
-                // inject +score as a new column
                 float score = ((PrimaryKeyWithScore) primaryKeyWithSortKey).getExactScore(orderer, originalRow);
-                columnData.add(BufferCell.live(syntheticScoreColumn,
-                                               nowInSec,
-                                               FloatType.instance.decompose(score)));
-
-                this.row = BTreeRow.create(originalRow.clustering(),
-                                           originalRow.primaryKeyLivenessInfo(),
-                                           originalRow.deletion(),
-                                           BTree.builder(ColumnData.comparator)
-                                                .auto(true)
-                                                .addAll(columnData)
-                                                .build());
+                this.row = withScore(originalRow, syntheticScoreColumn, score, nowInSec);
             }
 
             @Override
@@ -886,6 +888,136 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 return row;
             }
         }
+    }
+
+    /**
+     * Runs a filter-then-sort query that doesn't use ANN: reads the rows of the keys matching the WHERE clause, keeps
+     * the LIMIT best rows by the live value or BM25 score of the ordering column, in the coordinator's order, and
+     * returns them by primary key. Memory is bounded by the LIMIT rows and one partition batch.
+     */
+    private UnfilteredPartitionIterator selectTopRows(KeyRangeIterator keys, FilterTree filterTree, ReadExecutionController executionController)
+    {
+        Orderer orderer = controller.getOrderer();
+        ColumnMetadata column = orderer.context.getDefinition();
+        long nowInSec = command.nowInSec();
+        Function<Row, Object> sortKey;
+        TopKSelector<Triple<PartitionInfo, Row, Object>> topK;
+        ColumnFamilyStore.ViewFragment view;
+        // the keys are closed by the result retriever once it is created
+        try
+        {
+            if (orderer.isBM25() && !controller.computeBm25Statistics())
+            {
+                FileUtils.closeQuietly(keys);
+                return EmptyIterators.unfilteredPartition(command.metadata());
+            }
+            sortKey = rowSortKey(orderer, nowInSec);
+            topK = new TopKSelector<>(new TopKProcessor(command).rowComparator(), command.limits().count());
+            // the ordering index holds a view of the table for the query
+            view = controller.getQueryView(orderer.context).viewFragment;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(keys);
+            throw t;
+        }
+
+        int rowsRead = 0;
+        // The rows are kept by their ordering value, not by the LIMIT, so read whole batches.
+        try (ResultRetriever partitions = new ResultRetriever(keys, filterTree, PARTITION_ROW_BATCH_SIZE, view, executionController))
+        {
+            while (partitions.hasNext())
+            {
+                try (UnfilteredRowIterator partition = partitions.next())
+                {
+                    PartitionInfo partitionInfo = null;
+                    while (partition.hasNext())
+                    {
+                        Row row = (Row) partition.next();
+                        rowsRead++;
+                        Object key = sortKey.apply(row);
+                        if (key == null)
+                            continue;
+                        if (partitionInfo == null)
+                            partitionInfo = PartitionInfo.create(partition);
+                        topK.add(Triple.of(partitionInfo, row, key));
+                    }
+                }
+            }
+        }
+        logger.debug("SAI filter-then-sort read {} rows matching the WHERE clause", rowsRead);
+        Tracing.trace("SAI filter-then-sort read {} rows matching the WHERE clause", rowsRead);
+
+        ColumnMetadata scoreColumn = orderer.isBM25() ? fetchedScoreColumn(column) : null;
+        TreeMap<PartitionInfo, TreeSet<Unfiltered>> rowsByPartition = new TreeMap<>(Comparator.comparing(pi -> pi.key));
+        for (Triple<PartitionInfo, Row, Object> selected : topK.getUnsortedShared())
+        {
+            Row row = scoreColumn == null ? selected.getMiddle() : withScore(selected.getMiddle(), scoreColumn, (Float) selected.getRight(), nowInSec);
+            rowsByPartition.computeIfAbsent(selected.getLeft(), k -> new TreeSet<>(command.metadata().comparator)).add(row);
+        }
+
+        return new InMemoryUnfilteredPartitionIterator(command, rowsByPartition);
+    }
+
+    /**
+     * Returns the value a row is ordered by: the live value of the ordering column, or its BM25 score. Null if the
+     * row has no live value.
+     */
+    private Function<Row, Object> rowSortKey(Orderer orderer, long nowInSec)
+    {
+        ColumnMetadata column = orderer.context.getDefinition();
+        if (!orderer.isBM25())
+        {
+            return row ->
+            {
+                Cell<?> cell = row.getCell(column);
+                return cell == null || !cell.isLive(nowInSec) ? null : cell.buffer();
+            };
+        }
+
+        List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        AbstractAnalyzer analyzer = orderer.context.getAnalyzerFactory().create();
+        return row ->
+        {
+            Cell<?> cell = row.getCell(column);
+            if (cell == null || !cell.isLive(nowInSec))
+                return null;
+            BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(null, cell, analyzer, queryTerms);
+            return doc == null ? null : BM25Utils.score(doc, orderer.bm25stats, queryTerms);
+        };
+    }
+
+    /**
+     * @return the synthetic score column if the coordinator asks for it, null otherwise
+     */
+    @Nullable
+    private ColumnMetadata fetchedScoreColumn(ColumnMetadata orderedColumn)
+    {
+        // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
+        // even in a 'SELECT *' because WCF is not capable of representing synthetic columns.
+        var column = ColumnMetadata.syntheticScoreColumn(orderedColumn, FloatType.instance);
+        return command.columnFilter().fetchesExplicitly(column) ? column : null;
+    }
+
+    /**
+     * Returns a copy of the row with the synthetic score column set to the given score.
+     */
+    private static Row withScore(Row originalRow, ColumnMetadata scoreColumn, float score, long nowInSec)
+    {
+        ArrayList<ColumnData> columnData = new ArrayList<>(originalRow.columnCount() + 1);
+
+        for (var cd : originalRow)
+            columnData.add(cd instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) cd) : cd);
+
+        columnData.add(BufferCell.live(scoreColumn, nowInSec, FloatType.instance.decompose(score)));
+
+        return BTreeRow.create(originalRow.clustering(),
+                               originalRow.primaryKeyLivenessInfo(),
+                               originalRow.deletion(),
+                               BTree.builder(ColumnData.comparator)
+                                    .auto(true)
+                                    .addAll(columnData)
+                                    .build());
     }
 
     private static UnfilteredRowIterator applyIndexFilter(UnfilteredRowIterator partition, FilterTree tree)

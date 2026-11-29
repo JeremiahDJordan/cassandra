@@ -954,6 +954,8 @@ public enum CassandraRelevantProperties
     SAI_TABLE_STATE_METRICS_ENABLED("cassandra.sai.metrics.table_state.enabled", "true"),
 
     SAI_TEST_DISABLE_TIMEOUT("cassandra.sai.test.timeout_disabled", "false"),
+    /** Makes every hybrid query that doesn't set {@code hybrid_sort_order} run as filter-then-sort. */
+    SAI_TEST_FORCE_FILTER_THEN_SORT("cassandra.sai.test.force_filter_then_sort", "false"),
     SAI_TEST_LAST_VALID_SEGMENTS("cassandra.sai.test_last_valid_segments", "-1"),
     SAI_TEST_SEGMENT_BUILD_MEMORY_LIMIT("cassandra.test.sai.segment_build_memory_limit"),
 

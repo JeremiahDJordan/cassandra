@@ -188,6 +188,15 @@ public class BM25Utils
         return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source, docIterator);
     }
 
+    /**
+     * Scores one document with the query-wide statistics, as {@link #computeScores} does for an index written in
+     * version {@link org.apache.cassandra.index.sai.disk.format.Version#ED} or later.
+     */
+    public static float score(DocTF doc, DocBm25Stats docStats, List<ByteBuffer> queryTerms)
+    {
+        return scoreDoc(doc, docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(), queryTerms);
+    }
+
     private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)
     {
         double score = 0.0;
