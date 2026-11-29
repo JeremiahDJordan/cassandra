@@ -46,6 +46,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -63,6 +64,7 @@ import static org.junit.Assert.assertTrue;
  * requires a majority of CMS members to commit a transformation to the metadata log, there is a chicken and egg issue
  * when the CMS members cannot locate each other to form a quorum.
  */
+@RequiresClusterMetadataService
 public abstract class CMSRediscoveryTestBase extends TestBaseImpl
 {
 

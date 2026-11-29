@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.Epoch;
 
@@ -41,6 +42,7 @@ import static org.junit.Assert.assertTrue;
  * perform some other node operation (replacement, move, ...) concurrently, before unpausing and
  * observing the outcome of the reconfiguration.
  */
+@RequiresClusterMetadataService
 public abstract class ConcurrentCMSReconfigurationAndNodeOperationTestBase extends TestBaseImpl
 {
     protected Cluster newCluster() throws IOException

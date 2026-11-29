@@ -41,6 +41,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.internal.CassandraIndexSearcher;
 import org.apache.cassandra.net.Verb;
@@ -51,6 +52,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class IndexTablePartitionerAfterForceSnapshotTest extends TestBaseImpl
 {
     @Test

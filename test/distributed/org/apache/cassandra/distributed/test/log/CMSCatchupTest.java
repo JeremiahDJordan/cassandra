@@ -27,10 +27,12 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.sequences.AddToCMS;
 
+@RequiresClusterMetadataService
 public class CMSCatchupTest extends TestBaseImpl
 {
     @Test

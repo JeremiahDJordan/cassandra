@@ -32,6 +32,7 @@ import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -64,6 +65,7 @@ import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT_METADATA_V
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 
+@RequiresClusterMetadataService
 public class RegisterTest extends TestBaseImpl
 {
     private static final Location TEST_LOCATION = new Location("datacenter1", "rack1");

@@ -26,6 +26,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
@@ -35,6 +36,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class CommitStartupByNonCMSNodeTest extends FuzzTestBase
 {
     @Test

@@ -28,6 +28,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.impl.TestEndpointCache;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.metrics.TCMMetrics;
@@ -35,6 +36,7 @@ import org.apache.cassandra.tcm.sequences.AddToCMS;
 
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class CMSMembershipMetricsTest extends TestBaseImpl
 {
     @Test

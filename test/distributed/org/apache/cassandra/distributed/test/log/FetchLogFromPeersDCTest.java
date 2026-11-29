@@ -25,6 +25,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
@@ -32,6 +33,7 @@ import static org.apache.cassandra.net.Verb.TCM_FETCH_PEER_LOG_REQ;
 import static org.apache.cassandra.net.Verb.TCM_REPLICATION;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class FetchLogFromPeersDCTest extends TestBaseImpl
 {
 
