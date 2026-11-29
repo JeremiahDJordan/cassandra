@@ -35,17 +35,20 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
@@ -61,6 +64,7 @@ import static org.apache.cassandra.gms.ApplicationState.RACK;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.STATUS_WITH_PORT;
 import static org.apache.cassandra.gms.ApplicationState.TOKENS;
+import static org.apache.cassandra.gms.VersionedValue.REMOVED_TOKEN;
 import static org.apache.cassandra.gms.VersionedValue.REMOVING_TOKEN;
 import static org.apache.cassandra.gms.VersionedValue.STATUS_BOOTSTRAPPING;
 import static org.apache.cassandra.gms.VersionedValue.STATUS_BOOTSTRAPPING_REPLACE;
@@ -71,7 +75,6 @@ import static org.apache.cassandra.tcm.compatibility.GossipHelper.fromEndpointSt
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 public class GossipHelperTest
 {
@@ -116,24 +119,165 @@ public class GossipHelperTest
     }
 
     @Test
-    public void noRingChanges() throws UnknownHostException
+    public void transitionalStates() throws UnknownHostException
     {
         Keyspaces kss = Keyspaces.NONE.with(KSM);
         DistributedSchema schema = new DistributedSchema(kss);
-        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
-        for (String state : new String [] {STATUS_BOOTSTRAPPING, STATUS_LEAVING, STATUS_LEAVING, STATUS_BOOTSTRAPPING_REPLACE, REMOVING_TOKEN})
+        InetAddressAndPort endpoint = getByName("127.0.0.2");
+        InetAddressAndPort normal = getByName("127.0.0.3");
+        Object[][] expected = { { STATUS_BOOTSTRAPPING, NodeState.BOOTSTRAPPING, false },
+                                { STATUS_BOOTSTRAPPING_REPLACE, NodeState.BOOT_REPLACING, false },
+                                { STATUS_LEAVING, NodeState.LEAVING, true },
+                                { REMOVING_TOKEN, NodeState.LEAVING, true },
+                                { STATUS_MOVING, NodeState.MOVING, true },
+                                { REMOVED_TOKEN, NodeState.LEFT, false } };
+        for (Object[] row : expected)
         {
-            epstates.put(getByName("127.0.0.2"), withState(state));
-            try
-            {
-                fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
-                fail();
-            }
-            catch (IllegalStateException e)
-            {
-                // expected
-            }
+            Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+            epstates.put(normal, epstate(normal, normal, t(1000), UUID.randomUUID(), "dc1"));
+            epstates.put(endpoint, withState((String) row[0]));
+            ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+            NodeId nodeId = metadata.directory.peerId(endpoint);
+            assertEquals(row[0].toString(), row[1], metadata.directory.peerState(nodeId));
+            boolean owner = (Boolean) row[2];
+            assertEquals(row[0].toString(), owner ? Collections.singletonList(t(0)) : Collections.emptyList(), metadata.tokenMap.tokens(nodeId));
+            assertEquals(row[0].toString(), owner, metadata.directory.allDatacenterEndpoints().containsValue(endpoint));
+            assertEquals(row[0].toString(), owner, metadata.placement(KSM.params.replication).reads.forToken(t(0)).get().contains(endpoint));
         }
+
+        // a joiner before it announces its status
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        EndpointState complete = epstate(endpoint, endpoint, t(0), UUID.randomUUID(), "dc1");
+        EndpointState registered = new EndpointState(complete.getHeartBeatState());
+        for (Map.Entry<ApplicationState, VersionedValue> state : complete.states())
+            if (state.getKey() != STATUS_WITH_PORT && state.getKey() != TOKENS)
+                registered.addApplicationState(state.getKey(), state.getValue());
+        epstates.put(endpoint, registered);
+        ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+        assertEquals(NodeState.REGISTERED, metadata.directory.peerState(metadata.directory.peerId(endpoint)));
+    }
+
+    @Test
+    public void restartWithoutStatus() throws UnknownHostException
+    {
+        DistributedSchema schema = new DistributedSchema(Keyspaces.NONE.with(KSM));
+        InetAddressAndPort restarted = getByName("127.0.0.2");
+        InetAddressAndPort normal = getByName("127.0.0.3");
+        InetAddressAndPort joiner = getByName("127.0.0.4");
+        UUID hostId = UUID.randomUUID();
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        epstates.put(normal, epstate(normal, normal, t(1000), UUID.randomUUID(), "dc1"));
+        epstates.put(restarted, epstate(restarted, restarted, t(0), hostId, "dc1"));
+        ClusterMetadata before = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+
+        // a new generation of the node, and a joiner announcing tokens, before their statuses arrive
+        epstates.put(restarted, withoutStatus(epstate(2, restarted, restarted, t(0), hostId, "dc1")));
+        epstates.put(joiner, withoutStatus(epstate(joiner, joiner, t(500), UUID.randomUUID(), "dc1")));
+        ClusterMetadata after = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, before.directory);
+        assertEquals(NodeState.JOINED, after.directory.peerState(after.directory.peerId(restarted)));
+        assertEquals(Collections.singletonList(t(0)), after.tokenMap.tokens(after.directory.peerId(restarted)));
+        assertEquals(NodeState.REGISTERED, after.directory.peerState(after.directory.peerId(joiner)));
+        assertTrue(after.tokenMap.tokens(after.directory.peerId(joiner)).isEmpty());
+        assertTrue(after.placement(KSM.params.replication).reads.forToken(t(0)).get().contains(restarted));
+
+        // without a previous directory, the stored peers with tokens are in the ring
+        assertEquals(NodeState.REGISTERED, fromEndpointStates(epstates, Murmur3Partitioner.instance, schema).directory.peerState(restarted));
+        Nodes.peers().update(restarted, peer -> peer.setHostId(hostId).setTokens(Collections.singleton(t(0))), true);
+        try
+        {
+            ClusterMetadata started = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+            assertEquals(NodeState.JOINED, started.directory.peerState(restarted));
+            assertEquals(NodeState.REGISTERED, started.directory.peerState(joiner));
+        }
+        finally
+        {
+            Nodes.peers().remove(restarted, true, true);
+        }
+    }
+
+    @Test
+    public void restartBeforeLocation() throws UnknownHostException
+    {
+        DistributedSchema schema = new DistributedSchema(Keyspaces.NONE.with(KSM));
+        InetAddressAndPort restarted = getByName("127.0.0.2");
+        InetAddressAndPort normal = getByName("127.0.0.3");
+        UUID hostId = new UUID(0, 1);
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        epstates.put(restarted, epstate(restarted, restarted, t(1000), hostId, "dc2"));
+        epstates.put(normal, epstate(normal, normal, t(3000), new UUID(0, 3), "dc1"));
+        ClusterMetadata before = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+
+        // a new generation announces the host id and tokens before the datacenter and rack
+        epstates.put(restarted, only(epstate(2, restarted, restarted, t(1000), hostId, "dc2"), HOST_ID, TOKENS));
+        ClusterMetadata after = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, before.directory);
+        NodeId restartedId = after.directory.peerId(restarted);
+        assertEquals(NodeState.JOINED, after.directory.peerState(restartedId));
+        assertEquals(before.directory.location(before.directory.peerId(restarted)), after.directory.location(restartedId));
+        assertEquals(Collections.singletonList(t(1000)), after.tokenMap.tokens(restartedId));
+
+        // without a previous directory, from the stored peers
+        assertNull(fromEndpointStates(epstates, Murmur3Partitioner.instance, schema).directory.peerId(restarted));
+        Nodes.peers().update(restarted, peer -> peer.setHostId(hostId).setTokens(Collections.singleton(t(1000))).setDataCenter("dc2").setRack("rack1"), true);
+        try
+        {
+            ClusterMetadata started = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+            assertEquals(NodeState.JOINED, started.directory.peerState(restarted));
+            assertEquals(before.directory.location(before.directory.peerId(restarted)), started.directory.location(started.directory.peerId(restarted)));
+        }
+        finally
+        {
+            Nodes.peers().remove(restarted, true, true);
+        }
+    }
+
+    @Test
+    public void newHostAtStoredAddress() throws UnknownHostException
+    {
+        // the peers row of a node that had the address before, which left unseen
+        DistributedSchema schema = new DistributedSchema(Keyspaces.NONE.with(KSM));
+        InetAddressAndPort reused = getByName("127.0.0.21");
+        InetAddressAndPort normal = getByName("127.0.0.22");
+        Nodes.peers().update(reused, peer -> peer.setHostId(new UUID(0, 1)).setTokens(Collections.singleton(t(100))).setDataCenter("dc1").setRack("rack1"), true);
+        try
+        {
+            // a new node there announces its host id, datacenter and rack before its tokens and status
+            EndpointState joining = new EndpointState(new HeartBeatState(2, 0));
+            joining.addApplicationState(HOST_ID, vvf.hostId(new UUID(0, 11)));
+            joining.addApplicationState(DC, vvf.datacenter("dc2"));
+            joining.addApplicationState(RACK, vvf.rack("rack2"));
+            joining.addApplicationState(RELEASE_VERSION, vvf.releaseVersion("5.0.10.1"));
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(Collections.singletonMap(reused, joining)));
+            assertTrue(Nodes.peers().get(reused).getTokens().isEmpty());
+
+            Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+            epstates.put(reused, joining);
+            epstates.put(normal, epstate(normal, normal, t(200), new UUID(0, 2), "dc1"));
+            ClusterMetadata started = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+            assertEquals(NodeState.REGISTERED, started.directory.peerState(reused));
+            assertTrue(started.tokenMap.tokens(started.directory.peerId(reused)).isEmpty());
+        }
+        finally
+        {
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(reused));
+            Nodes.peers().remove(reused, true, true);
+        }
+    }
+
+    private static EndpointState only(EndpointState complete, ApplicationState... kept)
+    {
+        EndpointState epstate = new EndpointState(complete.getHeartBeatState());
+        for (ApplicationState state : kept)
+            epstate.addApplicationState(state, complete.getApplicationState(state));
+        return epstate;
+    }
+
+    private static EndpointState withoutStatus(EndpointState complete)
+    {
+        EndpointState epstate = new EndpointState(complete.getHeartBeatState());
+        for (Map.Entry<ApplicationState, VersionedValue> state : complete.states())
+            if (state.getKey() != STATUS_WITH_PORT)
+                epstate.addApplicationState(state.getKey(), state.getValue());
+        return epstate;
     }
 
     @Test
@@ -330,6 +474,9 @@ public class GossipHelperTest
                 break;
             case REMOVING_TOKEN:
                 epstate.addApplicationState(STATUS_WITH_PORT, vvf.removingNonlocal(UUID.randomUUID()));
+                break;
+            case REMOVED_TOKEN:
+                epstate.addApplicationState(STATUS_WITH_PORT, vvf.removedNonlocal(UUID.randomUUID(), 0));
                 break;
             default:
                 throw new IllegalArgumentException("bad status: "+status);
