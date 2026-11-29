@@ -51,6 +51,7 @@ import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_IGNORE_REPLAY_ERRORS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 
 public class CommitLogReaderTest extends CQLTester
 {
@@ -222,6 +223,41 @@ public class CommitLogReaderTest extends CQLTester
     }
 
     @Test
+    public void testReadDroppedTableInEachStorageCompatibilityMode() throws Throwable
+    {
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                CommitLog.instance.resetUnsafe(true);
+
+                populateData(10);
+                TableId id = currentTableMetadata().id;
+                // the drop leaves the segments, as a crash before it recycles them does
+                try (WithProperties properties = new WithProperties().set(UNSAFE_SYSTEM, true))
+                {
+                    dropTable("DROP TABLE %s");
+                }
+
+                CommitLogReader reader = new CommitLogReader();
+                TestCLRHandler testHandler = new TestCLRHandler();
+                for (File f : getCommitLogs())
+                    reader.readCommitLogSegment(testHandler, f, CommitLogReader.ALL_MUTATIONS, false);
+
+                Assert.assertFalse("Replay error in mode " + mode, testHandler.sawStopOnErrorCheck);
+                Assert.assertTrue("Dropped table's mutations skipped in mode " + mode, testHandler.invalidMutations.contains(id));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
+            CommitLog.instance.resetUnsafe(true);
+        }
+    }
+
+    @Test
     public void testSyncMarkerChecksumReadFailed_ignoreReplayErrorsDisabled() throws Throwable
     {
         File corruptedSegmentFile = createAndWriteCorruptedCommitLogFile();
@@ -322,6 +358,7 @@ public class CommitLogReaderTest extends CQLTester
     static class TestCLRHandler implements CommitLogReadHandler
     {
         public List<Mutation> seenMutations = new ArrayList<Mutation>();
+        public List<TableId> invalidMutations = new ArrayList<>();
         public boolean sawStopOnErrorCheck = false;
         public int seenVersion = -1;
 
@@ -358,7 +395,10 @@ public class CommitLogReaderTest extends CQLTester
             }
         }
 
-        public void handleInvalidMutation(TableId id){}
+        public void handleInvalidMutation(TableId id)
+        {
+            invalidMutations.add(id);
+        }
 
         public int seenMutationCount() { return seenMutations.size(); }
     }
