@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,6 +41,7 @@ import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -473,6 +475,34 @@ public class UpgradeTestBase extends DistributedTestBase
                              .upgradesToCurrentFrom(OLDEST)
                              .withConfig(c -> c.with(Feature.GOSSIP))
                              .nodesToUpgrade(toUpgrade);
+    }
+
+    /**
+     * The single dtest jar in the directory named by {@code property}. Skips the test without the property.
+     */
+    protected static File dtestJar(CassandraRelevantProperties property)
+    {
+        String dir = property.getString();
+        Assume.assumeTrue("No dtest jar directory set with -D" + property.getKey(), dir != null);
+
+        File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
+        if (jars == null || jars.length != 1)
+            throw new IllegalStateException("Expected one dtest jar in " + dir + ", found " + (jars == null ? 0 : jars.length));
+        return jars[0];
+    }
+
+    /** The version of the jar of {@link #dtestJar}, the one its file name names. */
+    protected static Version dtestJarVersion(CassandraRelevantProperties property)
+    {
+        File jar = dtestJar(property);
+        return Versions.find(jar.getParentFile()).get(versionInName(jar));
+    }
+
+    /** The version in the name of a dtest jar. */
+    protected static String versionInName(File jar)
+    {
+        String name = jar.getName();
+        return name.substring("dtest-".length(), name.length() - ".jar".length());
     }
 
     /**

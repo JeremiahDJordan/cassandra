@@ -23,6 +23,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
@@ -32,7 +33,7 @@ import static org.junit.Assert.assertEquals;
  * Streaming between a DataStax 4.0 node and a node of this release in HCD_1, as they share a cluster during the
  * upgrade, in both directions, by entire sstables and by sections of uncompressed sstables.
  */
-public class DataStax40StreamingUpgradeTest extends DataStax40UpgradeTestBase
+public class DataStax40StreamingUpgradeTest extends DataStaxUpgradeTestBase
 {
     private static final int ROWS = 1000;
 
@@ -67,12 +68,13 @@ public class DataStax40StreamingUpgradeTest extends DataStax40UpgradeTestBase
     private static void testStreaming(boolean from40, boolean uncompressed) throws Throwable
     {
         Version v40 = dataStax40Version();
-        try (UpgradeableCluster cluster = clusterBuilder(2, v40, config -> config.set("stream_entire_sstables", !uncompressed)).start())
+        try (UpgradeableCluster cluster = builder(2, v40, config -> config.set("stream_entire_sstables", !uncompressed)).start())
         {
             String compression = uncompressed ? " AND compression = {'enabled': 'false'}" : "";
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.cf (k text PRIMARY KEY, c1 text, c2 text) WITH compaction = {'class': 'LeveledCompactionStrategy'}" + compression));
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
+            cluster.forEach(ClusterUtils::awaitRingHealthy);
 
             IUpgradeableInstance source = cluster.get(from40 ? 1 : 2);
             IUpgradeableInstance target = cluster.get(from40 ? 2 : 1);

@@ -30,16 +30,11 @@ import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
-import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
-import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.test.sai.EndpointGroupingMessagingVersionTest;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_DTEST_JAR_DIR;
-import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
-import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -52,22 +47,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * either version. The DataStax 5.0 nodes run from the single dtest jar in the directory named by
  * {@code cassandra.test.datastax_50_dtest_jar_dir}; without that property the test is skipped.
  */
-public class DataStax50MixedVersionTest extends UpgradeTestBase
+public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
 {
     private static final String MIXED_MAJOR_VERSION_REPAIR = "Repair is not supported in mixed major version clusters";
 
     @Test
     public void testMixedVersions() throws Throwable
     {
-        Version v50 = ApacheMixedClusterTestBase.dtestJarVersion(TEST_DATASTAX_50_DTEST_JAR_DIR);
-        try (UpgradeableCluster cluster = UpgradeableCluster.build(3)
-                                                           .withVersion(v50)
-                                                           // the upgrade to this release in HCD_2 starts from DataStax 5.0 nodes in NONE
-                                                           .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
-                                                                                       .set("storage_compatibility_mode", "NONE"))
-                                                           // DataStax 5.0's NativeLibrary classes have other method signatures than this build's
-                                                           .withSharedClasses(name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && AbstractCluster.SHARED_PREDICATE.test(name))
-                                                           .start())
+        try (UpgradeableCluster cluster = builder(3, dataStax50Version(), config -> config.with(NATIVE_PROTOCOL)).start())
         {
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, w int, PRIMARY KEY (k, c))"));
@@ -79,13 +66,8 @@ public class DataStax50MixedVersionTest extends UpgradeTestBase
 
             for (int node = 3; node >= 2; node--)
             {
-                IUpgradeableInstance upgraded = cluster.get(node);
-                upgraded.shutdown().get();
-                upgraded.config().set("storage_compatibility_mode", "HCD_2");
-                upgraded.setVersion(CURRENT_VERSION);
-                upgraded.startup();
+                restart(cluster, node, CURRENT_VERSION, "HCD_2");
                 cluster.forEach(ClusterUtils::awaitRingHealthy);
-                assertThat(storageCompatibilityMode(upgraded)).isEqualTo("HCD_2");
             }
 
             for (int coordinator = 1; coordinator <= 3; coordinator++)

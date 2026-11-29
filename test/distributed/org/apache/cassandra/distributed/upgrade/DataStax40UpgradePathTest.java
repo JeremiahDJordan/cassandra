@@ -30,6 +30,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
@@ -41,7 +42,7 @@ import static org.junit.Assert.assertTrue;
 /**
  * DataStax 4.0 nodes moved along the upgrade procedure keep their node metadata.
  */
-public class DataStax40UpgradePathTest extends DataStax40UpgradeTestBase
+public class DataStax40UpgradePathTest extends DataStaxUpgradeTestBase
 {
     private static final int NODES = 2;
     private static final int ROWS = 10;
@@ -53,25 +54,22 @@ public class DataStax40UpgradePathTest extends DataStax40UpgradeTestBase
         try (UpgradeableCluster cluster = startCluster(v40))
         {
             Map<Integer, List<Object>> ids = nodeIds(cluster);
-            for (int node = NODES; node >= 1; node--)
-            {
-                restart(cluster, node, CURRENT_VERSION, "HCD_1");
-                assertNodeMetadata(cluster, ids, ROWS);
-            }
-            for (int node = NODES; node >= 1; node--)
-            {
-                restart(cluster, node, v40, null);
-                assertNodeMetadata(cluster, ids, ROWS);
-            }
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_1", (c, node) -> {
+                c.forEach(ClusterUtils::awaitRingHealthy);
+                assertNodeMetadata(c, ids, ROWS);
+            });
+            rollBack(cluster, v40, (c, node) -> {
+                c.forEach(ClusterUtils::awaitRingHealthy);
+                assertNodeMetadata(c, ids, ROWS);
+            });
 
             // upgraded again, the nodes migrate what changed on 4.0
             cluster.coordinator(1).execute(withKeyspace("TRUNCATE %s.tbl"), ALL);
-            for (int node = NODES; node >= 1; node--)
-            {
-                restart(cluster, node, CURRENT_VERSION, "HCD_1");
-                assertTruncationRecorded(cluster.get(node));
-                assertNodeMetadata(cluster, ids, 0);
-            }
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_1", (c, node) -> {
+                c.forEach(ClusterUtils::awaitRingHealthy);
+                assertTruncationRecorded(c.get(node));
+                assertNodeMetadata(c, ids, 0);
+            });
         }
     }
 
@@ -81,30 +79,28 @@ public class DataStax40UpgradePathTest extends DataStax40UpgradeTestBase
         try (UpgradeableCluster cluster = startCluster(dataStax40Version()))
         {
             Map<Integer, List<Object>> ids = nodeIds(cluster);
-            for (int node = NODES; node >= 1; node--)
-                restart(cluster, node, CURRENT_VERSION, "HCD_1");
+            rollingRestart(cluster, CURRENT_VERSION, "HCD_1", (c, node) -> c.forEach(ClusterUtils::awaitRingHealthy));
             cluster.coordinator(1).execute(withKeyspace("TRUNCATE %s.tbl"), ALL);
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (0, 0)"), ALL);
 
             for (String mode : new String[]{ "UPGRADING", "NONE" })
             {
-                for (int node = NODES; node >= 1; node--)
-                {
-                    IUpgradeableInstance instance = cluster.get(node);
-                    restart(cluster, node, CURRENT_VERSION, mode);
+                rollingRestart(cluster, CURRENT_VERSION, mode, (c, node) -> {
+                    c.forEach(ClusterUtils::awaitRingHealthy);
+                    IUpgradeableInstance instance = c.get(node);
                     assertFalse(Files.exists(metadataDirectory(instance).resolve("nodes")));
                     assertTrue(Files.isDirectory(metadataDirectory(instance).resolve("nodes.migrated")));
                     // the truncation made in HCD_1 stays recorded, so the truncated writes aren't replayed from the commit log
                     assertTruncationRecorded(instance);
-                    assertNodeMetadata(cluster, ids, 1);
-                }
+                    assertNodeMetadata(c, ids, 1);
+                });
             }
         }
     }
 
     private static UpgradeableCluster startCluster(Version v40) throws Throwable
     {
-        UpgradeableCluster cluster = clusterBuilder(NODES, v40).start();
+        UpgradeableCluster cluster = builder(NODES, v40, config -> {}).start();
         cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + NODES + '}'));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
         for (int pk = 0; pk < ROWS; pk++)

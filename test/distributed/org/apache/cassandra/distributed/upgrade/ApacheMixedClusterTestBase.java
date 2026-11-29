@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,9 +23,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
-import org.junit.Assume;
-
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -34,7 +30,6 @@ import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
-import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_APACHE_DTEST_JAR_DIR;
@@ -60,22 +55,6 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
     protected static Version apacheVersion()
     {
         return dtestJarVersion(TEST_APACHE_DTEST_JAR_DIR);
-    }
-
-    /**
-     * The version of the single dtest jar in the directory named by {@code property}. Skips the test without it.
-     */
-    static Version dtestJarVersion(CassandraRelevantProperties property)
-    {
-        String dir = property.getString();
-        Assume.assumeTrue("No dtest jar directory set with -D" + property.getKey(), dir != null);
-
-        File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
-        if (jars == null || jars.length != 1)
-            throw new IllegalStateException("Expected one dtest jar in " + dir + ", found " + (jars == null ? 0 : jars.length));
-
-        String name = jars[0].getName();
-        return Versions.find(new File(dir)).get(name.substring("dtest-".length(), name.length() - ".jar".length()));
     }
 
     /**

@@ -15,31 +15,19 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetSocketAddress;
-import java.net.URL;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.jar.JarEntry;
-import java.util.jar.JarOutputStream;
 
 import com.google.common.base.Strings;
 import com.google.common.util.concurrent.Uninterruptibles;
-import com.vdurmont.semver4j.Semver;
 
-import org.apache.commons.lang3.ArrayUtils;
 import org.awaitility.Awaitility;
-import org.junit.Assume;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -51,12 +39,9 @@ import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
-import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
-import org.apache.cassandra.distributed.impl.InstanceConfig;
-import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.ClientState;
@@ -67,10 +52,6 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
 
-import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
-import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
-import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDICATE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -82,7 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * other row alive under a TTL of a day, read at ONE; reads at ALL read partitions of two replicas with rows deleted on
  * one of them. Both tables have an SAI index, which range reads use.
  */
-public abstract class BytePagingUpgradeTestBase extends UpgradeTestBase
+public abstract class BytePagingUpgradeTestBase extends DataStaxUpgradeTestBase
 {
     private static final int NODES = 3;
     static final int ROWS = 100;
@@ -94,110 +75,45 @@ public abstract class BytePagingUpgradeTestBase extends UpgradeTestBase
     private static final String TABLE = "CREATE TABLE %s.%s (pk int, ck int, s text static, v int, w int, x int, m map<int, text>, PRIMARY KEY (pk, ck))";
 
     private final String[] stages = new String[NODES + 1];
+    private String earlierName;
     private final int[][] partitions = new int[NODES + 1][];
     private final int[][] pairs = new int[NODES + 1][NODES + 1];
     private final List<String> problems = new ArrayList<>();
     private final AtomicInteger multiRangeReads = new AtomicInteger();
 
     /**
-     * The version of the single dtest jar in the directory that the given property names, skipping without it, with
-     * {@link BytePagingReads} after the jar's classes.
+     * Starts the cluster on the earlier build, whose dtest jar has {@link BytePagingReads} added, checks the reads,
+     * and moves it along the given part of the upgrade procedure, checking the reads after each node restarts.
      */
-    protected static Version version(CassandraRelevantProperties directory) throws IOException
+    protected void run(Version earlier, RunOnCluster procedure) throws Throwable
     {
-        String dir = directory.getString();
-        Assume.assumeTrue("No dtest jar directory set with -D" + directory.getKey(), dir != null && !dir.isEmpty());
-        File[] jars = new File(dir).listFiles((d, name) -> name.startsWith("dtest-") && name.endsWith(".jar"));
-        if (jars == null || jars.length != 1)
-            throw new IllegalStateException("Expected one dtest jar in " + dir + ", found " + (jars == null ? 0 : jars.length));
-        String name = jars[0].getName();
-        Semver semver = new Semver(name.substring("dtest-".length(), name.length() - ".jar".length()), Semver.SemverType.LOOSE);
-        Version version = Versions.find(new File(dir)).getLatest(semver);
-        return new Version(version.version, ArrayUtils.add(version.classpath, readsJar()));
-    }
-
-    /**
-     * A jar of {@link BytePagingReads} alone. The nodes of earlier builds get no other class of this build: the harness
-     * would take one that an earlier build lacks for that build's own.
-     */
-    private static URL readsJar() throws IOException
-    {
-        String name = BytePagingReads.class.getName().replace('.', '/') + ".class";
-        Path jar = Files.createTempFile("byte-paging-reads", ".jar");
-        jar.toFile().deleteOnExit();
-        try (InputStream in = BytePagingReads.class.getClassLoader().getResourceAsStream(name);
-             JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar)))
-        {
-            out.putNextEntry(new JarEntry(name));
-            in.transferTo(out);
-            out.closeEntry();
-        }
-        return jar.toUri().toURL();
-    }
-
-    /** The storage compatibility mode of the nodes of the given earlier build, or null for none. */
-    protected abstract String earlierMode();
-
-    /** The name of the earlier build in the stages that the problems report. */
-    protected abstract String earlierName();
-
-    /**
-     * Starts the cluster on the earlier build, checks the reads, and runs the given stages, each a node and what it
-     * restarts as, a storage compatibility mode of this build or the earlier build, checking the reads after each.
-     */
-    protected void run(Version earlier, Object... restarts) throws Throwable
-    {
-        try (UpgradeableCluster cluster = UpgradeableCluster.build(NODES)
-                                                           .withVersion(earlier)
-                                                           .withVNodes()
-                                                           .withTokenCount(4)
-                                                           .withConfig(config -> {
-                                                               if (earlier.version.getMajor() == 4)
-                                                                   DataStax40UpgradeTestBase.removeSettings40Rejects(config);
-                                                               config.with(NETWORK, GOSSIP)
-                                                                     .set("read_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30))
-                                                                     .set("range_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30));
-                                                               setMode(config, earlierMode());
-                                                           })
-                                                           // the JNA wrapper of the earlier builds has other method signatures than this build's
-                                                           .withSharedClasses(s -> !s.startsWith("org.apache.cassandra.utils.NativeLibrary") && SHARED_PREDICATE.test(s))
-                                                           .start())
+        try (UpgradeableCluster cluster = builder(NODES, earlier, config -> config.set("read_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30))
+                                                                                  .set("range_request_timeout_in_ms", TimeUnit.SECONDS.toMillis(30)))
+                                                 .withVNodes()
+                                                 .withTokenCount(4)
+                                                 .start())
         {
             cluster.filters().verbs(Verb.MULTI_RANGE_REQ.id).messagesMatching((from, to, message) -> {
                 multiRangeReads.incrementAndGet();
                 return false;
             }).drop();
+            earlierName = earlier.version.getMajor() + ".0";
             for (int n = 1; n <= NODES; n++)
-                stages[n] = earlierName();
+                stages[n] = earlierName;
             populate(cluster);
             check(cluster);
-            for (int i = 0; i < restarts.length; i += 2)
-            {
-                restart(cluster, earlier, (Integer) restarts[i], (String) restarts[i + 1]);
-                check(cluster);
-            }
+            procedure.run(cluster);
         }
         assertThat(problems).isEmpty();
     }
 
-    private static void setMode(IInstanceConfig config, String mode)
-    {
-        if (mode == null)
-            ((InstanceConfig) config).remove("storage_compatibility_mode");
-        else
-            config.set("storage_compatibility_mode", mode);
-    }
-
-    private void restart(UpgradeableCluster cluster, Version earlier, int n, String mode) throws Exception
+    /** Checks the reads after the node restarted. */
+    protected void restarted(UpgradeableCluster cluster, int n)
     {
         IUpgradeableInstance node = cluster.get(n);
-        node.shutdown().get();
-        boolean toEarlier = mode.equals(earlierName());
-        setMode(node.config(), toEarlier ? earlierMode() : mode);
-        node.setVersion(toEarlier ? earlier : CURRENT_VERSION);
-        node.startup();
-        stages[n] = toEarlier ? earlierName() : "6.0 " + mode;
+        stages[n] = node.getReleaseVersionString().startsWith("6.") ? "6.0 " + storageCompatibilityMode(node) : earlierName;
         awaitReads(cluster);
+        check(cluster);
     }
 
     /** Waits until every node reads from every other node. */
@@ -364,7 +280,7 @@ public abstract class BytePagingUpgradeTestBase extends UpgradeTestBase
     {
         String query = "SELECT s, ck, v FROM " + RF1 + ".t WHERE pk = " + pk;
         int rows = compare(coordinator, query, "ONE", context).get(0).size();
-        boolean earlier = Arrays.asList(stages).contains(earlierName());
+        boolean earlier = Arrays.asList(stages).contains(earlierName);
         if (earlier ? rows == 1 : rows != 1)
             problems.add(context + ": " + query + " returned " + rows + " rows in its first page of " + PAGE_BYTES + " bytes");
     }
