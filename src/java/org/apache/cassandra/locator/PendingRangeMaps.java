@@ -20,12 +20,15 @@
  */
 package org.apache.cassandra.locator;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.dht.Range;
@@ -139,7 +142,7 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         }
     }
 
-    static final void addIntersections(EndpointsForToken.Builder replicasToAdd,
+    static final void addIntersections(List<EndpointsForRange.Builder> replicasToAdd,
                                        NavigableMap<Range<Token>, EndpointsForRange.Builder> smallerMap,
                                        NavigableMap<Range<Token>, EndpointsForRange.Builder> biggerMap)
     {
@@ -149,7 +152,7 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
             EndpointsForRange.Builder replicas = biggerMap.get(range);
             if (replicas != null)
             {
-                replicasToAdd.addAll(replicas);
+                replicasToAdd.add(replicas);
             }
         }
     }
@@ -195,7 +198,7 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
 
     public EndpointsForToken pendingEndpointsFor(Token token)
     {
-        EndpointsForToken.Builder replicas = EndpointsForToken.builder(token);
+        List<EndpointsForRange.Builder> replicasForRanges = new ArrayList<>();
 
         Range<Token> searchRange = new Range<>(token, token);
 
@@ -206,11 +209,11 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         // add intersections of two maps
         if (ascendingTailMap.size() < descendingTailMap.size())
         {
-            addIntersections(replicas, ascendingTailMap, descendingTailMap);
+            addIntersections(replicasForRanges, ascendingTailMap, descendingTailMap);
         }
         else
         {
-            addIntersections(replicas, descendingTailMap, ascendingTailMap);
+            addIntersections(replicasForRanges, descendingTailMap, ascendingTailMap);
         }
 
         // search for wrap-around sets
@@ -218,14 +221,16 @@ public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, Endpoi
         descendingTailMap = descendingMapForWrapAround.tailMap(searchRange, false);
 
         // add them since they are all necessary.
-        for (Map.Entry<Range<Token>, EndpointsForRange.Builder> entry : ascendingTailMap.entrySet())
-        {
-            replicas.addAll(entry.getValue());
-        }
-        for (Map.Entry<Range<Token>, EndpointsForRange.Builder> entry : descendingTailMap.entrySet())
-        {
-            replicas.addAll(entry.getValue());
-        }
+        replicasForRanges.addAll(ascendingTailMap.values());
+        replicasForRanges.addAll(descendingTailMap.values());
+
+        // an endpoint can be pending for several ranges that contain the token: keep one replica of it,
+        // full over transient
+        EndpointsForToken.Builder replicas = EndpointsForToken.builder(token);
+        for (EndpointsForRange.Builder replicasForRange : replicasForRanges)
+            replicas.addAll(Iterables.filter(replicasForRange, Replica::isFull), Conflict.ALL);
+        for (EndpointsForRange.Builder replicasForRange : replicasForRanges)
+            replicas.addAll(replicasForRange, Conflict.ALL);
 
         return replicas.build();
     }
