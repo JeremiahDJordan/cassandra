@@ -55,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
 {
-    private static final String OLDER_PEERS = "Nodes of an earlier release are in the cluster";
+    static final String OLDER_PEERS = "Nodes of an earlier release are in the cluster";
 
     @Test
     public void testRefusedNextToLiveDataStax50Nodes() throws Throwable

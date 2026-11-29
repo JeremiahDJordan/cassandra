@@ -296,17 +296,22 @@ public class CC4UpgradeNodesPersistenceTest extends CQLTester
     }
 
     @Test
-    public void testNodesDirectoryArchivedOnlyInModesAfterCC4() throws Exception
+    public void testNodesDirectoryArchivedOnceAdmitted() throws Exception
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        CC4UpgradeNodesPersistence.resetForTesting();
         try
         {
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
             persistence.loadPeers();
+            CC4UpgradeNodesPersistence.archiveIfDue();
             assertThat(nodesDir).isDirectory();
 
+            // loading the node information in UPGRADING leaves the directory until the start is admitted
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
             persistence.loadPeers();
+            assertThat(nodesDir).isDirectory();
+            CC4UpgradeNodesPersistence.archiveIfDue();
             assertThat(nodesDir).doesNotExist();
             assertThat(tempDir.resolve("nodes.migrated")).isDirectory();
         }

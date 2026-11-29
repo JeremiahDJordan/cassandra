@@ -23,10 +23,16 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -38,7 +44,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * It reads CC4's MessagePack metadata via {@link CC4NodesFileReader}, persists the
  * migrated data to the system tables, and returns it.
  *
- * The nodes directory is archived only in a storage compatibility mode that doesn't allow going back to CC4. Until
+ * The nodes directory is archived only in a storage compatibility mode that doesn't allow going back to CC4, once the
+ * start is admitted and the migrated rows are flushed, so that a refused start leaves the directory to CC4. Until
  * then CC4 starts from it again, and it is migrated again if CC4 ran since this node last ran CC5, which CC4 shows by
  * writing a higher gossip generation at every start. CC4 doesn't see the node metadata changed while on CC5, such as
  * truncation records, so drain a node before going back to CC4.
@@ -49,6 +56,7 @@ public class CC4UpgradeNodesPersistence extends NodesPersistence
 
     // decided by loadLocal, which Nodes calls before loadPeers
     private boolean migrate = true;
+    private static volatile boolean archiveDue;
 
     @Override
     public LocalInfo loadLocal()
@@ -84,8 +92,28 @@ public class CC4UpgradeNodesPersistence extends NodesPersistence
         }
 
         if (!StorageCompatibilityMode.current().isBefore(CassandraVersion.CASSANDRA_5_0.major))
-            CC4NodesFileReader.archiveCC4NodesDirectory();
+            archiveDue = true;
 
         return super.loadPeers();
+    }
+
+    /**
+     * Archives the nodes directory if loading the node information in this mode asked for it, once the migrated rows
+     * are flushed.
+     */
+    public static void archiveIfDue()
+    {
+        if (!archiveDue)
+            return;
+        for (String table : new String[]{ SystemKeyspace.LOCAL, SystemKeyspace.PEERS_V2 })
+            Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(table).forceBlockingFlush(ColumnFamilyStore.FlushReason.INTERNALLY_FORCED);
+        CC4NodesFileReader.archiveCC4NodesDirectory();
+        archiveDue = false;
+    }
+
+    @VisibleForTesting
+    static void resetForTesting()
+    {
+        archiveDue = false;
     }
 }
