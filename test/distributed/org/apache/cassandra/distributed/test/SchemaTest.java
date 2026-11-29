@@ -26,9 +26,11 @@ import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
@@ -46,6 +48,8 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -210,31 +214,42 @@ public class SchemaTest extends TestBaseImpl
     @Test
     public void invalidMultiTableChangeFromPeer() throws Throwable
     {
+        assertChangeFromPeerRefused(false, "Column mismatch");
+    }
+
+    @Test
+    public void unknownIndexClassFromPeer() throws Throwable
+    {
+        assertChangeFromPeerRefused(true, "Unable to find Index class");
+    }
+
+    private void assertChangeFromPeerRefused(boolean unknownIndexClass, String error) throws Throwable
+    {
         try (Cluster cluster = init(Cluster.build(2).withConfig(cfg -> cfg.with(Feature.GOSSIP, Feature.NETWORK)).start()))
         {
             cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE_ONE));
             cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE_TWO));
             IInvokableInstance node2 = cluster.get(2);
             String before = schemaState(node2);
-            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains("Column mismatch"));
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(error));
 
             // in a push
             long mark = node2.logs().mark();
             cluster.get(1).runOnInstance(() -> {
-                Collection<Mutation> mutations = incompatibleChange();
+                Collection<Mutation> mutations = invalidChange(unknownIndexClass);
                 for (InetAddressAndPort peer : Gossiper.instance.getLiveMembers())
                 {
                     if (!peer.equals(getBroadcastAddressAndPort()))
                         MessagingService.instance().send(Message.out(Verb.SCHEMA_PUSH_REQ, mutations), peer);
                 }
             });
-            node2.logs().watchFor(mark, "Column mismatch");
+            node2.logs().watchFor(mark, error);
             assertEquals(before, schemaState(node2));
 
             // in a pull from a peer that has the change in its rows
             mark = node2.logs().mark();
             cluster.get(1).runOnInstance(() -> {
-                incompatibleChange().forEach(Mutation::apply);
+                invalidChange(unknownIndexClass).forEach(Mutation::apply);
                 Gossiper.instance.addLocalApplicationState(ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(UUID.randomUUID()));
             });
             node2.logs().watchFor(mark, "Unable to merge schema from");
@@ -251,19 +266,29 @@ public class SchemaTest extends TestBaseImpl
         }
     }
 
-    private static Collection<Mutation> incompatibleChange()
+    private static Collection<Mutation> invalidChange(boolean unknownIndexClass)
     {
         KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE);
         TableMetadata one = keyspace.getTableOrViewNullable(TABLE_ONE);
         TableMetadata two = keyspace.getTableOrViewNullable(TABLE_TWO);
         TableMetadata oneAltered = one.unbuild().addRegularColumn("w", Int32Type.instance).build();
-        // the second table's column changes to a type it can't load over the current one
-        TableMetadata twoIncompatible = TableMetadata.builder(KEYSPACE, TABLE_TWO, two.id)
-                                                     .params(two.params)
-                                                     .addPartitionKeyColumn("pk", Int32Type.instance)
-                                                     .addRegularColumn("v", UTF8Type.instance)
-                                                     .build();
-        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(oneAltered, twoIncompatible)));
+        // the second table gets an index whose class doesn't exist, or its column changes to a type it can't load over
+        // the current one
+        TableMetadata twoInvalid = unknownIndexClass
+                                   ? two.unbuild().indexes(Indexes.of(unknownClassIndex())).build()
+                                   : TableMetadata.builder(KEYSPACE, TABLE_TWO, two.id)
+                                                  .params(two.params)
+                                                  .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                  .addRegularColumn("v", UTF8Type.instance)
+                                                  .build();
+        return SchemaTestUtil.changeMutations(keyspace, keyspace.withSwapped(Tables.of(oneAltered, twoInvalid)));
+    }
+
+    private static IndexMetadata unknownClassIndex()
+    {
+        return IndexMetadata.fromSchemaMetadata("unknown_class_idx", IndexMetadata.Kind.CUSTOM,
+                                                ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, "org.apache.cassandra.index.NoSuchIndex",
+                                                                IndexTarget.TARGET_OPTION_NAME, "v"));
     }
 
     /**

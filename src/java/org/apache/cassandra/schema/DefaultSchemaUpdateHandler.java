@@ -41,6 +41,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
@@ -222,7 +223,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         Keyspaces updatedKeyspaces = SchemaKeyspace.fetchKeyspaces(affectedKeyspaces, schemaMutations, replace);
         Set<String> removedKeyspaces = affectedKeyspaces.stream().filter(ks -> !updatedKeyspaces.containsKeyspace(ks)).collect(Collectors.toSet());
         Keyspaces afterKeyspaces = before.getKeyspaces().withAddedOrUpdated(updatedKeyspaces).without(removedKeyspaces);
-        validateCompatibility(Keyspaces.diff(current.getKeyspaces(), afterKeyspaces));
+        validateLoading(updatedKeyspaces, Keyspaces.diff(current.getKeyspaces(), afterKeyspaces));
 
         if (replace)
         {
@@ -246,10 +247,13 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     }
 
     /**
-     * Runs the checks that loading the altered tables and views runs (see {@link TableMetadataRef#set}).
+     * Runs the checks that loading the updated keyspaces runs: those of the altered tables and views (see
+     * {@link TableMetadataRef#set}) and the lookup of the index classes.
      */
-    private static void validateCompatibility(Keyspaces.KeyspacesDiff diff)
+    private static void validateLoading(Keyspaces updated, Keyspaces.KeyspacesDiff diff)
     {
+        for (KeyspaceMetadata keyspace : updated)
+            keyspace.tables.forEach(table -> table.indexes.forEach(SecondaryIndexManager::validateIndexClass));
         for (KeyspaceMetadata.KeyspaceDiff keyspace : diff.altered)
         {
             keyspace.tables.altered.forEach(table -> table.after.validateCompatibility(table.before));

@@ -38,6 +38,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -47,6 +49,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
 import org.apache.cassandra.utils.FBUtilities;
@@ -143,6 +146,18 @@ public class SchemaTest
             mutations.add(unknownClass.buildAsMutation());
             assertNotApplied(before, mutations);
 
+            // the second table gets an index whose class doesn't exist
+            IndexMetadata unknownClassIndex = IndexMetadata.fromSchemaMetadata("unknown_class_idx", IndexMetadata.Kind.CUSTOM,
+                                                                               ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, "org.apache.cassandra.index.NoSuchIndex",
+                                                                                               IndexTarget.TARGET_OPTION_NAME, "v"));
+            assertNotApplied(before, changes(before, t1Altered, t2.unbuild().indexes(Indexes.of(unknownClassIndex)).build()));
+
+            // the second table gets an index whose class can't be created
+            IndexMetadata noConstructorIndex = IndexMetadata.fromSchemaMetadata("no_constructor_idx", IndexMetadata.Kind.CUSTOM,
+                                                                                ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, NoConstructorIndex.class.getName(),
+                                                                                                IndexTarget.TARGET_OPTION_NAME, "v"));
+            assertNotApplied(before, changes(before, timestamp, t1Altered, t2.unbuild().indexes(Indexes.of(noConstructorIndex)).build()));
+
             TableMetadata t2Altered = t2.unbuild().addRegularColumn("w", Int32Type.instance).build();
             handler().applyMutations(changes(before, t1Altered, t2Altered));
             assertThat(Schema.instance.getTableMetadata(keyspace, "t1")).isEqualTo(t1Altered);
@@ -182,6 +197,14 @@ public class SchemaTest
     private static DefaultSchemaUpdateHandler handler()
     {
         return (DefaultSchemaUpdateHandler) Schema.instance.updateHandler;
+    }
+
+    public static class NoConstructorIndex extends StubIndex
+    {
+        private NoConstructorIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
     }
 
     @Test
