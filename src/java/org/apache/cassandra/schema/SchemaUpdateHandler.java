@@ -72,7 +72,8 @@ public interface SchemaUpdateHandler
      * a fresh schema definition from a remote source. Once the schema definition is received, the local schema is
      * replaced (instead of being merged which usually happens when the update is received).
      * <p/>
-     * The returned awaitable is fulfilled when the schema is received and applied.
+     * The returned awaitable is fulfilled when the schema is received and applied. If it is a future, cancelling it
+     * gives up the reset unless the received schema is already being applied.
      */
     Awaitable clear();
 }
