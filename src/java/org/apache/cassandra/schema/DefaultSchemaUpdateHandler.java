@@ -63,7 +63,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     private final BiConsumer<SchemaTransformationResult, Boolean> updateCallback;
     private volatile DistributedSchema schema = DistributedSchema.EMPTY;
 
-    private volatile CompletableFuture<Void> requestedReset;
+    private volatile RequestedReset requestedReset;
 
     private MigrationCoordinator createMigrationCoordinator(MessagingService messagingService)
     {
@@ -93,7 +93,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         SchemaPushVerbHandler.instance.register(msg -> {
             synchronized (this)
             {
-                if (requestedReset == null)
+                if (!isResetRequested())
                     applyMutations(msg.payload);
             }
         });
@@ -335,12 +335,15 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     /**
      * When clear is called the update handler will flag that the clear was requested. It means that migration
      * coordinator will think that we have empty schema version and will apply whatever it receives from other nodes.
-     * When a first attempt to apply mutations from other node is called, it will first clear the schema and apply
+     * When the first nonempty mutations from another node are applied, it will first clear the schema and apply
      * the mutations on a truncated table. The flag is then reset. If the mutations fail the checks made before
      * anything is written, nothing is cleared, the flag is reset and the returned future fails with the reason.
      * <p>
      * This way the clear is postponed until we really fetch any schema we can use as a replacement. Otherwise, nothing
-     * will happen. We will simply reset the flag after the timeout and throw exceptions to the caller.
+     * will happen. The caller cancels the returned future when it stops waiting after the timeout or an interrupt,
+     * which resets the flag unless received mutations are already being checked or applied, and throws exceptions to
+     * its caller. Mutations that are being checked or applied when the caller stops waiting can still replace the
+     * schema afterwards. Overlapping callers share the future.
      *
      * @return
      */
@@ -349,25 +352,31 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     {
         synchronized (this)
         {
-            if (requestedReset == null)
+            if (!isResetRequested())
             {
-                requestedReset = new CompletableFuture<Void>()
-                {
-                    @Override
-                    public boolean cancel(boolean mayInterruptIfRunning)
-                    {
-                        throw new UnsupportedOperationException();
-                    }
-                };
+                RequestedReset reset = new RequestedReset();
+                // the coordinator compares the peers' versions with the local one again when the caller gives up the
+                // reset (see Schema#resetLocalSchema)
+                reset.whenComplete((ignored, error) -> {
+                    if (reset.isCancelled())
+                        migrationCoordinator.reset();
+                });
+                requestedReset = reset;
                 migrationCoordinator.reset();
             }
             return requestedReset;
         }
     }
 
+    private boolean isResetRequested()
+    {
+        RequestedReset reset = requestedReset;
+        return reset != null && !reset.isCancelled();
+    }
+
     private UUID getSchemaVersionForCoordinator()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return SchemaConstants.emptyVersion;
         else
             return schema.getVersion();
@@ -375,13 +384,13 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private synchronized void applyMutationsFromCoordinator(InetAddressAndPort from, Collection<Mutation> mutations)
     {
-        if (requestedReset == null || mutations.isEmpty())
+        RequestedReset reset = requestedReset;
+        if (reset == null || mutations.isEmpty() || !reset.setUncancellable())
         {
             applyMutations(mutations, false);
             return;
         }
 
-        CompletableFuture<Void> reset = requestedReset;
         try
         {
             applyMutations(mutations, true);
@@ -397,7 +406,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private synchronized Collection<Mutation> getSchemaMutations()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return Collections.emptyList();
         else
             return SchemaKeyspace.convertSchemaToMutations();
@@ -406,5 +415,38 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     public Map<UUID, Set<InetAddressAndPort>> getOutstandingSchemaVersions()
     {
         return migrationCoordinator.outstandingVersions();
+    }
+
+    /**
+     * A requested reset, which can be cancelled until the received mutations start being checked.
+     */
+    private static final class RequestedReset extends CompletableFuture<Void>
+    {
+        // guarded by this; the future itself is cancelled outside of the lock, as cancelling it runs its listeners
+        private boolean cancelling;
+        private boolean uncancellable;
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning)
+        {
+            synchronized (this)
+            {
+                if (uncancellable)
+                    return false;
+                cancelling = true;
+            }
+            return super.cancel(mayInterruptIfRunning);
+        }
+
+        /**
+         * @return whether the reset can be applied, which it can unless it was cancelled
+         */
+        synchronized boolean setUncancellable()
+        {
+            if (cancelling)
+                return false;
+            uncancellable = true;
+            return true;
+        }
     }
 }
