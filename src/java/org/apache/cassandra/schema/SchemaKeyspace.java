@@ -856,8 +856,11 @@ public final class SchemaKeyspace
     /**
      * Read schema from system keyspace and calculate MD5 digest of every row, resulting digest
      * will be converted into UUID which would act as content-based version of the schema.
-     *
-     * Only used when initializing the CMS
+     * <p>
+     * This is the schema version of a node before its first epoch, which DataStax 5.0 nodes compute the same way from
+     * the same rows, and the version compared when initializing the CMS. Rows of the metadata keyspace, which an
+     * earlier initialization may have left, are left out, as the schema of a node in gossip mode leaves the keyspace
+     * out.
      */
     public static UUID calculateSchemaDigest()
     {
@@ -872,7 +875,7 @@ public final class SchemaKeyspace
                 {
                     try (RowIterator partition = schema.next())
                     {
-                        if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()))
+                        if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()) && !isMetadataKeyspaceSchemaPartition(partition.partitionKey()))
                             RowIterators.digest(partition, digest);
                     }
                 }
@@ -959,6 +962,11 @@ public final class SchemaKeyspace
     private static boolean isSystemKeyspaceSchemaPartition(DecoratedKey partitionKey)
     {
         return SchemaConstants.isLocalSystemKeyspace(UTF8Type.instance.compose(partitionKey.getKey()));
+    }
+
+    private static boolean isMetadataKeyspaceSchemaPartition(DecoratedKey partitionKey)
+    {
+        return SchemaConstants.METADATA_KEYSPACE_NAME.equals(UTF8Type.instance.compose(partitionKey.getKey()));
     }
 
     /*

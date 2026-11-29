@@ -151,7 +151,7 @@ public class GossipModeMetadataConsumersTest
             Tables tables = Tables.of(Iterables.transform(keyspace.tables, table -> table.unbuild().epoch(Epoch.EMPTY).build()));
             keyspaces = keyspaces.withAddedOrUpdated(keyspace.withSwapped(tables));
         }
-        DistributedSchema schema = DistributedSchema.fromSystemTables(keyspaces);
+        DistributedSchema schema = DistributedSchema.fromSystemTables(keyspaces, UUID.randomUUID());
         LocalLog log = LocalLog.logSpec()
                                .withInitialState(new ClusterMetadata(Epoch.UPGRADE_STARTUP,
                                                                      Murmur3Partitioner.instance,
@@ -482,7 +482,7 @@ public class GossipModeMetadataConsumersTest
 
     private static UnaryOperator<DistributedSchema> withKeyspace(KeyspaceMetadata keyspace)
     {
-        return schema -> DistributedSchema.fromSystemTables(schema.getKeyspaces().withAddedOrUpdated(keyspace));
+        return schema -> DistributedSchema.fromSystemTables(schema.getKeyspaces().withAddedOrUpdated(keyspace), UUID.randomUUID());
     }
 
     private static ClusterMetadata publish(UnaryOperator<DistributedSchema> change)
