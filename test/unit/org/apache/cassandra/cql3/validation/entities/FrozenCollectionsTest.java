@@ -35,6 +35,7 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -1082,6 +1083,44 @@ public class FrozenCollectionsTest extends CQLTester
         assertRows(execute("SELECT * FROM %s WHERE a=? AND c=? AND b CONTAINS KEY ? ALLOW FILTERING", 0, 0, 0),
                 row(0, map(0, 0, 1, 1), 0, 0)
         );
+    }
+
+    /**
+     * CONTAINS and CONTAINS KEY compare the elements of frozen collections with the element type, so 2.50 matches 2.5.
+     */
+    @Test
+    public void testContainsWithEqualDecimals() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k frozen<list<decimal>>, c frozen<map<decimal, decimal>>, l frozen<list<decimal>>, " +
+                    "s frozen<set<decimal>>, m frozen<map<decimal, decimal>>, t frozen<list<tuple<decimal>>>, i int, " +
+                    "PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (i) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, l, s, m, t, i) VALUES ([2.5], {2.5: 2.5}, [2.5], {2.5}, {2.5: 2.5}, [(2.5)], 0)");
+
+        beforeAndAfterFlush(() -> {
+            for (String restriction : Arrays.asList("k CONTAINS 2.50", "c CONTAINS 2.50", "c CONTAINS KEY 2.50",
+                                                    "l CONTAINS 2.50", "s CONTAINS 2.50", "m CONTAINS 2.50",
+                                                    "m CONTAINS KEY 2.50", "t CONTAINS (2.50)"))
+            {
+                assertRows(execute("SELECT i FROM %s WHERE " + restriction + " ALLOW FILTERING"), row(0));
+                assertRows(execute("SELECT i FROM %s WHERE i = 0 AND " + restriction + " ALLOW FILTERING"), row(0));
+            }
+        });
+    }
+
+    /**
+     * CONTAINS on a frozen list that holds a null element, which a bound list value can have.
+     */
+    @Test
+    public void testContainsWithNullElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>)");
+        execute("INSERT INTO %s (k, l) VALUES (0, ?)", CollectionSerializer.pack(Arrays.asList(null, Int32Type.instance.decompose(1)), 2));
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE l CONTAINS 1 ALLOW FILTERING"), row(0));
+            assertEmpty(execute("SELECT k FROM %s WHERE l CONTAINS 2 ALLOW FILTERING"));
+        });
     }
 
     @Test
