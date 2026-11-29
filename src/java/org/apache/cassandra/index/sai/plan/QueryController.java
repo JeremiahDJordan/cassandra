@@ -151,6 +151,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private Plan.KeysIteration whereKeysPlan;
 
     /**
+     * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if an ANN
+     * filter-then-sort switches to sort-then-filter as it is executed.
+     */
+    private Plan.RowsIteration originalPlan;
+    private Plan.RowsIteration optimizedPlan;
+
+    /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
      * We will construct the final iterator from those.
      * We need a MultiMap because the same Expression can occur more than once in a query.
@@ -468,6 +475,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         queryContext.recordQueryPlan(origPlan, plan);
+        originalPlan = origPlan;
+        optimizedPlan = plan;
         updateIndexMetricsQueriesCount(plan);
 
         if (logger.isTraceEnabled())
@@ -492,6 +501,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                           origIndexScans.size());
         }
         return plan;
+    }
+
+    /**
+     * Returns the plan built by {@link #buildPlan()}, with the filter-then-sort replaced by the ordered ANN search if
+     * the query has switched to sort-then-filter.
+     */
+    Plan optimizedPlan()
+    {
+        return optimizedPlan;
     }
 
     private Plan.KeysIteration buildKeysIterationPlan()
@@ -864,35 +882,34 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit)
     {
+        List<PrimaryKey> primaryKeys;
         try
         {
-            var primaryKeys = materializeKeys(source);
-            if (primaryKeys == null)
+            primaryKeys = materializeKeys(source);
+            if (primaryKeys != null && !primaryKeys.isEmpty())
             {
-                FileUtils.closeQuietly(source);
-                return switchToSortThenFilter(softLimit);
+                var result = getTopKRows(primaryKeys, softLimit);
+                // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
+                // that might not be needed until a deeper search into the ordering index, which happens after
+                // we exit this block.
+                return CloseableIterator.withOnClose(result, source);
             }
-            if (primaryKeys.isEmpty())
-            {
-                FileUtils.closeQuietly(source);
-                return CloseableIterator.emptyIterator();
-            }
-            var result = getTopKRows(primaryKeys, softLimit);
-            // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
-            // that might not be needed until a deeper search into the ordering index, which happens after
-            // we exit this block.
-            return CloseableIterator.withOnClose(result, source);
         }
         catch (Throwable t)
         {
             FileUtils.closeQuietly(source);
             throw t;
         }
+
+        // The source is closed here, outside the try, so that a failing switch doesn't close it again.
+        FileUtils.closeQuietly(source);
+        return primaryKeys == null ? switchToSortThenFilter(softLimit) : CloseableIterator.emptyIterator();
     }
 
     /**
      * Materialize the keys from the given source iterator. If there is a meaningful {@link #mergeRange}, the keys
      * are filtered to only include those within the range. Note: does not close the source iterator.
+     * For ANN, no more than {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} keys are materialized.
      * @param source The source iterator to materialize keys from.
      * @return The list of materialized keys within the {@link #mergeRange}, or null if there are more than
      * {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} of them.
@@ -909,7 +926,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         var maxToken = primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
         var hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
-        int maxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
+        int maxKeys = orderer.isANN() ? CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt() : 0;
         List<PrimaryKey> primaryKeys = new ArrayList<>();
         while (source.hasNext())
         {
@@ -926,14 +943,17 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Run the ordered scan of the ordering index instead of sorting the keys produced by the WHERE clause, when
-     * these are too many to be kept in memory. The rows are post-filtered with the whole WHERE clause in either case,
-     * so the results are the same.
+     * Runs the ordered ANN search instead of sorting the keys produced by the WHERE clause, when these are too many
+     * to be kept in memory. The rows are post-filtered with the whole WHERE clause.
      */
     private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(int softLimit)
     {
         Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter",
                             CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt());
+        Plan.KeysSort keysSort = optimizedPlan.firstNodeOfType(Plan.KeysSort.class);
+        optimizedPlan = (Plan.RowsIteration) optimizedPlan.replaceNode(keysSort.id, keysSort.sortThenFilterScan());
+        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
+        queryContext.checkpoint();
         return getTopKRows((Expression) null, softLimit);
     }
 

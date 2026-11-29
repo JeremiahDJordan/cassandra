@@ -1545,6 +1545,15 @@ abstract public class Plan
         }
 
         /**
+         * Returns the ordered ANN search that replaces this node when the query switches to sort-then-filter as it
+         * is executed.
+         */
+        KeysIteration sortThenFilterScan()
+        {
+            return factory.sort(factory.everything, ordering);
+        }
+
+        /**
          * Returns the keys matching the WHERE clause, in primary key order, without sorting them.
          */
         KeyRangeIterator executeSource(Executor executor)
