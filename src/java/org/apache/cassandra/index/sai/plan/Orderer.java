@@ -119,20 +119,21 @@ public class Orderer
     }
 
     /**
-     * Provide rerankK for ANN queries. Use the user provided rerankK if available, otherwise use the model's default
-     * based on the limit and compression type.
+     * Provide rerankK for ANN queries. Use the user provided rerankK if available, a positive one raised to the search
+     * limit when that is larger, otherwise use the model's default based on the limit and compression type.
      *
-     * @param limit the query limit or the proportional segment limit to use when calculating a reasonable rerankK
-     *              default value
+     * @param limit the number of rows the search asks for, used when calculating a reasonable rerankK default value
+     *              and as the minimum for a positive user provided rerankK
      * @param vc the compression type of the vectors in the index
      * @return the rerankK value to use in ANN search
      */
     public int rerankKFor(int limit, VectorCompression vc)
     {
         assert isANN() : "rerankK is only valid for ANN queries";
-        return annOptions.rerankK != null
-               ? annOptions.rerankK
-               : context.getIndexWriterConfig().getSourceModel().rerankKFor(limit, vc);
+        if (annOptions.rerankK == null)
+            return context.getIndexWriterConfig().getSourceModel().rerankKFor(limit, vc);
+        // rerank_k is validated against the query LIMIT, but a search under a filter asks for more rows than LIMIT
+        return annOptions.rerankK > 0 ? Math.max(annOptions.rerankK, limit) : annOptions.rerankK;
     }
 
     /**
