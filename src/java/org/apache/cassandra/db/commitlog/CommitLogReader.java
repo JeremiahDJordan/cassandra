@@ -43,6 +43,7 @@ import org.apache.cassandra.db.commitlog.CommitLogReadHandler.CommitLogReadExcep
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.File;
@@ -436,9 +437,22 @@ public class CommitLogReader
         final Mutation mutation;
         try (RebufferingInputStream bufIn = new DataInputBuffer(inputBuffer, 0, size))
         {
-            mutation = Mutation.serializer.deserialize(bufIn,
-                                                       desc.getMessagingVersion(),
-                                                       DeserializationHelper.Flag.LOCAL);
+            try
+            {
+                mutation = Mutation.serializer.deserialize(bufIn,
+                                                           desc.getMessagingVersion(),
+                                                           DeserializationHelper.Flag.LOCAL);
+            }
+            catch (CoordinatorBehindException e)
+            {
+                // A table dropped at a later epoch than the mutation's. As for an unknown table, the whole mutation is
+                // skipped, with its updates to tables that still exist, as updates have no length of their own. Such
+                // mutations remain after a crash between the drop and the flush of the other tables of its segments,
+                // and in archived segments restored across the drop.
+                if (e.getCause() instanceof UnknownTableException)
+                    throw (UnknownTableException) e.getCause();
+                throw e;
+            }
             // doublecheck that what we read is still] valid for the current schema
             for (PartitionUpdate upd : mutation.getPartitionUpdates())
                 upd.validate();
