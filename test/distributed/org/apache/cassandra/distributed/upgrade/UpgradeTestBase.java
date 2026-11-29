@@ -29,9 +29,11 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Throwables;
 import com.vdurmont.semver4j.Semver;
 import com.vdurmont.semver4j.Semver.SemverType;
 
@@ -56,6 +58,7 @@ import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.shared.Versions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.SimpleGraph;
 
@@ -606,6 +609,44 @@ public class UpgradeTestBase extends DistributedTestBase
                 if (!mode.equals(actual))
                     throw new AssertionError("Node " + n + " restarted in storage_compatibility_mode " + mode + " runs in " + actual);
             }
+        }
+    }
+
+    /**
+     * Starts the stopped node, which must refuse to start with an error containing each of {@code messages}, and stops
+     * what the refused start left running. The node's config must set
+     * {@link org.apache.cassandra.distributed.Constants#KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN} to false.
+     */
+    protected static void assertStartupRefused(IUpgradeableInstance node, String... messages) throws Exception
+    {
+        Throwable refusal = null;
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DTEST_AVOID_SYSTEM_EXIT, true))
+        {
+            node.startup();
+        }
+        catch (Throwable t)
+        {
+            refusal = t;
+        }
+        if (refusal == null)
+        {
+            node.shutdown().get();
+            throw new AssertionError("Node " + node.config().num() + " started");
+        }
+        try
+        {
+            node.shutdown().get();
+        }
+        catch (ExecutionException e)
+        {
+            // a start refused before it set up the cluster metadata leaves parts of the shutdown nothing to stop
+            logger.info("Shutting down node {} after its refused start: {}", node.config().num(), e.getMessage());
+        }
+        String trace = Throwables.getStackTraceAsString(refusal);
+        for (String message : messages)
+        {
+            if (!trace.contains(message))
+                throw new AssertionError("Node " + node.config().num() + " refused to start without '" + message + "'", refusal);
         }
     }
 

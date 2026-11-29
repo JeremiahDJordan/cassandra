@@ -503,6 +503,11 @@ public enum CassandraRelevantProperties
      * versions where SecurityManager-based sandboxing may not be reliable or available.
      */
     DISABLE_USER_DEFINED_FUNCTIONS("cassandra.disable_user_defined_functions", "false"),
+    /**
+     * Discard the local metadata log's lone PRE_INITIALIZE_CMS entry of an initialization this node started; read at
+     * startup only.
+     */
+    DISCARD_INCOMPLETE_CMS_INITIALIZATION("cassandra.discard_incomplete_cms_initialization"),
     /** property for the rate of the scheduled task that monitors disk usage */
     DISK_USAGE_MONITOR_INTERVAL_MS("cassandra.disk_usage.monitor_interval_ms", convertToString(TimeUnit.SECONDS.toMillis(30))),
     /** property for the interval on which the repeated client warnings and diagnostic events about disk usage are ignored */
