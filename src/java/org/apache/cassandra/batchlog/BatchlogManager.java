@@ -57,7 +57,9 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.gms.FailureDetector;
@@ -89,6 +91,7 @@ import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -357,7 +360,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 }
                 else
                 {
-                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated).
+                    remove(id); // no write mutations were sent (either expired or all CFs involved truncated or dropped).
                     ++totalBatchesReplayed;
                 }
             }
@@ -410,7 +413,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             this.id = id;
             this.writtenAt = id.unix(MILLISECONDS);
             List<Mutation> unsplitMutations = new ArrayList<>(serializedMutations.size());
-            this.replayedBytes = addMutations(unsplitMutations, writtenAt, version, serializedMutations);
+            this.replayedBytes = addMutations(id, unsplitMutations, writtenAt, version, serializedMutations);
             unsplitGcGs = gcgs(unsplitMutations);
             SplitMutations<Mutation> splitMutations = ConsensusMigrationMutationHelper.splitMutationsIntoAccordAndNormal(cm, unsplitMutations);
             logger.trace("Replaying batch with Accord {} and normal {}", splitMutations.accordMutations(), splitMutations.normalMutations());
@@ -498,9 +501,11 @@ public class BatchlogManager implements BatchlogManagerMBean
                 throw Throwables.unchecked(failure);
         }
 
-        private static int addMutations(List<Mutation> unsplitMutations, long writtenAt, int version, List<ByteBuffer> serializedMutations) throws IOException
+        private static int addMutations(TimeUUID id, List<Mutation> unsplitMutations, long writtenAt, int version, List<ByteBuffer> serializedMutations) throws IOException
         {
             int ret = 0;
+            int skipped = 0;
+            TableId unknownTableId = null;
             for (ByteBuffer serializedMutation : serializedMutations)
             {
                 ret += serializedMutation.remaining();
@@ -508,7 +513,28 @@ public class BatchlogManager implements BatchlogManagerMBean
                 {
                     addMutation(unsplitMutations, writtenAt, Mutation.serializer.deserialize(in, version));
                 }
+                catch (UnknownTableException e)
+                {
+                    unknownTableId = e.id;
+                    ++skipped;
+                }
+                catch (CoordinatorBehindException e)
+                {
+                    // the table is unknown at an epoch after the update's table version: dropped since the mutation
+                    // was written, or created while it was decoded
+                    if (!(e.getCause() instanceof UnknownTableException))
+                        throw e;
+                    unknownTableId = ((UnknownTableException) e.getCause()).id;
+                    ++skipped;
+                }
             }
+
+            if (skipped > 0)
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Skipped {} mutation(s) of batch {} for unknown tables, such as the table with id {}; their updates of other tables, if any, are lost",
+                                 skipped,
+                                 id,
+                                 unknownTableId);
 
             return ret;
         }
