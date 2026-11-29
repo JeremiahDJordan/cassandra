@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableList;
 
 import org.junit.AfterClass;
@@ -37,6 +39,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.sai.cql.datamodels.DataModel;
 import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 import org.apache.cassandra.utils.Shared;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -68,14 +71,26 @@ abstract class MultiNodeQueryTester extends TestBaseImpl
     @BeforeClass
     public static void setupCluster() throws Exception
     {
+        setupCluster(null);
+    }
+
+    /**
+     * Starts the cluster in the given storage compatibility mode, or the default one if {@code null}. A subclass that
+     * starts it in another mode shadows {@link #setupCluster()}.
+     */
+    protected static void setupCluster(@Nullable StorageCompatibilityMode mode) throws Exception
+    {
         // Disable guardrails for anonymous users (no client authentication) This allows the test to avoid
         // being affected by guardrails for anonymous users.
         ENABLE_GUARDRAILS_FOR_ANONYMOUS_USER.setBoolean(false);
         CassandraRelevantProperties.SKIP_INDEXES_ON_FULL_PRIMARY_KEYS.setBoolean(false);
 
         cluster = Cluster.build(3)
-                         .withConfig(config -> config.with(NETWORK, GOSSIP)
-                                                     .set("hinted_handoff_enabled", false))
+                         .withConfig(config -> {
+                             config.with(NETWORK, GOSSIP).set("hinted_handoff_enabled", false);
+                             if (mode != null)
+                                 config.set("storage_compatibility_mode", mode.name());
+                         })
                          .withInstanceInitializer((cl, nodeNumber) ->
                                                   Byteman.createFromText(INJECTION_SCRIPT).install(cl))
                          .start();

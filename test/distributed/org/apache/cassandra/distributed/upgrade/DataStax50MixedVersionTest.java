@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -26,6 +27,9 @@ import java.util.Set;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -33,6 +37,10 @@ import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.sai.EndpointGroupingMessagingVersionTest;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
@@ -43,9 +51,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * A DataStax 5.0 node and nodes of this release in HCD_2 work together, as they do during the upgrade: writes, batches,
  * lightweight transactions and counters coordinated by either version, and reads at every consistency level, paged or
- * not, and SAI reads with the DataStax features both versions have. Repairs between them are refused, coordinated by
- * either version. The DataStax 5.0 nodes run from the single dtest jar in the directory named by
- * {@code cassandra.test.datastax_50_dtest_jar_dir}; without that property the test is skipped.
+ * not, and SAI reads with the DataStax features both versions have. The nodes of this release refuse the query features
+ * that DataStax 5.0 doesn't have. Repairs between them are refused, coordinated by either version. The DataStax 5.0
+ * nodes run from the single dtest jar in the directory named by {@code cassandra.test.datastax_50_dtest_jar_dir};
+ * without that property the test is skipped.
  */
 public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
 {
@@ -116,6 +125,7 @@ public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
             }
 
             assertSaiReads(cluster);
+            assertUpgradeFeaturesRefused(cluster);
 
             for (int coordinator : new int[]{ 1, 3 })
             {
@@ -145,7 +155,8 @@ public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
 
     private static void createSaiSchema(UpgradeableCluster cluster)
     {
-        cluster.schemaChange(withKeyspace("CREATE TABLE %s.sai (k int PRIMARY KEY, v text, u text, i int, vec vector<float, 2>)"));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.sai (k int PRIMARY KEY, v text, u text, i int, vec vector<float, 2>, " +
+                                          "fm frozen<map<int, int>>, m map<int, int>)"));
         cluster.schemaChange(withKeyspace("CREATE INDEX sai_v_idx ON %s.sai(v) USING 'sai'"));
         cluster.schemaChange(withKeyspace("CREATE INDEX sai_i_idx ON %s.sai(i) USING 'sai'"));
         cluster.schemaChange(withKeyspace("CREATE INDEX sai_vec_idx ON %s.sai(vec) USING 'sai'"));
@@ -201,5 +212,37 @@ public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
         if (!query.contains("ORDER BY"))
             Collections.sort(keys);
         return keys;
+    }
+
+    /**
+     * The nodes of this release in HCD_2 refuse a client's restrictions that DataStax 5.0 doesn't have: a map entry
+     * restriction on a frozen map, and a map entry range with another restriction on the same map.
+     */
+    private static void assertUpgradeFeaturesRefused(UpgradeableCluster cluster)
+    {
+        Map<String, String> queries = new LinkedHashMap<>();
+        queries.put("SELECT k FROM %s.sai WHERE i = 0 AND fm[1] = 1 ALLOW FILTERING", RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+        queries.put("SELECT k FROM %s.sai WHERE i = 0 AND m[1] > 0 AND m CONTAINS KEY 2 ALLOW FILTERING",
+                    StatementRestrictions.MAP_ENTRY_RANGE_WITH_OTHER_RESTRICTION);
+        for (Map.Entry<String, String> entry : queries.entrySet())
+        {
+            String query = withKeyspace(entry.getKey());
+            String refused = String.format(UpgradeFeatures.REFUSED_IN_COMPATIBILITY_MODE, entry.getValue(), "HCD_2");
+            for (int i = 2; i <= 3; i++)
+            {
+                String error = ((IInvokableInstance) cluster.get(i)).callOnInstance(() -> {
+                    try
+                    {
+                        QueryProcessor.getStatement(query, ClientState.forExternalCalls(new InetSocketAddress(FBUtilities.getJustLocalAddress(), 9042)));
+                        return null;
+                    }
+                    catch (InvalidRequestException e)
+                    {
+                        return e.getMessage();
+                    }
+                });
+                assertThat(error).as("%s on node %d", query, i).isEqualTo(refused);
+            }
+        }
     }
 }

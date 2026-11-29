@@ -2642,17 +2642,18 @@ public class RowFilter
         protected abstract Kind kind();
 
         /**
-         * Returns a description of the given expression if nodes on the given messaging version can't deserialize it
-         * or would evaluate it differently, or {@code null} if they can use it: an operator they don't know (see
+         * Returns a description of the given expression if nodes on the given messaging version can't deserialize it or
+         * would evaluate it differently, or {@code null} if they can use it: an operator they don't know (see
          * {@link Operator#isSerializableFor}), and below {@link MessagingService#VERSION_DS_10}, such as Apache
          * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}. Below
-         * {@link MessagingService#VERSION_DS_30}, nodes compare the whole frozen map with the entry of a map entry
-         * restriction on a frozen partition key, or on any frozen map when SAI filters the read, and the negations of
-         * collection elements and map entries count too: Apache Cassandra 6.0 nodes evaluate them with three-valued
-         * logic. When SAI filters the read, so do the element restrictions on frozen collections for nodes other than
-         * Apache Cassandra 6.0 ones, and some restrictions on inet values (see {@link #comparesInetDifferently}), but
-         * for the negations below {@link MessagingService#VERSION_DS_10}, which the SAI filtering of Apache Cassandra
-         * nodes doesn't compare.
+         * {@link MessagingService#VERSION_DS_10}, nodes don't read the entry of a map entry restriction from a frozen
+         * partition key, and their SAI filtering compares the whole frozen map with the entry (so do DataStax 5.0
+         * nodes, but clients can't use those restrictions until every node runs 6.0, see
+         * {@link org.apache.cassandra.tcm.migration.UpgradeFeatures}), and the negations of collection elements and map
+         * entries count too: Apache Cassandra 6.0 nodes evaluate them with three-valued logic. When SAI filters the
+         * read, so do the element restrictions on frozen collections for nodes other than Apache Cassandra 6.0 ones, and
+         * some restrictions on inet values (see {@link #comparesInetDifferently}), but for the negations below
+         * {@link MessagingService#VERSION_DS_10}, which the SAI filtering of Apache Cassandra nodes doesn't compare.
          *
          * @param filteredBySAI whether the replicas filter the read with SAI
          */
@@ -2660,7 +2661,7 @@ public class RowFilter
         public static String unsupportedFeature(Expression expression, int version, boolean includeLike, boolean filteredBySAI)
         {
             Operator operator = expression.operator();
-            if (version < MessagingService.VERSION_DS_30
+            if (version < MessagingService.VERSION_DS_10
                 && expression.kind() == Kind.MAP_COMPARISON
                 && expression.column().type.isFrozenCollection()
                 && (filteredBySAI || expression.column().isPartitionKey()))

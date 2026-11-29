@@ -242,6 +242,14 @@ public final class Relation
     }
 
     /**
+     * Checks if this relation is on an element of a collection (e.g. {@code m[k] = v}).
+     */
+    public boolean onElement()
+    {
+        return rawExpressions.kind() == ColumnsExpression.Kind.ELEMENT;
+    }
+
+    /**
      * Checks if the operator of this relation is a <code>CONTAINS</code>.
      * @return <code>true</code>  if the operator of this relation is a <code>CONTAINS</code>, <code>false</code>
      * otherwise.

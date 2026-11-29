@@ -155,11 +155,11 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
-     * The nodes that evaluate them differently, from the coordinator and when serialized, can't be sent a map entry
-     * restriction on a frozen map partition key, nor on any frozen map when SAI filters the read, nor a negation of a
-     * collection element or a map entry whose semantics differ from this node's. Nodes on a DataStax 5.0-based version
-     * can't be sent a map entry range with an equality or a CONTAINS on the same map when SAI filters the read. A live
-     * node of unknown version counts as one on the minimum version (see #testPeers).
+     * The nodes below DS 10, from the coordinator and when serialized, can't be sent a map entry restriction on a frozen
+     * map partition key, nor on any frozen map when SAI filters the read, and the nodes that evaluate them differently
+     * can't be sent a negation of a collection element or a map entry whose semantics differ from this node's. Nodes
+     * on a DataStax 5.0-based version can't be sent a map entry range with an equality or a CONTAINS on the same map
+     * when SAI filters the read. A live node of unknown version counts as one on the minimum version (see #testPeers).
      */
     @Test
     public void testMapEntryRestrictionsAndNegationsByPeerVersion() throws Throwable
@@ -167,8 +167,7 @@ public class RowFilterPeerGateTest extends CQLTester
         String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, s set<int>, m map<int, int>, " +
                                                     "fm frozen<map<int, int>>)");
         String keyTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (fm frozen<map<int, int>> PRIMARY KEY, v int)");
-        int[] versions = { MessagingService.minimum_version, MessagingService.VERSION_50, MessagingService.VERSION_60,
-                           MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 };
+        int[] versions = { MessagingService.minimum_version, MessagingService.VERSION_50, MessagingService.VERSION_60 };
 
         for (int version : versions)
         {
@@ -176,8 +175,13 @@ public class RowFilterPeerGateTest extends CQLTester
             assertFeature(table, "fm[1] = 1", version, true, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
             assertFeature(keyTable, "fm[1] = 1", version, false, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
         }
-        assertFeature(table, "fm[1] = 1", MessagingService.VERSION_DS_30, true, null);
-        assertFeature(keyTable, "fm[1] = 1", MessagingService.VERSION_DS_30, false, null);
+        // clients can't use these restrictions while nodes before 6.0 remain (see UpgradeFeatures)
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21,
+                                      MessagingService.VERSION_DS_30 })
+        {
+            assertFeature(table, "fm[1] = 1", version, true, null);
+            assertFeature(keyTable, "fm[1] = 1", version, false, null);
+        }
 
         for (String restrictions : new String[]{ "m[1] > 0 AND m CONTAINS KEY 2", "m[2] = 1 AND m[1] > 0",
                                                  "m CONTAINS 3 OR m[1] > 3", "m[1] < 3 OR m CONTAINS KEY 2",
@@ -208,27 +212,21 @@ public class RowFilterPeerGateTest extends CQLTester
     @Test
     public void testMapEntryRestrictionsFilteredBySAI() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m map<int, int>, fm frozen<map<int, int>>)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m map<int, int>)");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        execute("INSERT INTO %s (k, v, m, fm) VALUES (1, 0, {1: 1, 2: 2}, {1: 1})");
-        String frozenEntry = "SELECT k FROM %s WHERE fm[1] = 1 ALLOW FILTERING";
+        execute("INSERT INTO %s (k, v, m) VALUES (1, 0, {1: 1, 2: 2})");
         String rangeWithContains = "SELECT k FROM %s WHERE m[1] > 0 AND m CONTAINS KEY 2 ALLOW FILTERING";
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
         addToRing(peer);
         try
         {
             MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
-            assertEquals(1, execute(frozenEntry).size());
             assertEquals(1, execute(rangeWithContains).size());
-            assertThatThrownBy(() -> execute(frozenEntry.replace("WHERE", "WHERE v = 0 AND")))
-                .isInstanceOf(InvalidRequestException.class)
-                .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION));
             assertThatThrownBy(() -> execute(rangeWithContains.replace("WHERE", "WHERE v = 0 AND")))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY));
 
             MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_30);
-            assertEquals(1, execute(frozenEntry.replace("WHERE", "WHERE v = 0 AND")).size());
             assertEquals(1, execute(rangeWithContains.replace("WHERE", "WHERE v = 0 AND")).size());
         }
         finally
@@ -498,7 +496,7 @@ public class RowFilterPeerGateTest extends CQLTester
     /**
      * The read commands that SAI filters aren't serialized for the nodes that evaluate their filter differently: a map
      * entry range with a CONTAINS on the same map in a disjunction for nodes on a DataStax 5.0-based version, and a
-     * map entry equality on a frozen map for those and nodes below DS 10.
+     * map entry equality on a frozen map for nodes below DS 10. The latter serializes at DS 21.
      */
     @Test
     public void testReadCommandSerialization() throws Throwable
@@ -521,8 +519,7 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             DatabaseDescriptor.setNewFeaturePeerVersionCheck(previous);
         }
-        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60,
-                                      MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60 })
             assertNotSerialized(frozenEntry, version, RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
 
         for (ReadCommand command : new ReadCommand[]{ rangeWithContains, frozenEntry })
@@ -531,6 +528,10 @@ public class RowFilterPeerGateTest extends CQLTester
             {
                 ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_30);
             }
+        }
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            ReadCommand.serializer.serialize(frozenEntry, out, MessagingService.VERSION_DS_21);
         }
     }
 

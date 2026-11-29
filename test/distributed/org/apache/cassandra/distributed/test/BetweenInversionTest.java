@@ -37,7 +37,8 @@ public class BetweenInversionTest extends TestBaseImpl
     @Test
     public void testBetweenInversion() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(1).start()))
+        // BETWEEN is refused in the compatibility modes before 6.0
+        try (Cluster cluster = init(Cluster.build(1).withConfig(config -> config.set("storage_compatibility_mode", "NONE")).start()))
         {
             cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class':'SimpleStrategy','replication_factor':1}");
             cluster.schemaChange("CREATE TABLE ks.t1 (pk int PRIMARY KEY, val text)");
@@ -56,7 +57,7 @@ public class BetweenInversionTest extends TestBaseImpl
     @Test
     public void testBetweenInversionWithSaiIndex() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(1).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start()))
+        try (Cluster cluster = init(Cluster.build(1).withConfig(config -> config.with(GOSSIP).with(NETWORK).set("storage_compatibility_mode", "NONE")).start()))
         {
             cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class':'SimpleStrategy','replication_factor':1}");
             cluster.schemaChange("CREATE TABLE ks.t2 (pk0 int, pk1 int, ck int, v int, PRIMARY KEY ((pk0, pk1), ck))");

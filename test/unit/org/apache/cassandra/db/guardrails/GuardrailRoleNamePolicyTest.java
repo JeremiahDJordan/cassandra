@@ -27,6 +27,8 @@ import org.apache.cassandra.auth.IRoleManager;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.Collections.singletonList;
 import static org.apache.cassandra.db.guardrails.ValueGenerator.GENERATOR_CLASS_NAME_KEY;
@@ -90,6 +92,22 @@ public class GuardrailRoleNamePolicyTest extends AbstractGenerationalTest
         assertThatThrownBy(() -> execute(userClientState, "CREATE GENERATED ROLE"))
         .isInstanceOf(InvalidRequestException.class)
         .hasMessage("You have to enable role_name_policy and its generator_class_name property in cassandra.yaml to be able to generate role names.");
+    }
+
+    @Test
+    public void testRoleNameGenerationInCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+        try
+        {
+            assertThatThrownBy(() -> execute(userClientState, "CREATE GENERATED ROLE"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessage(String.format(UpgradeFeatures.REFUSED_IN_COMPATIBILITY_MODE, "CREATE GENERATED ROLE", StorageCompatibilityMode.HCD_2));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     @Test

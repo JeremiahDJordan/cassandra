@@ -70,6 +70,7 @@ import org.apache.cassandra.db.ColumnFamilyStoreMBean;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.JMXServerUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static com.datastax.driver.core.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_AUTHORIZER;
@@ -599,7 +600,17 @@ public class AuditLoggerTest extends CQLTester
         String sourceTable = currentTable();
 
         cql = "CREATE TABLE " + KEYSPACE + "." + createTableName() + " LIKE " + KEYSPACE + "." + sourceTable;
-        executeAndAssert(cql, AuditLogEntryType.CREATE_TABLE_LIKE);
+        // CREATE TABLE ... LIKE is refused in the compatibility modes before 6.0
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            executeAndAssert(cql, AuditLogEntryType.CREATE_TABLE_LIKE);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
 
         cql = "INSERT INTO " + KEYSPACE + '.' + currentTable() + "  (id, v1, v2) VALUES (?, ?, ?)";
         executeAndAssertWithPrepare(cql, AuditLogEntryType.UPDATE, 1, "insert_audit", "test");

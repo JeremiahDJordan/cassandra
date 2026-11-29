@@ -22,14 +22,18 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Ignore;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -39,6 +43,22 @@ import static org.junit.Assert.fail;
 @Ignore
 public abstract class AbstractGenerationalTest extends GuardrailTester
 {
+    private static StorageCompatibilityMode configuredMode;
+
+    @BeforeClass
+    public static void setUpStorageCompatibilityMode()
+    {
+        // generated passwords and role names are refused in the compatibility modes before 6.0
+        configuredMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(configuredMode);
+    }
+
     @After
     public void afterTest() throws Throwable
     {

@@ -269,7 +269,18 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         assertReplayed(alter, source, "", 1000);
 
         String copy = createTableName();
-        String like = submitted(format("CREATE TABLE %s.%s LIKE %s.%s WITH INDEXES AND %s", keyspace(), copy, keyspace(), source, options), true);
+        // CREATE TABLE ... LIKE is refused in the compatibility modes before 6.0
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        String like;
+        try
+        {
+            like = submitted(format("CREATE TABLE %s.%s LIKE %s.%s WITH INDEXES AND %s", keyspace(), copy, keyspace(), source, options), true);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
         assertEquals(format("CREATE TABLE %s.%s LIKE %s.%s WITH INDEXES AND gc_grace_seconds = '1000'", keyspace(), copy, keyspace(), source), like);
         assertReplayed(like, copy, "", 1000);
 

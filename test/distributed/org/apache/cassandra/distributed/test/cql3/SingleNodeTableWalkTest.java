@@ -233,7 +233,7 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
         FunctionCall pkToken = FunctionCall.tokenByColumns(state.model.factory.partitionColumns);
         boolean startInclusive = rs.nextBoolean();
         boolean endInclusive = rs.nextBoolean();
-        if (startInclusive && endInclusive && rs.nextBoolean())
+        if (startInclusive && endInclusive && rs.nextBoolean() && state.allowBetween)
         {
             // between
             builder.between(pkToken, token(state, start), token(state, end));
@@ -485,7 +485,8 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
 
 
         String annotation;
-        ASTGenerators.RangeType rangeType = rs.pick(ASTGenerators.RangeType.BOUND, ASTGenerators.RangeType.BETWEEN);
+        ASTGenerators.RangeType rangeType = state.allowBetween ? rs.pick(ASTGenerators.RangeType.BOUND, ASTGenerators.RangeType.BETWEEN)
+                                                               : ASTGenerators.RangeType.BOUND;
 
         ASTGenerators.applyRangeCondition(builder, rangeType, ckSymbol,
                                           state.greaterThanGen.next(rs),
@@ -673,6 +674,7 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
 
             ASTGenerators.MutationGenBuilder mutationGenBuilder = new ASTGenerators.MutationGenBuilder(metadata)
                                                                   .withTxnSafe()
+                                                                  .withBetween(allowBetween)
                                                                   .withColumnExpressions(e -> e.withOperators(Generators.fromGen(BOOLEAN_DISTRIBUTION.next(rs))))
                                                                   .withListElementAccessForUpdateSet(allowListElementAccessForUpdateSet())
                                                                   .withIgnoreIssues(IGNORED_ISSUES);
@@ -872,7 +874,7 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
 
         public boolean allowClusteringBetweenQuery()
         {
-            return hasPartitions() && !model.factory.clusteringColumns.isEmpty();
+            return allowBetween && hasPartitions() && !model.factory.clusteringColumns.isEmpty();
         }
 
         @Override

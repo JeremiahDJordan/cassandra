@@ -99,6 +99,7 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -844,6 +845,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         @Override
         public TransactionStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
+            UpgradeFeatures.checkMetadataServiceFeature("BEGIN TRANSACTION");
             checkFalse(groupedUpdates.isEmpty() && returning == null && select == null, EMPTY_TRANSACTION_MESSAGE);
             Invariants.require(groupedUpdates.size() == groupedConditions.size() + 1 || groupedUpdates.size() == groupedConditions.size());
             if (select != null || returning != null)

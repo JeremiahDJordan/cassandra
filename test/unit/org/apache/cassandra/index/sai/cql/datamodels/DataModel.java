@@ -35,6 +35,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.utils.CqlDataGenerator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.RandomPlus;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public interface DataModel
 {
@@ -700,5 +701,8 @@ public interface DataModel
          * Memtable indexes are not included.
          */
         Set<Version> getSSTableIndexVersions(String keyspace, String indexedTable);
+
+        /** The storage compatibility mode of the node that coordinates the queries. */
+        StorageCompatibilityMode storageCompatibilityMode();
     }
 }

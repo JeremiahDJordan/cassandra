@@ -456,6 +456,7 @@ public class ASTGenerators
         private EnumSet<CollectionType.Kind> allowedCollectionElementAccessForUpdateSet = EnumSet.of(CollectionType.Kind.LIST, CollectionType.Kind.MAP);
         private Gen<Boolean> collectionElementAccessForUpdateSet = SourceDSL.booleans().all();
         private ValueGen valueGen = (rnd, obj, type) -> SourceDSL.booleans().all().generate(rnd) ? new Bind(obj, type) : new Literal(obj, type);
+        private boolean allowBetween = true;
 
         public MutationGenBuilder(TableMetadata metadata)
         {
@@ -472,6 +473,13 @@ public class ASTGenerators
 
             for (Symbol symbol : allColumns)
                 columnExpressions.put(symbol, new ExpressionBuilder(symbol.type()));
+        }
+
+        /** Whether range deletes may use BETWEEN, which the storage compatibility modes before 6.0 refuse. */
+        public MutationGenBuilder withBetween(boolean allow)
+        {
+            this.allowBetween = allow;
+            return this;
         }
 
         public MutationGenBuilder disallowListElementAccessForUpdateSet()
@@ -1047,7 +1055,8 @@ public class ASTGenerators
             Symbol s = columnList.get(0);
             Gen<Expression> expressionGen = columnExpressions.get(s).build();
 
-            RangeType type = SourceDSL.arbitrary().enumValues(RangeType.class).generate(rnd);
+            RangeType type = allowBetween ? SourceDSL.arbitrary().enumValues(RangeType.class).generate(rnd)
+                                          : SourceDSL.arbitrary().pick(RangeType.UNBOUND, RangeType.BOUND).generate(rnd);
             applyRangeCondition(builder, type, s,
                                 type == RangeType.UNBOUND ? RANGE_INEQUALITY_GEN.generate(rnd) : LOWER_BOUND_GEN.generate(rnd),
                                 UPPER_BOUND_GEN.generate(rnd),

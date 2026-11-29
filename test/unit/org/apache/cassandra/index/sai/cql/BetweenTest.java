@@ -22,9 +22,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -34,6 +36,7 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -46,6 +49,8 @@ import static org.junit.Assert.assertTrue;
  */
 public class BetweenTest extends SAITester
 {
+    private static StorageCompatibilityMode configuredMode;
+
     // served by the indexes
     private static final String[] RESTRICTIONS = { "n BETWEEN 2 AND 5",
                                                    "n BETWEEN 5 AND 2",
@@ -75,6 +80,16 @@ public class BetweenTest extends SAITester
     public static void setUpNetwork() throws Throwable
     {
         requireNetwork();
+
+        // BETWEEN is refused in the compatibility modes before 6.0
+        configuredMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(configuredMode);
     }
 
     @Test

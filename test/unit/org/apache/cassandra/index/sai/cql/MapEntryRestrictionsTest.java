@@ -22,8 +22,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-import com.datastax.driver.core.ResultSet;
-
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -36,6 +34,7 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -367,12 +366,15 @@ public class MapEntryRestrictionsTest extends SAITester
     private List<Integer> pagedKeys(String table, String restrictions)
     {
         String query = "SELECT k FROM " + KEYSPACE + '.' + table + " WHERE " + restrictions + " ALLOW FILTERING";
-        ResultSet rows = executeNetWithPaging(query, 2);
-        List<Integer> keys = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : rows)
-            keys.add(row.getInt("k"));
-        Collections.sort(keys);
-        return keys;
+        // map entry restrictions on frozen maps, and map entry ranges with other restrictions on the same map, are
+        // refused in the compatibility modes before 6.0
+        return withStorageCompatibilityMode(StorageCompatibilityMode.NONE, () -> {
+            List<Integer> keys = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNetWithPaging(query, 2))
+                keys.add(row.getInt("k"));
+            Collections.sort(keys);
+            return keys;
+        });
     }
 
     private List<Integer> values(String table, String restrictions, boolean internal)

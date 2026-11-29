@@ -21,8 +21,10 @@ package org.apache.cassandra.cql3.statements;
 import java.util.Collections;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import com.datastax.driver.core.exceptions.UnauthorizedException;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -32,7 +34,9 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -41,6 +45,8 @@ import static org.mockito.Mockito.mockStatic;
 
 public class ListSuperUsersStatementTest extends CQLTester
 {
+    private static StorageCompatibilityMode configuredMode;
+
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
     {
@@ -50,6 +56,33 @@ public class ListSuperUsersStatementTest extends CQLTester
 
         requireAuthentication();
         requireNetwork();
+
+        // LIST SUPERUSERS is refused in the compatibility modes before 6.0
+        configuredMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(configuredMode);
+    }
+
+    @Test
+    public void testRefusedInCompatibilityMode()
+    {
+        useSuperUser();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+        try
+        {
+            assertThatThrownBy(() -> executeNet("list superusers"))
+            .isInstanceOf(InvalidQueryException.class)
+            .hasMessage(String.format(UpgradeFeatures.REFUSED_IN_COMPATIBILITY_MODE, "LIST SUPERUSERS", StorageCompatibilityMode.HCD_2));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     @Test

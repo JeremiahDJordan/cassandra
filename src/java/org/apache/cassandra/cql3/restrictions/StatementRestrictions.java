@@ -59,6 +59,7 @@ import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -71,6 +72,7 @@ import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_GENERAL_ORDER_BY;
@@ -128,6 +130,9 @@ public class StatementRestrictions
     "Vector index present, but configuration does not support GEO_DISTANCE queries. GEO_DISTANCE requires similarity_function 'euclidean'";
     public static final String VECTOR_INDEXES_UNSUPPORTED_OP_MESSAGE = "Vector indexes only support ANN and GEO_DISTANCE queries";
     public static final String ANN_OPTIONS_WITHOUT_ORDER_BY_ANN = "ANN options specified without ORDER BY ... ANN OF ...";
+
+    public static final String MAP_ENTRY_RANGE_WITH_OTHER_RESTRICTION =
+    "A map entry range with a restriction on the same map other than a map entry range";
 
     public static final String INDEX_WITH_IN_ON_PK_MESSAGE = "Select on indexed columns and with IN clause for the PRIMARY KEY are not supported";
 
@@ -417,6 +422,25 @@ public class StatementRestrictions
         }
 
         /**
+         * Refuses a restriction that uses a feature that DataStax 5.0 doesn't have while it isn't available (see
+         * {@link UpgradeFeatures#checkQueryFeature}).
+         */
+        private static void checkUpgradeFeatures(Relation relation, SingleRestriction restriction)
+        {
+            if (relation.operator() == Operator.BETWEEN)
+                UpgradeFeatures.checkQueryFeature("The BETWEEN operator");
+
+            AbstractType<?> type = restriction.firstColumn().type;
+            if (relation.onElement() && type.unwrap().isCollection() && !type.isMultiCell())
+                UpgradeFeatures.checkQueryFeature(RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+        }
+
+        private static boolean isMapEntryRange(Relation relation)
+        {
+            return relation.onElement() && relation.operator().isSlice() && relation.operator() != Operator.NEQ;
+        }
+
+        /**
          * Processes the WHERE clause expression tree recursively and assigns the restrictions to different sets
          * based on the columns they are applied to.
          *
@@ -438,7 +462,10 @@ public class StatementRestrictions
             ImmutableSet.Builder<ColumnMetadata> notNullColumnsBuilder = ImmutableSet.builder();
             // a view's filter is evaluated without indexes, so = and IN on an analyzed column compare raw values
             IndexRegistry restrictionIndexes = forView ? null : indexRegistry;
-
+            boolean checksUpgradeFeatures = !forView && state != null && !state.isInternal;
+            // the maps of this conjunction with a map entry range, and those with another restriction
+            Set<ColumnMetadata> mapsWithEntryRange = new HashSet<>();
+            Set<ColumnMetadata> mapsWithOtherRestriction = new HashSet<>();
 
             // ORDER BY clause. We add it first because orderings are not really restrictions
             // and by adding first, we ensure that merging restrictions works as expected.
@@ -474,6 +501,13 @@ public class StatementRestrictions
                 else
                 {
                     SingleRestriction restriction = relation.toRestriction(table, boundNames, owner, allowFiltering, restrictionIndexes, indexHints);
+                    if (checksUpgradeFeatures)
+                    {
+                        checkUpgradeFeatures(relation, restriction);
+                        ColumnMetadata column = restriction.firstColumn();
+                        if (!element.isDisjunction() && column.type instanceof MapType)
+                            (isMapEntryRange(relation) ? mapsWithEntryRange : mapsWithOtherRestriction).add(column);
+                    }
 
                     // A LIKE restriction that no index supports is filtered on string columns of a SELECT without an
                     // index with an analyzer, which requires ALLOW FILTERING; SimpleRestriction#addLikeToRowFilter
@@ -544,6 +578,10 @@ public class StatementRestrictions
                     }
                 }
             }
+
+            // DataStax 5.0 rejects a map entry range with a restriction on the same map other than a map entry range
+            if (!Collections.disjoint(mapsWithEntryRange, mapsWithOtherRestriction))
+                UpgradeFeatures.checkQueryFeature(MAP_ENTRY_RANGE_WITH_OTHER_RESTRICTION);
 
             ImmutableSet<ColumnMetadata> notNullColumns = notNullColumnsBuilder.build();
             boolean hasRegularColumnsRestrictions = nonPrimaryKeyRestrictions.hasRestrictionFor(ColumnMetadata.Kind.REGULAR);

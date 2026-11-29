@@ -91,6 +91,7 @@ import org.apache.cassandra.utils.AbstractTypeGenerators;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Generators;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static accord.utils.Property.ignoreCommand;
 import static accord.utils.Property.multistep;
@@ -363,7 +364,7 @@ public class StatefulASTBase extends TestBaseImpl
             max = tmp;
         }
         Select select;
-        if (rs.nextBoolean())
+        if (rs.nextBoolean() || !state.allowBetween)
         {
             select = Select.builder(state.metadata)
                            .where(tokenCall, state.greaterThanGen.next(rs), min)
@@ -387,6 +388,8 @@ public class StatefulASTBase extends TestBaseImpl
         protected final Session session;
         protected final Gen<Boolean> bindOrLiteralGen;
         protected final Gen<Boolean> betweenEqGen;
+        /** Whether the queries may use BETWEEN, which the storage compatibility modes before 6.0 refuse. */
+        protected final boolean allowBetween;
         protected final Gen<Boolean> useFetchSizeGen, usePerPartitionLimitGen, useLimitGen;
         protected final Gen.IntGen perPartitionLimitGen, limitGen;
         protected final Gen<Conditional.Where.Inequality> lessThanGen;
@@ -414,6 +417,8 @@ public class StatefulASTBase extends TestBaseImpl
             int javaDriverTimeout = Math.toIntExact(TimeUnit.MINUTES.toMillis(1));
             this.client = JavaDriverUtils.create(cluster, b -> b.withSocketOptions(new SocketOptions().setReadTimeoutMillis(javaDriverTimeout).setConnectTimeoutMillis(javaDriverTimeout)));
             this.session = client.connect();
+            this.allowBetween = !StorageCompatibilityMode.valueOf(cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getStorageCompatibilityMode().name()))
+                                                         .isBefore(6);
             this.debug = CQL_DEBUG_APPLY_OPERATOR ? CompositeVisitor.of(StandardVisitors.APPLY_OPERATOR, StandardVisitors.DEBUG)
                                                   : StandardVisitors.DEBUG;
 
