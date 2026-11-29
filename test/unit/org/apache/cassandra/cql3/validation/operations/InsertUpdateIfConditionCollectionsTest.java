@@ -19,6 +19,7 @@
 package org.apache.cassandra.cql3.validation.operations;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -521,6 +522,27 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
             check_invalid_list("l IN 367", SyntaxException.class);
             check_invalid_list("l CONTAINS KEY 123", InvalidRequestException.class);
             check_invalid_list("l CONTAINS null", InvalidRequestException.class);
+        }
+    }
+
+    /**
+     * CONTAINS and CONTAINS KEY conditions compare elements with the element type, so 2.50 matches 2.5.
+     */
+    @Test
+    public void testContainsWithEqualDecimals() throws Throwable
+    {
+        for (boolean frozen : new boolean[] {false, true})
+        {
+            createTable(String.format("CREATE TABLE %%s (k int PRIMARY KEY, l %s, s %s, m %s, t %s)",
+                                      frozen ? "frozen<list<decimal>>" : "list<decimal>",
+                                      frozen ? "frozen<set<decimal>>" : "set<decimal>",
+                                      frozen ? "frozen<map<decimal, decimal>>" : "map<decimal, decimal>",
+                                      frozen ? "frozen<list<tuple<decimal>>>" : "list<tuple<decimal>>"));
+            execute("INSERT INTO %s (k, l, s, m, t) VALUES (0, [2.5], {2.5}, {2.5: 2.5}, [(2.5)])");
+
+            for (String condition : Arrays.asList("l CONTAINS 2.50", "s CONTAINS 2.50", "m CONTAINS 2.50",
+                                                  "m CONTAINS KEY 2.50", "t CONTAINS (2.50)"))
+                assertRows(execute("UPDATE %s SET l = [2.5] WHERE k = 0 IF " + condition), row(true));
         }
     }
 
