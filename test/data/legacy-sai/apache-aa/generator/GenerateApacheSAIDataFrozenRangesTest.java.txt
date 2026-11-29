@@ -1,0 +1,74 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.stream.Stream;
+
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+
+/**
+ * Writes, with Apache Cassandra 6.0, two SSTables with SAI indexes on frozen values whose order by type differs from
+ * the order of their bytes: [-1] sorts before [1] by type, and after it by bytes.
+ */
+public class GenerateApacheSAIDataFrozenRangesTest extends SAITester
+{
+    static final String DIR = System.getProperty("sai.out", "/tmp/apache-frozen-ranges-gen/");
+
+    @Test
+    public void generate() throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat("big");
+        String ks = "apache_sai";
+        schemaChange("CREATE KEYSPACE IF NOT EXISTS " + ks + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        schemaChange("CREATE TABLE " + ks + ".frozen_ranges (pk int PRIMARY KEY, fl frozen<list<int>>, t frozen<tuple<int, int>>, s set<frozen<tuple<int, int>>>)");
+        schemaChange("CREATE INDEX frozen_ranges_fl ON " + ks + ".frozen_ranges(FULL(fl)) USING 'sai'");
+        schemaChange("CREATE INDEX frozen_ranges_t ON " + ks + ".frozen_ranges(t) USING 'sai'");
+        schemaChange("CREATE INDEX frozen_ranges_s ON " + ks + ".frozen_ranges(VALUES(s)) USING 'sai'");
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ks, "frozen_ranges");
+        cfs.disableAutoCompaction();
+        for (int sstable = 0; sstable < 2; sstable++)
+        {
+            for (int v : new int[]{ -1, 1 })
+            {
+                int pk = sstable * 2 + (v < 0 ? 1 : 2);
+                execute("INSERT INTO " + ks + ".frozen_ranges (pk, fl, t, s) VALUES (" + pk + ", [" + v + "], (" + v + ", 0), {(" + v + ", 0)})");
+            }
+            flush(ks, "frozen_ranges");
+        }
+
+        Path dir = Path.of(DIR, "apache-gen", "frozen-ranges");
+        Files.createDirectories(dir);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            Path data = sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath();
+            String prefix = data.getFileName().toString().replace("Data.db", "");
+            try (Stream<Path> files = Files.list(data.getParent()))
+            {
+                for (Path src : (Iterable<Path>) files.filter(f -> f.getFileName().toString().startsWith(prefix))::iterator)
+                    Files.copy(src, dir.resolve(src.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+}

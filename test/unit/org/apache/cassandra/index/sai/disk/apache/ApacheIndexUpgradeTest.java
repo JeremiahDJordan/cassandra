@@ -661,6 +661,32 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
     }
 
     /**
+     * Indexes on frozen values whose min and max terms Apache Cassandra 6.0 orders by type, in the opposite order to
+     * their bytes ([-1] and [1] in each sstable).
+     */
+    @Test
+    public void testFrozenValuesTermRanges() throws Throwable
+    {
+        String create = "CREATE TABLE %s (pk int PRIMARY KEY, fl frozen<list<int>>, t frozen<tuple<int, int>>, s set<frozen<tuple<int, int>>>)";
+        createTable(create);
+        disableCompaction();
+        createIndex("CREATE INDEX frozen_ranges_fl ON %s(FULL(fl)) USING 'sai'");
+        createIndex("CREATE INDEX frozen_ranges_t ON %s(t) USING 'sai'");
+        createIndex("CREATE INDEX frozen_ranges_s ON %s(VALUES(s)) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("frozen-ranges");
+
+        List<String> queries = List.of("SELECT pk FROM %s WHERE fl = [-1]",
+                                       "SELECT pk FROM %s WHERE fl = [1]",
+                                       "SELECT pk FROM %s WHERE t = (-1, 0)",
+                                       "SELECT pk FROM %s WHERE t = (1, 0)",
+                                       "SELECT pk FROM %s WHERE s CONTAINS (-1, 0)",
+                                       "SELECT pk FROM %s WHERE s CONTAINS (1, 0)");
+        Map<String, Object> results = assertSameResultsAfterRebuild(queries, "frozen_ranges_fl", "frozen_ranges_t", "frozen_ranges_s");
+        assertSameResultsAsUnindexed("frozen-ranges", create, results);
+    }
+
+    /**
      * Some sstables have Apache's components and some ours: queries over both, then after compacting them all into
      * our format.
      */

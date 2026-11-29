@@ -24,6 +24,7 @@ Cassandra's `cassandra-5.0` branch at fb7f1b7aee (`blobs`: by its `cassandra-6.0
 | `collisions-wide`, `collisions-wide-spread` | `(pk blob, ck int, s int static, a int, b int, PRIMARY KEY (pk, ck))` | `collisions_wide_s`, `collisions_wide_a`, `collisions_wide_b`; the keys of `collisions-skinny`, laid out the same way |
 | `blobs`    | `(pk int PRIMARY KEY, b blob, v int)` | `blobs_b`; three rows of each value, among them an empty blob and values with zero bytes, and a row without a value. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big), as Apache 5.0 has no indexes on blob columns |
 | `frozen-elements` | `(pk int, pl frozen<list<int>>, ck frozen<set<bigint>>, li frozen<list<int>>, sv frozen<set<varint>>, ld frozen<list<decimal>>, si frozen<set<inet>>, lu frozen<list<uuid>>, lt frozen<list<text>>, m frozen<map<int, text>>, fl frozen<list<int>>, v int, PRIMARY KEY ((pk, pl), ck)) WITH CLUSTERING ORDER BY (ck DESC)` | `fe_<column>`: values of the lists and sets, keys (`fe_mk`), values (`fe_mv`) and entries (`fe_me`) of `m`, full `fl` (CASSANDRA-18492). Apache writes all of them as terms dictionaries. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big), as Apache 5.0 has no such indexes |
+| `frozen-ranges` | `(pk int PRIMARY KEY, fl frozen<list<int>>, t frozen<tuple<int, int>>, s set<frozen<tuple<int, int>>>)` | `frozen_ranges_fl` (full), `frozen_ranges_t`, `frozen_ranges_s` (values); two sstables, each with the values `-1` and `1`, so that each index's min and max terms, which Apache Cassandra 6.0 orders by type, are in the opposite order by bytes. Written by Apache Cassandra's `cassandra-6.0` branch at 243566b968a (format `pa`/big) |
 
 The several segments come from lowering `V1OnDiskFormat.SEGMENT_BUILD_MEMORY_LIMITER` while building the indexes of an
 existing sstable.
@@ -38,6 +39,7 @@ The `generator` directory has the source of the tests that wrote them, at the sa
   compacts them);
 - `GenerateApacheSAIDataBlobsTest`: `blobs`, with Apache Cassandra 6.0;
 - `GenerateApacheSAIDataFrozenElementsTest`: `frozen-elements`, with Apache Cassandra 6.0;
+- `GenerateApacheSAIDataFrozenRangesTest`: `frozen-ranges`, with Apache Cassandra 6.0;
 - `GenerateApacheSAIDataExtendedTest`: the others.
 
 To regenerate, copy them to `test/unit/org/apache/cassandra/index/sai/` of an Apache Cassandra 5.0 checkout (with the
@@ -56,3 +58,5 @@ as its directory: the sstable goes to `<DIR>/apache-gen/blobs`, and what Apache 
 (an `out` subdirectory must exist): the sstable goes to `<dir>/apache-gen/frozen-elements`, and what Apache returns for
 its queries to `<dir>/out/apachefixture-apache-6.0.txt`, committed as
 `generator/GenerateApacheSAIDataFrozenElementsTest.apache-6.0-results.txt`.
+`GenerateApacheSAIDataFrozenRangesTest` also runs on an Apache Cassandra 6.0 checkout, with `-Dsai.out=<dir>`: the
+sstables go to `<dir>/apache-gen/frozen-ranges`.
