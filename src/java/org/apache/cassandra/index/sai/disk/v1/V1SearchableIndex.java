@@ -253,8 +253,8 @@ public class V1SearchableIndex implements SearchableIndex
                 if (segment.intersects(keyRange))
                 {
                     context.addSegmentsHit(1);
-                    // Note that the proportionality is not used when the user supplies a rerank_k value in the
-                    // ANN_OPTIONS map.
+                    // Note that a rerank_k value in the ANN_OPTIONS map is not scaled by the proportionality; a positive
+                    // one is only raised to the segment limit.
                     var segmentLimit = segment.proportionalAnnLimit(limit, totalRows);
                     iterators.add(segment.orderBy(orderer, slice, keyRange, context, segmentLimit));
                 }
