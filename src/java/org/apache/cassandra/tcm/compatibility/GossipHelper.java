@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import javax.annotation.Nullable;
@@ -50,6 +51,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.StorageService;
@@ -68,7 +70,9 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.GossipPendingRanges;
 import org.apache.cassandra.tcm.migration.GossipRingIdentity;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.ownership.TokenMap;
@@ -425,12 +429,34 @@ public class GossipHelper
                                                      DistributedSchema schema,
                                                      Directory previous)
     {
+        return fromEndpointStates(epStates, partitioner, schema, previous, null);
+    }
+
+    /**
+     * As {@link #fromEndpointStates(Map, IPartitioner, DistributedSchema, Directory)} after the previous metadata, whose
+     * natural placements are kept if the ring and the replication of the keyspaces are the same.
+     */
+    public static ClusterMetadata fromEndpointStates(Map<InetAddressAndPort, EndpointState> epStates,
+                                                     IPartitioner partitioner,
+                                                     DistributedSchema schema,
+                                                     ClusterMetadata previous)
+    {
+        return fromEndpointStates(epStates, partitioner, schema, previous.directory, previous);
+    }
+
+    private static ClusterMetadata fromEndpointStates(Map<InetAddressAndPort, EndpointState> epStates,
+                                                      IPartitioner partitioner,
+                                                      DistributedSchema schema,
+                                                      Directory previous,
+                                                      @Nullable ClusterMetadata previousMetadata)
+    {
         Directory directory = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP);
         TokenMap tokenMap = new TokenMap(partitioner).withLastModified(Epoch.UPGRADE_GOSSIP);
 
-        GossipRingIdentity identity = ringIdentity(epStates, partitioner, previous, new TokenMap(partitioner));
+        GossipRingIdentity identity = ringIdentity(epStates, partitioner, previous, previousMetadata == null ? new TokenMap(partitioner) : previousMetadata.tokenMap);
         List<InetAddressAndPort> sortedEps = sortEndpointsByHostId(identity.endpoints);
         Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions = new HashMap<>();
+        Map<NodeId, List<Token>> tokens = new HashMap<>();
         for (InetAddressAndPort endpoint : sortedEps)
         {
             EndpointState epState = identity.endpoints.get(endpoint);
@@ -450,12 +476,18 @@ public class GossipHelper
             if (nodeState == NodeState.JOINED || nodeState == NodeState.LEAVING || nodeState == NodeState.MOVING)
             {
                 NodeId nodeId = directory.peerId(endpoint);
-                tokenMap = tokenMap.assignTokens(nodeId, identity.tokens(endpoint));
+                tokens.put(nodeId, identity.tokens(endpoint));
                 // withNonUpgradedNode places only joined nodes by datacenter and rack
                 if (nodeState != NodeState.JOINED)
                     directory = directory.withRackAndDC(nodeId);
             }
         }
+        boolean sameTokens = previousMetadata != null
+                             && previousMetadata.epoch.is(Epoch.UPGRADE_GOSSIP)
+                             && sameTokens(previousMetadata, directory, tokens);
+        tokenMap = sameTokens && sameNodeIds(previousMetadata.directory, directory, tokens.keySet())
+                   ? previousMetadata.tokenMap
+                   : tokenMap.assignTokens(tokens);
 
         ClusterMetadata forPlacementCalculation = new ClusterMetadata(Epoch.UPGRADE_GOSSIP,
                                                                       partitioner,
@@ -469,22 +501,147 @@ public class GossipHelper
                                                                       ConsensusMigrationState.EMPTY,
                                                                       extensions,
                                                                       CMSMembership.EMPTY);
-        DataPlacements placements = placementProvider().calculatePlacements(Epoch.UPGRADE_GOSSIP,
-                                                                            tokenMap.toRanges(),
-                                                                            forPlacementCalculation,
-                                                                            schema.getKeyspaces());
+        PlacementProvider placementProvider = placementProvider();
+        DataPlacements natural = sameTokens && sameNaturalRing(previousMetadata, directory, schema)
+                                 ? naturalPlacements(previousMetadata.placements())
+                                 : placementProvider.calculatePlacements(Epoch.UPGRADE_GOSSIP,
+                                                                         tokenMap.toRanges(),
+                                                                         forPlacementCalculation,
+                                                                         schema.getKeyspaces());
+        GossipPendingRanges placements = GossipPendingRanges.calculate(forPlacementCalculation,
+                                                                       natural,
+                                                                       ringChanges(identity, directory, partitioner, previousMetadata),
+                                                                       schema.getKeyspaces(),
+                                                                       placementProvider);
         return new ClusterMetadata(Epoch.UPGRADE_GOSSIP,
                                    partitioner,
                                    schema,
                                    directory,
                                    tokenMap,
-                                   placements,
+                                   placements.placements,
                                    AccordNodeInfos.EMPTY,
                                    LockedRanges.EMPTY,
                                    InProgressSequences.EMPTY,
                                    ConsensusMigrationState.EMPTY,
                                    extensions,
-                                   CMSMembership.EMPTY);
+                                   CMSMembership.EMPTY).setGossipModeRing(placements.inFlight);
+    }
+
+    // the endpoints own the same tokens as in the previous metadata, maybe with other node ids
+    private static boolean sameTokens(ClusterMetadata previous, Directory directory, Map<NodeId, List<Token>> tokens)
+    {
+        int count = 0;
+        for (Map.Entry<NodeId, List<Token>> entry : tokens.entrySet())
+        {
+            NodeId previousId = previous.directory.peerId(directory.endpoint(entry.getKey()));
+            if (previousId == null || !previous.tokenMap.owns(previousId, entry.getValue()))
+                return false;
+            count += entry.getValue().size();
+        }
+        return count == previous.tokenMap.tokens().size();
+    }
+
+    private static boolean sameNodeIds(Directory previous, Directory directory, Set<NodeId> nodes)
+    {
+        for (NodeId node : nodes)
+        {
+            if (!node.equals(previous.peerId(directory.endpoint(node))))
+                return false;
+        }
+        return true;
+    }
+
+    // with the same tokens, the natural placements follow from the datacenters and racks and the replication
+    private static boolean sameNaturalRing(ClusterMetadata previous, Directory directory, DistributedSchema schema)
+    {
+        return previous.directory.allDatacenterRacks().equals(directory.allDatacenterRacks())
+               && replications(previous.schema).equals(replications(schema));
+    }
+
+    private static Set<ReplicationParams> replications(DistributedSchema schema)
+    {
+        Set<ReplicationParams> replications = new HashSet<>();
+        schema.getKeyspaces().forEach(keyspace -> replications.add(keyspace.params.replication));
+        return replications;
+    }
+
+    private static DataPlacements naturalPlacements(DataPlacements placements)
+    {
+        DataPlacements.Builder natural = DataPlacements.builder(placements.size());
+        placements.asMap().forEach((params, placement) -> natural.with(params, new DataPlacement(placement.reads, placement.reads)));
+        return natural.build();
+    }
+
+    /**
+     * The ring changes in flight by the gossip status of the nodes; a moving node without a status keeps the target the
+     * previous metadata has for it.
+     */
+    private static GossipPendingRanges.RingChanges ringChanges(GossipRingIdentity identity, Directory directory, IPartitioner partitioner, @Nullable ClusterMetadata previous)
+    {
+        GossipPendingRanges.RingChanges changes = new GossipPendingRanges.RingChanges();
+        for (NodeId nodeId : directory.peerIds())
+        {
+            EndpointState epState = identity.endpoints.get(directory.endpoint(nodeId));
+            switch (directory.peerState(nodeId))
+            {
+                case BOOTSTRAPPING:
+                    changes.bootstrap(nodeId, tokens(epState, partitioner));
+                    break;
+                case BOOT_REPLACING:
+                    changes.bootstrap(nodeId, tokens(epState, partitioner));
+                    NodeId replaced = directory.peerId(statusAddress(epState));
+                    if (replaced != null)
+                        changes.replaced(replaced);
+                    break;
+                case LEAVING:
+                    changes.leave(nodeId);
+                    break;
+                case MOVING:
+                    Token target = identity.stateWithoutStatus(directory.endpoint(nodeId)) == null
+                                   ? partitioner.getTokenFactory().fromString(statusPieces(epState)[1])
+                                   : previousMoveTarget(previous, directory.endpoint(nodeId));
+                    if (target != null)
+                        changes.move(nodeId, target);
+                    break;
+            }
+        }
+        return changes;
+    }
+
+    @Nullable
+    private static Token previousMoveTarget(@Nullable ClusterMetadata previous, InetAddressAndPort endpoint)
+    {
+        if (previous == null || previous.gossipModeRing() == null)
+            return null;
+        NodeId previousId = previous.directory.peerId(endpoint);
+        return previousId == null ? null : previous.gossipModeRing().changes.movingTo(previousId);
+    }
+
+    private static Collection<Token> tokens(EndpointState epState, IPartitioner partitioner)
+    {
+        Collection<Token> tokens = epState.getTokens(partitioner);
+        return tokens == null ? Collections.emptyList() : tokens;
+    }
+
+    private static String[] statusPieces(EndpointState epState)
+    {
+        VersionedValue status = epState.getApplicationState(STATUS_WITH_PORT);
+        if (status == null)
+            status = epState.getApplicationState(ApplicationState.STATUS);
+        return status.value.split(VersionedValue.DELIMITER_STR, -1);
+    }
+
+    @Nullable
+    private static InetAddressAndPort statusAddress(EndpointState epState)
+    {
+        try
+        {
+            return getByName(statusPieces(epState)[1]);
+        }
+        catch (UnknownHostException | ArrayIndexOutOfBoundsException e)
+        {
+            return null;
+        }
     }
 
     /**

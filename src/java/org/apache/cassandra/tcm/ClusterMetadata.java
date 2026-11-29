@@ -32,6 +32,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
@@ -82,6 +84,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.GossipPendingRanges;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PrimaryRangeComparator;
@@ -136,6 +139,9 @@ public class ClusterMetadata
     private static final RangesAtEndpoint EMPTY_LOCAL_RANGES = RangesAtEndpoint.empty(FBUtilities.getBroadcastAddressAndPort());
     private DataPlacement cmsDataPlacement;
     private final NodeId localNodeId;
+    // Before the first epoch, the ring changes gossip shows in flight and the placements once they have completed, which
+    // stand for the in-progress sequences; not serialized
+    private volatile GossipPendingRanges.InFlight gossipModeRing;
 
     public ClusterMetadata(IPartitioner partitioner)
     {
@@ -558,11 +564,14 @@ public class ClusterMetadata
      * Run through all inflight MultiStepOperations and if any impact the specifed node, apply their metadata
      * transformations. Only used outside of tests by @{link localWriteRangesAllSettled} to identify how placements for
      * the local node will be affected by in flight operations. In that case, the result is cached so this should be
-     * called at most once for a given ClusterMetadata instance.
+     * called at most once for a given ClusterMetadata instance. In gossip mode, the placements once every ring change
+     * gossip shows in flight has completed.
      */
     @VisibleForTesting
     public DataPlacements placementsAllSettledForNode(NodeId peer)
     {
+        if (gossipModeRing != null)
+            return gossipModeRing.settled.get();
         Iterator<MultiStepOperation<?>> iter = inProgressSequences.iterator();
         ClusterMetadata metadata = this;
         while (iter.hasNext())
@@ -592,6 +601,23 @@ public class ClusterMetadata
             return false;
 
         return operation.affectedPeers(directory).contains(peer);
+    }
+
+    /**
+     * Sets the ring changes in flight and the placements once they have completed, for metadata in gossip mode before it
+     * is published.
+     */
+    public ClusterMetadata setGossipModeRing(GossipPendingRanges.InFlight ring)
+    {
+        assert epoch.isBefore(Epoch.EMPTY) : epoch;
+        gossipModeRing = ring;
+        return this;
+    }
+
+    @Nullable
+    public GossipPendingRanges.InFlight gossipModeRing()
+    {
+        return gossipModeRing;
     }
 
     @VisibleForTesting

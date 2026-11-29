@@ -41,6 +41,9 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -50,6 +53,7 @@ import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -148,6 +152,24 @@ public class GossipMetadataPublisherTest
         assertSame(before.tokenMap, published.tokenMap);
         assertSame(before.placements(), published.placements());
         assertSame(before.schema, published.schema);
+    }
+
+    @Test
+    public void testSettledPlacementsFollowMoveTarget()
+    {
+        // every node replicates every range, so only the settled placements show where the node moves to
+        states.put(peer3, normalState(new UUID(0, 3), 30));
+        KeyspaceMetadata keyspace = KeyspaceMetadata.create("ks", KeyspaceParams.simple(3));
+        publisher.runBlocking(p -> p.publish(new DistributedSchema(Keyspaces.of(keyspace)), () -> {}));
+        for (long target : new long[]{ 21, 25 })
+        {
+            EndpointState moving = normalState(new UUID(0, 2), 20);
+            moving.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.moving(token(target)));
+            states.put(peer2, moving);
+            ClusterMetadata published = publisher.runBlocking(p -> p.publish(null, () -> {}));
+            DataPlacements settled = published.placementsAllSettledForNode(published.directory.peerId(peer1));
+            assertTrue(settled.get(keyspace.params.replication).reads.ranges.stream().anyMatch(range -> range.right.equals(token(target))));
+        }
     }
 
     @Test
@@ -357,10 +379,15 @@ public class GossipMetadataPublisherTest
         return normalState(hostId, token, MessagingService.current_version);
     }
 
+    private static Token token(long token)
+    {
+        return DatabaseDescriptor.getPartitioner().getToken(ByteBufferUtil.bytes(token));
+    }
+
     private static EndpointState normalState(UUID hostId, long token, int messagingVersion)
     {
         EndpointState state = new EndpointState(new HeartBeatState(1, 0));
-        Token t = DatabaseDescriptor.getPartitioner().getToken(ByteBufferUtil.bytes(token));
+        Token t = token(token);
         state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
         state.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));
         state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));

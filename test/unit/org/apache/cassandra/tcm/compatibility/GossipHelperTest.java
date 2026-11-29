@@ -263,6 +263,34 @@ public class GossipHelperTest
         }
     }
 
+    @Test
+    public void movingRestartBeforeStatus() throws UnknownHostException
+    {
+        KeyspaceMetadata ksm = KeyspaceMetadata.create("ks_one", KeyspaceParams.simple(1));
+        DistributedSchema schema = new DistributedSchema(Keyspaces.NONE.with(ksm));
+        InetAddressAndPort restarted = getByName("127.0.0.2");
+        InetAddressAndPort mover = getByName("127.0.0.3");
+        InetAddressAndPort normal = getByName("127.0.0.4");
+        UUID hostId = new UUID(0, 1);
+        UUID moverHostId = new UUID(0, 2);
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        epstates.put(restarted, epstate(restarted, restarted, t(1000), hostId, "dc1"));
+        EndpointState moving = epstate(mover, mover, t(2000), moverHostId, "dc1");
+        moving.addApplicationState(STATUS_WITH_PORT, vvf.moving(t(2500)));
+        epstates.put(mover, moving);
+        epstates.put(normal, epstate(normal, normal, t(3000), new UUID(0, 3), "dc1"));
+        ClusterMetadata before = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+
+        // new generations without a status: a moving node keeps its move, a node without tokens yet its tokens
+        epstates.put(restarted, only(epstate(2, restarted, restarted, t(1000), hostId, "dc1"), HOST_ID));
+        epstates.put(mover, only(epstate(2, mover, mover, t(2000), moverHostId, "dc1"), HOST_ID, TOKENS));
+        ClusterMetadata after = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, before);
+        assertEquals(NodeState.MOVING, after.directory.peerState(after.directory.peerId(mover)));
+        assertEquals(t(2500), after.gossipModeRing().changes.movingTo(after.directory.peerId(mover)));
+        assertEquals(before.tokenMap, after.tokenMap);
+        assertEquals(before.placements(), after.placements());
+    }
+
     private static EndpointState only(EndpointState complete, ApplicationState... kept)
     {
         EndpointState epstate = new EndpointState(complete.getHeartBeatState());
@@ -304,6 +332,56 @@ public class GossipHelperTest
         }
         ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
         verifyPlacements(endpoints, metadata);
+    }
+
+    @Test
+    public void testPlacementsAfterPrevious() throws UnknownHostException
+    {
+        DistributedSchema schema = new DistributedSchema(Keyspaces.of(KSM, KSM_NTS));
+        ClusterMetadata previous = fromEndpointStates(ringStates(), Murmur3Partitioner.instance, schema);
+        assertPlacementsAfter(previous, ringStates(), schema);
+
+        // a joining node whose host id sorts first, so the other nodes get other node ids
+        Map<InetAddressAndPort, EndpointState> epstates = ringStates();
+        InetAddressAndPort joining = getByName("127.0.0.20");
+        EndpointState joiningState = epstate(joining, joining, t(1500), new UUID(0, 1), "dc1");
+        joiningState.addApplicationState(STATUS_WITH_PORT, vvf.bootstrapping(Collections.singleton(t(1500))));
+        epstates.put(joining, joiningState);
+        assertPlacementsAfter(previous, epstates, schema);
+
+        epstates = ringStates();
+        epstates.get(getByName("127.0.0.2")).addApplicationState(RACK, vvf.rack("rack2"));
+        assertPlacementsAfter(previous, epstates, schema);
+
+        epstates = ringStates();
+        epstates.get(getByName("127.0.0.3")).addApplicationState(STATUS_WITH_PORT, vvf.normal(Collections.singleton(t(2500))));
+        epstates.get(getByName("127.0.0.3")).addApplicationState(TOKENS, vvf.tokens(Collections.singleton(t(2500))));
+        assertPlacementsAfter(previous, epstates, schema);
+
+        epstates = ringStates();
+        epstates.remove(getByName("127.0.0.9"));
+        assertPlacementsAfter(previous, epstates, schema);
+
+        assertPlacementsAfter(previous, ringStates(), new DistributedSchema(Keyspaces.of(KSM.withSwapped(KeyspaceParams.simple(2)), KSM_NTS)));
+    }
+
+    private static Map<InetAddressAndPort, EndpointState> ringStates() throws UnknownHostException
+    {
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        for (int i = 1; i <= 8; i++)
+        {
+            InetAddressAndPort endpoint = getByName("127.0.0." + (i + 1));
+            epstates.put(endpoint, epstate(endpoint, endpoint, t(i * 1000L), new UUID(0, i * 2), i % 2 == 1 ? "dc1" : "dc2"));
+        }
+        return epstates;
+    }
+
+    private static void assertPlacementsAfter(ClusterMetadata previous, Map<InetAddressAndPort, EndpointState> epstates, DistributedSchema schema)
+    {
+        ClusterMetadata expected = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+        ClusterMetadata derived = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, previous);
+        assertEquals(expected.tokenMap, derived.tokenMap);
+        assertEquals(expected.placements(), derived.placements());
     }
 
     @Test

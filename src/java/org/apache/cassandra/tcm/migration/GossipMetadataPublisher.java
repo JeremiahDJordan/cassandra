@@ -283,12 +283,15 @@ public class GossipMetadataPublisher
     @VisibleForTesting
     static ClusterMetadata derive(ClusterMetadata current, DistributedSchema schema, Map<InetAddressAndPort, EndpointState> states)
     {
-        ClusterMetadata derived = GossipHelper.fromEndpointStates(states, current.partitioner, schema, current.directory);
+        ClusterMetadata derived = GossipHelper.fromEndpointStates(states, current.partitioner, schema, current);
         Directory directory = derived.directory.equals(current.directory) && sameHostIds(derived.directory, current.directory)
                               ? current.directory : derived.directory;
         TokenMap tokenMap = derived.tokenMap.equals(current.tokenMap) ? current.tokenMap : derived.tokenMap;
         DataPlacements placements = derived.placements().equivalentTo(current.placements()) ? current.placements() : derived.placements();
-        if (schema == current.schema && directory == current.directory && tokenMap == current.tokenMap && placements == current.placements())
+        // the settled placements follow from the ring and the ring changes in flight, whose targets the directory and
+        // the write placements don't all show
+        if (schema == current.schema && directory == current.directory && tokenMap == current.tokenMap && placements == current.placements()
+            && current.gossipModeRing() != null && derived.gossipModeRing().changes.equals(current.gossipModeRing().changes))
             return current;
 
         return new ClusterMetadata(Epoch.UPGRADE_GOSSIP,
@@ -302,7 +305,7 @@ public class GossipMetadataPublisher
                                    derived.inProgressSequences,
                                    derived.consensusMigrationState,
                                    derived.extensions,
-                                   derived.cmsMembership);
+                                   derived.cmsMembership).setGossipModeRing(derived.gossipModeRing());
     }
 
     // the directory's equality leaves out the host ids of a node in gossip mode
