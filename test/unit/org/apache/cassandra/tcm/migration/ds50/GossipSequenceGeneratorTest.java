@@ -28,9 +28,12 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -41,7 +44,6 @@ import org.junit.Test;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
@@ -52,6 +54,7 @@ import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -70,6 +73,7 @@ import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Sequence;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.StatesStep;
 import org.apache.cassandra.tcm.migration.ds50.GossipSequenceGenerator.Step;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
+import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
@@ -92,12 +96,16 @@ public class GossipSequenceGeneratorTest
         new Options().datacenters(1, 3, 6).tokensPerNode(1).transientReplicas(),
     };
 
-    /** What a node announces about itself when it starts. */
+    /** What a node announces about itself when it starts, before its status. */
     private static final Set<ApplicationState> OWN_STATES = EnumSet.of(ApplicationState.DC, ApplicationState.RACK, ApplicationState.HOST_ID,
                                                                        ApplicationState.RELEASE_VERSION, ApplicationState.NET_VERSION,
                                                                        ApplicationState.INTERNAL_ADDRESS_AND_PORT, ApplicationState.NATIVE_ADDRESS_AND_PORT,
-                                                                       ApplicationState.SCHEMA, ApplicationState.TOKENS,
-                                                                       ApplicationState.STATUS_WITH_PORT, ApplicationState.STATUS);
+                                                                       ApplicationState.SCHEMA, ApplicationState.TOKENS);
+
+    private static final Set<String> RING_STATUSES = ImmutableSet.of(VersionedValue.STATUS_NORMAL, VersionedValue.SHUTDOWN, VersionedValue.HIBERNATE,
+                                                                     VersionedValue.STATUS_LEAVING, VersionedValue.REMOVING_TOKEN, VersionedValue.STATUS_MOVING);
+
+    private static final Set<ApplicationState> LOCATION = EnumSet.of(ApplicationState.DC, ApplicationState.RACK);
 
     private static final Set<String> STEADY = ImmutableSet.of(VersionedValue.STATUS_NORMAL, VersionedValue.SHUTDOWN, VersionedValue.HIBERNATE,
                                                               VersionedValue.STATUS_LEFT, VersionedValue.REMOVED_TOKEN, "");
@@ -172,15 +180,34 @@ public class GossipSequenceGeneratorTest
                         }
                         if (before != null && states.generation > previous)
                         {
-                            Set<ApplicationState> expected = removal ? stateKeys(before) : OWN_STATES;
+                            Set<ApplicationState> expected = removal ? stateKeys(before) : step.kind == Kind.RESTART ? Sets.difference(OWN_STATES, LOCATION) : OWN_STATES;
                             assertTrue(where + ": misses " + expected, states.states.keySet().containsAll(expected));
                             count(reached, removal ? "removal keeps every state" : "new generation announces the node's own states");
                         }
                         if (step.kind == Kind.RESTART && states.generation > previous && !replay.isAlive().test(states.endpoint))
+                        {
                             count(reached, "restart of a stopped node");
-                        if (status.equals(VersionedValue.STATUS_NORMAL) && (step.kind == Kind.RESTART || step.kind == Kind.REPLACE_SAME_ADDRESS)
-                            && !replay.isAlive().test(states.endpoint))
+                            assertEquals(where, "", status);
+                            count(reached, "restart without its status");
                             upAfterNext.put(states.endpoint, step.kind);
+                        }
+                        if (step.kind == Kind.RESTART && states.generation > previous && !states.states.containsKey(ApplicationState.DC))
+                            count(reached, "restart without its datacenter and rack");
+                        if (step.kind == Kind.RESTART && states.generation == previous && states.states.keySet().equals(LOCATION))
+                            count(reached, "datacenter and rack after a restart");
+                        if (step.kind == Kind.RESTART && states.generation == previous && status.equals(VersionedValue.STATUS_NORMAL))
+                            count(reached, "status after a restart");
+                        if (status.equals(VersionedValue.STATUS_NORMAL) && step.kind == Kind.REPLACE_SAME_ADDRESS && !replay.isAlive().test(states.endpoint))
+                            upAfterNext.put(states.endpoint, step.kind);
+                        if (status.equals(VersionedValue.STATUS_BOOTSTRAPPING_REPLACE))
+                        {
+                            InetAddressAndPort original = InetAddressAndPort.getByNameUnchecked(states.states.get(ApplicationState.STATUS_WITH_PORT).value.split(VersionedValue.DELIMITER_STR)[1]);
+                            int originalGeneration = replay.endpointStates().get(original).getHeartBeatState().getGeneration();
+                            if (states.generation < originalGeneration)
+                                count(reached, "replacement started before the replaced node");
+                            else if (states.generation == originalGeneration)
+                                count(reached, "replacement with the replaced node's generation");
+                        }
                         generations.put(states.endpoint, states.generation);
                     }
                     if (step instanceof KeyspaceStep && step.kind == Kind.ALTER_KEYSPACE)
@@ -196,7 +223,7 @@ public class GossipSequenceGeneratorTest
                     for (Map.Entry<InetAddressAndPort, Kind> up : upNow.entrySet())
                     {
                         assertTrue(where + ": " + up.getKey() + " still down", replay.isAlive().test(up.getKey()));
-                        count(reached, up.getValue() + " up once NORMAL");
+                        count(reached, up.getValue() + " up");
                     }
                     upNow = upAfterNext;
                     upAfterNext = new HashMap<>();
@@ -212,6 +239,8 @@ public class GossipSequenceGeneratorTest
                     {
                         InetAddressAndPort endpoint = entry.getKey();
                         String status = entry.getValue().getStatus();
+                        if (status.isEmpty() && tm.isMember(endpoint) && !replay.isAlive().test(endpoint))
+                            count(reached, "down before its status");
                         switch (status)
                         {
                             case VersionedValue.STATUS_BOOTSTRAPPING:
@@ -264,7 +293,10 @@ public class GossipSequenceGeneratorTest
                                      "restart of a stopped node", "replication altered during a ring change",
                                      "removed after removing", "forced removal of the only node leaving",
                                      "removal keeps every state", "new generation announces the node's own states",
-                                     Kind.RESTART + " up once NORMAL", Kind.REPLACE_SAME_ADDRESS + " up once NORMAL",
+                                     Kind.RESTART + " up", Kind.REPLACE_SAME_ADDRESS + " up",
+                                     "restart without its status", "restart without its datacenter and rack",
+                                     "datacenter and rack after a restart", "status after a restart", "down before its status",
+                                     "replacement started before the replaced node", "replacement with the replaced node's generation",
                                      "not ready once shut down", "not ready while joining"),
                      reached.keySet());
     }
@@ -304,7 +336,9 @@ public class GossipSequenceGeneratorTest
             {
                 Sequence sequence = GossipSequenceGenerator.generate(new Random(seed), options, self, partitioner);
                 Replay replay = new Replay(sequence);
-                Set<InetAddressAndPort> evicted = new HashSet<>();
+                Evictions evictions = new Evictions();
+                Set<InetAddressAndPort> evicted = evictions.evicted;
+                Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), false, true));
                 AtomicReference<Map<InetAddressAndPort, EndpointState>> current = new AtomicReference<>();
                 LocalLog log = LocalLog.logSpec()
                                        .withInitialState(new ClusterMetadata(partitioner).forceEpoch(Epoch.UPGRADE_STARTUP))
@@ -317,12 +351,12 @@ public class GossipSequenceGeneratorTest
                 {
                     while (replay.hasNext())
                     {
-                        replay.next();
-                        Map<InetAddressAndPort, EndpointState> states = withoutEvicted(replay.endpointStates(), evicted);
+                        Step step = replay.next();
+                        Map<InetAddressAndPort, EndpointState> states = evictions.after(step, replay, published == null ? null : log.metadata());
                         assertEquals(String.format("seed %d (%s), step %d%n%s", seed, options, replay.stepIndex(), sequence),
                                      replay.replaced(), Sets.intersection(evicted, replay.endpointStates().keySet()));
                         boolean steady = isSteady(states, replay);
-                        recordHibernatingPeers(states);
+                        recordRingPeers(states);
 
                         // what a node starting now derives, and what a running node publishes from the previous step
                         ClusterMetadata startup = fromEndpointStates(states, partitioner, new DistributedSchema(replay.keyspaces()));
@@ -397,26 +431,56 @@ public class GossipSequenceGeneratorTest
         return !new ArrayList<>(new HashSet<>(moves)).equals(new ArrayList<>(new HashSet<>(reversed)));
     }
 
-    /** The states without evicted endpoints, after evicting those the states show replaced. */
-    static Map<InetAddressAndPort, EndpointState> withoutEvicted(Map<InetAddressAndPort, EndpointState> states, Set<InetAddressAndPort> evicted)
+    /**
+     * What the ring listener evicts from gossip once a node is normal: the node it announced it replaces, and the
+     * endpoints whose tokens all went to nodes that started later; not a node that is alive.
+     */
+    private static final class Evictions
     {
-        states.keySet().removeAll(evicted);
-        Map<InetAddressAndPort, EndpointState> nodes = new HashMap<>(states);
-        nodes.values().removeIf(state -> !GossipHelper.hasNodeStates(state));
-        evicted.addAll(GossipRingIdentity.of(nodes, partitioner, Directory.EMPTY).replaced);
-        states.keySet().removeAll(evicted);
-        return states;
+        final Set<InetAddressAndPort> evicted = new HashSet<>();
+        private final Map<InetAddressAndPort, InetAddressAndPort> replacing = new HashMap<>();
+
+        /** The endpoint states after the step, without the endpoints evicted. */
+        Map<InetAddressAndPort, EndpointState> after(Step step, Replay replay, @Nullable ClusterMetadata published)
+        {
+            Map<InetAddressAndPort, EndpointState> states = replay.endpointStates();
+            states.keySet().removeAll(evicted);
+            String status = step instanceof StatesStep && states.containsKey(((StatesStep) step).endpoint)
+                            ? states.get(((StatesStep) step).endpoint).getStatus() : null;
+            if (VersionedValue.STATUS_BOOTSTRAPPING_REPLACE.equals(status))
+            {
+                StatesStep replace = (StatesStep) step;
+                String pieces = states.get(replace.endpoint).getApplicationState(ApplicationState.STATUS_WITH_PORT).value;
+                replacing.put(replace.endpoint, InetAddressAndPort.getByNameUnchecked(pieces.split(VersionedValue.DELIMITER_STR)[1]));
+            }
+            if (VersionedValue.STATUS_NORMAL.equals(status) || VersionedValue.SHUTDOWN.equals(status))
+            {
+                Set<InetAddressAndPort> replaced = new HashSet<>();
+                InetAddressAndPort original = replacing.remove(((StatesStep) step).endpoint);
+                if (original != null && states.containsKey(original))
+                    replaced.add(original);
+                replaced.addAll(published == null ? GossipHelper.ringIdentity(states, partitioner, Directory.EMPTY, new TokenMap(partitioner)).replaced
+                                                  : GossipHelper.ringIdentity(states, partitioner, published.directory, published.tokenMap).replaced);
+                replaced.removeIf(replay.isAlive());
+                evicted.addAll(replaced);
+                states.keySet().removeAll(evicted);
+            }
+            return states;
+        }
     }
 
-    /**
-     * A peer that hibernates replaces a node at its own address, so system.peers_v2 has it, as the derivation expects.
-     */
-    private static void recordHibernatingPeers(Map<InetAddressAndPort, EndpointState> states)
+    /** The peers tables have the nodes in the ring, as a node that starts loads them. */
+    private static void recordRingPeers(Map<InetAddressAndPort, EndpointState> states)
     {
         for (Map.Entry<InetAddressAndPort, EndpointState> entry : states.entrySet())
         {
-            if (!entry.getKey().equals(self) && entry.getValue().getStatus().equals(VersionedValue.HIBERNATE))
-                SystemKeyspace.updateTokens(entry.getKey(), entry.getValue().getTokens(partitioner));
+            if (entry.getKey().equals(self) || !RING_STATUSES.contains(entry.getValue().getStatus()))
+                continue;
+            UUID hostId = UUID.fromString(entry.getValue().getApplicationState(ApplicationState.HOST_ID).value);
+            Collection<Token> tokens = entry.getValue().getTokens(partitioner);
+            String dc = entry.getValue().getApplicationState(ApplicationState.DC).value;
+            String rack = entry.getValue().getApplicationState(ApplicationState.RACK).value;
+            Nodes.peers().update(entry.getKey(), peer -> peer.setHostId(hostId).setTokens(tokens).setDataCenter(dc).setRack(rack), false);
         }
     }
 

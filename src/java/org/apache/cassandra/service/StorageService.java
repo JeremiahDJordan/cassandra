@@ -212,7 +212,7 @@ import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
-import org.apache.cassandra.tcm.migration.GossipCMSListener;
+import org.apache.cassandra.tcm.migration.GossipRingListener;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.MovementMap;
 import org.apache.cassandra.tcm.ownership.TokenMap;
@@ -813,7 +813,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
         {
             // register listener before starting gossiper to avoid missing messages
-            Gossiper.instance.register(new GossipCMSListener());
+            Gossiper.instance.register(new GossipRingListener());
         }
         sstablesTracker.register((notification, o) -> {
             if (!(notification instanceof SSTablesVersionsInUseChangeNotification))

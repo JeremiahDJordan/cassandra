@@ -178,6 +178,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     // Maximimum difference between generation value and local time we are willing to accept about a peer
     static final int MAX_GENERATION_DIFFERENCE = 86400 * 365;
     private final long fatClientTimeout;
+    private final long failedBootstrapTimeout;
     private final Random random = new Random();
 
     /* subscribers for interest in EndpointState change */
@@ -353,6 +354,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         // half of QUARATINE_DELAY, to ensure justRemovedEndpoints has enough leeway to prevent re-gossip
         fatClientTimeout = (QUARANTINE_DELAY / 2);
+        long failedBootstrap = CassandraRelevantProperties.FAILED_BOOTSTRAP_TIMEOUT.getLong(fatClientTimeout * 10);
+        failedBootstrapTimeout = failedBootstrap == -1 ? Long.MAX_VALUE : failedBootstrap;
         /* register with the Failure Detector for receiving Failure detector events */
         IFailureDetector.instance.registerFailureDetectionEventListener(this);
 
@@ -1152,9 +1155,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 // gossip after FatClientTimeout.  Do not remove dead states here.
                 if (isGossipOnlyMember(endpoint)
                     && !justRemovedEndpoints.containsKey(endpoint)
-                    && TimeUnit.NANOSECONDS.toMillis(nowNano - epState.getUpdateTimestamp()) > fatClientTimeout)
+                    && TimeUnit.NANOSECONDS.toMillis(nowNano - epState.getUpdateTimestamp()) > fatClientTimeout(epState, metadata))
                 {
-                    logger.info("FatClient {} has been silent for {}ms, removing from gossip", endpoint, fatClientTimeout);
+                    logger.info("FatClient {} has been silent for {}ms, removing from gossip", endpoint, fatClientTimeout(epState, metadata));
                     runInGossipStageBlocking(() -> {
                         if (!isGossipOnlyMember(endpoint))
                         {
@@ -1186,6 +1189,14 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 }
             }
         }
+    }
+
+    // before the first epoch, as DataStax 5.0, a bootstrapping or replacing node is given longer before it is removed
+    private long fatClientTimeout(EndpointState epState, ClusterMetadata metadata)
+    {
+        if (metadata.epoch.isBefore(Epoch.EMPTY) && VersionedValue.BOOTSTRAPPING_STATUS.contains(getGossipStatus(epState)))
+            return failedBootstrapTimeout;
+        return fatClientTimeout;
     }
 
     @VisibleForTesting
