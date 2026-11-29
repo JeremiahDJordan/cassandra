@@ -40,6 +40,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
 /**
@@ -60,6 +61,8 @@ public class ListSuperUsersStatement extends AuthorizationStatement
     public void validate(ClientState state) throws UnauthorizedException, InvalidRequestException
     {
         state.ensureNotAnonymous();
+        if (!state.isInternal)
+            UpgradeFeatures.checkQueryFeature("LIST SUPERUSERS");
     }
 
     public void authorize(ClientState state) throws InvalidRequestException

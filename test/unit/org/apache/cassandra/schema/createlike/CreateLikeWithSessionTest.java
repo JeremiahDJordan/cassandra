@@ -18,10 +18,13 @@
 
 package org.apache.cassandra.schema.createlike;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.junit.Assert.assertNotNull;
@@ -29,6 +32,8 @@ import static org.junit.Assert.assertNull;
 
 public class CreateLikeWithSessionTest extends CQLTester
 {
+    private static StorageCompatibilityMode configuredMode;
+
     private static String ks1 = "ks1";
     private static String ks2 = "ks2";
     private static String tb1 = "tb1";
@@ -38,6 +43,16 @@ public class CreateLikeWithSessionTest extends CQLTester
     public static void beforeClass()
     {
         requireNetwork();
+
+        // CREATE TABLE ... LIKE is refused in the compatibility modes before 6.0
+        configuredMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(configuredMode);
     }
 
     @Test

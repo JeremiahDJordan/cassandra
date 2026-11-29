@@ -153,6 +153,7 @@ import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -225,6 +226,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
     private final List<Function> functions;
 
+    /** The name of the first function that DataStax 5.0 doesn't have, if any (see {@link UpgradeFeatures}). */
+    @Nullable
+    private final String upgradeFunction;
+
     public final StatementSource source;
 
     // Used by forSelection below
@@ -264,6 +269,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         this.source = source;
         this.selectOptions = selectOptions;
         this.functions = findAllFunctions();
+        this.upgradeFunction = UpgradeFeatures.functionFeature(functions);
     }
 
     @Override
@@ -397,6 +403,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         if (parameters.allowFiltering && !SchemaConstants.isSystemKeyspace(table.keyspace))
             Guardrails.allowFilteringEnabled.ensureEnabled(state);
+
+        if (upgradeFunction != null && !state.isInternal)
+            UpgradeFeatures.checkFunction(upgradeFunction);
     }
 
     /**

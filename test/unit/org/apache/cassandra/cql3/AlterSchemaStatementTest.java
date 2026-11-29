@@ -25,6 +25,7 @@ import org.junit.Test;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -61,7 +62,9 @@ public class AlterSchemaStatementTest extends CQLTester
     {
         for (String cql : stmts)
         {
-            MD5Digest stmtId = QueryProcessor.instance.prepare(cql, clientState).statementId;
+            // the statements include CREATE TABLE ... LIKE, which the modes before 6.0 refuse
+            MD5Digest stmtId = withStorageCompatibilityMode(StorageCompatibilityMode.NONE,
+                                                            () -> QueryProcessor.instance.prepare(cql, clientState).statementId);
             QueryHandler.Prepared prepared = QueryProcessor.instance.getPrepared(stmtId);
             assertEquals(prepared.statement.getRawCQLStatement(), ((SchemaTransformation)prepared.statement).cql());
         }

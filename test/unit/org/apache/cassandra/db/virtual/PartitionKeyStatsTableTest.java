@@ -45,6 +45,7 @@ import org.apache.cassandra.config.TestDatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -165,9 +166,10 @@ public class PartitionKeyStatsTableTest extends CQLTester
     @Test
     public void testTokenValueBoundsWithBetween()
     {
-        ResultSet rs = executeNetWithPaging("SELECT * FROM vts.partition_key_statistics WHERE keyspace_name = ? AND table_name = ? AND token_value BETWEEN 0 AND 15",
-                                            10, KEYSPACE, table);
-        List<Row> all = rs.all();
+        // BETWEEN is refused in the compatibility modes before 6.0
+        List<Row> all = withStorageCompatibilityMode(StorageCompatibilityMode.NONE,
+                                                     () -> executeNetWithPaging("SELECT * FROM vts.partition_key_statistics WHERE keyspace_name = ? AND table_name = ? AND token_value BETWEEN 0 AND 15",
+                                                                                10, KEYSPACE, table).all());
         assertEquals(16, all.size());
         assertResults(all, 0, 15);
         assertEquals(18, scanned.get());

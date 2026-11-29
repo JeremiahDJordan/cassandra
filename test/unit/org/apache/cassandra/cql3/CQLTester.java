@@ -785,6 +785,23 @@ public abstract class CQLTester
     }
 
     /**
+     * Runs the given task with this node in the given storage compatibility mode, then restores the mode.
+     */
+    protected static <T> T withStorageCompatibilityMode(StorageCompatibilityMode mode, Supplier<T> task)
+    {
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        try
+        {
+            return task.get();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+        }
+    }
+
+    /**
      *  Initialize Native Transport for test that need it.
      */
     public static void requireNetwork() throws ConfigurationException

@@ -86,7 +86,8 @@ public class TableMetricTest extends TestBaseImpl
     @Test
     public void userTables() throws IOException
     {
-        try (Cluster cluster = init(Cluster.build(3).start()))
+        // the table copy (CREATE TABLE ... LIKE) is refused in the modes before 6.0
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.set("storage_compatibility_mode", "NONE")).start()))
         {
             loadSystemTables(cluster);
             assertSystemTableMetrics(cluster);

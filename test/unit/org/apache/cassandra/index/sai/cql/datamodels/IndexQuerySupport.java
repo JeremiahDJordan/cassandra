@@ -933,6 +933,10 @@ public class IndexQuerySupport
 
         void betweenQuery(DataModel.Executor tester, DataModel model, String column, Object value1, Object value2) throws Throwable
         {
+            // BETWEEN is refused in the compatibility modes before 6.0
+            if (tester.storageCompatibilityMode().isBefore(6))
+                return;
+
             String template = "SELECT %s FROM %%s WHERE %s BETWEEN ? AND ? LIMIT ?";
             String templateWithFiltering = "SELECT %s FROM %%s WHERE %s BETWEEN ? AND ? LIMIT ? ALLOW FILTERING";
 

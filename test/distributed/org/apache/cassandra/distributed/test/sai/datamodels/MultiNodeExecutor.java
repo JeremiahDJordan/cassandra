@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -33,6 +34,7 @@ import org.apache.cassandra.distributed.util.ColumnTypeUtil;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.cql.datamodels.DataModel;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class MultiNodeExecutor implements DataModel.Executor
 {
@@ -129,5 +131,11 @@ public class MultiNodeExecutor implements DataModel.Executor
             )
         );
         return versions.stream().map(Version::parse).collect(Collectors.toSet());
+    }
+
+    @Override
+    public StorageCompatibilityMode storageCompatibilityMode()
+    {
+        return StorageCompatibilityMode.valueOf(cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getStorageCompatibilityMode().name()));
     }
 }

@@ -262,12 +262,12 @@ public class SingleNodeTokenConflictTest extends StatefulASTBase
 //                                  .add(StatefulASTBase::fullTableScan)
                                   .add(SingleNodeTokenConflictTest::pkEq)
                                   .add(SingleNodeTokenConflictTest::pkIn)
-                                  .add(SingleNodeTokenConflictTest::pkBetween)
+                                  .addIf(state -> state.allowBetween, SingleNodeTokenConflictTest::pkBetween)
                                   .add(SingleNodeTokenConflictTest::pkRange)
                                   .add(SingleNodeTokenConflictTest::pkBoundRange)
                                   .add(SingleNodeTokenConflictTest::tokenEq)
                                   // there is no tokenIn, as of this moment token in does not compile in CQL
-                                  .add(SingleNodeTokenConflictTest::tokenBetween)
+                                  .addIf(state -> state.allowBetween, SingleNodeTokenConflictTest::tokenBetween)
                                   .add(SingleNodeTokenConflictTest::tokenRange)
                                   .add(SingleNodeTokenConflictTest::tokenBoundRange)
                                   .addIf(State::hasPartitions, StatefulASTBase::selectMinTokenRange)
@@ -374,6 +374,7 @@ public class SingleNodeTokenConflictTest extends StatefulASTBase
 
             this.mutationGen = toGen(new ASTGenerators.MutationGenBuilder(metadata)
                                      .withTxnSafe()
+                                     .withBetween(allowBetween)
                                      .withPartitions(SourceDSL.arbitrary().pick(uniquePartitions))
                                      .withListElementAccessForUpdateSet(allowListElementAccessForUpdateSet())
                                      .withIgnoreIssues(IGNORED_ISSUES)

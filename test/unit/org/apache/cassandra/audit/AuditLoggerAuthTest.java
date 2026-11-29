@@ -46,6 +46,7 @@ import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.cql3.PasswordObfuscator;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.EmbeddedCassandraService;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -222,11 +223,21 @@ public class AuditLoggerAuthTest
     @Test
     public void testCqlLISTSUPERUSERSAuditing()
     {
-        String cql = "LIST SUPERUSERS";
-        executeWithCredentials(Arrays.asList(cql), CASS_USER, CASS_PW, AuditLogEntryType.LOGIN_SUCCESS);
-        assertTrue(getInMemAuditLogger().size() > 0);
-        AuditLogEntry logEntry = getInMemAuditLogger().poll();
-        assertLogEntry(logEntry, AuditLogEntryType.LIST_SUPERUSERS, cql, CASS_USER, "");
+        // LIST SUPERUSERS is refused in the compatibility modes before 6.0
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            String cql = "LIST SUPERUSERS";
+            executeWithCredentials(Arrays.asList(cql), CASS_USER, CASS_PW, AuditLogEntryType.LOGIN_SUCCESS);
+            assertTrue(getInMemAuditLogger().size() > 0);
+            AuditLogEntry logEntry = getInMemAuditLogger().poll();
+            assertLogEntry(logEntry, AuditLogEntryType.LIST_SUPERUSERS, cql, CASS_USER, "");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

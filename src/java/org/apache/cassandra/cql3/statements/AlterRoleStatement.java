@@ -41,6 +41,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.CassandraVersion;
 
@@ -73,6 +74,8 @@ public class AlterRoleStatement extends AuthenticationStatement
     public void validate(ClientState state) throws RequestValidationException
     {
         opts.validate();
+        if (opts.isGeneratedPassword() && !state.isInternal)
+            UpgradeFeatures.checkQueryFeature("GENERATED PASSWORD");
 
         if (opts.isEmpty() && dcPermissions == null && cidrPermissions == null)
             throw new InvalidRequestException("ALTER [ROLE|USER] can't be empty");

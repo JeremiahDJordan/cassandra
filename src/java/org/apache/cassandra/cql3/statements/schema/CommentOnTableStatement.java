@@ -29,6 +29,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
@@ -59,6 +60,14 @@ public final class CommentOnTableStatement extends SchemaDescriptionStatement
     {
         super(queryString, keyspaceName, comment, DescriptionType.COMMENT);
         this.tableName = tableName;
+    }
+
+    @Override
+    public void validate(ClientState state)
+    {
+        super.validate(state);
+        if (!state.isInternal)
+            UpgradeFeatures.checkQueryFeature("COMMENT ON TABLE");
     }
 
     @Override

@@ -71,6 +71,7 @@ import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_GENERAL_ORDER_BY;
@@ -417,6 +418,20 @@ public class StatementRestrictions
         }
 
         /**
+         * Refuses a restriction that uses a feature that DataStax 5.0 doesn't have while it isn't available (see
+         * {@link UpgradeFeatures#checkQueryFeature}).
+         */
+        private static void checkUpgradeFeatures(Relation relation, SingleRestriction restriction)
+        {
+            if (relation.operator() == Operator.BETWEEN)
+                UpgradeFeatures.checkQueryFeature("The BETWEEN operator");
+
+            AbstractType<?> type = restriction.firstColumn().type;
+            if (relation.onElement() && type.unwrap().isCollection() && !type.isMultiCell())
+                UpgradeFeatures.checkQueryFeature(RowFilter.FROZEN_MAP_ENTRY_RESTRICTION);
+        }
+
+        /**
          * Processes the WHERE clause expression tree recursively and assigns the restrictions to different sets
          * based on the columns they are applied to.
          *
@@ -472,6 +487,8 @@ public class StatementRestrictions
                 else
                 {
                     SingleRestriction restriction = relation.toRestriction(table, boundNames, owner, allowFiltering, indexHints);
+                    if (!forView && state != null && !state.isInternal)
+                        checkUpgradeFeatures(relation, restriction);
 
                     // A LIKE restriction that no index supports is filtered on string columns of a SELECT, which
                     // requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks that the replicas support it.

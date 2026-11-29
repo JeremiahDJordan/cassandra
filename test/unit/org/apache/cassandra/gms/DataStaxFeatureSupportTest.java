@@ -45,6 +45,7 @@ public class DataStaxFeatureSupportTest extends CQLTester
 {
     private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
     private static final InetAddressAndPort OLD_PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.98");
+    private static final InetAddressAndPort PEER_60 = InetAddressAndPort.getByNameUnchecked("127.0.0.97");
 
     @After
     public void resetPeer() throws Exception
@@ -53,6 +54,7 @@ public class DataStaxFeatureSupportTest extends CQLTester
         Stage.GOSSIP.submit(() -> {
             MessagingService.instance().versions.reset(PEER);
             MessagingService.instance().versions.reset(OLD_PEER);
+            MessagingService.instance().versions.reset(PEER_60);
         }).get();
     }
 
@@ -114,6 +116,37 @@ public class DataStaxFeatureSupportTest extends CQLTester
         MessagingService.instance().versions.set(OLD_PEER, MessagingService.VERSION_DS_12);
         updateDirectory(directory -> directory.withNodeState(directory.peerId(OLD_PEER), NodeState.LEFT));
         assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
+    }
+
+    /**
+     * A node that hasn't left runs 6.0 while it's registered at a cluster metadata version and doesn't announce a
+     * messaging version before 6.0; one down whose messaging version isn't known counts by its registered version.
+     */
+    @Test
+    public void testNodesBefore60()
+    {
+        assertThat(DataStaxFeatureSupport.nodesBefore60()).isEmpty();
+
+        updateDirectory(directory -> directory.with(new NodeAddresses(PEER_60), new Location("dc1", "rack1"), NodeVersion.CURRENT));
+        assertThat(DataStaxFeatureSupport.nodesBefore60()).isEmpty();
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        {
+            MessagingService.instance().versions.set(PEER_60, version);
+            assertThat(DataStaxFeatureSupport.nodesBefore60()).containsExactly(PEER_60);
+        }
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_30 })
+        {
+            MessagingService.instance().versions.set(PEER_60, version);
+            assertThat(DataStaxFeatureSupport.nodesBefore60()).isEmpty();
+        }
+
+        MessagingService.instance().versions.reset(PEER_60);
+        NodeVersion old = new NodeVersion(new CassandraVersion("5.0.10"), Version.OLD);
+        updateDirectory(directory -> directory.withNodeVersion(directory.peerId(PEER_60), old));
+        assertThat(DataStaxFeatureSupport.nodesBefore60()).containsExactly(PEER_60);
+
+        updateDirectory(directory -> directory.withNodeState(directory.peerId(PEER_60), NodeState.LEFT));
+        assertThat(DataStaxFeatureSupport.nodesBefore60()).isEmpty();
     }
 
     private static void updateDirectory(UnaryOperator<Directory> update)

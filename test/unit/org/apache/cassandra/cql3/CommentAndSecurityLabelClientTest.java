@@ -33,6 +33,7 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.SimpleClient;
 import org.apache.cassandra.transport.messages.RegisterMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.transport.Event.SchemaChange.Change.UPDATED;
@@ -77,9 +78,13 @@ public class CommentAndSecurityLabelClientTest extends CQLTester
             makeRequestAndVerify(client, handler,
                                  format("COMMENT ON KEYSPACE %s IS 'test comment'", KEYSPACE_NAME),
                                  new Event.SchemaChange(UPDATED, KEYSPACE_NAME));
-            makeRequestAndVerify(client, handler,
-                                 format("COMMENT ON TABLE %s.%s IS 'test comment'", KEYSPACE_NAME, TABLE_NAME),
-                                 new Event.SchemaChange(UPDATED, TABLE, KEYSPACE_NAME, TABLE_NAME));
+            // COMMENT ON TABLE is refused in the compatibility modes before 6.0
+            withStorageCompatibilityMode(StorageCompatibilityMode.NONE, () -> {
+                makeRequestAndVerify(client, handler,
+                                     format("COMMENT ON TABLE %s.%s IS 'test comment'", KEYSPACE_NAME, TABLE_NAME),
+                                     new Event.SchemaChange(UPDATED, TABLE, KEYSPACE_NAME, TABLE_NAME));
+                return null;
+            });
             makeRequestAndVerify(client, handler,
                                  format("COMMENT ON COLUMN %s.%s.%s IS 'test comment'", KEYSPACE_NAME, TABLE_NAME, COLUMN_NAME),
                                  new Event.SchemaChange(UPDATED, TABLE, KEYSPACE_NAME, TABLE_NAME));

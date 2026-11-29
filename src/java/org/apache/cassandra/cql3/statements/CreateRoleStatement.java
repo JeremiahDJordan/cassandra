@@ -40,6 +40,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
 public class CreateRoleStatement extends AuthenticationStatement
@@ -83,6 +84,13 @@ public class CreateRoleStatement extends AuthenticationStatement
     public void validate(ClientState state) throws RequestValidationException
     {
         opts.validate();
+        if (!state.isInternal)
+        {
+            if (opts.isGeneratedName())
+                UpgradeFeatures.checkQueryFeature("CREATE GENERATED ROLE");
+            if (opts.isGeneratedPassword())
+                UpgradeFeatures.checkQueryFeature("GENERATED PASSWORD");
+        }
         if (role.getRoleName().isEmpty())
             throw new InvalidRequestException("Role name can't be an empty string");
 

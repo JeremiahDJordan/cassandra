@@ -59,6 +59,9 @@ public final class DataStaxFeatureSupport
     /** The result of {@link #checkNodesBefore50}. */
     private static final PeerCheckCache<Boolean> before50Checks = new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore50());
 
+    /** The result of {@link #checkNodesBefore60}. */
+    private static final PeerCheckCache<Set<InetAddressAndPort>> before60Checks = new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore60());
+
     private DataStaxFeatureSupport()
     {
     }
@@ -177,6 +180,38 @@ public final class DataStaxFeatureSupport
                 return true;
         }
         return false;
+    }
+
+    /**
+     * Returns the nodes of the cluster that haven't left, plus this node, that can't be relied on to run 6.0, DataStax
+     * or Apache: those registered at no cluster metadata version, which in gossip mode are those that announced no
+     * messaging version of 6.0 (see {@link org.apache.cassandra.tcm.compatibility.GossipHelper#getNodeVersion}), and
+     * those that speak a messaging version before 6.0 (see {@link MessagingService#isVersion60OrLater}), as they
+     * announced it or on a connection we have to them. A live node whose messaging version isn't known counts too.
+     */
+    public static Set<InetAddressAndPort> nodesBefore60()
+    {
+        return before60Checks.get();
+    }
+
+    private static Set<InetAddressAndPort> checkNodesBefore60()
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        if (!MessagingService.isVersion60OrLater(MessagingService.current_version))
+            nodes.add(local);
+
+        MessagingService messaging = MessagingService.instance();
+        Directory directory = ClusterMetadata.current().directory;
+        for (NodeId id : directory.peerIds())
+        {
+            InetAddressAndPort node = directory.endpoint(id);
+            if (node.equals(local) || directory.peerState(id) == NodeState.LEFT)
+                continue;
+            if (!directory.version(id).isUpgraded() || !supports(messaging, node, false, MessagingService::isVersion60OrLater))
+                nodes.add(node);
+        }
+        return nodes;
     }
 
     /** Makes the reads of the given keyspace check their nodes again, as a node refused one of them. */

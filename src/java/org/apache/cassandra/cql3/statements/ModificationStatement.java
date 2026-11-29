@@ -33,6 +33,8 @@ import java.util.function.BiFunction;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.HashMultiset;
@@ -135,6 +137,7 @@ import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.BallotGenerator;
 import org.apache.cassandra.service.paxos.Commit.Proposal;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.triggers.TriggerExecutor;
@@ -184,6 +187,10 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     private final RegularAndStaticColumns requiresRead;
 
     private final List<Function> functions;
+
+    /** The name of the first function that DataStax 5.0 doesn't have, if any (see {@link UpgradeFeatures}). */
+    @Nullable
+    private final String upgradeFunction;
 
     public final StatementSource source;
 
@@ -277,6 +284,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         this.conditionColumns = conditionColumnsBuilder.build();
         this.requiresRead = requiresReadBuilder.build();
         this.functions = findAllFunctions();
+        this.upgradeFunction = UpgradeFeatures.functionFeature(functions);
         this.isReadRequired = operations.requiresRead();
     }
 
@@ -456,6 +464,9 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             analyzedColumns.forEach(c -> joiner.add(c.name.toString()));
             ClientWarn.instance.warn(String.format(AnalyzerEqOperatorSupport.LWT_CONDITION_ON_ANALYZED_WARNING, joiner));
         }
+
+        if (upgradeFunction != null && !state.isInternal)
+            UpgradeFeatures.checkFunction(upgradeFunction);
     }
 
     public enum DiskUsageCheck

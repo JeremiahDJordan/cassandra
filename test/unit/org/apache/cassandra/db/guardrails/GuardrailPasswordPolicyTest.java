@@ -26,8 +26,12 @@ import org.junit.Test;
 import org.mindrot.jbcrypt.BCrypt;
 
 import org.apache.cassandra.auth.CassandraRoleManager;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.util.Collections.singletonList;
@@ -110,6 +114,32 @@ public class GuardrailPasswordPolicyTest extends AbstractGenerationalTest
                              "You have to enable password_policy and its generator_class_name property " +
                              "in cassandra.yaml to be able to generate passwords.",
                              null, true);
+    }
+
+    /**
+     * Generated passwords are refused in the compatibility modes before 6.0.
+     */
+    @Test
+    public void testGeneratedPasswordInCompatibilityMode() throws Throwable
+    {
+        setPasswordPolicy(getConfig(true));
+        assertTrue(executeRoleStatement(true, "role11", null, false, null, null, true).isPresent());
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
+        try
+        {
+            String error = format(UpgradeFeatures.REFUSED_IN_COMPATIBILITY_MODE, "GENERATED PASSWORD", StorageCompatibilityMode.HCD_2);
+            assertThatThrownBy(() -> execute(userClientState, getQueryToExecute(false, "role11", null)))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessage(error);
+            assertThatThrownBy(() -> execute(userClientState, getQueryToExecute(true, "role12", null)))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessage(error);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
     }
 
     /**
