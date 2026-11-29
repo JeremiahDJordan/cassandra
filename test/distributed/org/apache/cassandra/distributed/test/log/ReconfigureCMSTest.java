@@ -38,6 +38,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -64,6 +65,7 @@ import static org.psjava.util.AssertStatus.assertTrue;
 /**
  * @see org.apache.cassandra.tools.nodetool.CMSAdmin.ReconfigureCMS
  */
+@RequiresClusterMetadataService
 public class ReconfigureCMSTest extends FuzzTestBase
 {
     @Test

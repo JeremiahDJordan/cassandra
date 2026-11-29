@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -71,6 +72,7 @@ import static org.junit.Assert.assertTrue;
  * snapshot-triggering epoch and a dropped table. It passes while the snapshot trigger does not run
  * on nonPeriodicTasks.
  */
+@RequiresClusterMetadataService
 public class SnapshotTriggerDeletionBarrierDeadlockTest extends TestBaseImpl
 {
     private static final String KS = "snapshot_barrier_test";

@@ -61,6 +61,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.log.PlacementSimulator.Transformations;
 import org.apache.cassandra.gms.GossipDigestAck;
 import org.apache.cassandra.gms.GossipDigestSyn;
@@ -109,6 +110,7 @@ import static org.apache.cassandra.distributed.test.log.PlacementSimulator.Simul
 import static org.apache.cassandra.net.Verb.GOSSIP_DIGEST_ACK;
 import static org.apache.cassandra.net.Verb.TCM_REPLICATION;
 
+@RequiresClusterMetadataService
 public abstract class CoordinatorPathTestBase extends FuzzTestBase
 {
     private static final Logger logger = LoggerFactory.getLogger(CoordinatorPathTestBase.class);

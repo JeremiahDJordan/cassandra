@@ -38,6 +38,7 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -66,6 +67,7 @@ import static org.apache.cassandra.tcm.sequences.SequenceState.blocked;
 import static org.apache.cassandra.tcm.sequences.SequenceState.continuable;
 import static org.apache.cassandra.tcm.sequences.SequenceState.halted;
 
+@RequiresClusterMetadataService
 public class InProgressSequenceCoordinationTest extends FuzzTestBase
 {
     private boolean skipReconfiguation;

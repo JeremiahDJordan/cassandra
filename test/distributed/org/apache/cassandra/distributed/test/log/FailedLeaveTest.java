@@ -39,6 +39,7 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.ClusterUtils.SerializableBiPredicate;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.dsl.HistoryBuilder;
 import org.apache.cassandra.harry.dsl.ReplayingHistoryBuilder;
@@ -61,6 +62,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.getClusterMet
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getSequenceAfterCommit;
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
 
+@RequiresClusterMetadataService
 public class FailedLeaveTest extends FuzzTestBase
 {
     private static int WRITES = 500;

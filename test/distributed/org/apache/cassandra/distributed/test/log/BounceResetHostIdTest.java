@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Uninterruptibles;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.NoOpProximity;
 import org.apache.cassandra.locator.SimpleLocationProvider;
@@ -44,6 +45,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class BounceResetHostIdTest extends TestBaseImpl
 {
     @Test

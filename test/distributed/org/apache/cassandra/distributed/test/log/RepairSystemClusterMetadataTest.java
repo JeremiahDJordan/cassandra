@@ -25,8 +25,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 
+@RequiresClusterMetadataService
 public class RepairSystemClusterMetadataTest extends TestBaseImpl
 {
     @Test

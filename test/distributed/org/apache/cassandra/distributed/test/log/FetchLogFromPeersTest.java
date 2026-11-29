@@ -37,6 +37,7 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
@@ -50,6 +51,7 @@ import org.apache.cassandra.tcm.transformations.TriggerSnapshot;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class FetchLogFromPeersTest extends TestBaseImpl
 {
     public enum ClusterState { COORDINATOR_BEHIND, REPLICA_BEHIND }

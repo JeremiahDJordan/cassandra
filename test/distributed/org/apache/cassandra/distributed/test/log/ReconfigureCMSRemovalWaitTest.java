@@ -27,6 +27,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -40,6 +41,7 @@ import org.apache.cassandra.utils.FBUtilities;
  * Tests for {@link ReconfigureCMS#maybeReconfigureCMS} waiting for an already in-progress CMS reconfiguration
  * before removing a node from the CMS.
  */
+@RequiresClusterMetadataService
 public class ReconfigureCMSRemovalWaitTest extends FuzzTestBase
 {
     @Test

@@ -28,6 +28,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
@@ -41,6 +42,7 @@ import org.apache.cassandra.tcm.membership.NodeVersion;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 
+@RequiresClusterMetadataService
 public class ClusterMetadataSerializationRoundTripTest extends TestBaseImpl
 {
     @Test

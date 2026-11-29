@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
@@ -46,6 +47,7 @@ import static org.junit.Assert.assertTrue;
  * Uses a shared cluster to reduce setup time. Each test resets all hot-modifiable timeout
  * properties to defaults and clears message filters before running.
  */
+@RequiresClusterMetadataService
 public class RemoteCmsCommitTimeoutDifferentiationTest extends TestBaseImpl
 {
     private static Cluster CLUSTER;

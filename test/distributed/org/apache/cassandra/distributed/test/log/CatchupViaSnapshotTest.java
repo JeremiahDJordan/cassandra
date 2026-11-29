@@ -23,6 +23,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -31,6 +32,7 @@ import org.apache.cassandra.tcm.Epoch;
 
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class CatchupViaSnapshotTest extends TestBaseImpl
 {
     @Test

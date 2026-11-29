@@ -31,6 +31,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.dsl.HistoryBuilder;
@@ -56,6 +57,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.waitForCMSToQ
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class AlterTopologyTest extends FuzzTestBase
 {
     @Test

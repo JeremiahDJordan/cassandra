@@ -29,12 +29,14 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+@RequiresClusterMetadataService
 public class DropKeyspaceTest extends TestBaseImpl
 {
     @Test

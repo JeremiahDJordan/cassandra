@@ -32,6 +32,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 
 import static org.junit.Assert.assertEquals;
@@ -41,6 +42,7 @@ import static org.junit.Assert.assertTrue;
  * Concurrent DDL can exhaust its retry budget when local proposals race for the same epoch.
  * Unlike DistributedLogTest.testConcurrentCommit, these tests require every submitted statement to succeed.
  */
+@RequiresClusterMetadataService
 public class ConcurrentSchemaCommitTest extends TestBaseImpl
 {
     @Test

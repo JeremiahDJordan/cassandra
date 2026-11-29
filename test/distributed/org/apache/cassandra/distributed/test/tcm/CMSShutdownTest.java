@@ -31,6 +31,7 @@ import org.junit.Test;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -42,6 +43,7 @@ import org.apache.cassandra.utils.Shared;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 
+@RequiresClusterMetadataService
 public class CMSShutdownTest extends TestBaseImpl
 {
     @Test
