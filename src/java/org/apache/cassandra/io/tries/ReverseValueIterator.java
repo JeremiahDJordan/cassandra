@@ -135,10 +135,7 @@ public class ReverseValueIterator<Concrete extends ReverseValueIterator<Concrete
     {
         go(root);
         stack = new IterationPosition(root, -1 - search(256), limitByte, null);
-        if (hasPayload())
-            next = root;
-        else
-            next = NOT_PREPARED;
+        next = NOT_PREPARED;
         popOnAdvance = false;
         reportingPrefixes = admitPrefix;
     }
