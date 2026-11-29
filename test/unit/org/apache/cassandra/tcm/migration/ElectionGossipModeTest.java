@@ -16,8 +16,11 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,17 +44,22 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.StorageServiceGossipModeHostIdTest;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.UpgradeMigrationListener;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
@@ -71,6 +79,7 @@ public class ElectionGossipModeTest
     private static InetAddressAndPort left;
 
     private final List<Message<?>> sent = new CopyOnWriteArrayList<>();
+    private Map<InetAddressAndPort, EndpointState> states;
 
     @BeforeClass
     public static void setUpClass() throws Exception
@@ -90,9 +99,10 @@ public class ElectionGossipModeTest
         VersionedValue.VersionedValueFactory vvf = new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
         leftState.addApplicationState(ApplicationState.STATUS_WITH_PORT,
                                       vvf.left(Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken()), Gossiper.computeExpireTime()));
-        StorageServiceGossipModeHostIdTest.setGossipModeMetadataFromStates(ImmutableMap.of(local, StorageServiceGossipModeHostIdTest.gossipState(local, LOCAL_HOST_ID),
-                                                                                           member, StorageServiceGossipModeHostIdTest.gossipState(member, UUID.randomUUID()),
-                                                                                           left, leftState));
+        states = ImmutableMap.of(local, StorageServiceGossipModeHostIdTest.gossipState(local, LOCAL_HOST_ID),
+                                 member, StorageServiceGossipModeHostIdTest.gossipState(member, UUID.randomUUID()),
+                                 left, leftState);
+        StorageServiceGossipModeHostIdTest.setGossipModeMetadataFromStates(states);
         assertEquals(NodeState.LEFT, ClusterMetadata.current().directory.peerState(left));
         MessagingService.instance().outboundSink.add((message, to, type) -> {
             sent.add(message);
@@ -160,6 +170,60 @@ public class ElectionGossipModeTest
     }
 
     @Test
+    public void testPrepareMatchesWithOtherNodeIds() throws Exception
+    {
+        // the same nodes, each with another node id, at another epoch
+        ClusterMetadata metadata = ClusterMetadata.current();
+        List<NodeId> ids = new ArrayList<>(metadata.directory.peerIds());
+        Collections.rotate(ids, 1);
+        Directory directory = new Directory().withLastModified(Epoch.create(3));
+        TokenMap tokenMap = new TokenMap(DatabaseDescriptor.getPartitioner()).withLastModified(Epoch.create(3));
+        for (NodeId id : ids)
+        {
+            directory = directory.withNonUpgradedNode(metadata.directory.getNodeAddresses(id),
+                                                      metadata.directory.location(id),
+                                                      metadata.directory.version(id),
+                                                      metadata.directory.peerState(id),
+                                                      metadata.directory.hostId(id));
+            tokenMap = tokenMap.assignTokens(directory.peerId(metadata.directory.endpoint(id)), metadata.tokenMap.tokens(id));
+        }
+        for (NodeId id : ids)
+            assertFalse(id.equals(directory.peerId(metadata.directory.endpoint(id))));
+        assertTrue(prepareMatches(directory, tokenMap));
+    }
+
+    @Test
+    public void testPrepareMatchesWithoutLeftNode() throws Exception
+    {
+        // the initiator's gossip no longer has the node that left
+        Map<InetAddressAndPort, EndpointState> withoutLeft = new HashMap<>(states);
+        withoutLeft.remove(left);
+        ClusterMetadata initiator = GossipHelper.fromEndpointStates(withoutLeft, DatabaseDescriptor.getPartitioner(), DistributedSchema.empty());
+        assertNull(initiator.directory.peerId(left));
+        assertTrue(prepareMatches(initiator.directory, initiator.tokenMap));
+    }
+
+    @Test
+    public void testPrepareMismatchOnTokens() throws Exception
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId id = metadata.directory.peerId(member);
+        TokenMap tokenMap = metadata.tokenMap.unassignTokens(id)
+                                             .assignTokens(id, Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken()));
+        assertFalse(prepareMatches(metadata.directory, tokenMap));
+    }
+
+    @Test
+    public void testPrepareMismatchOnNodeOnlyInitiatorHas() throws Exception
+    {
+        Map<InetAddressAndPort, EndpointState> withOther = new HashMap<>(states);
+        InetAddressAndPort other = InetAddressAndPort.getByName("127.0.0.5");
+        withOther.put(other, StorageServiceGossipModeHostIdTest.gossipState(other, UUID.randomUUID()));
+        ClusterMetadata initiator = GossipHelper.fromEndpointStates(withOther, DatabaseDescriptor.getPartitioner(), DistributedSchema.empty());
+        assertFalse(prepareMatches(initiator.directory, initiator.tokenMap));
+    }
+
+    @Test
     public void testNotificationFromNonMemberIgnored() throws Exception
     {
         CMSInitializationRequest.Initiator initiator = prepare(member);
@@ -192,6 +256,22 @@ public class ElectionGossipModeTest
         assertTrue(Election.instance.isMigrating());
         listener.notifyPostCommit(preInitialized, gossip.forceEpoch(Epoch.FIRST.nextEpoch()), false);
         assertFalse(Election.instance.isMigrating());
+    }
+
+    /**
+     * Whether a prepare from the member, carrying the given directory and token map as the initiator's and the local
+     * schema digest, gets a response saying the metadata matches.
+     */
+    private boolean prepareMatches(Directory directory, TokenMap tokenMap) throws Exception
+    {
+        CMSInitializationRequest request = new CMSInitializationRequest(new CMSInitializationRequest.Initiator(member, UUID.randomUUID()),
+                                                                        directory,
+                                                                        tokenMap,
+                                                                        SchemaKeyspace.calculateSchemaDigest());
+        Election.instance.prepareHandler.doVerb(Message.builder(Verb.TCM_INIT_MIG_REQ, request).from(member).build());
+        assertEquals(1, sent.size());
+        assertEquals(Verb.TCM_INIT_MIG_RSP, sent.get(0).verb());
+        return ((CMSInitializationResponse) sent.get(0).payload).metadataMatches;
     }
 
     private static CMSInitializationRequest.Initiator prepare(InetAddressAndPort from) throws Exception

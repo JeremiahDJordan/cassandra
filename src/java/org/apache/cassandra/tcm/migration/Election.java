@@ -28,6 +28,8 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.MapDifference;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
@@ -53,7 +55,6 @@ import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
-import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
@@ -224,6 +225,38 @@ public class Election
         return endpointId == null || !metadata.directory.hostId(metadata.directory.peerId(endpoint)).equals(endpointDirectory.hostId(endpointId));
     }
 
+    /**
+     * The nodes only one side has and, for each node both have, the fields that differ, with only the differing tokens.
+     */
+    private static String describeDifference(Map<UUID, GossipRingIdentity.Node> initiatorNodes, Map<UUID, GossipRingIdentity.Node> nodes)
+    {
+        MapDifference<UUID, GossipRingIdentity.Node> difference = Maps.difference(initiatorNodes, nodes);
+        StringBuilder description = new StringBuilder();
+        if (!difference.entriesOnlyOnLeft().isEmpty())
+            description.append("only the initiator has ").append(difference.entriesOnlyOnLeft().keySet()).append("; ");
+        if (!difference.entriesOnlyOnRight().isEmpty())
+            description.append("only we have ").append(difference.entriesOnlyOnRight().keySet()).append("; ");
+        for (Map.Entry<UUID, MapDifference.ValueDifference<GossipRingIdentity.Node>> entry : difference.entriesDiffering().entrySet())
+        {
+            GossipRingIdentity.Node theirs = entry.getValue().leftValue();
+            GossipRingIdentity.Node ours = entry.getValue().rightValue();
+            description.append(entry.getKey()).append(':');
+            if (!Objects.equals(theirs.addresses, ours.addresses))
+                description.append(" addresses ").append(theirs.addresses).append(" != ").append(ours.addresses);
+            if (!Objects.equals(theirs.location, ours.location))
+                description.append(" location ").append(theirs.location).append(" != ").append(ours.location);
+            if (theirs.state != ours.state)
+                description.append(" state ").append(theirs.state).append(" != ").append(ours.state);
+            if (!Objects.equals(theirs.version, ours.version))
+                description.append(" version ").append(theirs.version).append(" != ").append(ours.version);
+            if (!Objects.equals(theirs.tokens, ours.tokens))
+                description.append(" tokens only the initiator has ").append(Sets.difference(theirs.tokens, ours.tokens))
+                           .append(", only we have ").append(Sets.difference(ours.tokens, theirs.tokens));
+            description.append("; ");
+        }
+        return description.toString();
+    }
+
     public void abortInitialization(String initiatorEp)
     {
         InetAddressAndPort expectedInitiator = InetAddressAndPort.getByNameUnchecked(initiatorEp);
@@ -262,22 +295,15 @@ public class Election
                 throw new IllegalStateException(String.format("Got duplicate initiate migration message from %s, migration is already started by %s", message.from(), initiator()));
 
             logger.info("Sending initiation response");
-            Directory initiatorDirectory = message.payload.directory;
-            TokenMap initiatorTokenMap = message.payload.tokenMap;
             UUID initiatorSchemaVersion = message.payload.schemaVersion;
             ClusterMetadata metadata = ClusterMetadata.current();
             boolean match = true;
-            if (!initiatorDirectory.equals(metadata.directory))
+            Map<UUID, GossipRingIdentity.Node> initiatorNodes = GossipRingIdentity.nodes(message.payload.directory, message.payload.tokenMap);
+            Map<UUID, GossipRingIdentity.Node> nodes = GossipRingIdentity.nodes(metadata.directory, metadata.tokenMap);
+            if (!initiatorNodes.equals(nodes))
             {
                 match = false;
-                logger.warn("Initiator directory different from our");
-                initiatorDirectory.dumpDiff(metadata.directory);
-            }
-            if (!initiatorTokenMap.equals(metadata.tokenMap))
-            {
-                match = false;
-                logger.warn("Initiator tokenmap different from ours");
-                initiatorTokenMap.dumpDiff(metadata.tokenMap);
+                logger.warn("Initiator nodes different from ours: {}", describeDifference(initiatorNodes, nodes));
             }
             UUID schemaDigest = SchemaKeyspace.calculateSchemaDigest();
             if (!initiatorSchemaVersion.equals(schemaDigest))

@@ -27,13 +27,14 @@ import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ClusterMetadataService;
-import org.apache.cassandra.tcm.membership.Directory;
-import org.apache.cassandra.tcm.membership.Location;
-import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -116,15 +117,22 @@ public class ClusterMetadataUpgradeTest extends UpgradeTestBase
         .runAfterClusterUpgrade((cluster) -> {
             restartThroughUpgradingToNone(cluster);
             IInvokableInstance n3 = ((IInvokableInstance) cluster.get(3));
-            n3.runOnInstance(() -> {
+            String rack = n3.callOnInstance(() -> {
+                // another rack for node 2 at the version node 2 gossiped it, which gossip doesn't correct
+                InetAddressAndPort node2 = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
+                EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(node2);
+                VersionedValue gossiped = state.getApplicationState(ApplicationState.RACK);
+                state.addApplicationState(ApplicationState.RACK, VersionedValue.unsafeMakeVersionedValue("bbb", gossiped.version));
+                GossipMetadataPublisher.instance.runBlocking(publisher -> publisher.publish(null, () -> {}));
                 ClusterMetadata metadata = ClusterMetadata.current();
-                Directory diffingDirectory = metadata.directory.with(new NodeAddresses(InetAddressAndPort.getByNameUnchecked("127.0.0.99")), new Location("aaa", "bbb"));
-                ClusterMetadata diffing = ClusterMetadata.current().transformer().with(diffingDirectory).buildForGossipMode();
-                ClusterMetadataService.instance().setFromGossip(diffing);
+                return metadata.directory.location(metadata.directory.peerId(node2)).rack;
             });
+            assertEquals("bbb", rack);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();
-            cluster.get(3).logs().watchFor("Initiator directory different from our");
+            cluster.get(3).logs().watchFor("Initiator nodes different from ours");
+            cluster.get(3).shutdown().get();
             cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
+            cluster.get(3).startup();
             cluster.schemaChange(withKeyspace("create table %s.tbl2 (id int primary key)"));
         }).run();
     }
