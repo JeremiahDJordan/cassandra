@@ -25,9 +25,10 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,13 +41,12 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.compatibility.GossipHelper;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
-import org.apache.cassandra.utils.concurrent.Promise;
+import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getClusterName;
 import static org.apache.cassandra.config.DatabaseDescriptor.getPartitionerName;
 import static org.apache.cassandra.net.Verb.GOSSIP_DIGEST_SYN;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
 public class NewGossiper
@@ -55,50 +55,86 @@ public class NewGossiper
     public static final NewGossiper instance = new NewGossiper();
 
     private volatile ShadowRoundHandler handler;
+    private volatile boolean inFirstBootDiscovery;
+    private volatile boolean withoutGossip;
 
-    public Map<InetAddressAndPort, EndpointState> doShadowRound()
+    /**
+     * The peers a shadow round contacts: the stored peers and the seeds, without this node.
+     */
+    public static Set<InetAddressAndPort> shadowRoundPeers()
     {
         Set<InetAddressAndPort> peers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
-        for (InetAddressAndPort seed : DatabaseDescriptor.getSeeds())
-        {
-            if (!seed.equals(getBroadcastAddressAndPort()))
-                peers.add(seed);
-        }
+        peers.addAll(DatabaseDescriptor.getSeeds());
+        peers.remove(getBroadcastAddressAndPort());
+        return peers;
+    }
 
-        // implies a single node cluster with only that one node configured as a seed
-        if (peers.isEmpty())
-            return GossipHelper.storedEpstate();
-
+    /**
+     * Asks the peers for their gossip states until {@code enough} accepts the answers, which it is asked after each
+     * answer and at least once a second, or until the bounded retry runs out.
+     */
+    public ShadowRound doShadowRound(Set<InetAddressAndPort> peers, Predicate<ShadowRound> enough)
+    {
         ShadowRoundHandler shadowRoundHandler = new ShadowRoundHandler(peers);
         handler = shadowRoundHandler;
-
-        int tries = 0;
-        int maxTries = CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS.getInt();
-        long timeout = CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT.getLong();
-        while (true)
+        try
         {
-            try
+            int maxTries = CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS.getInt();
+            long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT.getLong());
+            for (int tries = 0; tries < maxTries; tries++)
             {
-                return shadowRoundHandler.doShadowRound().get(timeout, TimeUnit.MILLISECONDS);
+                if (tries > 0)
+                    logger.warn("Got no sufficient response for shadow round, answers from {}", shadowRoundHandler.snapshot(false).answered);
+                shadowRoundHandler.doShadowRound();
+                long deadline = nanoTime() + timeoutNanos;
+                while (true)
+                {
+                    ShadowRound round = shadowRoundHandler.snapshot(false);
+                    if (enough.test(round))
+                        return round;
+                    long remaining = deadline - nanoTime();
+                    if (remaining <= 0)
+                        break;
+                    // a peer that wasn't listening yet answers a later syn
+                    if (!shadowRoundHandler.awaitAnswer(round.version, Math.min(remaining, TimeUnit.SECONDS.toNanos(1))))
+                        shadowRoundHandler.resendToUnanswered();
+                }
             }
-            catch (InterruptedException | ExecutionException | TimeoutException e)
-            {
-                if (++tries >= maxTries)
-                    break;
-                logger.warn("Got no response for shadow round");
-            }
+            logger.warn("Not able to complete the shadow round, answers from {}", shadowRoundHandler.snapshot(false).answered);
+            return shadowRoundHandler.snapshot(true);
         }
-        logger.warn("Not able to construct initial cluster metadata from gossip, using system tables instead");
-        // Mark done here so that future gossip messages don't get routed to the shadow round handler (see
-        // GossipDigestSynVerbHandler & GossipDigestAckVerbHandler)
-        handler.markDone();
-        return GossipHelper.storedEpstate();
+        finally
+        {
+            // future gossip messages aren't routed to the shadow round handler (see GossipDigestSynVerbHandler &
+            // GossipDigestAckVerbHandler)
+            shadowRoundHandler.markDone();
+        }
     }
 
     public boolean isInShadowRound()
     {
         ShadowRoundHandler srh = handler;
         return srh != null && !srh.isDone();
+    }
+
+    /**
+     * Whether this node answers shadow rounds with an empty acknowledgement, as it does during its own: while it is in
+     * one, while it waits in the discovery of its first boot, or if it runs without gossip (in-JVM tests).
+     */
+    public boolean answersShadowRounds()
+    {
+        return isInShadowRound() || inFirstBootDiscovery || withoutGossip;
+    }
+
+    @VisibleForTesting
+    public void runWithoutGossip()
+    {
+        withoutGossip = true;
+    }
+
+    public void setInFirstBootDiscovery(boolean inFirstBootDiscovery)
+    {
+        this.inFirstBootDiscovery = inFirstBootDiscovery;
     }
 
     void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
@@ -108,14 +144,41 @@ public class NewGossiper
             srh.onAck(from, epStateMap);
     }
 
+    /**
+     * The answers of a shadow round: the gossip states the peers sent, merged, and the peers that answered, with states
+     * or with an empty acknowledgement, as a peer does that is in its own shadow round.
+     */
+    public static class ShadowRound
+    {
+        public final Map<InetAddressAndPort, EndpointState> states;
+        public final Set<InetAddressAndPort> answered;
+        /** Whether the bounded retry has run out. */
+        public final boolean exhausted;
+        /** The number of answers the handler had received when it took this snapshot. */
+        final long version;
+
+        public ShadowRound(Map<InetAddressAndPort, EndpointState> states, Set<InetAddressAndPort> answered, boolean exhausted)
+        {
+            this(states, answered, exhausted, 0);
+        }
+
+        private ShadowRound(Map<InetAddressAndPort, EndpointState> states, Set<InetAddressAndPort> answered, boolean exhausted, long version)
+        {
+            this.states = states;
+            this.answered = answered;
+            this.exhausted = exhausted;
+            this.version = version;
+        }
+    }
+
     public static class ShadowRoundHandler
     {
         private volatile boolean isDone = false;
         private final Set<InetAddressAndPort> peers;
-        private final Map<InetAddressAndPort, Map<InetAddressAndPort, EndpointState>> responses;
-        private final int requiredResponses;
+        // the answers by peer, empty for an empty acknowledgement, and their count; both guarded by this handler
+        private final Map<InetAddressAndPort, Map<InetAddressAndPort, EndpointState>> answers = new HashMap<>();
+        private long version;
         private final MessageDelivery messageDelivery;
-        private final Promise<Map<InetAddressAndPort, EndpointState>> promise = new AsyncPromise<>();
 
         public ShadowRoundHandler(Set<InetAddressAndPort> peers)
         {
@@ -126,8 +189,6 @@ public class NewGossiper
         {
             this.peers = ConcurrentHashMap.newKeySet();
             this.peers.addAll(peers);
-            responses = new ConcurrentHashMap<>();
-            requiredResponses = this.peers.size() <= 3 ? 1 : Math.max(this.peers.size() / 5, 2); // require response from 20% of the cluster
             this.messageDelivery = messageDelivery;
         }
 
@@ -142,7 +203,23 @@ public class NewGossiper
             return isDone;
         }
 
-        public Promise<Map<InetAddressAndPort, EndpointState>> doShadowRound()
+        public void doShadowRound()
+        {
+            send(new HashSet<>(peers));
+        }
+
+        /** Sends the syn again to the peers that haven't answered. */
+        public void resendToUnanswered()
+        {
+            Set<InetAddressAndPort> unanswered = new HashSet<>(peers);
+            synchronized (this)
+            {
+                unanswered.removeAll(answers.keySet());
+            }
+            send(unanswered);
+        }
+
+        private void send(Set<InetAddressAndPort> to)
         {
             // send a completely empty syn
             GossipDigestSyn digestSynMessage = new GossipDigestSyn(getClusterName(),
@@ -151,36 +228,63 @@ public class NewGossiper
                                                                    new ArrayList<>());
             Message<GossipDigestSyn> message = Message.out(GOSSIP_DIGEST_SYN, digestSynMessage);
 
-            logger.info("Sending shadow round GOSSIP DIGEST SYN to known peers {}", peers);
-            for (InetAddressAndPort peer : peers)
+            logger.info("Sending shadow round GOSSIP DIGEST SYN to known peers {}", to);
+            for (InetAddressAndPort peer : to)
             {
                 if (!peer.equals(getBroadcastAddressAndPort()))
                     messageDelivery.send(message, peer);
             }
-            return promise;
         }
 
-        public void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
+        public synchronized void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
         {
-            if (!isDone)
-            {
-                if (!epStateMap.isEmpty())
-                {
-                    responses.put(from, epStateMap);
-                    peers.addAll(epStateMap.keySet()); // when retrying we should query the endpoints we learned about in the previous round
-                }
+            if (isDone)
+                return;
+            // a peer that answered with states and then empty, as one restarting, keeps the states
+            answers.merge(from, epStateMap, (previous, next) -> next.isEmpty() ? previous : next);
+            peers.addAll(epStateMap.keySet()); // when retrying we should query the endpoints we learned about in the previous round
+            version++;
+            logger.debug("Received {} answers", answers.size());
+            notifyAll();
+        }
 
-                logger.debug("Received {} responses. {} required.", responses.size(), requiredResponses);
-                if (responses.size() >= requiredResponses)
+        /**
+         * Waits until an answer arrives after the snapshot of the given version, or the time runs out.
+         *
+         * @return whether an answer arrived
+         */
+        synchronized boolean awaitAnswer(long sinceVersion, long nanos)
+        {
+            long deadline = nanoTime() + nanos;
+            try
+            {
+                while (version == sinceVersion)
                 {
-                    markDone();
-                    Map<InetAddressAndPort, EndpointState> merged = merge(responses.values());
-                    if (GossipHelper.isValidForClusterMetadata(merged))
-                        promise.setSuccess(merged);
-                    else
-                        promise.setFailure(new IllegalStateException("Did not get all required application states during shadow round"));
+                    long remaining = deadline - nanoTime();
+                    if (remaining <= 0)
+                        return false;
+                    TimeUnit.NANOSECONDS.timedWait(this, remaining);
                 }
+                return true;
             }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                throw new UncheckedInterruptedException(e);
+            }
+        }
+
+        /** The answers so far: the merged states and the peers that answered, taken together. */
+        public ShadowRound snapshot(boolean exhausted)
+        {
+            Map<InetAddressAndPort, Map<InetAddressAndPort, EndpointState>> copy;
+            long snapshotVersion;
+            synchronized (this)
+            {
+                copy = new HashMap<>(answers);
+                snapshotVersion = version;
+            }
+            return new ShadowRound(merge(copy.values()), new HashSet<>(copy.keySet()), exhausted, snapshotVersion);
         }
 
         private Map<InetAddressAndPort, EndpointState> merge(Collection<Map<InetAddressAndPort, EndpointState>> snapshot)

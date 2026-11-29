@@ -16,6 +16,7 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.util.Collections;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
@@ -25,16 +26,20 @@ import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 /**
  * DETERMINISTIC and MONOTONIC functions created on DataStax 5.0, whose dtest jar is in the directory named by
  * {@code cassandra.test.datastax_50_dtest_jar_dir}, along the upgrade to 6.0 in HCD_2, then UPGRADING, then NONE, and
- * the initialization of the cluster metadata service.
+ * the initialization of the cluster metadata service, after which the nodes' record of the release they upgrade from
+ * goes at their next start.
  */
 public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
 {
@@ -51,6 +56,8 @@ public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
         try (UpgradeableCluster cluster = gossipEraCluster(builder, "NONE", FunctionFlagsDataStax50UpgradeTest::setup))
         {
             assertFunctions(cluster);
+            for (IUpgradeableInstance node : cluster)
+                assertEquals("HCD_2", record(node));
 
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             for (int n = 1; n <= NODES; n++)
@@ -60,13 +67,21 @@ public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
             }
             assertFunctions(cluster);
 
+            cluster.get(1).nodetoolResult("cms", "snapshot").asserts().success();
             for (int n = NODES; n >= 1; n--)
             {
                 cluster.get(n).shutdown().get();
                 cluster.get(n).startup();
+                // the start reads the local metadata log through the initialization, so the record goes
+                assertNull(record(cluster.get(n)));
             }
             assertFunctions(cluster);
         }
+    }
+
+    private static String record(IUpgradeableInstance node)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> Objects.toString(UpgradeSourceRecord.read(), null));
     }
 
     private static void setup(UpgradeableCluster cluster)

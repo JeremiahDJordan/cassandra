@@ -25,7 +25,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.Sets;
 
@@ -60,7 +60,7 @@ public class NewGossiperTest
     }
 
     @Test
-    public void mergeTest() throws InterruptedException, ExecutionException
+    public void mergeTest()
     {
         ServerTestUtils.prepareServerNoRegister();
 
@@ -68,15 +68,16 @@ public class NewGossiperTest
         for (int i = 0; i < 5000; i++)
         {
             NewGossiper.ShadowRoundHandler srh = new NewGossiper.ShadowRoundHandler(fakePeers, new NoOpMessageDelivery());
-            Future<Map<InetAddressAndPort, EndpointState>> states = srh.doShadowRound();
+            srh.doShadowRound();
             Map<InetAddressAndPort, EndpointState> firstResp = buildEpstates(fakePeers, r);
             srh.onAck(InetAddressAndPort.getByNameUnchecked("127.0.0.1"), firstResp);
             Map<InetAddressAndPort, EndpointState> secondResp = buildEpstates(fakePeers, r);
             srh.onAck(InetAddressAndPort.getByNameUnchecked("127.0.0.2"), secondResp);
             srh.onAck(InetAddressAndPort.getByNameUnchecked("127.0.0.3"), secondResp);
             srh.onAck(InetAddressAndPort.getByNameUnchecked("127.0.0.4"), secondResp);
-            Map<InetAddressAndPort, EndpointState> result = states.get();
-            verifyResult(result, firstResp, secondResp);
+            NewGossiper.ShadowRound round = srh.snapshot(false);
+            assertEquals(4, round.answered.size());
+            verifyResult(round.states, firstResp, secondResp);
         }
     }
 
@@ -130,6 +131,49 @@ public class NewGossiperTest
             epstates.put(endpoint, epstate);
         }
         return epstates;
+    }
+
+    @Test
+    public void testAnswersAndWait()
+    {
+        ServerTestUtils.prepareServerNoRegister();
+        RecordingMessageDelivery delivery = new RecordingMessageDelivery();
+        InetAddressAndPort first = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
+        InetAddressAndPort second = InetAddressAndPort.getByNameUnchecked("127.0.0.3");
+        NewGossiper.ShadowRoundHandler srh = new NewGossiper.ShadowRoundHandler(Sets.newHashSet(first, second), delivery);
+        srh.doShadowRound();
+        assertEquals(Sets.newHashSet(first, second), delivery.sentTo);
+
+        // an answer between a snapshot and the wait ends the wait at once
+        NewGossiper.ShadowRound round = srh.snapshot(false);
+        Map<InetAddressAndPort, EndpointState> states = buildEpstates(Collections.singleton(first), new Random());
+        srh.onAck(first, states);
+        long start = System.nanoTime();
+        assertTrue(srh.awaitAnswer(round.version, TimeUnit.SECONDS.toNanos(10)));
+        assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5));
+
+        // states and answers are one snapshot; an empty answer from the same peer keeps its states
+        srh.onAck(first, Collections.emptyMap());
+        round = srh.snapshot(false);
+        assertEquals(Collections.singleton(first), round.answered);
+        assertEquals(states.keySet(), round.states.keySet());
+        assertFalse(srh.awaitAnswer(round.version, TimeUnit.MILLISECONDS.toNanos(100)));
+
+        // the syn goes again to the peers that haven't answered
+        delivery.sentTo.clear();
+        srh.resendToUnanswered();
+        assertEquals(Collections.singleton(second), delivery.sentTo);
+    }
+
+    private static class RecordingMessageDelivery extends NoOpMessageDelivery
+    {
+        final Set<InetAddressAndPort> sentTo = new HashSet<>();
+
+        @Override
+        public <REQ> void send(Message<REQ> message, InetAddressAndPort to)
+        {
+            sentTo.add(to);
+        }
     }
 
     private static class NoOpMessageDelivery implements MessageDelivery

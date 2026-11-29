@@ -1,0 +1,351 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.tcm.migration;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.GossipDigestAck;
+import org.apache.cassandra.gms.GossipDigestAckVerbHandler;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.NewGossiper;
+import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public class AdmissionTest
+{
+    private static final UUID DIGEST = UUID.nameUUIDFromBytes(new byte[]{ 1 });
+    private static final UUID LOCAL_HOST_ID = UUID.randomUUID();
+    private static VersionedValue.VersionedValueFactory vvf;
+    private static InetAddressAndPort seed;
+    private static InetAddressAndPort peer;
+    private static StorageCompatibilityMode configuredMode;
+    private WithProperties properties;
+
+    @BeforeClass
+    public static void setUpClass() throws Exception
+    {
+        ServerTestUtils.prepareServerNoRegister();
+        vvf = new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
+        seed = InetAddressAndPort.getByName("127.0.0.2");
+        peer = InetAddressAndPort.getByName("127.0.0.3");
+        DatabaseDescriptor.setSeedProvider(new SeedProvider()
+        {
+            public List<InetAddressAndPort> getSeeds()
+            {
+                return Collections.singletonList(seed);
+            }
+        });
+        MessagingService.instance().outboundSink.add((message, to, type) -> false);
+        SystemKeyspace.setLocalHostId(LOCAL_HOST_ID);
+        configuredMode = DatabaseDescriptor.getStorageCompatibilityMode();
+    }
+
+    @Before
+    public void setUp()
+    {
+        properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, 300).set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 2);
+    }
+
+    @After
+    public void tearDown()
+    {
+        properties.close();
+        Nodes.peers().remove(peer, true, true);
+        Admission.resetForTesting();
+        DatabaseDescriptor.setStorageCompatibilityMode(configuredMode);
+    }
+
+    @Test
+    public void testSilentSeedStartsFromStoredPeers() throws Exception
+    {
+        Integer generation = Nodes.local().get().getGossipGeneration();
+        Admission.Admitted admitted = Admission.admit(admission(HCD_2, false), booted(null));
+        assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        assertTrue(admitted.decision.fromStoredPeers);
+        assertTrue(admitted.round.exhausted);
+        assertTrue(admitted.round.answered.isEmpty());
+        assertEquals(generation, Nodes.local().get().getGossipGeneration());
+    }
+
+    @Test
+    public void testEmptyAcknowledgementCoversSeed() throws Exception
+    {
+        properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
+        answerOnceInShadowRound(Collections.emptyMap());
+        long start = System.nanoTime();
+        Admission.Admitted admitted = Admission.admit(admission(HCD_2, false), booted(null));
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(30));
+        assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        assertTrue(admitted.decision.fromStoredPeers);
+        assertFalse(admitted.round.exhausted);
+        assertEquals(Collections.singleton(seed), admitted.round.answered);
+    }
+
+    @Test
+    public void testRingAnswer() throws Exception
+    {
+        properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
+        answerOnceInShadowRound(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)));
+        Admission.Admitted admitted = Admission.admit(admission(HCD_2, false), booted(null));
+        assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        assertFalse(admitted.decision.fromStoredPeers);
+        assertEquals(Collections.singleton(peer), admitted.round.states.keySet());
+    }
+
+    @Test
+    public void testOlderStoredPeerRefused()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(NONE);
+        storePeer("5.0.4");
+        assertThatThrownBy(() -> Admission.admit(admission(NONE, false), booted(HCD_2)))
+        .isInstanceOf(StartupException.class)
+        .hasMessageContaining("Nodes of an earlier release are in the cluster: [" + peer + " (release 5.0.4, stored)]")
+        .hasMessageContaining("-D" + CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey() + "=true")
+        .hasMessageContaining("This start wrote commit log segments in the NONE format; start the node once in HCD_2 " +
+                              "(it replays and then removes them) and drain it before starting the source release");
+        assertTrue(Admission.skippedOlderPeers().isEmpty());
+
+        // without a record, the refusal names the modes the node may have upgraded from
+        assertThat(Admission.refusal(admission(NONE, false).decide(booted(null), evidence()), booted(null)))
+        .hasMessageContaining("start it once in the mode of the release it upgraded from")
+        .hasMessageContaining("start the node once in the mode this node upgraded from (HCD_2 from DataStax 5.0, HCD_1 from DataStax 4.0");
+    }
+
+    @Test
+    public void testOlderStoredPeerSkipped() throws Exception
+    {
+        storePeer("5.0.4");
+        Admission.Admitted admitted = Admission.admit(admission(NONE, true), booted(HCD_2));
+        assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        assertEquals(Collections.singletonList(peer + " (release 5.0.4, stored)"), Admission.skippedOlderPeers());
+    }
+
+    @Test
+    public void testClassifiedAgainAfterReplay() throws Exception
+    {
+        storePeer("6.0.0");
+        StartupAdmission admission = admission(NONE, false);
+        Admission.Admitted admitted = Admission.admit(admission, booted(HCD_2));
+        assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+
+        // the replay restores an earlier release version of the stored peer
+        storePeer("5.0.4");
+        assertThatThrownBy(() -> Admission.reclassify(admission, booted(HCD_2), admitted)).isInstanceOf(StartupException.class)
+                                                                                          .hasMessageContaining("Nodes of an earlier release");
+    }
+
+    @Test
+    public void testFreshNodeBeforeActivation()
+    {
+        StartupAdmission.Evidence silent = evidence();
+        StartupAdmission.Evidence covered = new StartupAdmission.Evidence(Collections.emptyMap(), Collections.singleton(seed), Collections.singleton(seed),
+                                                                          Collections.emptySet(), Collections.emptyList(), false);
+        // a new node in a source mode starts as before through the vote once every seed has answered, as the answers
+        // can still show what it is refused next to
+        assertTrue(Admission.isDecided(admission(HCD_2, false), fresh(), covered, true));
+        assertFalse(Admission.isDecided(admission(HCD_2, false), fresh(), silent, false));
+        assertFalse(Admission.isDecided(admission(UPGRADING, false), fresh(), silent, false));
+        // a new node in NONE waits for every seed
+        assertTrue(Admission.isDecided(admission(NONE, false), fresh(), covered, true));
+        assertFalse(Admission.isDecided(admission(NONE, false), fresh(), silent, false));
+        // a booted node waits for every seed before it starts from its stored peers
+        assertFalse(Admission.isDecided(admission(HCD_2, false), booted(null), silent, false));
+        // and for the other peers it contacts, also when the seeds have answered
+        assertFalse(Admission.isDecided(admission(HCD_2, false), booted(null), covered, false));
+        assertTrue(Admission.isDecided(admission(HCD_2, false), booted(null), covered, true));
+
+        assertFalse(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), new StartupAdmission.Evidence(Collections.emptyMap(),
+                                                                                                                    Collections.singleton(seed),
+                                                                                                                    Collections.emptySet(),
+                                                                                                                    Collections.emptySet(),
+                                                                                                                    Collections.emptyList(),
+                                                                                                                    true))));
+        StartupAdmission.Evidence ring = new StartupAdmission.Evidence(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)),
+                                                                       Collections.singleton(seed), Collections.singleton(seed),
+                                                                       Collections.emptySet(), Collections.emptyList(), false);
+        assertEquals(StartupAdmission.Outcome.GOSSIP_JOIN, admission(HCD_2, false).decide(fresh(), ring).outcome);
+        assertFalse(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), ring)));
+        assertTrue(Admission.isSwitchedOn(admission(NONE, false).decide(fresh(), ring)));
+    }
+
+    @Test
+    public void testFreshNodeRefusedOnASeedsLaterAnswer()
+    {
+        properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
+        answerInShadowRound(seed, Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)), 300);
+        assertThatThrownBy(() -> Admission.admit(admission(UPGRADING, false), fresh())).isInstanceOf(StartupException.class)
+                                                                                       .hasMessageContaining("This node is new to a cluster");
+        answerInShadowRound(seed, Collections.singletonMap(peer, apacheGossipMode()), 300);
+        assertThatThrownBy(() -> Admission.admit(admission(HCD_2, false), fresh())).isInstanceOf(StartupException.class)
+                                                                                   .hasMessageContaining("Apache Cassandra 6.0 nodes");
+    }
+
+    @Test
+    public void testSoleSeedWaitsForStoredPeers() throws Exception
+    {
+        properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
+        DatabaseDescriptor.setSeedProvider(() -> Collections.singletonList(FBUtilities.getBroadcastAddressAndPort()));
+        try
+        {
+            // the stored row of the peer, from before it moved to this release, which its answer shows
+            storePeer("5.0.4");
+            EndpointState upgraded = ring("6.0.0", MessagingService.VERSION_DS_30);
+            upgraded.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(UUID.nameUUIDFromBytes(peer.getAddress().getAddress())));
+            answerInShadowRound(peer, Collections.singletonMap(peer, upgraded), 300);
+            Admission.Admitted admitted = Admission.admit(admission(NONE, false), booted(HCD_2));
+            assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSeedProvider(() -> Collections.singletonList(seed));
+        }
+    }
+
+    @Test
+    public void testRefusalOnAStoredRowWaitsForThatPeer() throws Exception
+    {
+        properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
+        DatabaseDescriptor.setSeedProvider(() -> Collections.singletonList(FBUtilities.getBroadcastAddressAndPort()));
+        InetAddressAndPort other = InetAddressAndPort.getByName("127.0.0.4");
+        try
+        {
+            // the other peer answers at once with its own state only; the stored row of the peer is from before it
+            // moved to this release, which its later answer shows
+            storePeer("5.0.4");
+            EndpointState otherState = ring("6.0.0", MessagingService.VERSION_DS_30);
+            Nodes.peers().update(other, info -> info.setHostId(UUID.fromString(otherState.getApplicationState(ApplicationState.HOST_ID).value))
+                                                    .setReleaseVersion(new CassandraVersion("6.0.0")), true);
+            answerInShadowRound(other, Collections.singletonMap(other, otherState), 0);
+            EndpointState upgraded = ring("6.0.0", MessagingService.VERSION_DS_30);
+            upgraded.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(UUID.nameUUIDFromBytes(peer.getAddress().getAddress())));
+            answerInShadowRound(peer, Collections.singletonMap(peer, upgraded), 300);
+            Admission.Admitted admitted = Admission.admit(admission(NONE, false), booted(HCD_2));
+            assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSeedProvider(() -> Collections.singletonList(seed));
+            Nodes.peers().remove(other, true, true);
+        }
+    }
+
+    private static void answerOnceInShadowRound(Map<InetAddressAndPort, EndpointState> states)
+    {
+        answerInShadowRound(seed, states, 0);
+    }
+
+    private static void answerInShadowRound(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> states, long delayMillis)
+    {
+        Thread answer = new Thread(() -> {
+            while (!NewGossiper.instance.isInShadowRound())
+                Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+            Uninterruptibles.sleepUninterruptibly(delayMillis, TimeUnit.MILLISECONDS);
+            Message<GossipDigestAck> ack = Message.builder(Verb.GOSSIP_DIGEST_ACK, new GossipDigestAck(Collections.emptyList(), states))
+                                                  .from(from)
+                                                  .build();
+            GossipDigestAckVerbHandler.instance.doVerb(ack);
+        });
+        answer.setDaemon(true);
+        answer.start();
+    }
+
+    private static StartupAdmission admission(StorageCompatibilityMode mode, boolean skipOlderPeersCheck)
+    {
+        return new StartupAdmission(mode, FBUtilities.getBroadcastAddressAndPort(), false, false, skipOlderPeersCheck);
+    }
+
+    private static StartupAdmission.LocalState booted(StorageCompatibilityMode sourceMode)
+    {
+        return new StartupAdmission.LocalState(StartupAdmission.LocalLog.NONE, LOCAL_HOST_ID, false, sourceMode);
+    }
+
+    private static StartupAdmission.LocalState fresh()
+    {
+        return new StartupAdmission.LocalState(StartupAdmission.LocalLog.NONE, null, false, null);
+    }
+
+    private static StartupAdmission.Evidence evidence()
+    {
+        return new StartupAdmission.Evidence(Collections.emptyMap(), Collections.singleton(seed), Collections.emptySet(),
+                                             Collections.emptySet(), Collections.emptyList(), false);
+    }
+
+    private static void storePeer(String releaseVersion)
+    {
+        Nodes.peers().update(peer, info -> info.setHostId(UUID.nameUUIDFromBytes(peer.getAddress().getAddress()))
+                                               .setReleaseVersion(new CassandraVersion(releaseVersion)), true);
+    }
+
+    private static EndpointState apacheGossipMode()
+    {
+        EndpointState state = ring("6.0.0", MessagingService.VERSION_60);
+        state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch())));
+        return state;
+    }
+
+    private static EndpointState ring(String releaseVersion, int messagingVersion)
+    {
+        Token token = DatabaseDescriptor.getPartitioner().getRandomToken();
+        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
+        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(UUID.randomUUID()));
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(Collections.singleton(token)));
+        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(token)));
+        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion(releaseVersion));
+        state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(DIGEST));
+        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(messagingVersion));
+        return state;
+    }
+}

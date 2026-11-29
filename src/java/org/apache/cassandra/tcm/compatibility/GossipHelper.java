@@ -344,12 +344,12 @@ public class GossipHelper
     }
 
     /**
-     * reads state for the local host from system keyspaces and creates an EndpointState, only to be used
-     * if we can't contact any peers during upgrade
+     * reads state for the local host from system keyspaces and creates an EndpointState with the given generation,
+     * only to be used if we can't contact any peers during upgrade
      */
-    public static Map<InetAddressAndPort, EndpointState> storedEpstate()
+    public static Map<InetAddressAndPort, EndpointState> storedEpstate(int generation)
     {
-        EndpointState epstate = new EndpointState(new HeartBeatState(SystemKeyspace.incrementAndGetGeneration(), 0));
+        EndpointState epstate = new EndpointState(new HeartBeatState(generation, 0));
         VersionedValue.VersionedValueFactory vf = StorageService.instance.valueFactory;
         epstate.addApplicationState(DC, vf.datacenter(SystemKeyspace.getDatacenter()));
         epstate.addApplicationState(RACK, vf.rack(SystemKeyspace.getRack()));

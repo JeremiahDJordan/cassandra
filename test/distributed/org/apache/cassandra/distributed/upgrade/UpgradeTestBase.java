@@ -743,7 +743,8 @@ public class UpgradeTestBase extends DistributedTestBase
             for (int n : nodes)
             {
                 IUpgradeableInstance node = cluster.get(n);
-                node.shutdown().get();
+                if (!node.isShutdown())
+                    node.shutdown().get();
                 node.config().set("storage_compatibility_mode", mode);
                 startup.accept(node);
             }

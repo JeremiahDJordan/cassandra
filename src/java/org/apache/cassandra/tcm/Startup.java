@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Uninterruptibles;
 
@@ -55,11 +57,13 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.discovery.Discovery;
 import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
@@ -70,11 +74,13 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.tcm.migration.CMSInitializationException;
 import org.apache.cassandra.tcm.migration.CMSInitializationRequest;
 import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.tcm.migration.IncompleteLocalLog;
 import org.apache.cassandra.tcm.migration.StartupAdmission;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
@@ -166,7 +172,29 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             case VOTE:
                 logger.info("Initializing for discovery");
                 initializeAsNonCmsNode(wrapProcessor);
-                initializeForDiscovery(initMessaging);
+                NewGossiper.instance.setInFirstBootDiscovery(true);
+                try
+                {
+                    initializeForDiscovery(() -> {
+                        initMessaging.run();
+                        try
+                        {
+                            Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE));
+                        }
+                        catch (StartupException e)
+                        {
+                            throw new StartupRefusal(e);
+                        }
+                    });
+                }
+                catch (StartupRefusal e)
+                {
+                    throw (StartupException) e.getCause();
+                }
+                finally
+                {
+                    NewGossiper.instance.setInFirstBootDiscovery(false);
+                }
                 break;
             case UPGRADE:
                 logger.info("Initializing from gossip");
@@ -498,7 +526,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     /**
      * This should only be called during startup. The schema tables keep the rows of the release the node upgrades
      * from, those of the distributed system keyspaces included, so that the schema digest agrees with the nodes of that
-     * release.
+     * release. The node is admitted on what its peers show before the commit log replay, and again after it, on the
+     * stored peers it restored; the peers keep the gossip states they showed.
      */
     public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
     {
@@ -517,6 +546,15 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
         ClusterMetadataService.instance().log().ready();
         initMessaging.run();
+
+        logger.debug("Starting to initialize ClusterMetadata from gossip");
+        StartupAdmission admission = Admission.admission();
+        StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
+        Set<InetAddressAndPort> storedPeers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
+        Admission.Admitted admitted = Admission.admit(admission, local);
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
+            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
+        int generation = SystemKeyspace.incrementAndGetGeneration();
         try
         {
             CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
@@ -526,11 +564,16 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             throw new RuntimeException(e);
         }
         checkLocalLogAfterReplay();
-        // the shadow round contacts the peers the node information knows, which the replay may have changed
+        // the replay may have changed the node information, whose peers the shadow round contacts
         Nodes.getInstance().reload();
+        if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
+            admitted = Admission.reclassify(admission, local, admitted);
+        else
+            admitted = Admission.admit(admission, local);
 
-        logger.debug("Starting to initialize ClusterMetadata from gossip");
-        Map<InetAddressAndPort, EndpointState> epStates = NewGossiper.instance.doShadowRound();
+        Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
+                                                          ? GossipHelper.storedEpstate(generation)
+                                                          : new HashMap<>(admitted.round.states);
         InetAddressAndPort switchIp = null;
         if (!epStates.containsKey(getBroadcastAddressAndPort()))
         {
@@ -558,50 +601,74 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         ClusterMetadata initial = fromEndpointStates(emptyFromSystemTables.schema, epStates);
         logger.info("Created initial ClusterMetadata {}", initial.conciseToString());
         ClusterMetadataService.instance().setFromGossip(initial);
+        populateGossip(initial, epStates, switchIp);
+        Gossiper.instance.maybeInitializeLocalState(generation);
+        NodeId self = initial.directory.peerId(getBroadcastAddressAndPort());
+        if (self != null)
+            Gossiper.instance.mergeNodeToGossip(self, initial, Gossiper.isHibernate(epStates.get(getBroadcastAddressAndPort())));
+    }
+
+    /**
+     * Gives gossip, cleared first, the peers' states that the cluster metadata was derived from, transitional ones
+     * included, as the peers showed them; a peer that isn't alive by its state is marked dead, and the members' states
+     * write their peers rows again, keeping the datacenter, rack and tokens of the stored row that the derivation
+     * completed a member's state from. Endpoints with the states of a node that the metadata leaves out, as replaced or
+     * stale nodes, are quarantined, and so is this node's old address.
+     */
+    @VisibleForTesting
+    static void populateGossip(ClusterMetadata initial, Map<InetAddressAndPort, EndpointState> epStates, @Nullable InetAddressAndPort switchIp)
+    {
+        Map<InetAddressAndPort, IPeerInfo> stored = new HashMap<>();
+        Nodes.peers().get().forEach(peer -> stored.put(peer.getPeerAddressAndPort(), peer));
         Gossiper.instance.clearUnsafe();
-
-        // find any endpoints that were ignored on upgrade and make sure they don't get re-added in gossip
-        InetAddressAndPort removeEp = switchIp;
         Gossiper.runInGossipStageBlocking(() -> {
-            if (removeEp != null)
-                Gossiper.instance.removeEndpoint(removeEp);
-            for (InetAddressAndPort ep : epStates.keySet())
+            if (switchIp != null)
+                Gossiper.instance.removeEndpoint(switchIp);
+            for (Map.Entry<InetAddressAndPort, EndpointState> entry : epStates.entrySet())
             {
-                if (initial.directory.peerId(ep) == null)
-                    Gossiper.instance.removeEndpoint(ep); // just quarantines the ep - endpoint states should be empty
-                                                          // here (this is run before Gossiper is started)
-            }
-        });
-
-        Gossiper.instance.maybeInitializeLocalState(SystemKeyspace.incrementAndGetGeneration());
-        for (Map.Entry<NodeId, NodeState> entry : initial.directory.states.entrySet())
-        {
-            InetAddressAndPort ep = initial.directory.addresses.get(entry.getKey()).broadcastAddress;
-            if (entry.getValue() != LEFT)
-            {
-                Gossiper.instance.mergeNodeToGossip(entry.getKey(), initial, Gossiper.isHibernate(epStates.get(ep)));
-                // a peer's version in gossip mode comes from the messaging version it gossips, which the cluster
-                // metadata the state is merged from doesn't hold; it is merged at version 0 like the peer's other states
-                EndpointState shadowState = epStates.get(ep);
-                VersionedValue netVersion = shadowState == null ? null : shadowState.getApplicationState(ApplicationState.NET_VERSION);
-                if (netVersion != null && !ep.equals(getBroadcastAddressAndPort()))
+                InetAddressAndPort endpoint = entry.getKey();
+                if (endpoint.equals(getBroadcastAddressAndPort()))
+                    continue;
+                if (initial.directory.peerId(endpoint) == null && GossipHelper.hasNodeStates(entry.getValue()))
                 {
-                    VersionedValue merged = VersionedValue.unsafeMakeVersionedValue(netVersion.value, 0);
-                    Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.get(ep)
-                                                                              .addApplicationState(ApplicationState.NET_VERSION, merged));
+                    Gossiper.instance.removeEndpoint(endpoint);
+                    continue;
+                }
+                EndpointState state = new EndpointState(entry.getValue());
+                if (Gossiper.instance.isDeadState(state) || Gossiper.isShutdown(state))
+                    state.markDead();
+                NodeId id = initial.directory.peerId(endpoint);
+                if (id != null && initial.directory.peerState(id) != LEFT)
+                {
+                    Gossiper.instance.addPeerStateBeforeStart(endpoint, state);
+                    keepStoredLocation(endpoint, state, stored.get(endpoint));
+                }
+                else
+                {
+                    Gossiper.instance.endpointStateMap.put(endpoint, state);
                 }
             }
-            else
-                Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.put(ep, epStates.get(ep)));
-        }
+        });
+    }
 
-        // double check that everything was added, can remove once we are confident
-        ClusterMetadata cmGossip = fromEndpointStates(emptyFromSystemTables.schema, Gossiper.instance.getEndpointStates());
-        if (!cmGossip.equals(initial))
-        {
-            cmGossip.dumpDiff(initial);
-            throw new AssertionError("Issue when populating gossip from cluster metadata");
-        }
+    private static void keepStoredLocation(InetAddressAndPort endpoint, EndpointState state, @Nullable IPeerInfo row)
+    {
+        VersionedValue hostId = state.getApplicationState(ApplicationState.HOST_ID);
+        if (row == null || hostId == null || !hostId.value.equals(String.valueOf(row.getHostId())))
+            return;
+        boolean dc = state.getApplicationState(ApplicationState.DC) == null && row.getDataCenter() != null;
+        boolean rack = state.getApplicationState(ApplicationState.RACK) == null && row.getRack() != null;
+        boolean tokens = state.getApplicationState(ApplicationState.TOKENS) == null && row.getTokens() != null && !row.getTokens().isEmpty();
+        if (dc || rack || tokens)
+            Nodes.peers().update(endpoint, info -> {
+                if (dc)
+                    info.setDataCenter(row.getDataCenter());
+                if (rack)
+                    info.setRack(row.getRack());
+                if (tokens)
+                    info.setTokens(row.getTokens());
+                return info;
+            });
     }
 
     /**
@@ -801,6 +868,15 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
     }
 
+    /** Carries a refused start out of the messaging initializer that admits a new node. */
+    private static class StartupRefusal extends RuntimeException
+    {
+        StartupRefusal(StartupException cause)
+        {
+            super(cause);
+        }
+    }
+
     /**
      * Initialization process
      */
@@ -851,6 +927,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                            IncompleteLocalLog.refusal(log));
             }
             boolean hasAnyEpoch = log.log != StartupAdmission.LocalLog.NONE;
+            if (hasAnyEpoch)
+                UpgradeSourceRecord.remove();
+            Admission.checkLocal(Admission.admission(), Admission.localState(log.log));
 
             // For CCM and local dev clusters
             boolean isOnlySeed = DatabaseDescriptor.getSeeds().size() == 1

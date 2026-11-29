@@ -196,7 +196,10 @@ public class StartupAdmission
         public final String message;
         /** The nodes of an earlier release that {@code cassandra.skip_older_peers_check} let this start ignore. */
         public final List<String> skippedOlderPeers;
-        /** Whether the peers' states hold no members, so the node starts from its stored peers. */
+        /**
+         * Whether the decision rests on the stored peers: the peers' states hold no members, so the node starts from its
+         * stored peers, or a refusal names stored peers only.
+         */
         public final boolean fromStoredPeers;
 
         private Decision(Outcome outcome, @Nullable Refusal refusal, @Nullable String message, List<String> skippedOlderPeers, boolean fromStoredPeers)
@@ -363,13 +366,18 @@ public class StartupAdmission
 
     private Decision gossipMode(Outcome outcome, LocalState local, Evidence evidence, boolean fromStoredPeers)
     {
-        List<String> older = isSourceMode(mode) ? Collections.emptyList() : olderPeers(local, evidence);
+        List<String> storedOlder = new ArrayList<>();
+        List<String> older = isSourceMode(mode) ? Collections.emptyList() : olderPeers(local, evidence, storedOlder);
+        // a refusal on stored rows alone waits, as a start from the stored peers does, for answers that supersede them
         if (!older.isEmpty() && !skipOlderPeersCheck)
-            return Decision.refused(Refusal.OLDER_PEERS,
-                                    "Nodes of an earlier release are in the cluster: %s; this node can't start with " +
-                                    "storage_compatibility_mode: %s until they are upgraded. Start it in the mode of the release " +
-                                    "the cluster upgrades from, or, for this start only, with -D%s=true",
-                                    older, mode, CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey());
+            return new Decision(Outcome.REFUSED,
+                                Refusal.OLDER_PEERS,
+                                String.format("Nodes of an earlier release are in the cluster: %s; this node can't start with " +
+                                              "storage_compatibility_mode: %s until they are upgraded. Start it in the mode of the release " +
+                                              "the cluster upgrades from, or, for this start only, with -D%s=true",
+                                              older, mode, CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey()),
+                                Collections.emptyList(),
+                                fromStoredPeers || storedOlder.size() == older.size());
         return new Decision(outcome, null, null, older, fromStoredPeers);
     }
 
@@ -423,9 +431,10 @@ public class StartupAdmission
     /**
      * The nodes of an earlier release: members whose gossip state announces a messaging version without cluster
      * metadata, or without one a release before 6.0, and stored peers of a release before 6.0, unless a gossip state
-     * with the same host id shows that the node left or was removed, or is a member and shows its version.
+     * with the same host id shows that the node left or was removed, or is a member and shows its version. The stored
+     * peers among them are also added to {@code stored}.
      */
-    private List<String> olderPeers(LocalState local, Evidence evidence)
+    private List<String> olderPeers(LocalState local, Evidence evidence, List<String> stored)
     {
         List<String> older = new ArrayList<>();
         Set<UUID> seenHostIds = new HashSet<>();
@@ -452,7 +461,11 @@ public class StartupAdmission
                 continue;
             CassandraVersion release = releaseVersion(peer.releaseVersion);
             if (release != null && release.major < MAJOR_6)
-                older.add(String.format("%s (release %s, stored)", peer.endpoint, peer.releaseVersion));
+            {
+                String described = String.format("%s (release %s, stored)", peer.endpoint, peer.releaseVersion);
+                older.add(described);
+                stored.add(described);
+            }
         }
         return older;
     }
