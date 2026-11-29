@@ -152,6 +152,11 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
       as blobAsVarint(0x0003) is found by an equality query on 3 from the memtable, but after a flush equality
       queries find it only with those same bytes, and some range queries miss it, as on Apache 5.0. CQL literals
       and the drivers write varints without redundant sign bytes.
+    - SAI indexes written in the mode hold frozen values (tuples, UDTs and frozen collections) as written, as Apache 5.0
+      does. A frozen value holding decimals or varints, such as [2.5], is found from the memtable by an equality or
+      CONTAINS query on any equal value, but after a flush only by a query value with the same serialization or
+      whose canonical form is the value as written (that of 2.5 is 2.50): [2.5] finds [2.50], but [2.50] doesn't
+      find [2.5]. Map entries are found whatever the serialization of their decimals and varints.
     - CQLSSTableWriter and the other clients write for the mode, `aa` included, only with a Config that sets it.
     - Commit log replay follows commit_failure_policy as on Apache; skipped mutations are lost. Index status values over
       65535 bytes aren't gossiped at messaging version 13.
