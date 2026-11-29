@@ -30,12 +30,14 @@ import accord.local.Node;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getNodeId;
 import static org.junit.Assert.assertEquals;
 
+@RequiresClusterMetadataService
 public class AccordNodetoolTest extends TestBaseImpl
 {
     @Test

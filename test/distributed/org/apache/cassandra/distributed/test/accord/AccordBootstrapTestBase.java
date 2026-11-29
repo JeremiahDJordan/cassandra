@@ -35,6 +35,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableFunction;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
@@ -48,6 +49,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.service.accord.AccordService.toFuture;
 
+@RequiresClusterMetadataService
 public class AccordBootstrapTestBase extends TestBaseImpl
 {
     static DecoratedKey dk(int key)

@@ -37,6 +37,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.AccordService;
@@ -82,6 +83,7 @@ import static org.apache.cassandra.service.accord.AccordService.getBlocking;
  * </pre>
  */
 @Ignore("Unstable, need to fix")
+@RequiresClusterMetadataService
 public class StatefulJournalRestartTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(StatefulJournalRestartTest.class);

@@ -20,12 +20,14 @@ package org.apache.cassandra.fuzz.sai;
 
 import org.junit.Ignore;
 
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.gen.Generator;
 import org.apache.cassandra.harry.gen.SchemaGenerators;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
 @Ignore("It was believed that these tests were failing due to CASSANDRA-20567, but in fixing that issue it was found that the tests are still failing!  Harry is detecting an incorrect response...")
+@RequiresClusterMetadataService
 public class AccordFullMultiNodeSAITest extends MultiNodeSAITestBase
 {
     public AccordFullMultiNodeSAITest()

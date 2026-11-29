@@ -31,10 +31,12 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
+@RequiresClusterMetadataService
 public class AccordProgressLogTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordProgressLogTest.class);

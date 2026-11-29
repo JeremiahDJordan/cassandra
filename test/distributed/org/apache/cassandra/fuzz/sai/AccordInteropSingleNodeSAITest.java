@@ -18,11 +18,13 @@
 
 package org.apache.cassandra.fuzz.sai;
 
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.gen.Generator;
 import org.apache.cassandra.harry.gen.SchemaGenerators;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
+@RequiresClusterMetadataService
 public class AccordInteropSingleNodeSAITest extends SingleNodeSAITestBase
 {
     public AccordInteropSingleNodeSAITest()
