@@ -33,8 +33,9 @@ import org.apache.cassandra.index.sai.plan.QueryController;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Wide tables with SSTables or memtables of versions BA to FB and of version GA, whose primary key maps encode keys
- * differently: intersections that skip between them return the same rows as filtering without indexes.
+ * Wide tables with SSTables or memtables of versions BA to FB and of version GA, whose primary key maps encode keys and
+ * designate static rows differently: intersections that skip between them return the same rows as filtering without
+ * indexes.
  */
 public class MixedVersionWideRowsTest extends SAITester
 {
@@ -50,7 +51,10 @@ public class MixedVersionWideRowsTest extends SAITester
     public void testGaWithOlderVersions() throws Throwable
     {
         for (String older : OLDER_VERSIONS)
-            assertSameRowsAsFiltering(List.of(Version.GA, Version.parse(older), Version.GA, Version.parse(older)), true, 0, older.hashCode());
+        {
+            assertSameRowsAsFiltering(List.of(Version.GA, Version.parse(older), Version.GA, Version.parse(older)), true, false, 0, older.hashCode());
+            assertSameRowsAsFiltering(List.of(Version.parse(older), Version.GA, Version.parse(older)), true, true, 0, older.hashCode() + 1);
+        }
     }
 
     // Negative partition keys, whose bytes sort after every token.
@@ -58,7 +62,7 @@ public class MixedVersionWideRowsTest extends SAITester
     public void testGaWithOlderVersionsNegativePartitionKeys() throws Throwable
     {
         for (String older : OLDER_VERSIONS)
-            assertSameRowsAsFiltering(List.of(Version.GA, Version.parse(older), Version.GA, Version.parse(older)), true, -14, older.hashCode());
+            assertSameRowsAsFiltering(List.of(Version.GA, Version.parse(older), Version.GA, Version.parse(older)), true, false, -14, older.hashCode());
     }
 
     // The rows written at GA stay in the memtable.
@@ -68,7 +72,7 @@ public class MixedVersionWideRowsTest extends SAITester
         for (String older : OLDER_VERSIONS)
         {
             for (int firstPk : new int[]{ 0, -14 })
-                assertSameRowsAsFiltering(List.of(Version.parse(older), Version.parse(older), Version.GA), false, firstPk, older.hashCode());
+                assertSameRowsAsFiltering(List.of(Version.parse(older), Version.parse(older), Version.GA), false, false, firstPk, older.hashCode());
         }
     }
 
@@ -113,19 +117,22 @@ public class MixedVersionWideRowsTest extends SAITester
     }
 
     /**
-     * Writes the same random rows to a table with indexes on {@code a} and {@code b} and to a table without, once per
-     * provided version (current at the time of the writes), flushing each round but possibly the last, then checks
-     * intersections on the former return the same rows as filtering the latter.
+     * Writes the same random rows to a table with indexes on {@code a} and {@code b} (and on the static column
+     * {@code st}) and to a table without, once per provided version (current at the time of the writes), flushing each
+     * round but possibly the last, then checks intersections on the former return the same rows as filtering the
+     * latter.
      */
-    private void assertSameRowsAsFiltering(List<Version> versions, boolean flushLast, int firstPk, long seed) throws Throwable
+    private void assertSameRowsAsFiltering(List<Version> versions, boolean flushLast, boolean withStatic, int firstPk, long seed) throws Throwable
     {
-        String columns = "(pk int, ck int, a int, b int, PRIMARY KEY (pk, ck))";
+        String columns = "(pk int, ck int, a int, b int, " + (withStatic ? "st int static, " : "") + "PRIMARY KEY (pk, ck))";
         String plain = createTable("CREATE TABLE %s " + columns);
         disableCompaction();
         String indexed = createTable("CREATE TABLE %s " + columns);
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        if (withStatic)
+            createIndex("CREATE CUSTOM INDEX ON %s(st) USING 'StorageAttachedIndex'");
         waitForTableIndexesQueryable();
 
         Random random = new Random(seed);
@@ -134,6 +141,8 @@ public class MixedVersionWideRowsTest extends SAITester
             SAIUtil.setCurrentVersion(versions.get(round));
             for (int pk = firstPk; pk < firstPk + 14; pk++)
             {
+                if (withStatic && random.nextInt(4) == 0)
+                    both(indexed, plain, "UPDATE %s SET st = ? WHERE pk = ?", random.nextInt(3), pk);
                 for (int ck = 0; ck < 8; ck++)
                 {
                     int action = random.nextInt(10);
@@ -172,6 +181,16 @@ public class MixedVersionWideRowsTest extends SAITester
         queries.add(select + "pk = " + (firstPk + 5) + " AND a = 1 AND b >= 1");
         queries.add(select + "token(pk) > 0 AND a = 1 AND b >= 1");
         queries.add(select + "pk = " + (firstPk + 5) + " AND ck >= 2 AND ck < 6 AND a >= 1 AND b >= 1");
+        if (withStatic)
+        {
+            for (int st = 0; st < 3; st++)
+            {
+                queries.add(select + "st = " + st + " AND a = 1");
+                queries.add(select + "st = " + st + " AND a >= 2 AND b <= 1");
+                queries.add(select + "st = " + st + " OR b = 3");
+            }
+            queries.add("SELECT pk FROM %s WHERE st = 1 AND a = 2 PER PARTITION LIMIT 1");
+        }
 
         for (int level : new int[]{ 1, 0 })
         {
