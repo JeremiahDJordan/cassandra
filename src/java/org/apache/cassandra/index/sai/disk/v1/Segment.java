@@ -40,6 +40,7 @@ import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
@@ -204,6 +205,11 @@ public class Segment implements Closeable
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
     {
         return index.orderResultsBy(sstableContext.sstable, context, keys, orderer, limit);
+    }
+
+    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    {
+        return index.collectResultsBy(sstableContext.sstable, context, orderer, limit);
     }
 
     @Override

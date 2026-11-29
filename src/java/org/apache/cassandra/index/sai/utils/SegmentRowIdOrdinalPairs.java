@@ -98,6 +98,29 @@ public class SegmentRowIdOrdinalPairs
     }
 
     /**
+     * The number of pairs the array can hold.
+     * @return the capacity
+     */
+    public int capacity()
+    {
+        return capacity;
+    }
+
+    /**
+     * Copy the pairs into a new array with the given capacity, which must be at least the number of pairs.
+     * @param capacity the capacity of the copy
+     * @return the copy
+     */
+    public SegmentRowIdOrdinalPairs withCapacity(int capacity)
+    {
+        assert capacity >= size : "capacity " + capacity + " is less than the size " + size;
+        var copy = new SegmentRowIdOrdinalPairs(capacity);
+        System.arraycopy(array, 0, copy.array, 0, size * 2);
+        copy.size = size;
+        return copy;
+    }
+
+    /**
      * Iterate over the pairs in the array, calling the consumer for each pair passing (index, x, y).
      * @param consumer the consumer to call for each pair
      */

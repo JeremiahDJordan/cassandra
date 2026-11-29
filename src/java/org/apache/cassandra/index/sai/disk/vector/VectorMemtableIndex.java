@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NavigableSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.ToIntFunction;
@@ -58,6 +59,7 @@ import org.apache.cassandra.index.sai.memory.MemoryIndex;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyListUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
@@ -299,56 +301,108 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit)
     {
-        if (minimumKey == null)
-            // This case implies maximumKey is empty too.
-            return CloseableIterator.emptyIterator();
+        throw new UnsupportedOperationException();
+    }
 
+    @Override
+    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    {
         assert orderer.isANN() : "Only ANN is supported for vector search, received " + orderer;
-        // Compute the keys that exist in the current memtable and their corresponding graph ordinals
-        var keysInGraph = new HashSet<PrimaryKey>();
-        var relevantOrdinals = new IntHashSet();
+        return new ResultsCollector(context, orderer, limit);
+    }
 
-        var keysInRange = PrimaryKeyListUtil.getKeysInRange(keys, minimumKey, maximumKey);
-        boolean isStatic = indexContext.getDefinition().isStatic();
+    /**
+     * Computes the added keys that exist in the current memtable and their corresponding graph ordinals. Keeps the
+     * keys while there are few enough of them to score by brute force, and then only the ordinals.
+     */
+    private class ResultsCollector implements OrderingCollector
+    {
+        private final QueryContext context;
+        private final Orderer orderer;
+        private final int limit;
+        private final int rerankK;
+        private final boolean isStatic;
+        private final IntHashSet relevantOrdinals = new IntHashSet();
+        private Set<PrimaryKey> keysInGraph = new HashSet<>();
+        private long keysAdded;
+        private long keysInRange;
 
-        keysInRange.forEach(k ->
+        private ResultsCollector(QueryContext context, Orderer orderer, int limit)
         {
-            context.checkpoint();
-            // if the indexed column is static, we need to get the static row associated with the non-static row that
-            // might be referenced by the key
-            if (isStatic)
-                k = k.forStaticRow();
-
-            var v = graph.vectorForKey(k);
-            if (v == null)
-                return;
-            var i = graph.getOrdinal(v);
-            if (i < 0)
-                // might happen if the vector and/or its postings have been removed in the meantime between getting the
-                // vector and getting the ordinal (graph#vectorForKey and graph#getOrdinal are not synchronized)
-                return;
-            keysInGraph.add(k);
-            relevantOrdinals.add(i);
-        });
-
-        int rerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
-        int maxBruteForceRows = maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size());
-        Tracing.logAndTrace(logger, "{} rows relevant to current memtable out of {} materialized by SAI; max brute force rows is {} for memtable index with {} nodes, rerankK {}",
-                            relevantOrdinals.size(), keys.size(), maxBruteForceRows, graph.size(), rerankK);
-
-        // convert the expression value to query vector
-        var qv = orderer.getVectorTerm();
-        // brute force path
-        if (keysInGraph.size() <= maxBruteForceRows)
-        {
-            if (keysInGraph.isEmpty())
-                return CloseableIterator.emptyIterator();
-            return orderByBruteForce(context, qv, keysInGraph);
+            this.context = context;
+            this.orderer = orderer;
+            this.limit = limit;
+            this.rerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
+            this.isStatic = indexContext.getDefinition().isStatic();
         }
-        // indexed path
-        context.checkpoint();
-        var nodeScoreIterator = graph.search(context, qv, limit, rerankK, 0, orderer.usePruning(), relevantOrdinals::contains);
-        return new NodeScoreToScoredPrimaryKeyIterator(nodeScoreIterator);
+
+        @Override
+        public boolean add(List<PrimaryKey> keys)
+        {
+            keysAdded += keys.size();
+            PrimaryKey min = minimumKey;
+            PrimaryKey max = maximumKey;
+            if (min == null || max == null)
+                return false;
+
+            var memtableKeys = PrimaryKeyListUtil.getKeysInRange(keys, min, max);
+            keysInRange += memtableKeys.size();
+            for (PrimaryKey k : memtableKeys)
+            {
+                context.checkpoint();
+                // if the indexed column is static, we need to get the static row associated with the non-static row that
+                // might be referenced by the key
+                if (isStatic)
+                    k = k.forStaticRow();
+
+                var v = graph.vectorForKey(k);
+                if (v == null)
+                    continue;
+                var i = graph.getOrdinal(v);
+                if (i < 0)
+                    // might happen if the vector and/or its postings have been removed in the meantime between getting the
+                    // vector and getting the ordinal (graph#vectorForKey and graph#getOrdinal are not synchronized)
+                    continue;
+                relevantOrdinals.add(i);
+                if (keysInGraph != null && keysInGraph.add(k))
+                {
+                    int size = keysInGraph.size();
+                    if ((size & (size - 1)) == 0 && size > maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size()))
+                        keysInGraph = null;
+                }
+            }
+            return keys.get(keys.size() - 1).compareTo(max) < 0;
+        }
+
+        @Override
+        public boolean hasKeys()
+        {
+            return keysInRange > 0;
+        }
+
+        @Override
+        public CloseableIterator<PrimaryKeyWithSortKey> orderResults()
+        {
+            if (keysInRange == 0)
+                return CloseableIterator.emptyIterator();
+            int maxBruteForceRows = maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size());
+            Tracing.logAndTrace(logger, "{} rows relevant to current memtable out of {} produced by SAI; max brute force rows is {} for memtable index with {} nodes, rerankK {}",
+                                relevantOrdinals.size(), keysAdded, maxBruteForceRows, graph.size(), rerankK);
+
+            // convert the expression value to query vector
+            var qv = orderer.getVectorTerm();
+            // brute force path
+            if (keysInGraph != null && keysInGraph.size() <= maxBruteForceRows)
+            {
+                if (keysInGraph.isEmpty())
+                    return CloseableIterator.emptyIterator();
+                return orderByBruteForce(context, qv, keysInGraph);
+            }
+            // indexed path
+            context.checkpoint();
+            var nodeScoreIterator = graph.search(context, qv, limit, rerankK, 0, orderer.usePruning(), relevantOrdinals::contains);
+            return new NodeScoreToScoredPrimaryKeyIterator(nodeScoreIterator);
+        }
     }
 
     /**

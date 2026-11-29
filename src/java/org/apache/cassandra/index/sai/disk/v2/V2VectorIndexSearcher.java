@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.disk.v2;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,6 +35,7 @@ import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.BitSet;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.BoundedLongHeap;
+import io.github.jbellis.jvector.util.GrowableBitSet;
 import io.github.jbellis.jvector.util.SparseBits;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -54,6 +56,7 @@ import org.apache.cassandra.index.sai.disk.vector.BruteForceRowIdIterator;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CloseableReranker;
 import org.apache.cassandra.index.sai.disk.vector.NodeQueueRowIdIterator;
+import org.apache.cassandra.index.sai.disk.vector.OrdinalsView;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -61,13 +64,16 @@ import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.Plan.CostCoefficients;
-import org.apache.cassandra.index.sai.utils.SegmentRowIdOrdinalPairs;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyListUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.RowIdWithMeta;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
+import org.apache.cassandra.index.sai.utils.SegmentRowIdOrdinalPairs;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.LinearFit;
 import org.apache.cassandra.metrics.PairedSlidingWindowReservoir;
 import org.apache.cassandra.metrics.QuickSlidingWindowReservoir;
@@ -496,81 +502,149 @@ public class V2VectorIndexSearcher extends IndexSearcher
                                                                              Orderer orderer,
                                                                              int limit) throws IOException
     {
-        if (keys.isEmpty())
-            return CloseableIterator.emptyIterator();
-
-        int rerankK = orderer.rerankKFor(limit, graph.getCompression());
-        // Convert PKs to segment row ids and map to ordinals, skipping any that don't exist in this segment
-        var segmentOrdinalPairs = flatmapPrimaryKeysToBitsAndRows(keys, context);
-        var numRows = segmentOrdinalPairs.size();
-        final CostEstimate cost = estimateCost(rerankK, numRows);
-        Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
-                            numRows, keys.size(), graph.size(), limit, cost);
-        if (numRows == 0)
-            return CloseableIterator.emptyIterator();
-
-        if (cost.shouldUseBruteForce())
-        {
-            // brute force using the in-memory compressed vectors to cut down the number of results returned
-            var queryVector = orderer.getVectorTerm();
-            return toMetaSortedIterator(this.orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK, context), context);
-        }
-        // Create bits from the mapping
-        var bits = bitSetForSearch();
-        segmentOrdinalPairs.forEachOrdinal(bits::set);
-        // else ask the index to perform a search limited to the bits we created
-        var queryVector = orderer.getVectorTerm();
-        context.checkpoint();
-        var results = graph.search(queryVector, limit, rerankK, 0, orderer.usePruning(), bits, context, cost::updateStatistics);
-        return toMetaSortedIterator(results, context);
+        throw new UnsupportedOperationException();
     }
 
+    @Override
+    public OrderingCollector collectResultsBy(SSTableReader reader, QueryContext context, Orderer orderer, int limit)
+    {
+        return new ResultsCollector(context, orderer, limit);
+    }
 
     /**
-     * Build a mapping of segment row id to ordinal for the given primary keys, skipping any that don't exist in this
-     * segment.
-     * @param keysInRange the primary keys to map
-     * @param context the query context, checked for the timeout
-     * @return a mapping of segment row id to ordinal
-     * @throws IOException
+     * Converts the added PKs to segment row ids and maps them to ordinals, skipping any that don't exist in this
+     * segment. Keeps the (row id, ordinal) pairs while there are few enough of them to score by brute force, and then
+     * only the ordinals to search the graph with.
      */
-    private SegmentRowIdOrdinalPairs flatmapPrimaryKeysToBitsAndRows(List<PrimaryKey> keysInRange, QueryContext context) throws IOException
+    private class ResultsCollector implements OrderingCollector
     {
-        var segmentOrdinalPairs = new SegmentRowIdOrdinalPairs(keysInRange.size());
-        int lastSegmentRowId = -1;
-        try (var primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
-             var ordinalsView = graph.getOrdinalsView())
-        {
-            // track whether we are saving comparisons by using binary search to skip ahead
-            // (if most of the keys belong to this sstable, bsearch will actually be slower)
-            var comparisonsSavedByBsearch = new QuickSlidingWindowReservoir(10);
-            boolean preferSeqScanToBsearch = false;
+        private static final int INITIAL_CAPACITY = 128;
 
+        private final QueryContext context;
+        private final Orderer orderer;
+        private final int limit;
+        private final int rerankK;
+
+        // open while a batch of keys is mapped
+        private PrimaryKeyMap primaryKeyMap;
+        private OrdinalsView ordinalsView;
+
+        private SegmentRowIdOrdinalPairs segmentOrdinalPairs;
+        private BitSet bits;
+        private int numRows;
+        private long keysInRange;
+        private int lastSegmentRowId = -1;
+        // the least primary key of the sstable greater than the last key added, if that key isn't in the sstable
+        private PrimaryKey ceilingPrimaryKey;
+        private long ceilingRowId;
+        // track whether we are saving comparisons by using binary search to skip ahead
+        // (if most of the keys belong to this sstable, bsearch will actually be slower)
+        private final QuickSlidingWindowReservoir comparisonsSavedByBsearch = new QuickSlidingWindowReservoir(10);
+        private boolean preferSeqScanToBsearch = false;
+        private boolean exhausted;
+
+        private ResultsCollector(QueryContext context, Orderer orderer, int limit)
+        {
+            this.context = context;
+            this.orderer = orderer;
+            this.limit = limit;
+            this.rerankK = orderer.rerankKFor(limit, graph.getCompression());
+        }
+
+        private int segmentRows()
+        {
+            return Math.toIntExact(metadata.maxSSTableRowId - metadata.minSSTableRowId + 1);
+        }
+
+        @Override
+        public boolean add(List<PrimaryKey> keys)
+        {
+            if (exhausted)
+                return false;
+            // Only the primary keys in the segment's range are mapped
+            var segmentKeys = PrimaryKeyListUtil.getKeysInRange(keys, metadata.minKey, metadata.maxKey);
+            if (!segmentKeys.isEmpty())
+            {
+                if (keysInRange == 0)
+                {
+                    context.addSegmentsHit(1);
+                    segmentOrdinalPairs = new SegmentRowIdOrdinalPairs(min(INITIAL_CAPACITY, segmentRows()));
+                }
+                keysInRange += segmentKeys.size();
+                openReaders();
+                try
+                {
+                    flatmapPrimaryKeysToBitsAndRows(segmentKeys);
+                    // the ceiling is kept for the next keys, which may be added after the readers are closed
+                    if (ceilingPrimaryKey != null)
+                        ceilingPrimaryKey = ceilingPrimaryKey.loadDeferred();
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+                finally
+                {
+                    closeReaders();
+                }
+            }
+            if (keys.get(keys.size() - 1).compareTo(metadata.maxKey) >= 0)
+                exhausted = true;
+            return !exhausted;
+        }
+
+        private void openReaders()
+        {
+            primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            try
+            {
+                ordinalsView = graph.getOrdinalsView();
+            }
+            catch (Throwable t)
+            {
+                closeReaders();
+                throw t;
+            }
+        }
+
+        /**
+         * Map the given primary keys to segment row ids and ordinals, skipping any that don't exist in this segment.
+         * @param keysInRange the primary keys to map, in the range of the segment
+         */
+        private void flatmapPrimaryKeysToBitsAndRows(List<PrimaryKey> keysInRange) throws IOException
+        {
             for (int i = 0; i < keysInRange.size();)
             {
                 context.checkpoint();
                 // turn the pk back into a row id, with a fast path for the case where the pk is from this sstable
                 PrimaryKey primaryKey = keysInRange.get(i);
-                long sstableRowId = primaryKeyMap.exactRowIdOrInvertedCeiling(primaryKey);
+                // a ceiling found for a key of an earlier batch is first compared with the keys that follow that key
+                boolean carriedCeiling = ceilingPrimaryKey != null;
+                long sstableRowId = carriedCeiling ? -1 : primaryKeyMap.exactRowIdOrInvertedCeiling(primaryKey);
 
                 if (sstableRowId < 0)
                 {
-                    // The given PK doesn't exist in this sstable, so sstableRowId is the inversion
-                    // of the next-highest row ID.  Invert it back to get the ceiling row ID.
-                    long ceilingRowId = ~sstableRowId;
-                    if (ceilingRowId > metadata.maxSSTableRowId)
+                    if (!carriedCeiling)
                     {
-                        // The next greatest primary key is greater than all the primary keys in this segment
-                        break;
+                        // The given PK doesn't exist in this sstable, so sstableRowId is the inversion
+                        // of the next-highest row ID.  Invert it back to get the ceiling row ID.
+                        ceilingRowId = ~sstableRowId;
+                        if (ceilingRowId > metadata.maxSSTableRowId)
+                        {
+                            // The next greatest primary key is greater than all the primary keys in this segment
+                            exhausted = true;
+                            break;
+                        }
+                        ceilingPrimaryKey = primaryKeyMap.primaryKeyFromRowId(ceilingRowId);
                     }
-                    PrimaryKey ceilingPrimaryKey = primaryKeyMap.primaryKeyFromRowId(ceilingRowId);
 
                     boolean ceilingPrimaryKeyMatchesKeyInRange = false;
                     // adaptively choose either seq scan or bsearch to skip ahead in keysInRange until
                     // we find one at least as large as the ceiling key
                     if (preferSeqScanToBsearch)
                     {
-                        int keysToSkip = 1; // We already know that the PK at index i is not equal to the ceiling PK.
+                        // We already know that the PK at index i is not equal to the ceiling PK, unless the ceiling is from an earlier batch.
+                        int keysToSkip = carriedCeiling ? 0 : 1;
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
@@ -579,7 +653,8 @@ public class V2VectorIndexSearcher extends IndexSearcher
                             if (cmp >= 0)
                                 break;
                         }
-                        comparisonsSavedByBsearch.update(keysToSkip - (int) ceil(logBase2(keysInRange.size() - i)));
+                        if (!carriedCeiling)
+                            comparisonsSavedByBsearch.update(keysToSkip - (int) ceil(logBase2(keysInRange.size() - i)));
                         i += keysToSkip;
                         ceilingPrimaryKeyMatchesKeyInRange = cmp == 0;
                     }
@@ -594,13 +669,18 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         else
                             ceilingPrimaryKeyMatchesKeyInRange = true;
 
-                        comparisonsSavedByBsearch.update(nextIndexForCeiling - (int) ceil(logBase2(keysRemaining.size())));
+                        if (!carriedCeiling)
+                            comparisonsSavedByBsearch.update(nextIndexForCeiling - (int) ceil(logBase2(keysRemaining.size())));
                         i += nextIndexForCeiling;
                     }
 
                     // update our estimate
                     preferSeqScanToBsearch = comparisonsSavedByBsearch.size() >= 10
                                              && comparisonsSavedByBsearch.getMean() < 0;
+                    // every remaining key is less than the ceiling PK, which is kept for the keys of the next batch
+                    if (i == keysInRange.size())
+                        break;
+                    ceilingPrimaryKey = null;
                     if (ceilingPrimaryKeyMatchesKeyInRange)
                         sstableRowId = ceilingRowId;
                     else
@@ -626,10 +706,81 @@ public class V2VectorIndexSearcher extends IndexSearcher
                 lastSegmentRowId = segmentRowId;
                 int ordinal = ordinalsView.getOrdinalForRowId(segmentRowId);
                 if (ordinal >= 0)
-                    segmentOrdinalPairs.add(segmentRowId, ordinal);
+                    add(segmentRowId, ordinal);
             }
         }
-        return segmentOrdinalPairs;
+
+        private void add(int segmentRowId, int ordinal)
+        {
+            numRows++;
+            if (segmentOrdinalPairs != null && segmentOrdinalPairs.size() == segmentOrdinalPairs.capacity())
+            {
+                if (estimateCost(rerankK, segmentOrdinalPairs.size()).shouldUseBruteForce())
+                {
+                    segmentOrdinalPairs = segmentOrdinalPairs.withCapacity(min(2 * segmentOrdinalPairs.capacity(), segmentRows()));
+                }
+                else
+                {
+                    bits = new GrowableBitSet(graph.size());
+                    segmentOrdinalPairs.forEachOrdinal(bits::set);
+                    segmentOrdinalPairs = null;
+                }
+            }
+
+            if (segmentOrdinalPairs != null)
+                segmentOrdinalPairs.add(segmentRowId, ordinal);
+            else
+                bits.set(ordinal);
+        }
+
+        @Override
+        public boolean hasKeys()
+        {
+            return keysInRange > 0;
+        }
+
+        @Override
+        public CloseableIterator<PrimaryKeyWithSortKey> orderResults() throws IOException
+        {
+            if (keysInRange == 0)
+                return CloseableIterator.emptyIterator();
+            final CostEstimate cost = estimateCost(rerankK, numRows);
+            Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
+                                numRows, keysInRange, graph.size(), limit, cost);
+            if (numRows == 0)
+                return CloseableIterator.emptyIterator();
+
+            var queryVector = orderer.getVectorTerm();
+            if (segmentOrdinalPairs != null)
+            {
+                // brute force using the in-memory compressed vectors to cut down the number of results returned
+                if (cost.shouldUseBruteForce())
+                    return toMetaSortedIterator(orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK, context), context);
+
+                // Create bits from the mapping
+                var sparseBits = bitSetForSearch();
+                segmentOrdinalPairs.forEachOrdinal(sparseBits::set);
+                return search(queryVector, sparseBits, cost);
+            }
+            return search(queryVector, bits, cost);
+        }
+
+        private CloseableIterator<PrimaryKeyWithSortKey> search(VectorFloat<?> queryVector, Bits bits, CostEstimate cost) throws IOException
+        {
+            // ask the index to perform a search limited to the bits we created
+            context.checkpoint();
+            var results = graph.search(queryVector, limit, rerankK, 0, orderer.usePruning(), bits, context, cost::updateStatistics);
+            return toMetaSortedIterator(results, context);
+        }
+
+        private void closeReaders()
+        {
+            FileUtils.closeQuietly(primaryKeyMap);
+            primaryKeyMap = null;
+            if (ordinalsView != null)
+                ordinalsView.close();
+            ordinalsView = null;
+        }
     }
 
     public static double logBase2(double number) {
