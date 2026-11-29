@@ -160,6 +160,23 @@ public class SSTablesIteratedTest extends CQLTester
     }
 
     @Test
+    public void testSinglePartitionQueryWithScore() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c int, v text, PRIMARY KEY (pk, c))");
+        createIndex(KEYSPACE_PER_TEST, "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 10, "apple");
+        flush();
+
+        execute("INSERT INTO %s (pk, c, v) VALUES (?, ?, ?)", 1, 10, "apple pie");
+        flush();
+
+        // The score column isn't stored, so the newest sstable has every queried column of the row
+        executeAndCheck("SELECT c, v FROM %s WHERE pk = 1 ORDER BY v BM25 OF 'apple' LIMIT 1", 1,
+                        row(10, "apple pie"));
+    }
+
+    @Test
     public void testSSTablesOnlyASC() throws Throwable
     {
         createTable("CREATE TABLE %s (id int, col int, val text, PRIMARY KEY (id, col)) WITH CLUSTERING ORDER BY (col ASC)");
