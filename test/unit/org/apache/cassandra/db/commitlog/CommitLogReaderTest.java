@@ -40,7 +40,9 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -177,6 +179,34 @@ public class CommitLogReaderTest extends CQLTester
             readCount, testHandler.seenMutationCount());
 
         confirmReadOrder(testHandler, samples / 2);
+    }
+
+    @Test
+    public void testReadDroppedTable() throws Throwable
+    {
+        populateData(10);
+        TableId id = currentTableMetadata().id;
+
+        // the segments as archived before the drop, which recycles them
+        File archive = new File(DatabaseDescriptor.getCommitLogLocation() + "_archive");
+        archive.deleteRecursiveOnExit();
+        archive.tryCreateDirectories();
+        ArrayList<File> archived = new ArrayList<>();
+        for (File f : getCommitLogs())
+        {
+            File copy = new File(archive, f.name());
+            FileUtils.copyWithConfirm(f, copy);
+            archived.add(copy);
+        }
+        dropTable("DROP TABLE %s");
+
+        CommitLogReader reader = new CommitLogReader();
+        TestCLRHandler testHandler = new TestCLRHandler();
+        for (File f : archived)
+            reader.readCommitLogSegment(testHandler, f, CommitLogReader.ALL_MUTATIONS, false);
+
+        Assert.assertFalse(testHandler.sawStopOnErrorCheck);
+        Assertions.assertThat(reader.getInvalidMutations()).anyMatch(e -> e.getKey().equals(id) && e.getValue().get() == 10);
     }
 
     @Test
