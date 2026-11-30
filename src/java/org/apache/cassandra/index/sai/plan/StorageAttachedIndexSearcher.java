@@ -86,6 +86,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -903,7 +904,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
     /**
      * Runs a filter-then-sort query that doesn't use ANN: reads the rows of the keys matching the WHERE clause, keeps
-     * the LIMIT best rows by the live value or BM25 score of the ordering column, in the coordinator's order, and
+     * the LIMIT best rows by the live value or BM25 score of the ordering column, in the order of the index terms, and
      * returns them by primary key. Memory is bounded by the LIMIT rows and one partition batch.
      */
     private UnfilteredPartitionIterator selectTopRows(KeyRangeIterator keys, FilterTree filterTree, ReadExecutionController executionController)
@@ -923,7 +924,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 return EmptyIterators.unfilteredPartition(command.metadata());
             }
             sortKey = rowSortKey(orderer, nowInSec);
-            topK = new TopKSelector<>(new TopKProcessor(command).rowComparator(), command.limits().count());
+            topK = new TopKSelector<>(new TopKProcessor(command).indexRowComparator(), command.limits().count());
             // the ordering index holds a view of the table for the query
             view = controller.getQueryView(orderer.context).viewFragment;
         }
@@ -972,17 +973,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
     /**
      * Returns the value a row is ordered by: the live value of the ordering column, or its BM25 score. Null if the
-     * row has no live value.
+     * row has no live value, or an empty value that the index doesn't hold, so that it isn't ordered by the index
+     * either.
      */
     private Function<Row, Object> rowSortKey(Orderer orderer, long nowInSec)
     {
         ColumnMetadata column = orderer.context.getDefinition();
         if (!orderer.isBM25())
         {
+            boolean skipsEmptyValue = TypeUtil.skipsEmptyValue(orderer.context.getValidator());
             return row ->
             {
                 Cell<?> cell = row.getCell(column);
-                return cell == null || !cell.isLive(nowInSec) ? null : cell.buffer();
+                if (cell == null || !cell.isLive(nowInSec))
+                    return null;
+                ByteBuffer value = cell.buffer();
+                return skipsEmptyValue && !value.hasRemaining() ? null : value;
             };
         }
 

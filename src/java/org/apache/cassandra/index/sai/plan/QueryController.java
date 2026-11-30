@@ -129,6 +129,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /** How many keys an ANN filter-then-sort query passes to the ordering index at a time. */
     private static final int KEYS_PER_BATCH = 16384;
 
+    private static final boolean FORCE_FILTER_THEN_SORT = CassandraRelevantProperties.SAI_TEST_FORCE_FILTER_THEN_SORT.getBoolean();
+
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
@@ -357,8 +359,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /**
      * Returns the memtables of the view and those of its sstables whose key range holds the given key, as
      * {@link org.apache.cassandra.db.lifecycle.View#select} does for a read of the live view. Returns the view itself
-     * if every sstable holds the key; the read sorts its sstables in place, as for the reads of the score-ordered
-     * retriever, which also read through the query's view.
+     * if every sstable holds the key; the read sorts its sstables in place.
      */
     private static ColumnFamilyStore.ViewFragment sstablesHolding(ColumnFamilyStore.ViewFragment view, DecoratedKey key)
     {
@@ -420,7 +421,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
         };
 
-        return partition.queryMemtableAndDisk(cfs, view, rowTransformer, executionController);
+        return partition.queryMemtableAndDisk(cfs, sstablesHolding(view, partition.partitionKey()), rowTransformer, executionController);
     }
 
     public SinglePartitionReadCommand getPartitionReadCommand(PrimaryKey key, ReadExecutionController executionController)
@@ -575,7 +576,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return plan;
 
         OptimizerOptions.HybridSortOrder hybridSortOrder = optimizerOptions.hybridSortOrder();
-        if (hybridSortOrder == OptimizerOptions.HybridSortOrder.AUTO && CassandraRelevantProperties.SAI_TEST_FORCE_FILTER_THEN_SORT.getBoolean())
+        if (hybridSortOrder == OptimizerOptions.HybridSortOrder.AUTO && FORCE_FILTER_THEN_SORT)
             hybridSortOrder = OptimizerOptions.HybridSortOrder.FILTER_THEN_SORT;
         switch (hybridSortOrder)
         {

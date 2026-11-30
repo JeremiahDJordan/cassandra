@@ -52,6 +52,7 @@ import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.AbstractSSTableIterator;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -285,6 +286,54 @@ public class FilterThenSortBoundsTest extends SAITester
             assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 9 AND ck < 212 AND val = 0 ORDER BY str_val ASC LIMIT 3" + order),
                        row(9, 210), row(9, 186), row(9, 184));
             assertEmpty(execute("SELECT pk, ck FROM %s WHERE pk = 8 AND val = 0 ORDER BY str_val ASC LIMIT 3" + order));
+        }
+    }
+
+    @Test
+    public void testEmptyOrderingValuesAreNotOrdered()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, o int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, val, o) VALUES (?, 0, ?)", i, i);
+        flush();
+        // the index doesn't hold empty values, so these rows aren't ordered by either way of sorting
+        for (int i = 0; i < 1000; i += 100)
+            execute("UPDATE %s SET o = blobAsInt(0x) WHERE pk = ?", i);
+
+        for (String order : new String[]{ FILTER_THEN_SORT, SORT_THEN_FILTER })
+            assertRows(execute("SELECT pk FROM %s WHERE val = 0 ORDER BY o ASC LIMIT 3" + order), row(1), row(2), row(3));
+    }
+
+    @Test
+    public void testNaNOrderingValues()
+    {
+        for (String type : new String[]{ "double", "float" })
+        {
+            String negativeNaN = type.equals("double") ? "blobAsDouble(0xfff8000000000000)" : "blobAsFloat(0xffc00000)";
+            for (boolean flush : new boolean[]{ false, true })
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, val int, o " + type + ", PRIMARY KEY (pk, ck))");
+                createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+                createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+                for (int ck = 0; ck < 300; ck++)
+                    execute("INSERT INTO %s (pk, ck, val, o) VALUES (0, ?, 0, " + ck + ")", ck);
+                execute("UPDATE %s SET o = Infinity WHERE pk = 0 AND ck = 50");
+                execute("UPDATE %s SET o = " + negativeNaN + " WHERE pk = 0 AND ck = 100");
+                execute("UPDATE %s SET o = NaN WHERE pk = 0 AND ck = 200");
+                execute("UPDATE %s SET o = -Infinity WHERE pk = 0 AND ck = 250");
+                if (flush)
+                    flush();
+
+                // the rows are selected in the order of the index terms, where a NaN with the sign bit set comes
+                // first and a NaN without it last, and returned in the order of the type, where both come last
+                for (String order : new String[]{ FILTER_THEN_SORT, SORT_THEN_FILTER })
+                {
+                    assertRows(execute("SELECT ck FROM %s WHERE val = 0 ORDER BY o ASC LIMIT 3" + order), row(250), row(0), row(100));
+                    assertRows(execute("SELECT ck FROM %s WHERE val = 0 ORDER BY o DESC LIMIT 3" + order), row(200), row(50), row(299));
+                }
+            }
         }
     }
 
@@ -609,5 +658,32 @@ public class FilterThenSortBoundsTest extends SAITester
 
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
         assertThat(searches.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testPartitionReadsSkipSSTablesNotHoldingTheKey() throws Throwable
+    {
+        // four sstables with disjoint key ranges; the even pks match
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, num int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        int[] pks = IntStream.range(0, 400).boxed().sorted(Comparator.comparingLong(FilterThenSortBoundsTest::tokenOf)).mapToInt(i -> i).toArray();
+        for (int i = 0; i < pks.length; i++)
+        {
+            execute("INSERT INTO %s (pk, val, num) VALUES (?, ?, ?)", pks[i], pks[i] % 2, pks[i]);
+            if (i % 100 == 99)
+                flush();
+        }
+        Injections.Counter skipped = Injections.newCounter("skipped")
+                                               .add(newInvokePoint().onClass(SSTableReader.class).onMethod("notifySkipped"))
+                                               .build();
+        Injections.inject(skipped);
+
+        Object[][] expected = IntStream.range(0, LIMIT).mapToObj(i -> row(2 * i)).toArray(Object[][]::new);
+        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY num LIMIT " + LIMIT;
+        assertRows(execute(query + SORT_THEN_FILTER), expected);
+        assertRows(execute(query + FILTER_THEN_SORT), expected);
+        assertThat(skipped.get()).isZero();
     }
 }

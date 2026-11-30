@@ -43,6 +43,8 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
@@ -63,6 +65,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TopKSelector;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
@@ -199,16 +202,28 @@ public class TopKProcessor
      */
     Comparator<Triple<PartitionInfo, Row, ?>> rowComparator()
     {
-        return comparator().thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
-                           .thenComparing(Triple::getMiddle, command.metadata().comparator);
+        return comparator(false).thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
+                                .thenComparing(Triple::getMiddle, command.metadata().comparator);
+    }
+
+    /**
+     * The order in which a replica selects the rows it reads by their live values, which is the order of the index
+     * terms, as when it selects the rows by the index: as {@link #rowComparator()}, except for float and double, whose
+     * index terms order NaNs by their bits, with a set sign bit before every other value.
+     */
+    Comparator<Triple<PartitionInfo, Row, ?>> indexRowComparator()
+    {
+        return comparator(true).thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
+                               .thenComparing(Triple::getMiddle, command.metadata().comparator);
     }
 
     /**
      * Constructs a comparator for triple (PartitionInfo, Row, X) used for top-K ranking.
      * For ANN/BM25 we compare descending by X (float score). For ORDER_BY_ASC or DESC,
-     * we compare ascending/descending by the row’s relevant ByteBuffer data.
+     * we compare ascending/descending by the row’s relevant ByteBuffer data, in the order of the index terms if
+     * {@code indexOrder} is set and in the order of the type otherwise.
      */
-    private Comparator<Triple<PartitionInfo, Row, ?>> comparator()
+    private Comparator<Triple<PartitionInfo, Row, ?>> comparator(boolean indexOrder)
     {
         if (expression.operator() == Operator.ANN || expression.operator() == Operator.BM25)
         {
@@ -216,7 +231,13 @@ public class TopKProcessor
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
         }
 
-        Comparator<Triple<PartitionInfo, Row, ?>> comparator = Comparator.comparing(t -> (ByteBuffer) t.getRight(), indexContext.getValidator());
+        AbstractType<?> type = indexContext.getValidator();
+        Comparator<ByteBuffer> values = indexOrder && (type instanceof FloatType || type instanceof DoubleType)
+                                        ? (a, b) -> ByteComparable.compare(TypeUtil.asComparableBytes(a, type),
+                                                                           TypeUtil.asComparableBytes(b, type),
+                                                                           TypeUtil.BYTE_COMPARABLE_VERSION)
+                                        : type;
+        Comparator<Triple<PartitionInfo, Row, ?>> comparator = Comparator.comparing(t -> (ByteBuffer) t.getRight(), values);
         if (expression.operator() == Operator.ORDER_BY_DESC)
             comparator = comparator.reversed();
         return comparator;
