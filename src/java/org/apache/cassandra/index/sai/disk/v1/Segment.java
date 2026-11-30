@@ -213,9 +213,9 @@ public class Segment implements Closeable
         return index.orderResultsBy(sstableContext.sstable, context, keys, orderer, limit);
     }
 
-    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, boolean mayPostFilter, int limit)
     {
-        return index.collectResultsBy(sstableContext.sstable, context, orderer, limit);
+        return index.collectResultsBy(sstableContext.sstable, context, orderer, mayPostFilter, limit);
     }
 
     @Override

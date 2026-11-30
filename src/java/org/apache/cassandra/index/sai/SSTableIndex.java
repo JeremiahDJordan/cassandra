@@ -390,12 +390,16 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         return searchableIndex.orderResultsBy(context, keys, orderer, limit, totalRows);
     }
 
-    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
+    public List<OrderingCollector> collectResultsBy(QueryContext context,
+                                                    Orderer orderer,
+                                                    boolean mayPostFilter,
+                                                    int limit,
+                                                    long totalRows)
     {
         context.checkpoint();
         assert !isReleased();
 
-        return searchableIndex.collectResultsBy(context, orderer, limit, totalRows);
+        return searchableIndex.collectResultsBy(context, orderer, mayPostFilter, limit, totalRows);
     }
 
     public String toString()

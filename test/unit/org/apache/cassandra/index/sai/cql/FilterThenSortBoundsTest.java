@@ -21,6 +21,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
@@ -49,6 +50,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.disk.vector.WholeGraphSearch;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
@@ -983,6 +985,140 @@ public class FilterThenSortBoundsTest extends SAITester
                 assertThat(Math.abs(position[i] - x)).isGreaterThanOrEqualTo(distance);
                 distance = Math.abs(position[i] - x);
             }
+        }
+    }
+
+    /**
+     * Counts the searches of the whole graph, and of these the searches of sstable segments.
+     */
+    private static Injections.Counter[] countWholeGraphSearches() throws Throwable
+    {
+        Injections.Counter all = Injections.newCounter("all")
+                                           .add(newInvokePoint().onClass(WholeGraphSearch.class).onMethod("searchLimit"))
+                                           .build();
+        Injections.Counter sstables = Injections.newCounter("sstables")
+                                                .add(newInvokePoint().onClass(V2VectorIndexSearcher.class.getName() + "$ResultsCollector")
+                                                                     .onMethod("searchWholeGraph"))
+                                                .build();
+        Injections.inject(all, sstables);
+        return new Injections.Counter[]{ all, sstables };
+    }
+
+    /**
+     * Makes the planner choose filter-then-sort, as the {@code hybrid_sort_order} option would without asking for it.
+     */
+    private static void plannerChoosesFilterThenSort() throws Throwable
+    {
+        Injections.inject(Injections.newCustom("planner_chooses_filter_then_sort")
+                                    .add(newInvokePoint().onClass(QueryController.class).onMethod("applyHybridSortOrderOverrideToRows"))
+                                    .add(newActionBuilder().actions().doReturn("$0.withFilterThenSort($1) == null ? $1 : $0.withFilterThenSort($1)"))
+                                    .build());
+    }
+
+    @Test
+    public void testAnnNonSelectiveFilterSearchesTheWholeGraph() throws Throwable
+    {
+        // 25000 rows in 250 partitions, the even rows in one sstable and the odd rows in another, and 300 rows in three
+        // partitions in the memtable; val = 9 for every tenth row
+        int rows = 25300;
+        createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        disableCompaction();
+        float[] position = new float[rows];
+        int[] value = new int[rows];
+        IntConsumer insert = i -> {
+            position[i] = i;
+            value[i] = i % 10;
+            execute("INSERT INTO %s (pk, ck, val, vec) VALUES (?, ?, ?, ?)", i / 100, i % 100, value[i], vector(position[i], 1f));
+        };
+        for (int sstable = 0; sstable < 2; sstable++)
+        {
+            for (int i = sstable; i < 25000; i += 2)
+                insert.accept(i);
+            flush();
+        }
+        for (int i = 25000; i < rows; i++)
+            insert.accept(i);
+        Injections.Counter[] searches = countWholeGraphSearches();
+
+        float x = 22000.1f;
+        String query = "SELECT pk, ck FROM %s WHERE val < ? ORDER BY vec ANN OF [" + x + ", 1] LIMIT " + LIMIT;
+        // for the non-selective filter, the keys of the first batch match enough partitions of each sstable to search
+        // its whole graph, also within an explicit rerank_k, but not of the memtable; the selective filter has a single
+        // batch of keys
+        plannerChoosesFilterThenSort();
+        for (String options : new String[]{ "", " WITH ann_options = {'rerank_k': " + LIMIT + '}' })
+        {
+            assertMatchingByDistance(execute(query + options, 9), i -> value[i] < 9, position, x);
+            assertThat(searches[0].get()).isEqualTo(2);
+            assertThat(searches[1].get()).isEqualTo(2);
+            searches[0].reset();
+            searches[1].reset();
+        }
+        assertMatchingByDistance(execute(query, 1), i -> value[i] < 1, position, x);
+        assertThat(searches[0].get()).isZero();
+
+        // a query restricted to a token range maps every key, even if the range holds every row
+        String restricted = "SELECT pk, ck FROM %s WHERE token(pk) < " + Long.MAX_VALUE + " AND val < ? ORDER BY vec ANN OF [" + x + ", 1] LIMIT " + LIMIT;
+        assertMatchingByDistance(execute(restricted, 9), i -> value[i] < 9, position, x);
+        assertThat(searches[0].get()).isZero();
+
+        // a query that asks for filter-then-sort maps every key
+        assertMatchingByDistance(execute(query + FILTER_THEN_SORT, 9), i -> value[i] < 9, position, x);
+        assertThat(searches[0].get()).isZero();
+
+        // the rows of both sstables in one sstable: mapping its keys needs no lookup, so its whole graph isn't searched
+        createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        disableCompaction();
+        for (int i = 0; i < 25000; i++)
+            insert.accept(i);
+        flush();
+        assertMatchingByDistance(execute(query, 9), i -> value[i] < 9, position, x);
+        assertThat(searches[0].get()).isZero();
+    }
+
+    @Test
+    public void testAnnStaticVectorSearchesTheWholeMemtableGraph() throws Throwable
+    {
+        // 300 partitions of 80 rows in the memtable, each with its static vector; val = 9 for every tenth row
+        createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2> static, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int pk = 0; pk < 300; pk++)
+        {
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", pk, vector((float) pk, 1f));
+            for (int ck = 0; ck < 80; ck++)
+                execute("INSERT INTO %s (pk, ck, val) VALUES (?, ?, ?)", pk, ck, ck % 10);
+        }
+        Injections.Counter[] searches = countWholeGraphSearches();
+
+        plannerChoosesFilterThenSort();
+        UntypedResultSet result = execute("SELECT pk, val FROM %s WHERE val < 9 ORDER BY vec ANN OF [150.1, 1] LIMIT 1");
+        assertThat(searches[0].get()).isEqualTo(1);
+        assertThat(searches[1].get()).isZero();
+        assertThat(result.size()).isEqualTo(1);
+        UntypedResultSet.Row row = result.one();
+        assertThat(row.getInt("pk")).isEqualTo(150);
+        assertThat(row.getInt("val")).isLessThan(9);
+    }
+
+    /**
+     * A graph of points on a line can leave a search far from the closest node, so the rows are only checked for
+     * matching and coming by distance.
+     */
+    private static void assertMatchingByDistance(UntypedResultSet result, IntPredicate matches, float[] position, float x)
+    {
+        assertThat(result.size()).isEqualTo(LIMIT);
+        float distance = 0;
+        for (UntypedResultSet.Row row : result)
+        {
+            int i = row.getInt("pk") * 100 + row.getInt("ck");
+            assertThat(matches.test(i)).isTrue();
+            assertThat(Math.abs(position[i] - x)).isGreaterThanOrEqualTo(distance);
+            distance = Math.abs(position[i] - x);
         }
     }
 

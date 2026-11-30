@@ -51,10 +51,12 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 
+import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -122,7 +124,7 @@ public class OrderingCollectorTest extends SAITester
     {
         List<OrderingCollector> collectors = new ArrayList<>();
         for (SSTableIndex index : getIndexContext(vectorIndex).getView())
-            collectors.addAll(index.collectResultsBy(new QueryContext(), orderer, limit, Integer.MAX_VALUE));
+            collectors.addAll(index.collectResultsBy(new QueryContext(), orderer, true, limit, Integer.MAX_VALUE));
         return collectors;
     }
 
@@ -131,7 +133,7 @@ public class OrderingCollectorTest extends SAITester
         var memtableIndexes = getIndexContext(vectorIndex).getLiveMemtables().values();
         assertThat(memtableIndexes).hasSize(1);
         MemtableIndex index = memtableIndexes.iterator().next();
-        return index.collectResultsBy(new QueryContext(), orderer, limit);
+        return index.collectResultsBy(new QueryContext(), orderer, true, limit);
     }
 
     /**
@@ -139,9 +141,10 @@ public class OrderingCollectorTest extends SAITester
      */
     private static List<Integer> order(OrderingCollector collector, List<PrimaryKey> keys, int batchSize, int limit) throws Exception
     {
-        for (List<PrimaryKey> batch : Lists.partition(keys, batchSize))
+        for (int start = 0; start < keys.size(); start += batchSize)
         {
-            if (!collector.add(batch))
+            int end = Math.min(start + batchSize, keys.size());
+            if (!collector.add(keys.subList(start, end), end < keys.size() ? keys.get(end) : null))
                 break;
         }
         List<Integer> results = new ArrayList<>();
@@ -199,7 +202,7 @@ public class OrderingCollectorTest extends SAITester
         {
             for (int ck = 0; ck < 200; ck++)
             {
-                if (!collector.add(List.of(key(0, ck))))
+                if (!collector.add(List.of(key(0, ck)), null))
                 {
                     lastKeysOfSSTables.add(ck);
                     break;
@@ -208,18 +211,18 @@ public class OrderingCollectorTest extends SAITester
         }
         assertThat(lastKeysOfSSTables).containsExactlyInAnyOrder(99, 149);
         OrderingCollector memtableCollector = memtableCollector(orderer, 10);
-        assertThat(memtableCollector.add(keys(0, IntStream.range(190, 199)))).isTrue();
-        assertThat(memtableCollector.add(List.of(key(0, 199)))).isFalse();
+        assertThat(memtableCollector.add(keys(0, IntStream.range(190, 199)), key(0, 199))).isTrue();
+        assertThat(memtableCollector.add(List.of(key(0, 199)), null)).isFalse();
 
         // sources that no key reaches
         for (OrderingCollector collector : sstableCollectors(orderer, 10))
         {
-            assertThat(collector.add(keys(0, IntStream.range(160, 200)))).isFalse();
+            assertThat(collector.add(keys(0, IntStream.range(160, 200)), null)).isFalse();
             assertThat(collector.hasKeys()).isFalse();
             assertThat(collector.orderResults().hasNext()).isFalse();
         }
         memtableCollector = memtableCollector(orderer, 10);
-        assertThat(memtableCollector.add(keys(0, IntStream.range(0, 50)))).isTrue();
+        assertThat(memtableCollector.add(keys(0, IntStream.range(0, 50)), null)).isTrue();
         assertThat(memtableCollector.hasKeys()).isFalse();
         assertThat(memtableCollector.orderResults().hasNext()).isFalse();
     }
@@ -310,8 +313,8 @@ public class OrderingCollectorTest extends SAITester
             List<OrderingCollector> collectors = sstableCollectors(orderer(1), 10);
             assertThat(collectors).hasSize(1);
             OrderingCollector collector = collectors.get(0);
-            assertThat(collector.add(List.of(skinnyKey(below.get(1))))).isTrue();
-            assertThat(collector.add(List.of(skinnyKey(absent), skinnyKey(present)))).isFalse();
+            assertThat(collector.add(List.of(skinnyKey(below.get(1))), skinnyKey(absent))).isTrue();
+            assertThat(collector.add(List.of(skinnyKey(absent), skinnyKey(present)), null)).isFalse();
             try (CloseableIterator<PrimaryKeyWithSortKey> iterator = collector.orderResults())
             {
                 assertThat(iterator.hasNext()).isTrue();
@@ -341,7 +344,7 @@ public class OrderingCollectorTest extends SAITester
         OrderingCollector collector = sstableCollectors(orderer(0), 10).get(0);
         for (List<PrimaryKey> batch : Lists.partition(keys(0, IntStream.range(0, 100)), 20))
         {
-            collector.add(batch);
+            collector.add(batch, null);
             assertThat(closes.get()).isEqualTo(opens.get());
         }
         assertThat(opens.get()).isEqualTo(5);
@@ -377,4 +380,125 @@ public class OrderingCollectorTest extends SAITester
             }
         }
     }
+
+    @Test
+    public void testKeysOfAWidePartitionDontSearchTheWholeGraph() throws Exception
+    {
+        // a partition of 1000 rows among partitions of one row
+        createVectorTable();
+        for (int ck = 0; ck < 1000; ck++)
+            insert(0, ck, ck);
+        for (int pk = 1; pk < 300; pk++)
+            insert(pk, 0, 1000 + pk);
+        flush();
+
+        // every row of the wide partition matches, but not enough partitions do
+        List<PrimaryKey> wideKeys = keys(0, IntStream.range(0, 1000));
+        OrderingCollector collector = sstableCollectors(orderer(999.1f), 1).get(0);
+        assertThat(collector.add(wideKeys.subList(0, 200), wideKeys.get(200))).isTrue();
+        collector.add(wideKeys.subList(200, 1000), null);
+        assertThat(firstPartition(collector)).isZero();
+    }
+
+    @Test
+    public void testMemtableSelectivityCountsVectors() throws Throwable
+    {
+        // 600 partitions of three rows in the memtable, each with its static vector
+        createTable("CREATE TABLE %s (pk int, ck int, vec vector<float, 2> static, PRIMARY KEY (pk, ck))");
+        vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int pk = 0; pk < 600; pk++)
+        {
+            execute("INSERT INTO %s (pk, vec) VALUES (?, ?)", pk, vector((float) pk, 1f));
+            for (int ck = 0; ck < 3; ck++)
+                execute("INSERT INTO %s (pk, ck) VALUES (?, ?)", pk, ck);
+        }
+        Injection selectivity = Injections.newCustom("selectivity")
+                                          .add(newInvokePoint().onClass(WholeGraphSearch.class).onMethod("pays"))
+                                          .add(newActionBuilder().actions().doAction(OrderingCollectorTest.class.getName() + ".recordSelectivity($3)"))
+                                          .build();
+        Injections.inject(selectivity);
+
+        // every row of every other partition among the first 400 matches: half of the vectors they cover
+        List<PrimaryKey> partitionKeys = IntStream.range(0, 600).mapToObj(pk -> key(pk, 0)).sorted().collect(Collectors.toList());
+        List<PrimaryKey> keys = new ArrayList<>();
+        for (int i = 0; i < 400; i += 2)
+            keys.addAll(keys(partition(partitionKeys.get(i)), IntStream.range(0, 3)));
+        memtableCollector(orderer(0), 1).add(keys, partitionKeys.get(400));
+        assertThat(recordedSelectivity).isBetween(0.35, 0.65);
+    }
+
+    @Test
+    public void testSSTableSelectivityCountsRowsUpToTheNextKey() throws Throwable
+    {
+        // one row per partition
+        createVectorTable();
+        for (int pk = 0; pk < 1000; pk++)
+            insert(pk, 0, pk);
+        flush();
+        Injection selectivity = Injections.newCustom("selectivity")
+                                          .add(newInvokePoint().onClass(WholeGraphSearch.class).onMethod("pays"))
+                                          .add(newActionBuilder().actions().doAction(OrderingCollectorTest.class.getName() + ".recordSelectivity($3)"))
+                                          .add(newActionBuilder().actions().doAction(OrderingCollectorTest.class.getName() + ".recordLookupsLeft($2)"))
+                                          .build();
+        Injections.inject(selectivity);
+
+        // every other row among the first 400 matches, as do 100 keys that aren't in the sstable
+        List<PrimaryKey> everyKey = IntStream.range(0, 1000).mapToObj(pk -> key(pk, 0)).sorted().collect(Collectors.toList());
+        List<PrimaryKey> keys = IntStream.range(0, 200).mapToObj(i -> everyKey.get(2 * i)).collect(Collectors.toList());
+        for (int pk = 1000, absent = 0; absent < 100; pk++)
+        {
+            PrimaryKey key = key(pk, 0);
+            if (key.compareTo(everyKey.get(0)) > 0 && key.compareTo(everyKey.get(400)) < 0)
+            {
+                keys.add(key);
+                absent++;
+            }
+        }
+        keys.sort(Comparator.naturalOrder());
+        sstableCollectors(orderer(0), 1).get(0).add(keys, everyKey.get(400));
+        assertThat(recordedSelectivity).isEqualTo(0.5);
+        assertThat(recordedLookupsLeft).isEqualTo(450);
+
+        // the next key is the last row
+        sstableCollectors(orderer(0), 1).get(0).add(keys, everyKey.get(999));
+        assertThat(recordedLookupsLeft).isLessThan(1);
+    }
+
+    @Test
+    public void testWholeGraphSearchPays()
+    {
+        assertThat(WholeGraphSearch.pays(128, 1000, 1, 1)).isTrue();
+        // too few partitions, a large limit, a selective filter
+        assertThat(WholeGraphSearch.pays(127, 1000, 1, 1)).isFalse();
+        assertThat(WholeGraphSearch.pays(128, 1000, 1, 1000)).isFalse();
+        assertThat(WholeGraphSearch.pays(128, 1000, 0.01, 1)).isFalse();
+    }
+
+    private static volatile double recordedLookupsLeft;
+
+    public static void recordLookupsLeft(double lookupsLeft)
+    {
+        recordedLookupsLeft = lookupsLeft;
+    }
+
+    private static volatile double recordedSelectivity;
+
+    public static void recordSelectivity(double selectivity)
+    {
+        recordedSelectivity = selectivity;
+    }
+
+    private static int partition(PrimaryKey key)
+    {
+        return Int32Type.instance.compose(key.partitionKey().getKey());
+    }
+
+    private static int firstPartition(OrderingCollector collector) throws Exception
+    {
+        try (CloseableIterator<PrimaryKeyWithSortKey> iterator = collector.orderResults())
+        {
+            return partition(iterator.next().primaryKey());
+        }
+    }
+
 }

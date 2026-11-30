@@ -1038,7 +1038,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /**
      * Sorts the keys from the given source iterator by passing them, in batches of {@link #KEYS_PER_BATCH}, to a
      * collector of every sstable segment and memtable index of the ordering column, which keeps what it needs to order
-     * the keys that it has.
+     * the keys that it has. Unless the query asks for filter-then-sort, a collector of a query over the whole ring may
+     * stop taking keys and search its whole graph, leaving the rows that don't match the keys to the post-filter.
      */
     private CloseableIterator<PrimaryKeyWithSortKey> collectTopKRows(KeyRangeIterator source, int softLimit)
     {
@@ -1047,24 +1048,32 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         try
         {
             QueryView view = getQueryView(orderer.context);
+            boolean mayPostFilter = RangeUtil.coversFullRing(mergeRange)
+                                    && optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.FILTER_THEN_SORT
+                                    && !FORCE_FILTER_THEN_SORT;
             for (MemtableIndex index : view.memtableIndexes)
-                sources.add(new CollectorSource(null, index.collectResultsBy(queryContext, orderer, softLimit)));
+                sources.add(new CollectorSource(null, index.collectResultsBy(queryContext, orderer, mayPostFilter, softLimit)));
             long totalRows = view.getTotalSStableRows();
             for (SSTableIndex index : view.sstableIndexes)
-                for (OrderingCollector collector : index.collectResultsBy(queryContext, orderer, softLimit, totalRows))
+                for (OrderingCollector collector : index.collectResultsBy(queryContext, orderer, mayPostFilter, softLimit,
+                                                                          totalRows))
                     sources.add(new CollectorSource(index, collector));
 
             List<CollectorSource> remaining = new ArrayList<>(sources);
             List<PrimaryKey> batch = new ArrayList<>();
             long keys = forEachKeyInRange(source, key -> {
-                batch.add(key);
                 if (batch.size() < KEYS_PER_BATCH)
+                {
+                    batch.add(key);
                     return true;
-                addBatch(remaining, batch);
+                }
+                // a full batch is added with the key that follows it, which starts the next batch
+                addBatch(remaining, batch, key);
+                batch.add(key);
                 return !remaining.isEmpty();
             });
             if (!batch.isEmpty())
-                addBatch(remaining, batch);
+                addBatch(remaining, batch, null);
             Tracing.logAndTrace(logger, "SAI predicates produced {} keys", keys);
             if (keys == 0)
                 return CloseableIterator.emptyIterator();
@@ -1104,9 +1113,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Passes the batch of keys to the remaining collectors, drops those that can't take later keys, and clears it.
+     * Passes the batch of keys, and the key that follows it if any, to the remaining collectors, drops those that
+     * don't take later keys, and clears it.
      */
-    private static void addBatch(List<CollectorSource> remaining, List<PrimaryKey> batch)
+    private static void addBatch(List<CollectorSource> remaining, List<PrimaryKey> batch, @Nullable PrimaryKey nextKey)
     {
         for (int i = remaining.size() - 1; i >= 0; i--)
         {
@@ -1114,7 +1124,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             boolean takesLaterKeys;
             try
             {
-                takesLaterKeys = collectorSource.collector.add(batch);
+                takesLaterKeys = collectorSource.collector.add(batch, nextKey);
             }
             catch (Throwable t)
             {

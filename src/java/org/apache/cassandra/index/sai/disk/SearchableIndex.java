@@ -90,6 +90,7 @@ public interface SearchableIndex extends Closeable
 
     List<OrderingCollector> collectResultsBy(QueryContext context,
                                              Orderer orderer,
+                                             boolean mayPostFilter,
                                              int limit,
                                              long totalRows);
 

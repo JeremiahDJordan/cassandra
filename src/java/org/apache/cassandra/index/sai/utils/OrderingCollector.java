@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.io.IOException;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.CloseableIterator;
 
@@ -31,10 +32,11 @@ public interface OrderingCollector
      * Adds the next keys, in primary key order and greater than the keys added before. Keys that aren't in the index
      * are ignored.
      *
-     * @return false if the index holds no key greater than these when they are added, so the following keys don't
-     * need to be added
+     * @param nextKey the key that follows these keys, or null if there is none
+     * @return false if the following keys don't need to be added: the index holds no key greater than these, or the
+     * collector stops taking keys to search the whole index instead (see {@link #orderResults()})
      */
-    boolean add(List<PrimaryKey> keys);
+    boolean add(List<PrimaryKey> keys, @Nullable PrimaryKey nextKey);
 
     /**
      * Whether any of the added keys was in the key range of the index.
@@ -42,7 +44,8 @@ public interface OrderingCollector
     boolean hasKeys();
 
     /**
-     * Returns the added keys that are in the index, in score order.
+     * Returns the added keys that are in the index, in score order. If the collector stopped taking keys to search the
+     * whole index, it returns rows of the index that weren't added, which the query has to post-filter.
      */
     CloseableIterator<PrimaryKeyWithSortKey> orderResults() throws IOException;
 }

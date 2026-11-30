@@ -51,6 +51,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
@@ -306,16 +307,21 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     }
 
     @Override
-    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, boolean mayPostFilter, int limit)
     {
         assert orderer.isANN() : "Only ANN is supported for vector search, received " + orderer;
-        return new ResultsCollector(context, orderer, limit);
+        return new ResultsCollector(context, orderer, mayPostFilter, limit);
     }
 
     /**
      * Computes the added keys that exist in the current memtable and their corresponding graph ordinals. Keeps the
      * keys and a hash set of the ordinals while there are few enough of them to score by brute force, and then only
      * a bitset of the ordinals.
+     * <p>
+     * If allowed, it stops taking keys once they match so many rows that searching the whole graph costs less than
+     * mapping the remaining keys (see {@link WholeGraphSearch}), as the sstable collector does. Memtable rows have no
+     * row ids, so the share of the memtable that the keys cover is taken from their tokens, for partitioners that
+     * spread keys over the token space.
      */
     private class ResultsCollector implements OrderingCollector
     {
@@ -323,6 +329,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
         private final QueryContext context;
         private final Orderer orderer;
+        private final boolean mayPostFilter;
         private final int limit;
         private final int rerankK;
         private final boolean isStatic;
@@ -332,18 +339,24 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         private Set<PrimaryKey> keysInGraph = new HashSet<>();
         private long keysAdded;
         private long keysInRange;
+        private int matchingPartitions;
+        private Token lastMatchingToken;
+        // the share of the memtable's vectors matched by the keys, once the collector stops taking keys to search the
+        // whole graph
+        private double wholeGraphSelectivity;
 
-        private ResultsCollector(QueryContext context, Orderer orderer, int limit)
+        private ResultsCollector(QueryContext context, Orderer orderer, boolean mayPostFilter, int limit)
         {
             this.context = context;
             this.orderer = orderer;
+            this.mayPostFilter = mayPostFilter;
             this.limit = limit;
             this.rerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
             this.isStatic = indexContext.getDefinition().isStatic();
         }
 
         @Override
-        public boolean add(List<PrimaryKey> keys)
+        public boolean add(List<PrimaryKey> keys, @Nullable PrimaryKey nextKey)
         {
             keysAdded += keys.size();
             PrimaryKey min = minimumKey;
@@ -371,6 +384,13 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
                     // might happen if the vector and/or its postings have been removed in the meantime between getting the
                     // vector and getting the ordinal (graph#vectorForKey and graph#getOrdinal are not synchronized)
                     continue;
+                if (mayPostFilter
+                    && WholeGraphSearch.countsPartitions(matchingPartitions)
+                    && !k.token().equals(lastMatchingToken))
+                {
+                    matchingPartitions++;
+                    lastMatchingToken = k.token();
+                }
                 if (keysInGraph == null)
                 {
                     if (!ordinalBits.getAndSet(i))
@@ -392,7 +412,39 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
                     }
                 }
             }
+            // keys still to come; a next key past the memtable's last key leaves none for it, so it doesn't pay
+            if (mayPostFilter && !memtableKeys.isEmpty() && nextKey != null && maybeSearchWholeGraph(min, max, nextKey))
+                return false;
             return keys.get(keys.size() - 1).compareTo(max) < 0;
+        }
+
+        /**
+         * Stops taking keys if the keys still to come cost more to map than the extra rows a search of the whole graph
+         * reads. The keys added cover the memtable up to the next key.
+         *
+         * @return whether it stops
+         */
+        private boolean maybeSearchWholeGraph(PrimaryKey min, PrimaryKey max, PrimaryKey nextKey)
+        {
+            Token first = min.token();
+            if (!indexContext.getPartitioner().splitter().isPresent()
+                || first.equals(max.token())
+                || first.equals(nextKey.token()))
+                return false;
+            double covered = first.size(nextKey.token()) / first.size(max.token());
+            double selectivity = min(1, numOrdinals / (covered * graph.size()));
+            // every key is looked up in the memtable
+            double keysLeft = keysInRange * (1 - covered) / covered;
+            if (!WholeGraphSearch.pays(matchingPartitions, keysLeft, selectivity, limit))
+                return false;
+
+            Tracing.logAndTrace(logger, "{} of about {} memtable vectors match, so the rest of the memtable is searched with a post-filter",
+                                numOrdinals, (long) (covered * graph.size()));
+            wholeGraphSelectivity = selectivity;
+            keysInGraph = null;
+            relevantOrdinals = null;
+            ordinalBits = null;
+            return true;
         }
 
         @Override
@@ -406,6 +458,15 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         {
             if (keysInRange == 0)
                 return CloseableIterator.emptyIterator();
+            if (wholeGraphSelectivity > 0)
+            {
+                int searchLimit = WholeGraphSearch.searchLimit(orderer, limit, wholeGraphSelectivity, graph.size());
+                int searchRerankK = orderer.rerankKFor(searchLimit, VectorCompression.NO_COMPRESSION);
+                context.checkpoint();
+                var nodeScoreIterator = graph.search(context, orderer.getVectorTerm(), searchLimit, searchRerankK, 0,
+                                                     orderer.usePruning(), Bits.ALL);
+                return new NodeScoreToScoredPrimaryKeyIterator(nodeScoreIterator);
+            }
             int maxBruteForceRows = maxBruteForceRows(rerankK, numOrdinals, graph.size());
             Tracing.logAndTrace(logger, "{} rows relevant to current memtable out of {} produced by SAI; max brute force rows is {} for memtable index with {} nodes, rerankK {}",
                                 numOrdinals, keysAdded, maxBruteForceRows, graph.size(), rerankK);

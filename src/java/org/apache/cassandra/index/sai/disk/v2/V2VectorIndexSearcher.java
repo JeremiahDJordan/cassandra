@@ -23,6 +23,7 @@ import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
@@ -43,6 +44,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -59,6 +61,7 @@ import org.apache.cassandra.index.sai.disk.vector.NodeQueueRowIdIterator;
 import org.apache.cassandra.index.sai.disk.vector.OrdinalsView;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.disk.vector.WholeGraphSearch;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -506,15 +509,24 @@ public class V2VectorIndexSearcher extends IndexSearcher
     }
 
     @Override
-    public OrderingCollector collectResultsBy(SSTableReader reader, QueryContext context, Orderer orderer, int limit)
+    public OrderingCollector collectResultsBy(SSTableReader reader,
+                                              QueryContext context,
+                                              Orderer orderer,
+                                              boolean mayPostFilter,
+                                              int limit)
     {
-        return new ResultsCollector(context, orderer, limit);
+        return new ResultsCollector(context, orderer, mayPostFilter, limit);
     }
 
     /**
      * Converts the added PKs to segment row ids and maps them to ordinals, skipping any that don't exist in this
      * segment. Keeps the (row id, ordinal) pairs while there are few enough of them to score by brute force, and then
      * only the ordinals to search the graph with.
+     * <p>
+     * If allowed, it stops taking keys once they match so many rows of the segment that searching the whole graph, and
+     * leaving the rows that don't match to the post-filter of the query, costs less than mapping the remaining keys
+     * (see {@link WholeGraphSearch}). The rows found then can differ from the closest matching rows, as with any
+     * post-filtered search.
      */
     private class ResultsCollector implements OrderingCollector
     {
@@ -523,6 +535,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
         private final QueryContext context;
         private final Orderer orderer;
+        private final boolean mayPostFilter;
         private final int limit;
         private final int rerankK;
 
@@ -543,11 +556,20 @@ public class V2VectorIndexSearcher extends IndexSearcher
         private final QuickSlidingWindowReservoir comparisonsSavedByBsearch = new QuickSlidingWindowReservoir(10);
         private boolean preferSeqScanToBsearch = false;
         private boolean exhausted;
+        // the keys of this sstable, which are mapped without a lookup
+        private long ownKeys;
+        private int matchingPartitions;
+        // the last row of the partition last counted in matchingPartitions
+        private long matchingPartitionLastRowId = -1;
+        // the share of the segment's rows matched by the keys, once the collector stops taking keys to search the
+        // whole graph
+        private double wholeGraphSelectivity;
 
-        private ResultsCollector(QueryContext context, Orderer orderer, int limit)
+        private ResultsCollector(QueryContext context, Orderer orderer, boolean mayPostFilter, int limit)
         {
             this.context = context;
             this.orderer = orderer;
+            this.mayPostFilter = mayPostFilter;
             this.limit = limit;
             this.rerankK = orderer.rerankKFor(limit, graph.getCompression());
         }
@@ -558,7 +580,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         }
 
         @Override
-        public boolean add(List<PrimaryKey> keys)
+        public boolean add(List<PrimaryKey> keys, @Nullable PrimaryKey nextKey)
         {
             if (exhausted)
                 return false;
@@ -572,13 +594,33 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     segmentOrdinalPairs = new SegmentRowIdOrdinalPairs(min(INITIAL_CAPACITY, segmentRows()));
                 }
                 keysInRange += segmentKeys.size();
+                // the row of the next key, if keys for this segment are still to come
+                long nextRowId = -1;
                 openReaders();
                 try
                 {
+                    if (mayPostFilter)
+                    {
+                        for (PrimaryKey key : segmentKeys)
+                        {
+                            if (key instanceof PrimaryKeyWithSource
+                                && ((PrimaryKeyWithSource) key).getSourceSstableId().equals(primaryKeyMap.getSSTableId()))
+                                ownKeys++;
+                        }
+                    }
                     flatmapPrimaryKeysToBitsAndRows(segmentKeys);
                     // the ceiling is kept for the next keys, which may be added after the readers are closed
                     if (ceilingPrimaryKey != null)
                         ceilingPrimaryKey = ceilingPrimaryKey.loadDeferred();
+                    if (mayPostFilter
+                        && !exhausted
+                        && !WholeGraphSearch.countsPartitions(matchingPartitions)
+                        && nextKey != null
+                        && nextKey.compareTo(metadata.maxKey) <= 0)
+                    {
+                        long rowId = primaryKeyMap.exactRowIdOrInvertedCeiling(nextKey);
+                        nextRowId = rowId >= 0 ? rowId : ~rowId;
+                    }
                 }
                 catch (IOException e)
                 {
@@ -588,10 +630,36 @@ public class V2VectorIndexSearcher extends IndexSearcher
                 {
                     closeReaders();
                 }
+                if (nextRowId >= 0)
+                    maybeSearchWholeGraph(nextRowId);
             }
             if (keys.get(keys.size() - 1).compareTo(metadata.maxKey) >= 0)
                 exhausted = true;
             return !exhausted;
+        }
+
+        /**
+         * Stops taking keys if the keys still to come for the rest of the segment cost more to map than the extra rows
+         * a search of the whole graph reads. The keys added cover the rows before the next key.
+         */
+        private void maybeSearchWholeGraph(long nextRowId)
+        {
+            long rowsCovered = nextRowId - metadata.minSSTableRowId;
+            long rowsLeft = segmentRows() - rowsCovered;
+            if (rowsCovered <= 0 || rowsLeft <= 0)
+                return;
+            double selectivity = (double) numRows / rowsCovered;
+            double keysLeft = (double) keysInRange * rowsLeft / rowsCovered;
+            double lookupsLeft = keysLeft * (keysInRange - ownKeys) / keysInRange;
+            if (!WholeGraphSearch.pays(matchingPartitions, lookupsLeft, selectivity, limit))
+                return;
+
+            Tracing.logAndTrace(logger, "{} of {} rows mapped match, so the remaining {} rows are searched with a post-filter",
+                                numRows, rowsCovered, rowsLeft);
+            wholeGraphSelectivity = selectivity;
+            segmentOrdinalPairs = null;
+            bits = null;
+            exhausted = true;
         }
 
         private void openReaders()
@@ -708,8 +776,21 @@ public class V2VectorIndexSearcher extends IndexSearcher
                 lastSegmentRowId = segmentRowId;
                 int ordinal = ordinalsView.getOrdinalForRowId(segmentRowId);
                 if (ordinal >= 0)
+                {
                     add(segmentRowId, ordinal);
+                    if (mayPostFilter && WholeGraphSearch.countsPartitions(matchingPartitions))
+                        countPartition(sstableRowId);
+                }
             }
+        }
+
+        private void countPartition(long sstableRowId)
+        {
+            if (sstableRowId <= matchingPartitionLastRowId)
+                return;
+            matchingPartitions++;
+            Token token = primaryKeyMap.primaryKeyFromRowId(sstableRowId).token();
+            matchingPartitionLastRowId = primaryKeyMap.floor(keyFactory.createTokenOnly(token));
         }
 
         private void add(int segmentRowId, int ordinal)
@@ -746,6 +827,8 @@ public class V2VectorIndexSearcher extends IndexSearcher
         {
             if (keysInRange == 0)
                 return CloseableIterator.emptyIterator();
+            if (wholeGraphSelectivity > 0)
+                return searchWholeGraph(orderer.getVectorTerm());
             final CostEstimate cost = estimateCost(rerankK, numRows);
             Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
                                 numRows, keysInRange, graph.size(), limit, cost);
@@ -772,6 +855,16 @@ public class V2VectorIndexSearcher extends IndexSearcher
             // ask the index to perform a search limited to the bits we created
             context.checkpoint();
             var results = graph.search(queryVector, limit, rerankK, 0, orderer.usePruning(), bits, context, cost::updateStatistics);
+            return toMetaSortedIterator(results, context);
+        }
+
+        private CloseableIterator<PrimaryKeyWithSortKey> searchWholeGraph(VectorFloat<?> queryVector) throws IOException
+        {
+            int searchLimit = WholeGraphSearch.searchLimit(orderer, limit, wholeGraphSelectivity, graph.size());
+            int searchRerankK = orderer.rerankKFor(searchLimit, graph.getCompression());
+            context.checkpoint();
+            var results = graph.search(queryVector, searchLimit, searchRerankK, 0, orderer.usePruning(), Bits.ALL, context,
+                                       visited -> {});
             return toMetaSortedIterator(results, context);
         }
 
