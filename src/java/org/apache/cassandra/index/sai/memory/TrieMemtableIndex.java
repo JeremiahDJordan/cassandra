@@ -237,7 +237,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         if (oldRemaining == 0 && newRemaining == 0)
             return;
 
-        if (oldRemaining == newRemaining && validator.compare(oldValue, newValue) == 0)
+        // equal bytes, because values the type compares as equal, such as NaNs, can have different index terms
+        if (oldRemaining == newRemaining && oldValue.equals(newValue))
             return;
 
         RequestSensors sensors = requestTracker.get();

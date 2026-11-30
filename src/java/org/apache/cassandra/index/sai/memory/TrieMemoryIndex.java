@@ -182,6 +182,9 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer onHeapAllocationsTracker,
                                     LongConsumer offHeapAllocationsTracker)
     {
+        // a value with the same term as the old one, such as decimals 1.0 and 1.000, leaves the index as it is
+        if (!analyzerTransformsValue && hasSameTerm(oldValue, newValue))
+            return;
         final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
         try
         {
@@ -207,6 +210,14 @@ public class TrieMemoryIndex extends MemoryIndex
             primaryKeysAccumulator.setSeenPrimaryKeys(null);
             primaryKeysRemover.setSeenPrimaryKeys(null);
         }
+    }
+
+    private boolean hasSameTerm(ByteBuffer oldValue, ByteBuffer newValue)
+    {
+        if (oldValue == null || !oldValue.hasRemaining() || newValue == null || !newValue.hasRemaining())
+            return false;
+        AbstractType<?> validator = indexContext.getValidator();
+        return TypeUtil.asIndexBytes(oldValue, validator).equals(TypeUtil.asIndexBytes(newValue, validator));
     }
 
     public synchronized void update(DecoratedKey key,
