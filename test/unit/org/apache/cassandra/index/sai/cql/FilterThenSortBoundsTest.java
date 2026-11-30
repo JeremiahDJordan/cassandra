@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.cql;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
@@ -53,6 +54,7 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.AbstractSSTableIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -70,6 +72,7 @@ public class FilterThenSortBoundsTest extends SAITester
     private static final int LIMIT = 10;
     private static final String FILTER_THEN_SORT = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
     private static final String SORT_THEN_FILTER = " WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}";
+    private static final String ORDERING_RANGE_KEYS = StorageAttachedIndexSearcher.class.getName() + "$OrderingRangeKeys";
 
     private static volatile boolean deadlinePassed;
 
@@ -289,6 +292,276 @@ public class FilterThenSortBoundsTest extends SAITester
         }
     }
 
+    /**
+     * Five partitions of 1000 rows and 200 partitions of 10 rows over three sstables, an sstable of overwritten values
+     * and the memtable, with deleted and no longer matching rows. {@code val = 0} matches the even rows, {@code o}
+     * has five rows per value in an order unrelated to the primary key and some empty values, {@code d} and {@code f}
+     * have negative values and NaNs with and without the sign bit, {@code seq} decreases with the clustering key, and
+     * more than ten matching rows tie for the first value of {@code o} in each direction.
+     */
+    @Test
+    public void testOrderingRangeResults() throws Throwable
+    {
+        int rows = 7000;
+        // u and t hold uuids and time uuids in the order of uo, the value of o before it is made empty
+        int[] pk = new int[rows], ck = new int[rows], val = new int[rows], o = new int[rows], seq = new int[rows], uo = new int[rows];
+        double[] d = new double[rows];
+        float[] f = new float[rows];
+        boolean[] deleted = new boolean[rows], noO = new boolean[rows];
+        createTable("CREATE TABLE %s (pk int, ck int, val int, o int, d double, f float, seq int, u uuid, t timeuuid, PRIMARY KEY (pk, ck))");
+        for (String column : new String[]{ "ck", "val", "o", "d", "f", "seq", "u", "t" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
+        disableCompaction();
+        for (int i = 0; i < rows; i++)
+        {
+            pk[i] = i < 5000 ? i / 1000 : 10 + (i - 5000) / 10;
+            ck[i] = i < 5000 ? i % 1000 : (i - 5000) % 10;
+            val[i] = i % 2;
+            o[i] = (int) (i * 2654435761L % 1400);
+            d[i] = (i * 40503L % 2000 - 1000) / 4.0;
+            f[i] = (float) d[i];
+            seq[i] = -ck[i];
+            uo[i] = o[i];
+            execute("INSERT INTO %s (pk, ck, val, o, d, f, seq, u, t) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    pk[i], ck[i], val[i], o[i], d[i], f[i], seq[i], uuid(uo[i]), timeUuid(uo[i]));
+            if (i == 2333 || i == 4666)
+                flush();
+        }
+        flush();
+        for (int i = 0; i < rows; i += 13)
+        {
+            o[i] = (o[i] + 700) % 1400;
+            d[i] = -d[i];
+            f[i] = -f[i];
+            uo[i] = o[i];
+            execute("UPDATE %s SET o = ?, d = ?, f = ?, u = ?, t = ? WHERE pk = ? AND ck = ?", o[i], d[i], f[i], uuid(uo[i]), timeUuid(uo[i]), pk[i], ck[i]);
+        }
+        setNaNs(997, d, f, pk, ck);
+        flush();
+        for (int i = 0; i < rows; i++)
+        {
+            if (i % 17 == 0 || pk[i] == 3 || (pk[i] == 1 && ck[i] >= 100 && ck[i] < 300))
+                deleted[i] = true;
+            else if (i % 19 == 0)
+                val[i] = 1;
+            else if (i % 23 == 0)
+                o[i] = o[i] / 2;
+            else if (i % 151 == 2)
+                o[i] = -3;
+            else if (i % 151 == 4)
+                o[i] = 2000;
+            else if (i % 29 == 3)
+                noO[i] = true;
+            else
+                continue;
+            execute("UPDATE %s SET val = ?, o = " + (noO[i] ? "blobAsInt(0x)" : String.valueOf(o[i])) + " WHERE pk = ? AND ck = ?", val[i], pk[i], ck[i]);
+            if (!noO[i])
+            {
+                uo[i] = o[i];
+                execute("UPDATE %s SET u = ?, t = ? WHERE pk = ? AND ck = ?", uuid(uo[i]), timeUuid(uo[i]), pk[i], ck[i]);
+            }
+        }
+        setNaNs(991, d, f, pk, ck);
+        for (int i = 0; i < rows; i += 17)
+            execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk[i], ck[i]);
+        execute("DELETE FROM %s WHERE pk = 3");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck >= 100 AND ck < 300");
+
+        long minToken = Math.min(tokenOf(0), tokenOf(4));
+        long maxToken = Math.max(tokenOf(0), tokenOf(4));
+        Object[][] restrictions = {
+            { "", (IntPredicate) i -> true },
+            { "pk = 0 AND ", (IntPredicate) i -> pk[i] == 0 },
+            { "pk = 1 AND ck < 800 AND ", (IntPredicate) i -> pk[i] == 1 && ck[i] < 800 },
+            { String.format("token(pk) > %d AND token(pk) <= %d AND ", minToken, maxToken),
+              (IntPredicate) i -> tokenOf(pk[i]) > minToken && tokenOf(pk[i]) <= maxToken }
+        };
+        // the rows are selected in the order of the index terms and returned in the order of the type, which differ
+        // for NaNs; empty values aren't ordered
+        Object[][] orderings = {
+            { "o", (Function<Integer, Comparable<?>>) i -> o[i], (Function<Integer, Comparable<?>>) i -> o[i], (IntPredicate) i -> !noO[i] },
+            { "d", (Function<Integer, Comparable<?>>) i -> indexOrder(d[i]), (Function<Integer, Comparable<?>>) i -> d[i], (IntPredicate) i -> true },
+            { "f", (Function<Integer, Comparable<?>>) i -> indexOrder(f[i]), (Function<Integer, Comparable<?>>) i -> f[i], (IntPredicate) i -> true },
+            { "seq", (Function<Integer, Comparable<?>>) i -> seq[i], (Function<Integer, Comparable<?>>) i -> seq[i], (IntPredicate) i -> true },
+            { "u", (Function<Integer, Comparable<?>>) i -> uo[i], (Function<Integer, Comparable<?>>) i -> uo[i], (IntPredicate) i -> true },
+            { "t", (Function<Integer, Comparable<?>>) i -> uo[i], (Function<Integer, Comparable<?>>) i -> uo[i], (IntPredicate) i -> true }
+        };
+        Injections.Counter builds = orderingRangeBuilds();
+        Injection tryRange = rangePaysToTry();
+        Injection keepRange = rangeDoesNotPay(false);
+        Injection dropRange = rangeDoesNotPay(true);
+        Injections.inject(tryRange, keepRange, dropRange);
+        for (Object[] restriction : restrictions)
+        {
+            IntPredicate selected = (IntPredicate) restriction[1];
+            for (Object[] ordering : orderings)
+            {
+                IntPredicate hasValue = (IntPredicate) ordering[3];
+                for (boolean ascending : new boolean[]{ true, false })
+                {
+                    Comparator<Integer> selection = order(ordering[1], ascending, pk, ck);
+                    Comparator<Integer> returned = order(ordering[2], ascending, pk, ck);
+                    for (int limit : new int[]{ 10, 100 })
+                    {
+                        String query = "SELECT pk, ck FROM %s WHERE " + restriction[0] + "val = 0 ORDER BY " + ordering[0] +
+                                       (ascending ? " ASC" : " DESC") + " LIMIT " + limit + FILTER_THEN_SORT;
+                        Object[][] expected = IntStream.range(0, rows)
+                                                       .filter(i -> !deleted[i] && val[i] == 0 && selected.test(i) && hasValue.test(i))
+                                                       .boxed()
+                                                       .sorted(selection)
+                                                       .limit(limit)
+                                                       .sorted(returned)
+                                                       .map(i -> row(pk[i], ck[i]))
+                                                       .toArray(Object[][]::new);
+                        // with ranges tried at every check and kept, or dropped at their first check
+                        for (Injection rule : new Injection[]{ keepRange, dropRange })
+                        {
+                            for (Injection injection : new Injection[]{ keepRange, dropRange })
+                                injection.disable();
+                            rule.enable();
+                            builds.reset();
+                            assertRows(execute(query), expected);
+                            // a uuid index only supports equality, so it gives no range
+                            if (!ordering[0].equals("u"))
+                                assertThat(builds.get()).as(query).isPositive();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Sets a NaN with the sign bit in {@code d} and {@code f} of the rows whose number leaves the remainder 5 by the
+     * divisor, and one without it where it leaves 6.
+     */
+    private void setNaNs(int divisor, double[] d, float[] f, int[] pk, int[] ck)
+    {
+        for (int i = 0; i < d.length; i++)
+        {
+            if (i % divisor != 5 && i % divisor != 6)
+                continue;
+            boolean signBit = i % divisor == 5;
+            d[i] = Double.longBitsToDouble(signBit ? 0xfff8000000000000L : 0x7ff8000000000000L);
+            f[i] = Float.intBitsToFloat(signBit ? 0xffc00000 : 0x7fc00000);
+            execute(String.format("UPDATE %%s SET d = blobAsDouble(0x%016x), f = blobAsFloat(0x%08x) WHERE pk = ? AND ck = ?",
+                                  Double.doubleToRawLongBits(d[i]), Float.floatToRawIntBits(f[i])), pk[i], ck[i]);
+        }
+    }
+
+    /** The order of the index terms of a double: by its bits, with those of negative values reversed. */
+    private static long indexOrder(double value)
+    {
+        long bits = Double.doubleToRawLongBits(value);
+        return bits < 0 ? bits ^ Long.MAX_VALUE : bits;
+    }
+
+    private static int indexOrder(float value)
+    {
+        int bits = Float.floatToRawIntBits(value);
+        return bits < 0 ? bits ^ Integer.MAX_VALUE : bits;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Comparator<Integer> order(Object value, boolean ascending, int[] pk, int[] ck)
+    {
+        Comparator<Integer> byValue = Comparator.comparing((Function<Integer, Comparable<Object>>) value);
+        return (ascending ? byValue : byValue.reversed()).thenComparing(i -> tokenOf(pk[i])).thenComparing(i -> ck[i]);
+    }
+
+    @Test
+    public void testOrderingRangeBuiltAndDropped() throws Throwable
+    {
+        Injections.Counter builds = orderingRangeBuilds();
+        Injections.Counter drops = Injections.newCounter("ordering_range_drops")
+                                             .add(newInvokePoint().onClass(ORDERING_RANGE_KEYS).onMethod("dropRange"))
+                                             .build();
+        Injections.inject(drops);
+
+        // every row matches and the ordering values are unrelated to the key, so the range removes most keys
+        int[] o = insertUnrelatedOrderingValues(20000);
+        String query = "SELECT pk, ck FROM %s WHERE val = 0 ORDER BY o LIMIT 100" + FILTER_THEN_SORT;
+        Object[][] expected = IntStream.range(0, o.length).boxed().sorted(Comparator.comparing(i -> o[i])).limit(100)
+                                       .map(i -> row(i / 100, i % 100)).toArray(Object[][]::new);
+        assertRows(execute(query), expected);
+        assertThat(builds.get()).isPositive();
+
+        // the same rows with the range dropped at its first check
+        Injections.inject(rangeDoesNotPay(true));
+        assertRows(execute(query), expected);
+        assertThat(drops.get()).isPositive();
+    }
+
+    private static UUID uuid(int value)
+    {
+        return new UUID(0x4000L, value + 10);
+    }
+
+    private static UUID timeUuid(int value)
+    {
+        return TimeUUID.atUnixMicrosWithLsbAsUUID((value + 10) * 1000L, 0);
+    }
+
+    /**
+     * Partitions of 100 rows, every row matching {@code val = 0}, and {@code o} unrelated to the primary key.
+     */
+    private int[] insertUnrelatedOrderingValues(int rows)
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val int, o int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        int[] o = new int[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            o[i] = (int) (i * 2654435761L % 1000000);
+            execute("INSERT INTO %s (pk, ck, val, o) VALUES (?, ?, 0, ?)", i / 100, i % 100, o[i]);
+        }
+        flush();
+        return o;
+    }
+
+    @Test
+    public void testOrderingRangeNotUsed() throws Throwable
+    {
+        Injections.Counter builds = orderingRangeBuilds();
+        Injections.inject(rangePaysToTry());
+        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY %s LIMIT " + LIMIT + FILTER_THEN_SORT;
+
+        // a text column
+        insertRows(true);
+        assertRows(execute(String.format(query, "%s", "str_val")), expectedRows(true));
+
+        // BM25
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, doc text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(doc) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, val, doc) VALUES (?, ?, ?)", i, i % 2, "apple" + " x".repeat(i % 100));
+        assertThat(execute(String.format(query, "%s", "doc BM25 OF 'apple'")).size()).isEqualTo(LIMIT);
+
+        // a table with a static column
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, val int, o int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, ck, s, val, o) VALUES (?, ?, ?, ?, ?)", i % 2, i, i, i % 4 / 2, 1000 - i);
+        flush();
+        assertRows(execute("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY o LIMIT " + LIMIT + FILTER_THEN_SORT),
+                   IntStream.range(0, 1000).map(i -> 999 - i).filter(i -> i % 4 < 2).limit(LIMIT).mapToObj(i -> row(i % 2, i)).toArray(Object[][]::new));
+
+        // an index that isn't row-aware
+        SAIUtil.setCurrentVersion(Version.AA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, o int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, val, o) VALUES (?, ?, ?)", i, i % 2, 1000 - i);
+        flush();
+        assertRows(execute(String.format(query, "%s", "o")), IntStream.range(0, LIMIT).mapToObj(i -> row(998 - 2 * i)).toArray(Object[][]::new));
+
+        assertThat(builds.get()).isZero();
+    }
+
     @Test
     public void testEmptyOrderingValuesAreNotOrdered()
     {
@@ -304,6 +577,31 @@ public class FilterThenSortBoundsTest extends SAITester
 
         for (String order : new String[]{ FILTER_THEN_SORT, SORT_THEN_FILTER })
             assertRows(execute("SELECT pk FROM %s WHERE val = 0 ORDER BY o ASC LIMIT 3" + order), row(1), row(2), row(3));
+    }
+
+    private static Injection rangePaysToTry()
+    {
+        return Injections.newCustom("range_pays_to_try")
+                         .add(newInvokePoint().onClass(ORDERING_RANGE_KEYS).onMethod("paysToTry"))
+                         .add(newActionBuilder().actions().doReturn(true))
+                         .build();
+    }
+
+    private static Injection rangeDoesNotPay(boolean doesNotPay)
+    {
+        return Injections.newCustom("range_does_not_pay_" + doesNotPay)
+                         .add(newInvokePoint().onClass(ORDERING_RANGE_KEYS).onMethod("doesNotPay"))
+                         .add(newActionBuilder().actions().doReturn(doesNotPay))
+                         .build();
+    }
+
+    private static Injections.Counter orderingRangeBuilds() throws Throwable
+    {
+        Injections.Counter builds = Injections.newCounter("ordering_range_builds")
+                                              .add(newInvokePoint().onClass(QueryController.class).onMethod("buildOrderingRangeIterator"))
+                                              .build();
+        Injections.inject(builds);
+        return builds;
     }
 
     @Test

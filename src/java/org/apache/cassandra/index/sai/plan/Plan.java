@@ -1523,10 +1523,34 @@ abstract public class Plan
 
         private KeysIterationCost estimateGlobalSortCost()
         {
-            return new KeysIterationCost(source.expectedKeys(),
-                                         source.fullCost() + source.expectedKeys() * hrs(ROW_COST),
-                                         source.expectedKeys() * SAI_KEY_COST);
+            double keys = source.expectedKeys();
+            double readCost = keys * hrs(ROW_COST);
+            if (factory.costEstimator.skipsByOrderingRange(ordering))
+                readCost = min(readCost, estimateOrderingRangeReadCost(keys));
+            return new KeysIterationCost(keys, source.fullCost() + readCost, keys * SAI_KEY_COST);
+        }
 
+        /**
+         * Returns the cost of reading the rows of the given number of WHERE keys when the keys whose ordering value
+         * can't beat the worst kept row are skipped by a range of the ordering index. With the ordering independent
+         * of the WHERE clause, after n keys the range holds about N x LIMIT / n of the N rows, so the rows read before
+         * the first range ({@link StorageAttachedIndexSearcher#orderingRangeFirstRows}) and about LIMIT x ln(keys)
+         * more are read, and the keys are intersected with the ranges in about
+         * 2 x (N x LIMIT / keys) x (1 + ln(keys^2 / (N x LIMIT))) skips. A range removes no keys if it holds more keys
+         * than the WHERE clause. Rows are counted as keys: with a post-filter above the sort, the first rows take more
+         * keys than this assumes.
+         */
+        private double estimateOrderingRangeReadCost(double keys)
+        {
+            double rows = factory.tableMetrics.rows;
+            double limit = max(1, access.expectedAccessCount(rows));
+            double rangeKeys = rows * limit / keys;
+            double firstRows = StorageAttachedIndexSearcher.orderingRangeFirstRows(keys, limit);
+            if (keys <= rangeKeys || firstRows >= keys)
+                return keys * hrs(ROW_COST);
+            double rowsRead = min(keys, firstRows + limit * Math.log(keys));
+            double skips = 2 * rangeKeys * (1 + Math.log(keys / rangeKeys));
+            return rowsRead * hrs(ROW_COST) + skips * hrs(ORDERING_RANGE_SKIP_COST);
         }
 
         @Nullable
@@ -2304,6 +2328,12 @@ abstract public class Plan
          * @return a value in [0.0, 1.0] representing the estimated fraction of matching rows
          */
         double estimateBM25Selectivity(Orderer ordering);
+
+        /**
+         * Returns whether a filter-then-sort with the given ordering reads the rows of the WHERE keys and skips those
+         * whose ordering value can't beat the worst kept row once the top-k is full.
+         */
+        boolean skipsByOrderingRange(Orderer ordering);
     }
 
     /**
@@ -2353,6 +2383,12 @@ abstract public class Plan
 
         /** Additional cost added to row fetch cost per each serialized byte of the row */
         public final static double ROW_BYTE_COST = 0.005;
+
+        /**
+         * Cost of a skip of the WHERE keys or of the range of the ordering index when a filter-then-sort intersects
+         * them, measured at 8 to 22 us against about 50 us for a row read. Affected by cache hit rate
+         */
+        public final static double ORDERING_RANGE_SKIP_COST = 20;
 
         /** Cost to perform BM25 scoring, per query term */
         public final static double BM25_SCORE_COST = 0.5;

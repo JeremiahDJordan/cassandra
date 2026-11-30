@@ -706,6 +706,29 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
+     * Creates an iterator over the keys of the ordering index whose value is on the given side of the bound, from the
+     * view of the ordering index the rows of a filter-then-sort query are read from.
+     */
+    KeyRangeIterator buildOrderingRangeIterator(Operator op, ByteBuffer bound)
+    {
+        Expression predicate = new Expression(orderer.context).add(op, bound);
+        return KeyRangeTermIterator.build(predicate, getQueryView(orderer.context), mergeRange, queryContext, false);
+    }
+
+    /**
+     * @return the memtable indexes' estimate of the keys of the ordering index whose value is on the given side of the
+     * bound, as for {@link #buildOrderingRangeIterator}
+     */
+    long estimateOrderingRangeMemtableKeys(Operator op, ByteBuffer bound)
+    {
+        Expression predicate = new Expression(orderer.context).add(op, bound);
+        long keys = 0;
+        for (MemtableIndex index : getQueryView(orderer.context).memtableIndexes)
+            keys += index.estimateMatchingRowsCount(predicate, mergeRange);
+        return keys;
+    }
+
+    /**
      * Creates a consistent view of indexes.
      * Invocations are memorized - multiple calls for the same context return the same view.
      * The views are kept for the lifetime of this {@code QueryController}.
@@ -1415,6 +1438,22 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
         }
         return cost;
+    }
+
+    /**
+     * Whether the WHERE keys of a filter-then-sort that reads rows can be intersected with a range of the ordering
+     * index: the index must support range queries on the column, which excludes BM25 and text, and hold each value
+     * under the key of its row, which excludes indexes that aren't row-aware and tables with static columns, whose
+     * static key compares equal to every row key of its partition.
+     */
+    @Override
+    public boolean skipsByOrderingRange(Orderer orderer)
+    {
+        return !orderer.isBM25()
+               && sortsRows()
+               && orderer.context.supports(orderer.isAscending() ? Operator.LT : Operator.GT)
+               && indexFeatureSet.isRowAware()
+               && !command.metadata().hasStaticColumns();
     }
 
     @Override

@@ -60,6 +60,21 @@ public class TopKSelectorTest
     }
 
     @Test
+    public void testLargestKept()
+    {
+        for (int num : List.of(10, 20, 5, 7))
+            selector.add(num);
+        assertNull(selector.largestKept());
+
+        selector.add(1);
+        assertEquals(Integer.valueOf(20), selector.largestKept());
+        selector.add(3);
+        assertEquals(Integer.valueOf(10), selector.largestKept());
+        selector.add(30);
+        assertEquals(Integer.valueOf(10), selector.largestKept());
+    }
+
+    @Test
     public void testTopKSmallerThanK()
     {
         List<Integer> data = List.of(10, 20, 5);

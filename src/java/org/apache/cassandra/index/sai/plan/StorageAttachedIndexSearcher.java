@@ -47,6 +47,7 @@ import org.slf4j.LoggerFactory;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.commons.lang3.tuple.Triple;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -103,6 +104,23 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     protected static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexSearcher.class);
 
     private static final int PARTITION_ROW_BATCH_SIZE = CassandraRelevantProperties.SAI_PARTITION_ROW_BATCH_SIZE.getInt();
+
+    /**
+     * The least rows a filter-then-sort reads before it tries a range of the ordering index, and the keys that must be
+     * left then for the first range to be built, see {@link OrderingRangeKeys}.
+     */
+    static final int ORDERING_RANGE_FIRST_ROWS = 256;
+    static final int ORDERING_RANGE_FIRST_KEYS_LEFT = OrderingRangeKeys.READS_PER_BUILD * OrderingRangeKeys.RANGE_STEPS_PER_CHECK;
+
+    /**
+     * Returns the rows a filter-then-sort of the given number of WHERE keys reads before its first range of the ordering
+     * index, or infinity if too few keys are left for one.
+     */
+    static double orderingRangeFirstRows(double keys, double limit)
+    {
+        double rows = Math.max(ORDERING_RANGE_FIRST_ROWS, 2 * limit);
+        return keys - rows > ORDERING_RANGE_FIRST_KEYS_LEFT ? rows : Double.POSITIVE_INFINITY;
+    }
 
     private final ReadCommand command;
     private final QueryController controller;
@@ -935,8 +953,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         int rowsRead = 0;
+        OrderingRangeKeys rangeKeys = controller.skipsByOrderingRange(orderer) ? new OrderingRangeKeys(keys, orderer, topK) : null;
         // The rows are kept by their ordering value, not by the LIMIT, so read whole batches.
-        try (ResultRetriever partitions = new ResultRetriever(keys, filterTree, PARTITION_ROW_BATCH_SIZE, view, executionController))
+        try (ResultRetriever partitions = new ResultRetriever(rangeKeys == null ? keys : rangeKeys, filterTree, PARTITION_ROW_BATCH_SIZE, view, executionController))
         {
             while (partitions.hasNext())
             {
@@ -953,12 +972,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                         if (partitionInfo == null)
                             partitionInfo = PartitionInfo.create(partition);
                         topK.add(Triple.of(partitionInfo, row, key));
+                        if (rangeKeys != null)
+                            rangeKeys.afterRow(rowsRead);
                     }
                 }
             }
         }
         logger.debug("SAI filter-then-sort read {} rows matching the WHERE clause", rowsRead);
         Tracing.trace("SAI filter-then-sort read {} rows matching the WHERE clause", rowsRead);
+        if (rangeKeys != null && rangeKeys.builds > 0)
+            Tracing.trace("SAI filter-then-sort built {} ranges of the ordering index and dropped {}", rangeKeys.builds, rangeKeys.drops);
 
         ColumnMetadata scoreColumn = orderer.isBM25() ? fetchedScoreColumn(column) : null;
         TreeMap<PartitionInfo, TreeSet<Unfiltered>> rowsByPartition = new TreeMap<>(Comparator.comparing(pi -> pi.key));
@@ -969,6 +992,259 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         return new InMemoryUnfilteredPartitionIterator(command, rowsByPartition);
+    }
+
+    /**
+     * The WHERE keys of {@link #selectTopRows}, intersected with a range of the ordering index once the top-k is
+     * full: a later row is kept only if its ordering value is better than that of the worst kept row. The range holds
+     * the key of every such row, because the index of the memtable or SSTable holding the live value has it, and
+     * stale entries only add keys whose rows are dropped by their live value. The bound is strict, because the keys
+     * arrive in primary key order and ties are broken by primary key.
+     */
+    private class OrderingRangeKeys extends KeyRangeIterator
+    {
+        private static final int READS_PER_BUILD = 32;
+        // a step of the range is a match or a skip of either iterator
+        private static final int RANGE_STEPS_PER_CHECK = 64;
+        // the source keys stepped through before skipping to the next key of the range
+        private static final int STEPS_BEFORE_SKIP = 4;
+
+        private final KeyRangeIterator source;
+        private final Operator operator;
+        private final TopKSelector<Triple<PartitionInfo, Row, Object>> topK;
+        private final int rowsPerRange;
+        private final boolean singlePartition = command.isSinglePartition();
+        private final long startNanos = Clock.Global.nanoTime();
+
+        @Nullable
+        private KeyRangeIterator range;
+        private ByteBuffer bound;
+        private long buildNanos;
+        private long rangeNanos;
+        private Triple<PartitionInfo, Row, Object> worst;
+        private long rowsNotKept;
+
+        // since the range was tried
+        private long stepNanos;
+        private long removedKeys;
+        private long sourceSkips;
+        private int rangeSteps;
+
+        private int rowsRead;
+        private long nextCheck;
+        private long backoff = 1;
+        private long sourceKeys;
+        private int builds;
+        private int drops;
+
+        OrderingRangeKeys(KeyRangeIterator source, Orderer orderer, TopKSelector<Triple<PartitionInfo, Row, Object>> topK)
+        {
+            super(source);
+            this.source = source;
+            this.operator = orderer.isAscending() ? Operator.LT : Operator.GT;
+            this.topK = topK;
+            this.rowsPerRange = Math.max(RANGE_STEPS_PER_CHECK, command.limits().count());
+            // a range bounded by the worst of the first LIMIT rows holds about every key
+            this.nextCheck = Math.max(ORDERING_RANGE_FIRST_ROWS, 2L * command.limits().count());
+        }
+
+        /**
+         * Tries or tightens the range after a row of the WHERE keys was read and offered to the top-k.
+         */
+        void afterRow(int rowsRead)
+        {
+            this.rowsRead = rowsRead;
+            // the worst kept row is replaced if, and only if, the row was kept
+            Triple<PartitionInfo, Row, Object> previousWorst = worst;
+            worst = topK.largestKept();
+            if (range != null && worst == previousWorst)
+                rowsNotKept++;
+            if (rowsRead < nextCheck || worst == null)
+                return;
+
+            ByteBuffer worstValue = (ByteBuffer) worst.getRight();
+            long now = Clock.Global.nanoTime();
+            if (range == null ? paysToTry(worstValue, now) : tightens(worstValue, now))
+                buildRange(worstValue, now);
+            else
+                nextCheck = rowsRead + rowsPerRange * (range == null ? backoff : 1);
+        }
+
+        /**
+         * Whether to build a range for a better bound, once the rows read through the range that the top-k didn't
+         * keep took as long to read as building it.
+         */
+        private boolean tightens(ByteBuffer worstValue, long nowNanos)
+        {
+            return !worstValue.equals(bound) && rowsNotKept * nanosPerRow(nowNanos) >= buildNanos;
+        }
+
+        /**
+         * Whether the rows left take {@link #READS_PER_BUILD} times longer to read than building a range, as long as
+         * the last one took, or as reading {@link #RANGE_STEPS_PER_CHECK} rows before the first, and the range holds no
+         * more memtable keys than there are keys left by the memtable indexes' estimate: the range of a memtable index
+         * is built and stepped through key by key. A range refused for its memtable keys counts as a dropped one for
+         * the next try.
+         */
+        private boolean paysToTry(ByteBuffer bound, long nowNanos)
+        {
+            double nanosPerRow = nanosPerRow(nowNanos);
+            double build = buildNanos > 0 ? buildNanos : RANGE_STEPS_PER_CHECK * nanosPerRow;
+            long keysLeft = keysLeft();
+            if (nanosPerRow * keysLeft <= READS_PER_BUILD * build)
+                return false;
+            if (controller.estimateOrderingRangeMemtableKeys(operator, bound) <= keysLeft)
+                return true;
+            backoff *= 8;
+            return false;
+        }
+
+        /**
+         * @return an upper bound on the WHERE keys left; the index counts the keys of every partition, so in a single
+         * partition no more keys are assumed to be left than were read
+         */
+        private long keysLeft()
+        {
+            long left = source.getMaxKeys() - sourceKeys;
+            return singlePartition ? Math.min(left, sourceKeys) : left;
+        }
+
+        /**
+         * @return the time spent reading a row, apart from the time spent building and stepping through ranges
+         */
+        private double nanosPerRow(long nowNanos)
+        {
+            return (double) (nowNanos - startNanos - rangeNanos) / rowsRead;
+        }
+
+        private void buildRange(ByteBuffer newBound, long nowNanos)
+        {
+            boolean tried = range == null;
+            FileUtils.closeQuietly(range);
+            range = null;
+            range = controller.buildOrderingRangeIterator(operator, newBound);
+            buildNanos = Clock.Global.nanoTime() - nowNanos;
+            rangeNanos += buildNanos;
+            bound = newBound;
+            rowsNotKept = 0;
+            builds++;
+            if (tried)
+            {
+                stepNanos = 0;
+                removedKeys = 0;
+                sourceSkips = 0;
+                rangeSteps = 0;
+            }
+            nextCheck = rowsRead + rowsPerRange;
+        }
+
+        /**
+         * Whether the range removed fewer keys than a quarter of its steps since it was tried, or stepping through it
+         * took longer than reading the rows of the keys it removed would. A skip of the source passes keys that aren't
+         * counted; they are estimated from the share of compared source keys that come before the range's key.
+         */
+        private boolean doesNotPay()
+        {
+            if (removedKeys * 4 < rangeSteps)
+                return true;
+            // every skip of the source is followed by another step, so at least half of the steps are not skips
+            double removed = removedKeys + (double) sourceSkips * removedKeys / (rangeSteps - sourceSkips);
+            return stepNanos > removed * nanosPerRow(Clock.Global.nanoTime());
+        }
+
+        private void dropRange()
+        {
+            FileUtils.closeQuietly(range);
+            range = null;
+            drops++;
+            backoff *= 8;
+            nextCheck = rowsRead + rowsPerRange * backoff;
+        }
+
+        @Override
+        protected PrimaryKey computeNext()
+        {
+            if (range == null)
+                return nextSourceKey();
+
+            long start = Clock.Global.nanoTime();
+            PrimaryKey key = nextInRange();
+            long nanos = Clock.Global.nanoTime() - start;
+            stepNanos += nanos;
+            rangeNanos += nanos;
+            if (range == null && key == null)
+                return nextSourceKey();
+            return key == null ? endOfData() : key;
+        }
+
+        /**
+         * @return the next source key in the range, or null if there is none or the range was dropped
+         */
+        private PrimaryKey nextInRange()
+        {
+            int steps = 0;
+            while (source.hasNext() && range.hasNext())
+            {
+                int cmp = source.peek().compareTo(range.peek());
+                if (cmp < 0 && steps++ < STEPS_BEFORE_SKIP)
+                {
+                    source.next();
+                    sourceKeys++;
+                    removedKeys++;
+                    continue;
+                }
+
+                PrimaryKey key = null;
+                if (cmp == 0)
+                {
+                    range.next();
+                    sourceKeys++;
+                    key = source.next();
+                }
+                else if (cmp < 0)
+                {
+                    source.skipTo(range.peek());
+                    removedKeys++;
+                    sourceSkips++;
+                }
+                else
+                {
+                    range.skipTo(source.peek());
+                }
+                steps = 0;
+                if (++rangeSteps % RANGE_STEPS_PER_CHECK == 0 && doesNotPay())
+                {
+                    dropRange();
+                    return key;
+                }
+                if (key != null)
+                    return key;
+            }
+            return null;
+        }
+
+        private PrimaryKey nextSourceKey()
+        {
+            if (!source.hasNext())
+                return endOfData();
+            sourceKeys++;
+            return source.next();
+        }
+
+        @Override
+        protected void performSkipTo(PrimaryKey nextKey)
+        {
+            source.skipTo(nextKey);
+            if (range != null)
+                range.skipTo(nextKey);
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(range);
+            FileUtils.closeQuietly(source);
+        }
     }
 
     /**

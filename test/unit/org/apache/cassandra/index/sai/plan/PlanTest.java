@@ -473,6 +473,51 @@ public class PlanTest
     }
 
     @Test
+    public void sortSkippingByOrderingRange()
+    {
+        Orderer orderer = Mockito.mock(Orderer.class);
+        Mockito.when(orderer.toString(Mockito.any())).thenReturn("ORDER BY o ASC");
+        Plan.Factory skipping = skippingFactory(table10M);
+        Plan.Factory reading = new Plan.Factory(KEYSPACE, table10M, new CostEstimator(table10M), IndexHints.NONE);
+
+        // no key is skipped below sqrt(LIMIT x rows) keys
+        assertEquals(sortedPlan(reading, orderer, 10_000).fullCost(), sortedPlan(skipping, orderer, 10_000).fullCost(), 0.01);
+        assertTrue(sortedPlan(skipping, orderer, 100_000).fullCost() < sortedPlan(reading, orderer, 100_000).fullCost() / 10);
+
+        assertTrue(sortedPlan(reading, orderer, 1_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+        assertTrue(sortedPlan(skipping, orderer, 1_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+        assertFalse(sortedPlan(reading, orderer, 15_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+        assertTrue(sortedPlan(skipping, orderer, 15_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+        assertFalse(sortedPlan(reading, orderer, 100_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+        assertFalse(sortedPlan(skipping, orderer, 100_000).optimize().contains(p -> p instanceof Plan.KeysSort));
+
+        // no range is built for fewer keys than the first rows and the keys that must be left after them
+        Plan.TableMetrics table = new Plan.TableMetrics(198_000, 7, 128, 1);
+        Plan.Factory skippingSmall = skippingFactory(table);
+        Plan.Factory readingSmall = new Plan.Factory(KEYSPACE, table, new CostEstimator(table), IndexHints.NONE);
+        assertEquals(sortedPlan(readingSmall, orderer, 1800).fullCost(), sortedPlan(skippingSmall, orderer, 1800).fullCost(), 0.01);
+        assertFalse(sortedPlan(skippingSmall, orderer, 1800).optimize().contains(p -> p instanceof Plan.KeysSort));
+    }
+
+    private static Plan.Factory skippingFactory(Plan.TableMetrics table)
+    {
+        return new Plan.Factory(KEYSPACE, table, new CostEstimator(table)
+        {
+            @Override
+            public boolean skipsByOrderingRange(Orderer ordering)
+            {
+                return true;
+            }
+        }, IndexHints.NONE);
+    }
+
+    private static Plan.RowsIteration sortedPlan(Plan.Factory factory, Orderer orderer, long keys)
+    {
+        Plan.KeysIteration sort = factory.sort(factory.indexScan(saiPred1, keys), orderer);
+        return factory.limit(factory.recheckFilter(rowFilter1, factory.fetch(sort)), 10);
+    }
+
+    @Test
     public void findNodeByType()
     {
         Plan.KeysIteration s1 = factory.indexScan(saiPred1, (long) (0.5 * factory.tableMetrics.rows));
@@ -1179,6 +1224,12 @@ public class PlanTest
         {
             // No index data available in tests; assume all rows match (no filtering effect).
             return 1.0;
+        }
+
+        @Override
+        public boolean skipsByOrderingRange(Orderer ordering)
+        {
+            return false;
         }
     }
 
