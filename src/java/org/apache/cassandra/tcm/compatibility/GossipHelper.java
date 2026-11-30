@@ -345,7 +345,7 @@ public class GossipHelper
 
     /**
      * reads state for the local host from system keyspaces and creates an EndpointState with the given generation,
-     * only to be used if we can't contact any peers during upgrade
+     * only to be used if we can't contact any peers during upgrade; a node without saved tokens gets no status
      */
     public static Map<InetAddressAndPort, EndpointState> storedEpstate(int generation)
     {
@@ -360,8 +360,11 @@ public class GossipHelper
                                         StorageService.instance.valueFactory.hostId(hostId));
         }
         Collection<Token> tokens = SystemKeyspace.getSavedTokens();
-        epstate.addApplicationState(STATUS_WITH_PORT, vf.normal(tokens));
-        epstate.addApplicationState(TOKENS, vf.tokens(tokens));
+        if (tokens != null && !tokens.isEmpty())
+        {
+            epstate.addApplicationState(STATUS_WITH_PORT, vf.normal(tokens));
+            epstate.addApplicationState(TOKENS, vf.tokens(tokens));
+        }
         epstate.addApplicationState(INTERNAL_ADDRESS_AND_PORT, vf.internalAddressAndPort(SystemKeyspace.getPreferredIP(FBUtilities.getLocalAddressAndPort())));
         epstate.addApplicationState(NATIVE_ADDRESS_AND_PORT, vf.nativeaddressAndPort(FBUtilities.getBroadcastNativeAddressAndPort()));
 
