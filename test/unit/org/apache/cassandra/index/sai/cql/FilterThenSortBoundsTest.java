@@ -1067,9 +1067,10 @@ public class FilterThenSortBoundsTest extends SAITester
                                                                     .onMethod("flatmapPrimaryKeysToBitsAndRows")
                                                                     .at("INVOKE PrimaryKeyMap.exactRowIdOrInvertedCeiling"));
 
+        // the keys are mapped with a timeout check every 1024 keys
         String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT;
         assertTimesOut(query);
-        assertThat(reads.get()).isEqualTo(1);
+        assertThat(reads.get()).isEqualTo(1024);
         for (String indexName : new String[]{ valIndex, vecIndex })
             for (SSTableIndex index : getIndexContext(indexName).getView())
                 assertThat(index.isReleased()).isFalse();
@@ -1184,12 +1185,13 @@ public class FilterThenSortBoundsTest extends SAITester
         createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
-        for (int ck = 0; ck < 200; ck++)
+        for (int ck = 0; ck < ROWS; ck++)
             execute("INSERT INTO %s (pk, ck, val, vec) VALUES (?, ?, ?, ?)", 0, ck, ck % 2, vector((float) ck, 1f));
         Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(CassandraOnHeapGraph.class).onMethod("vectorForKey"));
 
+        // the keys are mapped with a timeout check every 1024 keys
         assertTimesOut("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
-        assertThat(reads.get()).isEqualTo(1);
+        assertThat(reads.get()).isEqualTo(1024);
     }
 
     @Test

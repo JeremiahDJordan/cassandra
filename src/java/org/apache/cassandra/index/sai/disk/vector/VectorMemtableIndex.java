@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.GrowableBitSet;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -313,16 +314,21 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
     /**
      * Computes the added keys that exist in the current memtable and their corresponding graph ordinals. Keeps the
-     * keys while there are few enough of them to score by brute force, and then only the ordinals.
+     * keys and a hash set of the ordinals while there are few enough of them to score by brute force, and then only
+     * a bitset of the ordinals.
      */
     private class ResultsCollector implements OrderingCollector
     {
+        private static final int KEYS_PER_CHECKPOINT = 1024;
+
         private final QueryContext context;
         private final Orderer orderer;
         private final int limit;
         private final int rerankK;
         private final boolean isStatic;
-        private final IntHashSet relevantOrdinals = new IntHashSet();
+        private IntHashSet relevantOrdinals = new IntHashSet();
+        private GrowableBitSet ordinalBits;
+        private int numOrdinals;
         private Set<PrimaryKey> keysInGraph = new HashSet<>();
         private long keysAdded;
         private long keysInRange;
@@ -347,9 +353,11 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
             var memtableKeys = PrimaryKeyListUtil.getKeysInRange(keys, min, max);
             keysInRange += memtableKeys.size();
+            int keysMapped = 0;
             for (PrimaryKey k : memtableKeys)
             {
-                context.checkpoint();
+                if ((keysMapped++ & (KEYS_PER_CHECKPOINT - 1)) == 0)
+                    context.checkpoint();
                 // if the indexed column is static, we need to get the static row associated with the non-static row that
                 // might be referenced by the key
                 if (isStatic)
@@ -363,12 +371,25 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
                     // might happen if the vector and/or its postings have been removed in the meantime between getting the
                     // vector and getting the ordinal (graph#vectorForKey and graph#getOrdinal are not synchronized)
                     continue;
-                relevantOrdinals.add(i);
-                if (keysInGraph != null && keysInGraph.add(k))
+                if (keysInGraph == null)
+                {
+                    if (!ordinalBits.getAndSet(i))
+                        numOrdinals++;
+                    continue;
+                }
+                if (relevantOrdinals.add(i))
+                    numOrdinals++;
+                if (keysInGraph.add(k))
                 {
                     int size = keysInGraph.size();
-                    if ((size & (size - 1)) == 0 && size > maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size()))
+                    if ((size & (size - 1)) == 0 && size > maxBruteForceRows(rerankK, numOrdinals, graph.size()))
+                    {
                         keysInGraph = null;
+                        // ordinals are dense from 0, and the bitset grows for those added by concurrent writes
+                        ordinalBits = new GrowableBitSet(graph.size());
+                        relevantOrdinals.forEachInt(ordinalBits::set);
+                        relevantOrdinals = null;
+                    }
                 }
             }
             return keys.get(keys.size() - 1).compareTo(max) < 0;
@@ -385,9 +406,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         {
             if (keysInRange == 0)
                 return CloseableIterator.emptyIterator();
-            int maxBruteForceRows = maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size());
+            int maxBruteForceRows = maxBruteForceRows(rerankK, numOrdinals, graph.size());
             Tracing.logAndTrace(logger, "{} rows relevant to current memtable out of {} produced by SAI; max brute force rows is {} for memtable index with {} nodes, rerankK {}",
-                                relevantOrdinals.size(), keysAdded, maxBruteForceRows, graph.size(), rerankK);
+                                numOrdinals, keysAdded, maxBruteForceRows, graph.size(), rerankK);
 
             // convert the expression value to query vector
             var qv = orderer.getVectorTerm();
@@ -400,7 +421,8 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             }
             // indexed path
             context.checkpoint();
-            var nodeScoreIterator = graph.search(context, qv, limit, rerankK, 0, orderer.usePruning(), relevantOrdinals::contains);
+            Bits bits = ordinalBits != null ? ordinalBits : relevantOrdinals::contains;
+            var nodeScoreIterator = graph.search(context, qv, limit, rerankK, 0, orderer.usePruning(), bits);
             return new NodeScoreToScoredPrimaryKeyIterator(nodeScoreIterator);
         }
     }

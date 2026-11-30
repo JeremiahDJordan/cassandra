@@ -519,6 +519,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
     private class ResultsCollector implements OrderingCollector
     {
         private static final int INITIAL_CAPACITY = 128;
+        private static final int KEYS_PER_CHECKPOINT = 1024;
 
         private final QueryContext context;
         private final Orderer orderer;
@@ -613,9 +614,10 @@ public class V2VectorIndexSearcher extends IndexSearcher
          */
         private void flatmapPrimaryKeysToBitsAndRows(List<PrimaryKey> keysInRange) throws IOException
         {
-            for (int i = 0; i < keysInRange.size();)
+            for (int i = 0, steps = 0; i < keysInRange.size(); steps++)
             {
-                context.checkpoint();
+                if ((steps & (KEYS_PER_CHECKPOINT - 1)) == 0)
+                    context.checkpoint();
                 // turn the pk back into a row id, with a fast path for the case where the pk is from this sstable
                 PrimaryKey primaryKey = keysInRange.get(i);
                 // a ceiling found for a key of an earlier batch is first compared with the keys that follow that key
