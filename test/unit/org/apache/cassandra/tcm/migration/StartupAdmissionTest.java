@@ -116,6 +116,7 @@ public class StartupAdmissionTest
             assertRefused(Refusal.NO_SOURCE_RECORD, decision);
             assertContains(decision, "CASSANDRA_5 from Apache Cassandra 5.0");
             assertContains(decision, "CASSANDRA_4 from Apache Cassandra 4.0");
+            assertContains(decision, "ignored (nodetool cms initialize --ignore), remove and replace this node");
         }
         for (StorageCompatibilityMode mode : SOURCE_MODES)
             assertNull(admission(mode).checkLocal(booted(null)));
