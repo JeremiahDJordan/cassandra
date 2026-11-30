@@ -23,6 +23,7 @@ import java.util.function.Supplier;
 
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.SparseBits;
+import org.apache.cassandra.index.sai.QueryContext;
 
 public interface OrdinalsView extends AutoCloseable
 {
@@ -36,16 +37,19 @@ public interface OrdinalsView extends AutoCloseable
 
     /**
      * iterates over all ordinals in the view.  order of iteration is undefined. Only calls consumer for valid mappings
-     * from row id to ordinal.
+     * from row id to ordinal. Checks the query timeout every 1024 rows read.
      */
-    void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException;
+    void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException;
 
-    default Bits buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> bitsSupplier) throws IOException
+    /**
+     * Returns the ordinals of the rows in the given range, checking the query timeout every 1024 rows.
+     */
+    default Bits buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> bitsSupplier, QueryContext context) throws IOException
     {
         var bits = bitsSupplier.get();
         this.forEachOrdinalInRange(startRowId, endRowId, (segmentRowId, ordinal) -> {
             bits.set(ordinal);
-        });
+        }, context);
         return bits;
     }
 

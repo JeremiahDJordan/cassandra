@@ -37,6 +37,7 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.vector.ConcurrentVectorValues;
 import org.apache.cassandra.index.sai.disk.vector.RamAwareVectorValues;
 import org.apache.cassandra.index.sai.disk.vector.VectorPostings;
@@ -145,9 +146,9 @@ public class V2OnDiskOrdinalsMapTest
                 final AtomicInteger count = new AtomicInteger(0);
                 ordinalsView.forEachOrdinalInRange(-100, Integer.MAX_VALUE / 2, (rowId, ordinal) -> {
                     count.incrementAndGet();
-                });
+                }, new QueryContext());
                 assertEquals(0, count.get());
-                assertNull(ordinalsView.buildOrdinalBits(0, 5, () -> null));
+                assertNull(ordinalsView.buildOrdinalBits(0, 5, () -> null, new QueryContext()));
 
                 assertFalse(rowIdsView.getSegmentRowIdsMatching(0).hasNext());
             }
@@ -183,7 +184,7 @@ public class V2OnDiskOrdinalsMapTest
                     assertTrue(ordinal >= 0);
                     assertTrue(ordinal < vectorValues.size());
                     count.incrementAndGet();
-                });
+                }, new QueryContext());
                 assertEquals(vectorValues.size(), count.get());
             }
 

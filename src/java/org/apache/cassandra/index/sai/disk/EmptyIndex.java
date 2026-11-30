@@ -51,7 +51,7 @@ public class EmptyIndex implements SearchableIndex
     }
 
     @Override
-    public long getApproximateTermCount()
+    public long getApproximateTermCount(QueryContext context)
     {
         return 0;
     }

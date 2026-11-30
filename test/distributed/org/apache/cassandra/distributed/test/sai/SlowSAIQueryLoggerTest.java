@@ -390,16 +390,16 @@ public class SlowSAIQueryLoggerTest extends TestBaseImpl
                           "LiteralIndexScan",
                           quote("ordering: s ASC"));
 
-        // Disable query optimizer to prevent skipping hybrid query logic and hit orderByResults to verify metrics update
+        // Disable query optimizer so that the hybrid query runs as filter-then-sort, reading the rows of the WHERE keys
         node.runOnInstance(() -> CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.setInt(0));
         mark = node.logs().mark();
         coordinator.execute(hybridQuery, ConsistencyLevel.ONE);
         assertLogsContain(mark, node,
                           "SAI slow query metrics:",
-                          "sstablesHit: 2",
-                          "segmentsHit: 2",
+                          "sstablesHit: 1",
+                          "segmentsHit: 1",
                           "keysFetched: 3",
-                          "partitionsFetched: 3",
+                          "partitionsFetched: 2",
                           "partitionsReturned: 2",
                           "partitionTombstonesFetched: 0",
                           "rowsFetched: 3",

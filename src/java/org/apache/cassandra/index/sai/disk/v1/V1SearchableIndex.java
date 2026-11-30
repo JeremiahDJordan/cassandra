@@ -75,7 +75,8 @@ public class V1SearchableIndex implements SearchableIndex
     private final ByteBuffer maxTerm;
     private final long minSSTableRowId, maxSSTableRowId;
     private final long numRows;
-    private final long approximateTermCount;
+    // Summed from the document lengths on first use if a segment doesn't store its term count
+    private volatile long approximateTermCount;
     private PerIndexFiles indexFiles;
 
     public V1SearchableIndex(SSTableContext sstableContext, IndexComponents.ForRead perIndexComponents)
@@ -95,7 +96,7 @@ public class V1SearchableIndex implements SearchableIndex
             for (SegmentMetadata metadata : metadatas)
             {
                 segmentsBuilder.add(new Segment(indexContext, sstableContext, indexFiles, metadata));
-                termCount += metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT ? 0 : metadata.totalTermCount;
+                termCount = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || termCount < 0 ? -1 : termCount + metadata.totalTermCount;
             }
             this.approximateTermCount = termCount;
 
@@ -135,9 +136,24 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
-    public long getApproximateTermCount()
+    public long getApproximateTermCount(QueryContext context)
     {
-        return approximateTermCount;
+        long termCount = approximateTermCount;
+        if (termCount < 0)
+        {
+            termCount = 0;
+            try
+            {
+                for (Segment segment : segments)
+                    termCount += segment.getTotalTermCount(context);
+            }
+            catch (IOException e)
+            {
+                throw Throwables.unchecked(e);
+            }
+            approximateTermCount = termCount;
+        }
+        return termCount;
     }
 
     @Override

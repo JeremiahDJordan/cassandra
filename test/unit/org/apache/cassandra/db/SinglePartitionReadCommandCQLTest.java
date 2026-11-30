@@ -20,15 +20,25 @@ package org.apache.cassandra.db;
 
 import java.util.List;
 
+import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.inject.Injections;
 
 import static java.util.Arrays.asList;
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertTrue;
 
 public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<SinglePartitionReadCommand>
 {
+    @After
+    public void deleteInjections()
+    {
+        Injections.deleteAll();
+    }
+
     @Test
     public void partitionLevelDeletionTest()
     {
@@ -40,6 +50,33 @@ public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<Sing
         flush();
         UntypedResultSet res = execute("select * from %s where bucket_id = '8772618c9009cf8f5a5e0c18' and name = 'test'");
         assertTrue(res.isEmpty());
+    }
+
+    @Test
+    public void testNamesReadOfOneSSTable() throws Throwable
+    {
+        // 20 rows with a static column, rows 5 to 7 deleted by a range tombstone and row 12 by a row tombstone
+        createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c))");
+        for (int c = 0; c < 20; c++)
+            execute("INSERT INTO %s (k, c, s, v) VALUES (0, ?, 1, ?)", c, c);
+        execute("DELETE FROM %s WHERE k = 0 AND c >= 5 AND c < 8");
+        execute("DELETE FROM %s WHERE k = 0 AND c = 12");
+        flush();
+        Injections.Counter onlySSTable = Injections.newCounter("only_sstable")
+                                                   .add(newInvokePoint().onClass(SinglePartitionReadCommand.class)
+                                                                        .onMethod("onlySSTableInTimestampOrder"))
+                                                   .build();
+        Injections.inject(onlySSTable);
+
+        String names = "SELECT c, s, v FROM %s WHERE k = 0 AND c IN (1, 4, 5, 7, 8, 12, 13, 25)";
+        Object[][] forward = { row(1, 1, 1), row(4, 1, 4), row(8, 1, 8), row(13, 1, 13) };
+        Object[][] reversed = { row(13, 1, 13), row(8, 1, 8), row(4, 1, 4), row(1, 1, 1) };
+
+        assertRows(execute(names), forward);
+        assertRows(execute(names + " ORDER BY c DESC"), reversed);
+        assertRows(execute("SELECT s FROM %s WHERE k = 0 AND c IN (5, 6, 8)"), row(1));
+        assertEmpty(execute("SELECT c, v FROM %s WHERE k = 0 AND c IN (5, 6, 12)"));
+        assertThat(onlySSTable.get()).isEqualTo(4);
     }
 
     @Test

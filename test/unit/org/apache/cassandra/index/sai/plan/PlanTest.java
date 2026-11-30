@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Preconditions;
@@ -43,6 +44,7 @@ import org.apache.cassandra.index.sai.iterators.LongIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.assertj.core.api.Assertions;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static java.lang.Math.ceil;
@@ -378,7 +380,45 @@ public class PlanTest
         // because we're getting top of the rows already prefiltered by the index:
         Plan.Executor executor = Mockito.mock(Plan.Executor.class);
         Objects.requireNonNull(plan.firstNodeOfType(Plan.KeysIteration.class)).execute(executor);
-        Mockito.verify(executor, Mockito.times(1)).getTopKRows((KeyRangeIterator) Mockito.any(), Mockito.eq(limit));
+        Mockito.verify(executor, Mockito.times(1)).getTopKRows((KeyRangeIterator) Mockito.any(), Mockito.eq(limit), Mockito.any());
+    }
+
+    @Test
+    public void annSortFilterLimitAboveKeyLimit()
+    {
+        int limit = 10;
+        double selectivity = 0.2;
+
+        long expectedKeys = (long) (selectivity * factory.tableMetrics.rows);
+
+        // The ANN search over the whole table is post-filtered, so its limit is divided by the selectivity when the
+        // planner expects more keys than the cap:
+        IntUnaryOperator softLimit = annSortThenFilterSoftLimit(annOrderer, expectedKeys, selectivity, limit);
+        assertEquals((int) round(limit / selectivity), softLimit.applyAsInt(1000));
+        assertEquals(limit, softLimit.applyAsInt((int) expectedKeys));
+        assertEquals(limit, softLimit.applyAsInt((int) (2 * expectedKeys)));
+
+        // but not above an explicit rerank_k
+        Orderer rerankOrderer = annOrderer();
+        Mockito.when(rerankOrderer.explicitRerankK()).thenReturn(20);
+        softLimit = annSortThenFilterSoftLimit(rerankOrderer, expectedKeys, selectivity, limit);
+        assertEquals(20, softLimit.applyAsInt(1000));
+        assertEquals(limit, softLimit.applyAsInt((int) (2 * expectedKeys)));
+    }
+
+    private IntUnaryOperator annSortThenFilterSoftLimit(Orderer orderer, long expectedKeys, double selectivity, int limit)
+    {
+        Plan.KeysIteration i = factory.indexScan(saiPred1, expectedKeys);
+        Plan.KeysIteration s = factory.sort(i, orderer);
+        Plan.RowsIteration fetch = factory.fetch(s);
+        Plan.RowsIteration f = factory.filter(rowFilter1, fetch, selectivity);
+        Plan.RowsIteration plan = factory.limit(f, limit);
+
+        Plan.Executor executor = Mockito.mock(Plan.Executor.class);
+        Objects.requireNonNull(plan.firstNodeOfType(Plan.KeysIteration.class)).execute(executor);
+        ArgumentCaptor<IntUnaryOperator> sortThenFilterSoftLimit = ArgumentCaptor.forClass(IntUnaryOperator.class);
+        Mockito.verify(executor).getTopKRows((KeyRangeIterator) Mockito.any(), Mockito.eq(limit), sortThenFilterSoftLimit.capture());
+        return sortThenFilterSoftLimit.getValue();
     }
 
     @Test
@@ -597,7 +637,7 @@ public class PlanTest
             }
 
             @Override
-            public Iterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator keys, int softLimit)
+            public Iterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator keys, int softLimit, IntUnaryOperator sortThenFilterSoftLimit)
             {
                 throw new UnsupportedOperationException();
             }

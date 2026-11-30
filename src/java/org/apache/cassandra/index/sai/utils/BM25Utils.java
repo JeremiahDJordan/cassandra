@@ -30,6 +30,7 @@ import io.github.jbellis.jvector.util.BoundedLongHeap;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.util.FileUtils;
@@ -40,6 +41,9 @@ public class BM25Utils
 {
     private static final float K1 = 1.2f;  // BM25 term frequency saturation parameter
     private static final float B = 0.75f;  // BM25 length normalization parameter
+
+    /** How often the query timeout is checked while scoring the documents. Must be a power of two. */
+    private static final int DOCUMENTS_PER_CHECKPOINT = 1024;
 
     /**
      * Term frequencies within a single document.  All instances of a term are counted. Allows us to optimize for
@@ -126,36 +130,35 @@ public class BM25Utils
         }
     }
 
-    public static CloseableIterator<PrimaryKeyWithSortKey> computeScores(CloseableIterator<DocTF> docIterator,
+    public static CloseableIterator<PrimaryKeyWithSortKey> computeScores(QueryContext queryContext,
+                                                                         CloseableIterator<DocTF> docIterator,
                                                                          List<ByteBuffer> queryTerms,
                                                                          DocBm25Stats docStats,
                                                                          IndexContext indexContext,
-                                                                         Object source,
-                                                                         boolean isOldFormat)
+                                                                         Object source)
     {
         assert source instanceof Memtable || source instanceof SSTableId : "Invalid source " + source.getClass();
 
         // data structures for document stats and frequencies
         ArrayList<DocTF> documents = new ArrayList<>();
-        double totalTermCount = 0;
 
         // Compute TF within each document
-        while (docIterator.hasNext())
+        try
         {
-            var tf = docIterator.next();
-            documents.add(tf);
-            if (isOldFormat)
-                totalTermCount += tf.termCount();
+            while (docIterator.hasNext())
+                documents.add(docIterator.next());
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(docIterator);
+            throw t;
         }
 
-        // An index format before {@link Version#ED} doesn't store the total term count
-        // on the disk to read it back. Thus, for the old format version it is calculated in the old way.
-        double avgDocLength = (isOldFormat && !documents.isEmpty())
-                              ? totalTermCount / documents.size()
-                              : docStats.getAvgDocLength();
-
         if (documents.isEmpty())
+        {
+            FileUtils.closeQuietly(docIterator);
             return CloseableIterator.emptyIterator();
+        }
 
         // Calculate BM25 scores.
         // Uses a NodeQueue that avoids allocating an object for each document.
@@ -171,6 +174,8 @@ public class BM25Utils
 
             @Override
             public int pop() {
+                if ((current & (DOCUMENTS_PER_CHECKPOINT - 1)) == 0)
+                    queryContext.checkpoint();
                 return current++;
             }
 
@@ -178,14 +183,30 @@ public class BM25Utils
             public float topScore() {
                 // Compute BM25 for the current document
                 return scoreDoc(documents.get(current),
-                                docStats.getFrequencies(), docStats.getDocCount(), avgDocLength,
+                                docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(),
                                 queryTerms);
             }
         };
         // pushMany is an O(n) operation where n is the final size of the queue. Iterative calls to push is O(n log n).
-        nodeQueue.pushMany(iter, documents.size());
+        try
+        {
+            nodeQueue.pushMany(iter, documents.size());
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(docIterator);
+            throw t;
+        }
 
         return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source, docIterator);
+    }
+
+    /**
+     * Scores one document with the query-wide statistics, as {@link #computeScores} does.
+     */
+    public static float score(DocTF doc, DocBm25Stats docStats, List<ByteBuffer> queryTerms)
+    {
+        return scoreDoc(doc, docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(), queryTerms);
     }
 
     private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)

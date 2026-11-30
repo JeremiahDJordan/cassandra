@@ -22,6 +22,7 @@ import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -1541,7 +1542,45 @@ abstract public class Plan
         {
             KeyRangeIterator sourceIterator = (KeyRangeIterator) source.execute(executor);
             int softLimit = max(1, round((float) access.expectedAccessCount(factory.tableMetrics.rows)));
-            return executor.getTopKRows(sourceIterator, softLimit);
+            return executor.getTopKRows(sourceIterator, softLimit, this::sortThenFilterSoftLimit);
+        }
+
+        /**
+         * Returns the soft limit of the ANN search over the whole table whose rows are post-filtered with the WHERE
+         * clause, when more than {@code maxKeys} keys match it. If the planner expects more than {@code maxKeys} keys,
+         * this is the access of this node divided by the selectivity of the WHERE clause, as for a planned
+         * sort-then-filter scan. Otherwise the estimate doesn't describe the query, and the search gets the soft limit
+         * of this node and resumes as it needs. It doesn't exceed an explicit rerank_k, which the graph search needs
+         * to be at least its limit.
+         */
+        private int sortThenFilterSoftLimit(int maxKeys)
+        {
+            double rows = factory.tableMetrics.rows;
+            int softLimit = max(1, round((float) access.expectedAccessCount(rows)));
+            if (source.expectedKeys() > maxKeys)
+            {
+                Access scanAccess = access.scaleCount(1.0 / boundedSelectivity(source.selectivity()));
+                softLimit = max(softLimit, round((float) scanAccess.expectedAccessCount(rows)));
+            }
+            Integer rerankK = ordering.isANN() ? ordering.explicitRerankK() : null;
+            return rerankK != null && rerankK > 0 ? min(softLimit, rerankK) : softLimit;
+        }
+
+        /**
+         * Returns the ordered ANN search that replaces this node when the query switches to sort-then-filter as it
+         * is executed.
+         */
+        KeysIteration sortThenFilterScan()
+        {
+            return factory.sort(factory.everything, ordering);
+        }
+
+        /**
+         * Returns the keys matching the WHERE clause, in primary key order, without sorting them.
+         */
+        KeyRangeIterator executeSource(Executor executor)
+        {
+            return (KeyRangeIterator) source.execute(executor);
         }
 
         @Override
@@ -2268,7 +2307,7 @@ abstract public class Plan
     {
         Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate);
         Iterator<? extends PrimaryKey> getTopKRows(Expression predicate, int softLimit);
-        Iterator<? extends PrimaryKey> getTopKRows(KeyRangeIterator keys, int softLimit);
+        Iterator<? extends PrimaryKey> getTopKRows(KeyRangeIterator keys, int softLimit, IntUnaryOperator sortThenFilterSoftLimit);
     }
 
     /**

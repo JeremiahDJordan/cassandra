@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -49,6 +50,7 @@ import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -98,6 +100,7 @@ import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -108,7 +111,6 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 
 import static java.lang.Math.max;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 public class QueryController implements Plan.Executor, Plan.CostEstimator
@@ -148,6 +150,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
+
+    /**
+     * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if an ANN
+     * filter-then-sort switches to sort-then-filter as it is executed.
+     */
+    private Plan.RowsIteration originalPlan;
+    private Plan.RowsIteration optimizedPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -331,14 +340,56 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (keys.isEmpty())
             throw new IllegalArgumentException("At least one primary key is required!");
 
-        SinglePartitionReadCommand partition = SinglePartitionReadCommand.create(cfs.metadata(),
-                                                                                 command.nowInSec(),
-                                                                                 command.columnFilter(),
-                                                                                 RowFilter.REJECT_NONE,
-                                                                                 DataLimits.NONE,
-                                                                                 keys.get(0).partitionKey(),
-                                                                                 makeFilter(keys));
-        return partition.queryMemtableAndDisk(cfs, executionController);
+        return getPartitionReadCommand(keys).queryMemtableAndDisk(cfs, executionController);
+    }
+
+    /**
+     * Get an iterator over the rows for these primary keys of one partition. Restrict the search to the specified view.
+     */
+    public UnfilteredRowIterator getPartition(List<PrimaryKey> keys, ColumnFamilyStore.ViewFragment view, ReadExecutionController executionController)
+    {
+        if (keys.isEmpty())
+            throw new IllegalArgumentException("At least one primary key is required!");
+
+        SinglePartitionReadCommand partition = getPartitionReadCommand(keys);
+        return partition.queryMemtableAndDisk(cfs, sstablesHolding(view, partition.partitionKey()), null, executionController);
+    }
+
+    /**
+     * Returns the memtables of the view and those of its sstables whose key range holds the given key, as
+     * {@link org.apache.cassandra.db.lifecycle.View#select} does for a read of the live view. Returns the view itself
+     * if every sstable holds the key; the read sorts its sstables in place, as for the reads of the score-ordered
+     * retriever, which also read through the query's view.
+     */
+    private static ColumnFamilyStore.ViewFragment sstablesHolding(ColumnFamilyStore.ViewFragment view, DecoratedKey key)
+    {
+        List<SSTableReader> sstables = null;
+        for (int i = 0; i < view.sstables.size(); i++)
+        {
+            SSTableReader sstable = view.sstables.get(i);
+            boolean holds = sstable.getFirst().compareTo(key) <= 0 && sstable.getLast().compareTo(key) >= 0;
+            if (sstables == null && !holds)
+            {
+                sstables = new ArrayList<>(Math.min(view.sstables.size(), 4));
+                sstables.addAll(view.sstables.subList(0, i));
+            }
+            else if (sstables != null && holds)
+            {
+                sstables.add(sstable);
+            }
+        }
+        return sstables == null ? view : new ColumnFamilyStore.ViewFragment(sstables, view.memtables);
+    }
+
+    private SinglePartitionReadCommand getPartitionReadCommand(List<PrimaryKey> keys)
+    {
+        return SinglePartitionReadCommand.create(cfs.metadata(),
+                                                 command.nowInSec(),
+                                                 command.columnFilter(),
+                                                 RowFilter.REJECT_NONE,
+                                                 DataLimits.NONE,
+                                                 keys.get(0).partitionKey(),
+                                                 makeFilter(keys));
     }
 
     /**
@@ -425,6 +476,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         queryContext.recordQueryPlan(origPlan, plan);
+        originalPlan = origPlan;
+        optimizedPlan = plan;
         updateIndexMetricsQueriesCount(plan);
 
         if (logger.isTraceEnabled())
@@ -449,6 +502,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                           origIndexScans.size());
         }
         return plan;
+    }
+
+    /**
+     * Returns the plan built by {@link #buildPlan()}, with the filter-then-sort replaced by the ordered ANN search if
+     * the query has switched to sort-then-filter.
+     */
+    Plan optimizedPlan()
+    {
+        return optimizedPlan;
     }
 
     private Plan.KeysIteration buildKeysIterationPlan()
@@ -524,7 +586,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        switch (optimizerOptions.hybridSortOrder())
+        OptimizerOptions.HybridSortOrder hybridSortOrder = optimizerOptions.hybridSortOrder();
+        if (hybridSortOrder == OptimizerOptions.HybridSortOrder.AUTO && CassandraRelevantProperties.SAI_TEST_FORCE_FILTER_THEN_SORT.getBoolean())
+            hybridSortOrder = OptimizerOptions.HybridSortOrder.FILTER_THEN_SORT;
+        switch (hybridSortOrder)
         {
             case SORT_THEN_FILTER:
             {
@@ -574,6 +639,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             Plan.KeysIteration keysIteration = plan.firstNodeOfType(Plan.KeysIteration.class);
             assert keysIteration != null : "No index scan found";
+            if (keysIteration instanceof Plan.KeysSort && sortsRows())
+                return ((Plan.KeysSort) keysIteration).executeSource(this);
             return keysIteration.execute(this);
         }
         finally
@@ -583,6 +650,58 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             // Let's close them here, so they don't hold the resources.
             closeUnusedIterators();
         }
+    }
+
+    /**
+     * Whether a filter-then-sort plan reads the rows of the WHERE keys and keeps the best of them by their live data,
+     * instead of sorting the keys with the ordering index. ANN keeps the index path, because scoring rows would read
+     * the full vector of every candidate. BM25 keeps it if an index was written before {@link Version#BM25_EARLIEST},
+     * which doesn't support BM25. Static, partition key, clustering and multi-cell ordering columns keep it too.
+     */
+    boolean sortsRows()
+    {
+        ColumnMetadata column = orderer.context.getDefinition();
+        if (orderer.isANN() || !column.isRegular() || column.type.isMultiCell())
+            return false;
+        if (!orderer.isBM25())
+            return true;
+        if (!orderer.context.version().onOrAfter(Version.BM25_EARLIEST))
+            throw new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
+                                                                      orderer.context.getIndexName()));
+        for (SSTableIndex index : getQueryView(orderer.context).sstableIndexes)
+            if (!index.getVersion().onOrAfter(Version.BM25_EARLIEST))
+                return false;
+        return true;
+    }
+
+    /**
+     * Gathers the BM25 statistics of the queried indexes into the orderer.
+     *
+     * @return false if no document is indexed
+     */
+    boolean computeBm25Statistics()
+    {
+        QueryView view = getQueryView(orderer.context);
+        // Pre-calculate term expressions
+        List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
+        for (ByteBuffer term : orderer.getQueryTerms())
+        {
+            Expression termExpression = new Expression(orderer.context)
+                                        .add(Operator.ANALYZER_MATCHES, term);
+            termAndExpressions.add(Pair.create(term, termExpression));
+        }
+
+        for (MemtableIndex index : view.memtableIndexes)
+            orderer.bm25stats.add(index.getRowCount(),
+                                  index.getApproximateTermCount(),
+                                  termAndExpressions,
+                                  termExpression -> index.estimateMatchingRowsCount(termExpression));
+        for (SSTableIndex index : view.sstableIndexes)
+            orderer.bm25stats.add(index.getRowCount(),
+                                  index.getApproximateTermCount(queryContext),
+                                  termAndExpressions,
+                                  termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
+        return orderer.bm25stats.getDocCount() > 0;
     }
 
     /**
@@ -748,38 +867,39 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Use the configured {@link Orderer} to sort the rows from the given source iterator.
+     * @param sortThenFilterSoftLimit gives the soft limit of the ANN search over the whole table from the key cap, if
+     * there are too many keys to sort
      */
-    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit)
+    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit, IntUnaryOperator sortThenFilterSoftLimit)
     {
+        List<PrimaryKey> primaryKeys;
         try
         {
-            var primaryKeys = materializeKeys(source);
-            if (primaryKeys == null)
+            primaryKeys = materializeKeys(source);
+            if (primaryKeys != null && !primaryKeys.isEmpty())
             {
-                FileUtils.closeQuietly(source);
-                return switchToSortThenFilter(softLimit);
+                var result = getTopKRows(primaryKeys, softLimit);
+                // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
+                // that might not be needed until a deeper search into the ordering index, which happens after
+                // we exit this block.
+                return CloseableIterator.withOnClose(result, source);
             }
-            if (primaryKeys.isEmpty())
-            {
-                FileUtils.closeQuietly(source);
-                return CloseableIterator.emptyIterator();
-            }
-            var result = getTopKRows(primaryKeys, softLimit);
-            // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
-            // that might not be needed until a deeper search into the ordering index, which happens after
-            // we exit this block.
-            return CloseableIterator.withOnClose(result, source);
         }
         catch (Throwable t)
         {
             FileUtils.closeQuietly(source);
             throw t;
         }
+
+        // The source is closed here, outside the try, so that a failing switch doesn't close it again.
+        FileUtils.closeQuietly(source);
+        return primaryKeys == null ? switchToSortThenFilter(sortThenFilterSoftLimit) : CloseableIterator.emptyIterator();
     }
 
     /**
      * Materialize the keys from the given source iterator. If there is a meaningful {@link #mergeRange}, the keys
      * are filtered to only include those within the range. Note: does not close the source iterator.
+     * For ANN, no more than {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} keys are materialized.
      * @param source The source iterator to materialize keys from.
      * @return The list of materialized keys within the {@link #mergeRange}, or null if there are more than
      * {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} of them.
@@ -796,7 +916,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         var maxToken = primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
         var hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
-        int maxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
+        int maxKeys = orderer.isANN() ? CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt() : 0;
         List<PrimaryKey> primaryKeys = new ArrayList<>();
         while (source.hasNext())
         {
@@ -813,15 +933,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Run the ordered scan of the ordering index instead of sorting the keys produced by the WHERE clause, when
-     * these are too many to be kept in memory. The rows are post-filtered with the whole WHERE clause in either case,
-     * so the results are the same.
+     * Runs the ordered ANN search instead of sorting the keys produced by the WHERE clause, when these are too many
+     * to be kept in memory. The rows are post-filtered with the whole WHERE clause.
      */
-    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(int softLimit)
+    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(IntUnaryOperator softLimit)
     {
-        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter",
-                            CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt());
-        return getTopKRows((Expression) null, softLimit);
+        int maxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
+        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter", maxKeys);
+        Plan.KeysSort keysSort = optimizedPlan.firstNodeOfType(Plan.KeysSort.class);
+        optimizedPlan = (Plan.RowsIteration) optimizedPlan.replaceNode(keysSort.id, keysSort.sortThenFilterScan());
+        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
+        queryContext.checkpoint();
+        return getTopKRows((Expression) null, softLimit.applyAsInt(maxKeys));
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
@@ -846,43 +969,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         try
         {
             QueryView view = getQueryView(orderer.context);
-            if (orderer.isBM25())
-            {
-                // Pre-calculate term expressions
-                List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
-                for (ByteBuffer term : orderer.getQueryTerms())
-                {
-                    Expression termExpression = new Expression(orderer.context)
-                                                .add(Operator.ANALYZER_MATCHES, term);
-                    termAndExpressions.add(Pair.create(term, termExpression));
-                }
-
-                // If any sstable index was written before Version.ED it lacks a serialized totalTermCount,
-                // so the global avgDocLength cannot be computed reliably. Flag this so that every segment
-                // falls back to computing its own local average from the DOC_LENGTHS data.
-                for (SSTableIndex index : view.sstableIndexes)
-                {
-                    if (!index.getVersion().onOrAfter(Version.ED))
-                    {
-                        orderer.bm25stats.setHasOldFormatIndex();
-                        break;
-                    }
-                }
-
-                for (MemtableIndex index : view.memtableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.estimateMatchingRowsCount(termExpression));
-                for (SSTableIndex index : view.sstableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
-                // No documents indexed, the iterator will be empty
-                if (orderer.bm25stats.getDocCount() == 0)
-                    return CloseableIterator.emptyIterator();
-            }
+            // No documents indexed, the iterator will be empty
+            if (orderer.isBM25() && !computeBm25Statistics())
+                return CloseableIterator.emptyIterator();
 
             for (MemtableIndex index : view.memtableIndexes)
                 memtableResults.addAll(memtableSearcher.search(index));

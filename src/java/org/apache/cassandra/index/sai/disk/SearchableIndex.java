@@ -52,7 +52,10 @@ public interface SearchableIndex extends Closeable
 
     long getRowCount();
 
-    long getApproximateTermCount();
+    /**
+     * @param context checked for the timeout if the count has to be read from disk
+     */
+    long getApproximateTermCount(QueryContext context);
 
     long minSSTableRowId();
 

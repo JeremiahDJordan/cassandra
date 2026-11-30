@@ -25,6 +25,7 @@ import java.util.function.Supplier;
 import io.github.jbellis.jvector.util.BitSet;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.SparseBits;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.utils.SingletonIntIterator;
 
@@ -106,13 +107,13 @@ public interface OnDiskOrdinalsMap extends AutoCloseable
         }
 
         @Override
-        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
+        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException
         {
             // noop
         }
 
         @Override
-        public Bits buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> bitsSupplier) throws IOException
+        public Bits buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> bitsSupplier, QueryContext context) throws IOException
         {
             // Get an empty bitset
             return bitsSupplier.get();
@@ -224,7 +225,7 @@ public interface OnDiskOrdinalsMap extends AutoCloseable
         }
 
         @Override
-        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
+        public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer, QueryContext context) throws IOException
         {
             // risk of overflow
             assert endRowId < Integer.MAX_VALUE : "endRowId must be less than Integer.MAX_VALUE";
@@ -233,11 +234,15 @@ public interface OnDiskOrdinalsMap extends AutoCloseable
             int start = Math.max(startRowId, 0);
             int end = Math.min(endRowId + 1, size);
             for (int rowId = start; rowId < end; rowId++)
+            {
+                if ((rowId & 1023) == 0)
+                    context.checkpoint();
                 consumer.accept(rowId, rowId);
+            }
         }
 
         @Override
-        public BitSet buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> unused) throws IOException
+        public BitSet buildOrdinalBits(int startRowId, int endRowId, Supplier<SparseBits> unused, QueryContext context) throws IOException
         {
             int start = Math.max(startRowId, 0);
             int end = Math.min(endRowId, size - 1);

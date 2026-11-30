@@ -22,6 +22,7 @@ import java.io.IOException;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
@@ -35,6 +36,9 @@ import org.apache.cassandra.io.util.FileUtils;
 @NotThreadSafe
 public class DocLengthsReader implements Closeable
 {
+    /** How often {@link #sum} checks the query timeout. Must be a power of two. */
+    private static final int ROWS_PER_CHECKPOINT = 1024;
+
     private final IndexInputReader input;
     private final long offset;
     private final long upperBound;
@@ -57,6 +61,22 @@ public class DocLengthsReader implements Closeable
             return 0;
         input.seek(position);
         return input.readInt();
+    }
+
+    /**
+     * @return the sum of the lengths of the documents from row 0 to the given row, inclusive
+     */
+    public long sum(int maxRowID, QueryContext context) throws IOException
+    {
+        long sum = 0;
+        input.seek(offset);
+        for (int rowID = 0; rowID <= maxRowID && offset + (long) rowID * Integer.BYTES < upperBound; rowID++)
+        {
+            if ((rowID & (ROWS_PER_CHECKPOINT - 1)) == 0)
+                context.checkpoint();
+            sum += input.readInt();
+        }
+        return sum;
     }
 
     @Override

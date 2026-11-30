@@ -29,6 +29,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -360,7 +361,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         for (SSTableIndex sstableIndex : getIndexContext(indexName).getView())
         {
             rowCount += sstableIndex.getRowCount();
-            termCount += sstableIndex.getApproximateTermCount();
+            termCount += sstableIndex.getApproximateTermCount(new QueryContext());
         }
         assertEquals(expectedNumRows, rowCount);
         if (expectedTotalTermsCount > 0)

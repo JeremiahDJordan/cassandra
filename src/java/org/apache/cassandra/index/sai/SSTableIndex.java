@@ -141,10 +141,12 @@ public class SSTableIndex implements Comparable<SSTableIndex>
      * Returns the total number of terms in all indexed rows of this index.
      * This number is approximate because it does not account for any deletions
      * that may have occurred since the index was built.
+     *
+     * @param context checked for the timeout if the count has to be read from disk
      */
-    public long getApproximateTermCount()
+    public long getApproximateTermCount(QueryContext context)
     {
-        return searchableIndex.getApproximateTermCount();
+        return searchableIndex.getApproximateTermCount(context);
     }
 
     /**
