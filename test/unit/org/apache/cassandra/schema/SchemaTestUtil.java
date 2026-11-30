@@ -33,6 +33,7 @@ import org.apache.cassandra.exceptions.AlreadyExistsException;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
@@ -50,6 +51,14 @@ public class SchemaTestUtil
 
         logger.info("Create new Keyspace: {}", ksm);
         Schema.instance.transform(schema -> schema.withAddedOrUpdated(ksm));
+    }
+
+    /**
+     * The schema mutations of the change of a keyspace from {@code before} to {@code after}, as a peer sends them.
+     */
+    public static Collection<Mutation> changeMutations(KeyspaceMetadata before, KeyspaceMetadata after, long timestamp)
+    {
+        return SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(before), Keyspaces.of(after)), timestamp);
     }
 
     public static void announceNewTable(TableMetadata cfm)

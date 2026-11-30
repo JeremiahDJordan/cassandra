@@ -41,6 +41,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
@@ -93,7 +94,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         SchemaPushVerbHandler.instance.register(msg -> {
             synchronized (this)
             {
-                if (requestedReset == null)
+                if (!isResetRequested())
                     applyMutations(msg.payload);
             }
         });
@@ -200,19 +201,39 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     @VisibleForTesting
     synchronized SchemaTransformationResult applyMutations(Collection<Mutation> schemaMutations)
     {
-        // fetch the current state of schema for the affected keyspaces only
-        DistributedSchema before = schema;
+        return applyMutations(schemaMutations, false);
+    }
 
-        // apply the schema mutations
-        SchemaKeyspace.applyChanges(schemaMutations);
+    /**
+     * Applies schema mutations received from a peer, which replace the whole schema if {@code replace}. The altered
+     * keyspaces are fetched from the current rows merged with the mutations in memory and get the checks that loading
+     * them runs before anything is written, so a change that fails leaves the rows, the schema version and the schema
+     * unchanged.
+     */
+    private SchemaTransformationResult applyMutations(Collection<Mutation> schemaMutations, boolean replace)
+    {
+        // fetch the current state of schema for the affected keyspaces only
+        DistributedSchema current = schema;
+        DistributedSchema before = replace ? DistributedSchema.EMPTY : current;
 
         // only compare the keyspaces affected by this set of schema mutations
         Set<String> affectedKeyspaces = SchemaKeyspace.affectedKeyspaces(schemaMutations);
 
-        // apply the schema mutations and fetch the new versions of the altered keyspaces
-        Keyspaces updatedKeyspaces = SchemaKeyspace.fetchKeyspaces(affectedKeyspaces);
+        // fetch the new versions of the altered keyspaces before applying the schema mutations
+        Keyspaces updatedKeyspaces = SchemaKeyspace.fetchKeyspaces(affectedKeyspaces, schemaMutations, replace);
         Set<String> removedKeyspaces = affectedKeyspaces.stream().filter(ks -> !updatedKeyspaces.containsKeyspace(ks)).collect(Collectors.toSet());
         Keyspaces afterKeyspaces = before.getKeyspaces().withAddedOrUpdated(updatedKeyspaces).without(removedKeyspaces);
+        validateLoading(updatedKeyspaces, Keyspaces.diff(current.getKeyspaces(), afterKeyspaces));
+
+        if (replace)
+        {
+            schema = DistributedSchema.EMPTY;
+            requestedReset = null;
+            SchemaKeyspace.truncate();
+        }
+
+        // apply the schema mutations
+        SchemaKeyspace.applyChanges(schemaMutations);
 
         Keyspaces.KeyspacesDiff diff = Keyspaces.diff(before.getKeyspaces(), afterKeyspaces);
         UUID version = SchemaKeyspace.calculateSchemaDigest();
@@ -222,6 +243,21 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
         logger.info("Applying schema change due to received mutations: {}", update);
         updateSchema(update, false);
         return update;
+    }
+
+    /**
+     * Runs the checks that loading the updated keyspaces runs: those of the altered tables and views (see
+     * {@link TableMetadataRef#set}) and the lookup of the index classes.
+     */
+    private static void validateLoading(Keyspaces updated, Keyspaces.KeyspacesDiff diff)
+    {
+        for (KeyspaceMetadata keyspace : updated)
+            keyspace.tables.forEach(table -> table.indexes.forEach(SecondaryIndexManager::validateIndexClass));
+        for (KeyspaceMetadata.KeyspaceDiff keyspace : diff.altered)
+        {
+            keyspace.tables.altered.forEach(table -> table.after.validateCompatibility(table.before));
+            keyspace.views.altered.forEach(view -> view.after.metadata.validateCompatibility(view.before.metadata));
+        }
     }
 
     @Override
@@ -301,10 +337,14 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
      * When clear is called the update handler will flag that the clear was requested. It means that migration
      * coordinator will think that we have empty schema version and will apply whatever it receives from other nodes.
      * When a first attempt to apply mutations from other node is called, it will first clear the schema and apply
-     * the mutations on a truncated table. The flag is then reset.
+     * the mutations on a truncated table. The flag is then reset. If the mutations fail the checks made before
+     * anything is written, nothing is cleared, the flag is reset and the returned future fails with the reason.
      * <p>
      * This way the clear is postponed until we really fetch any schema we can use as a replacement. Otherwise, nothing
-     * will happen. We will simply reset the flag after the timeout and throw exceptions to the caller.
+     * will happen. The caller cancels the returned future when it stops waiting after the timeout or an interrupt,
+     * which resets the flag unless the mutations are already being applied, and throws exceptions to its caller.
+     * Mutations that are being applied when the caller stops waiting can still replace the schema afterwards.
+     * Overlapping callers share the future.
      *
      * @return
      */
@@ -313,18 +353,31 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     {
         synchronized (this)
         {
-            if (requestedReset == null)
+            if (!isResetRequested())
             {
-                requestedReset = new AsyncPromise<>();
+                AsyncPromise<Void> reset = new AsyncPromise<>();
+                // the coordinator compares the peers' versions with the local one again when the caller gives up the
+                // reset (see Schema#resetLocalSchema)
+                reset.addListener(() -> {
+                    if (reset.isCancelled())
+                        migrationCoordinator.reset();
+                });
+                requestedReset = reset;
                 migrationCoordinator.reset();
             }
             return requestedReset;
         }
     }
 
+    private boolean isResetRequested()
+    {
+        AsyncPromise<Void> reset = requestedReset;
+        return reset != null && !reset.isCancelled();
+    }
+
     private UUID getSchemaVersionForCoordinator()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return SchemaConstants.emptyVersion;
         else
             return schema.getVersion();
@@ -332,19 +385,29 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
 
     private synchronized void applyMutationsFromCoordinator(InetAddressAndPort from, Collection<Mutation> mutations)
     {
-        if (requestedReset != null && !mutations.isEmpty())
+        AsyncPromise<Void> reset = requestedReset;
+        if (reset == null || mutations.isEmpty() || !reset.setUncancellable())
         {
-            schema = DistributedSchema.EMPTY;
-            SchemaKeyspace.truncate();
-            requestedReset.setSuccess(null);
-            requestedReset = null;
+            applyMutations(mutations, false);
+            return;
         }
-        applyMutations(mutations);
+
+        try
+        {
+            applyMutations(mutations, true);
+        }
+        catch (Throwable t)
+        {
+            requestedReset = null;
+            reset.setFailure(t);
+            throw t;
+        }
+        reset.setSuccess(null);
     }
 
     private synchronized Collection<Mutation> getSchemaMutations()
     {
-        if (requestedReset != null)
+        if (isResetRequested())
             return Collections.emptyList();
         else
             return SchemaKeyspace.convertSchemaToMutations();

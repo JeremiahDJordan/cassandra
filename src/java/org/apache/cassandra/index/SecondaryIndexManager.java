@@ -964,6 +964,38 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return indexes.get(indexName);
     }
 
+    /**
+     * Checks that the class of the given index can be found, unless unknown custom index classes are ignored, and has
+     * the constructor that creating the index uses.
+     */
+    public static void validateIndexClass(IndexMetadata indexDef)
+    {
+        if (!indexDef.isCustom())
+            return;
+
+        Class<? extends Index> indexClass;
+        try
+        {
+            indexClass = FBUtilities.classForName(indexDef.getIndexClassName(), Index.class, "Index");
+        }
+        catch (ConfigurationException e)
+        {
+            if (INDEX_UNKNOWN_IGNORE.getBoolean())
+                return;
+            throw e;
+        }
+
+        try
+        {
+            indexClass.getConstructor(ColumnFamilyStore.class, IndexMetadata.class);
+        }
+        catch (NoSuchMethodException e)
+        {
+            throw new ConfigurationException(String.format("Index class '%s' has no public constructor taking a ColumnFamilyStore and an IndexMetadata",
+                                                           indexClass.getName()), e);
+        }
+    }
+
     @Nullable
     private Index createInstance(IndexMetadata indexDef)
     {

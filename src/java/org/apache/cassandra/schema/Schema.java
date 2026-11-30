@@ -63,6 +63,7 @@ import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Awaitable;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.LoadingMap;
 
 import static com.google.common.collect.Iterables.size;
@@ -87,6 +88,8 @@ import static org.apache.cassandra.config.DatabaseDescriptor.isToolInitialized;
 public class Schema implements SchemaProvider
 {
     private static final Logger logger = LoggerFactory.getLogger(Schema.class);
+
+    private static final String STILL_APPLYING = "the schema received from other nodes is still being applied and may replace the local schema";
 
     public static final Schema instance = new Schema();
 
@@ -626,6 +629,9 @@ public class Schema implements SchemaProvider
     /**
      * Clear all locally stored schema information and fetch schema from another node.
      * Called by user (via JMX) who wants to get rid of schema disagreement.
+     * <p>
+     * If the wait ends while a received schema is being applied, the caller gets an error saying so, and that schema
+     * may still replace the local one afterwards.
      */
     public void resetLocalSchema()
     {
@@ -639,16 +645,32 @@ public class Schema implements SchemaProvider
         {
             if (!clearCompletion.await(StorageService.SCHEMA_DELAY_MILLIS, TimeUnit.MILLISECONDS))
             {
-                throw new RuntimeException("Schema reset failed - no schema received from other nodes");
+                if (cancelReset(clearCompletion))
+                    throw new RuntimeException("Schema reset failed - no schema received from other nodes");
+                // a reset that can't be cancelled is being applied, so it gets as long again
+                if (!clearCompletion.await(StorageService.SCHEMA_DELAY_MILLIS, TimeUnit.MILLISECONDS))
+                    throw new RuntimeException("Schema reset timed out - " + STILL_APPLYING);
             }
+            if (clearCompletion instanceof Future && ((Future<?>) clearCompletion).cause() != null)
+                throw new RuntimeException("Schema reset failed - the schema received from other nodes can't be applied", ((Future<?>) clearCompletion).cause());
         }
         catch (InterruptedException e)
         {
+            boolean applying = !cancelReset(clearCompletion) && !((Future<?>) clearCompletion).isDone();
             Thread.currentThread().interrupt();
-            throw new RuntimeException("Failed to reset schema - the thread has been interrupted");
+            throw new RuntimeException("Failed to reset schema - the thread has been interrupted" + (applying ? "; " + STILL_APPLYING : ""));
         }
         SchemaDiagnostics.schemaCleared(this);
         logger.info("Local schema reset completed");
+    }
+
+    /**
+     * Cancels a requested reset that is no longer waited for, so that the update handler stops waiting for a schema
+     * to replace the local one with, unless the received schema is already being applied.
+     */
+    private static boolean cancelReset(Awaitable clearCompletion)
+    {
+        return !(clearCompletion instanceof Future) || ((Future<?>) clearCompletion).cancel(false);
     }
 
     private void merge(KeyspacesDiff diff, boolean removeData)
