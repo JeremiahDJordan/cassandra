@@ -286,7 +286,7 @@ public class CompactionTask extends AbstractCompactionTask
             controller.refreshOverlaps();
         }
 
-        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, fullyExpiredSSTables, tokenRange(), transaction.opId());
+        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, fullyExpiredSSTables, tokenRange(), transaction.opId(), this::isAborted);
         // Obsoleting them now keeps early open from moving their starts. Tasks that keep their originals or share them
         // with other tasks must not drop them on their own.
         if (!fullyExpiredSSTables.isEmpty() && !keepOriginals && tokenRange() == null)
