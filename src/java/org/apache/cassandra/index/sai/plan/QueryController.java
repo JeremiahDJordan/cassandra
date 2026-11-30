@@ -594,7 +594,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case FILTER_THEN_SORT:
             {
                 // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan.
+                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized
+                // plan may intersect.
                 Plan.Leaf orderedScan = null;
                 for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
                 {
@@ -606,7 +607,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 }
                 if (orderedScan == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeysPlan, orderer);
+                Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+                Plan.KeysSort keysSort = planFactory.sortForced(whereKeys, orderer);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
