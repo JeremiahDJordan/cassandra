@@ -25,6 +25,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
@@ -169,6 +170,39 @@ public class StartupGossipStatesTest
         assertTrue(Gossiper.instance.isQuarantined(replaced));
         assertTrue(Gossiper.instance.isQuarantined(oldAddress));
         assertTrue(Gossiper.instance.endpointStateMap.containsKey(leaving));
+    }
+
+    @Test
+    public void testStoredStatesOfIncompleteRows() throws Exception
+    {
+        InetAddressAndPort withoutHostId = InetAddressAndPort.getByName("127.0.0.11");
+        InetAddressAndPort withoutRack = InetAddressAndPort.getByName("127.0.0.12");
+        try
+        {
+            // the stored states are in the configured partitioner's tokens
+            Token token = DatabaseDescriptor.getPartitioner().getRandomToken();
+            UUID leavingHostId = UUID.randomUUID();
+            Nodes.peers().update(leaving, peer -> peer.setHostId(leavingHostId).setTokens(Collections.singleton(token)).setDataCenter("dc1").setRack("rack1"), true);
+            // a node that didn't join the ring, and rows without what places a node
+            Nodes.peers().update(joining, peer -> peer.setHostId(UUID.randomUUID()).setDataCenter("dc1").setRack("rack1"), true);
+            Nodes.peers().update(withoutHostId, peer -> peer.setDataCenter("dc1"), true);
+            Nodes.peers().update(withoutRack, peer -> peer.setHostId(UUID.randomUUID()).setDataCenter("dc1"), true);
+
+            Map<InetAddressAndPort, EndpointState> stored = GossipHelper.storedEpstate(1);
+            assertEquals(VersionedValue.STATUS_NORMAL, stored.get(leaving).getStatus());
+            assertEquals("", stored.get(joining).getStatus());
+            assertNull(stored.get(withoutHostId));
+            assertNull(stored.get(withoutRack));
+            ClusterMetadata initial = GossipHelper.fromEndpointStates(stored, DatabaseDescriptor.getPartitioner(), new DistributedSchema(Keyspaces.NONE));
+            assertEquals(NodeState.JOINED, initial.directory.peerState(leaving));
+            assertEquals(NodeState.REGISTERED, initial.directory.peerState(joining));
+        }
+        finally
+        {
+            Nodes.peers().remove(joining, true, true);
+            Nodes.peers().remove(withoutHostId, true, true);
+            Nodes.peers().remove(withoutRack, true, true);
+        }
     }
 
     private static EndpointState state(UUID hostId, Token token, VersionedValue status)

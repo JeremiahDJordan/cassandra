@@ -2138,40 +2138,39 @@ public final class SystemKeyspace
         return null;
     }
 
+    /**
+     * The gossip states of the stored peers, for a start in gossip mode whose peers can't be asked. A peer without a
+     * host id, datacenter or rack, which the gossip-mode metadata can't place, is left out; a peer without tokens gets
+     * no status, as a node that hasn't joined the ring.
+     */
     public static Map<InetAddressAndPort, EndpointState> peerEndpointStates()
     {
         Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
         VersionedValue.VersionedValueFactory vf = StorageService.instance.valueFactory;
-        String query = String.format("select * from %s.%s", SchemaConstants.SYSTEM_KEYSPACE_NAME, PEERS_V2);
-        UntypedResultSet res = executeInternal(query);
-        for (UntypedResultSet.Row row : res)
-        {
+        Nodes.peers().get().forEach(peer -> {
+            if (peer.getHostId() == null || peer.getDataCenter() == null || peer.getRack() == null)
+            {
+                logger.info("Not starting from the stored peer {}, which has no host id, datacenter or rack", peer.getPeerAddressAndPort());
+                return;
+            }
             EndpointState epstate = new EndpointState(new HeartBeatState(0, 0));
-            InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("peer"), row.getInt("peer_port"));
-            epstate.addApplicationState(DC, vf.datacenter(row.getString("data_center")));
-            epstate.addApplicationState(RACK, vf.rack(row.getString("rack")));
-            epstate.addApplicationState(RELEASE_VERSION, vf.releaseVersion(row.getString("release_version")));
-            epstate.addApplicationState(HOST_ID, vf.hostId(row.getUUID("host_id")));
-            Collection<Token> tokens = deserializeTokens(row.getSet("tokens", UTF8Type.instance));
-            epstate.addApplicationState(STATUS_WITH_PORT, vf.normal(tokens));
-            epstate.addApplicationState(TOKENS, vf.tokens(tokens));
-
-            if (row.has("preferred_ip"))
+            epstate.addApplicationState(DC, vf.datacenter(peer.getDataCenter()));
+            epstate.addApplicationState(RACK, vf.rack(peer.getRack()));
+            if (peer.getReleaseVersion() != null)
+                epstate.addApplicationState(RELEASE_VERSION, vf.releaseVersion(peer.getReleaseVersion().toString()));
+            epstate.addApplicationState(HOST_ID, vf.hostId(peer.getHostId()));
+            Collection<Token> tokens = peer.getTokens();
+            if (tokens != null && !tokens.isEmpty())
             {
-                epstate.addApplicationState(INTERNAL_ADDRESS_AND_PORT,
-                                            vf.internalAddressAndPort(InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("preferred_ip"),
-                                                                                                                      row.getInt("preferred_port"))));
+                epstate.addApplicationState(STATUS_WITH_PORT, vf.normal(tokens));
+                epstate.addApplicationState(TOKENS, vf.tokens(tokens));
             }
-
-            if (row.has("native_ip"))
-            {
-                epstate.addApplicationState(NATIVE_ADDRESS_AND_PORT,
-                                            vf.nativeaddressAndPort(InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("native_ip"),
-                                                                                                                    row.getInt("native_port"))));
-            }
-
-            epstates.put(endpoint, epstate);
-        }
+            if (peer.getPreferredAddressAndPort() != null)
+                epstate.addApplicationState(INTERNAL_ADDRESS_AND_PORT, vf.internalAddressAndPort(peer.getPreferredAddressAndPort()));
+            if (peer.getNativeTransportAddressAndPort() != null)
+                epstate.addApplicationState(NATIVE_ADDRESS_AND_PORT, vf.nativeaddressAndPort(peer.getNativeTransportAddressAndPort()));
+            epstates.put(peer.getPeerAddressAndPort(), epstate);
+        });
         return epstates;
     }
 }
