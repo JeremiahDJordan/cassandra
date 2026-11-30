@@ -211,12 +211,23 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 {
                     assert !(keysIterator instanceof KeyRangeIterator);
                     var scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
+                    long keyBudget = controller.sortThenFilterKeyBudget(plan);
                     var retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
                                                                     executionController, queryContext,
                                                                     command.nowInSec(),
                                                                     command.limits().count(),
-                                                                    ordering.context.getDefinition());
+                                                                    ordering.context.getDefinition(),
+                                                                    keyBudget);
                     result = new TopKProcessor(command).filter(retriever);
+                    if (retriever.exceededKeyBudget())
+                    {
+                        // The rows found so far are replaced by those of the filter-then-sort
+                        result.close();
+                        Tracing.logAndTrace(logger, "SAI sort-then-filter found fewer than {} rows in {} of {} keys, switching to filter-then-sort",
+                                            command.limits().count(), retriever.selectedKeys, retriever.scannedKeys);
+                        plan = controller.fallBackToFilterThenSort(plan);
+                        result = selectTopRows((KeyRangeIterator) controller.buildIterator(plan), filterTree, executionController);
+                    }
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
             }
@@ -651,6 +662,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final int softLimit;
         private int returnedRowCount = 0;
 
+        // The iterator stops, and the query falls back to filter-then-sort, once it has read the rows of keyBudget
+        // selected keys
+        private final long keyBudget;
+        private long selectedKeys = 0;
+        private long scannedKeys = 0;
+        private boolean exceededKeyBudget = false;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -658,7 +676,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             QueryContext queryContext,
                                             long nowInSec,
                                             int limit,
-                                            ColumnMetadata orderedColumn)
+                                            ColumnMetadata orderedColumn,
+                                            long keyBudget)
         {
             IndexContext context = controller.getOrderer().context;
             this.view = controller.getQueryView(context).viewFragment;
@@ -675,6 +694,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.processedKeys = new HashSet<>(limit);
             this.pendingRows = new ArrayDeque<>(limit);
             this.softLimit = limit;
+            this.keyBudget = keyBudget;
 
             // This can be simplified when we remove ANN_USE_SYNTHETIC_SCORE
             this.syntheticScoreColumn = fetchedScoreColumn(orderedColumn);
@@ -771,11 +791,20 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
         {
-            while (scoredPrimaryKeyIterator.hasNext())
+            while (!exceededKeyBudget && scoredPrimaryKeyIterator.hasNext())
             {
+                if (selectedKeys >= keyBudget)
+                {
+                    exceededKeyBudget = true;
+                    return null;
+                }
                 var key = scoredPrimaryKeyIterator.next();
+                scannedKeys++;
                 if (isInRange(key.partitionKey()) && controller.selects(key))
+                {
+                    selectedKeys++;
                     return key;
+                }
                 // Skipped keys aren't read, so nothing else notices that the query has timed out.
                 queryContext.checkpoint();
             }
@@ -855,6 +884,14 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 return null;
             }
+        }
+
+        /**
+         * Whether the iterator stopped because it used its key budget.
+         */
+        public boolean exceededKeyBudget()
+        {
+            return exceededKeyBudget;
         }
 
         @Override

@@ -22,14 +22,17 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
+import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import org.junit.After;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -37,6 +40,7 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
@@ -44,6 +48,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -56,6 +61,7 @@ import org.apache.cassandra.io.sstable.AbstractSSTableIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.db.memtable.AbstractShardedMemtable.SHARDED_MEMTABLE_CONFIG;
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -70,20 +76,33 @@ public class FilterThenSortBoundsTest extends SAITester
 {
     private static final int ROWS = 3000;
     private static final int LIMIT = 10;
+    private static final int PARTITION_ROWS = ROWS / 2;
     private static final String FILTER_THEN_SORT = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
     private static final String SORT_THEN_FILTER = " WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}";
     private static final String ORDERING_RANGE_KEYS = StorageAttachedIndexSearcher.class.getName() + "$OrderingRangeKeys";
 
     private static volatile boolean deadlinePassed;
 
+    private String rIndex;
+    private String oIndex;
+    private String oCorrIndex;
+
     private final int globalBruteForceRows = V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS;
     private final int memtableBruteForceRows = VectorMemtableIndex.GLOBAL_BRUTE_FORCE_ROWS;
+    private final int memtableShardCount = AbstractShardedMemtable.getDefaultShardCount();
+
+    @BeforeClass
+    public static void setupNetwork()
+    {
+        requireNetwork();
+    }
 
     @After
     public void restoreDefaults()
     {
         V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS = globalBruteForceRows;
         VectorMemtableIndex.GLOBAL_BRUTE_FORCE_ROWS = memtableBruteForceRows;
+        SHARDED_MEMTABLE_CONFIG.setDefaultShardCount(Integer.toString(memtableShardCount));
         SAIUtil.resetCurrentVersion();
     }
 
@@ -633,6 +652,197 @@ public class FilterThenSortBoundsTest extends SAITester
                 }
             }
         }
+    }
+
+    /**
+     * Two partitions of {@link #PARTITION_ROWS} rows in one sstable; {@code r} copies the clustering key,
+     * {@code o_corr} decreases with it, so that the rows matching {@code r < x} sort last, except for the first three
+     * rows, which sort first, and {@code o} is a permutation of the row numbers.
+     */
+    private void insertCorrelatedRows()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, r int, o int, o_corr int, PRIMARY KEY (pk, ck))");
+        rIndex = createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+        oIndex = createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        oCorrIndex = createIndex("CREATE CUSTOM INDEX ON %s(o_corr) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < ROWS; i++)
+            execute("INSERT INTO %s (pk, ck, r, o, o_corr) VALUES (?, ?, ?, ?, ?)",
+                    i / PARTITION_ROWS, i % PARTITION_ROWS, i % PARTITION_ROWS, uncorrelated(i), correlated(i));
+        flush();
+    }
+
+    private static int uncorrelated(int i)
+    {
+        return (i * 7) % ROWS;
+    }
+
+    private static int correlated(int i)
+    {
+        return i < 3 ? i - 3 : ROWS - 2 * (i % PARTITION_ROWS) + i / PARTITION_ROWS;
+    }
+
+    private static Object[][] lowestRows(IntPredicate matches, IntUnaryOperator value)
+    {
+        return IntStream.range(0, ROWS)
+                        .filter(matches)
+                        .boxed()
+                        .sorted(Comparator.comparingInt(value::applyAsInt))
+                        .limit(LIMIT)
+                        .map(i -> row(i / PARTITION_ROWS, i % PARTITION_ROWS))
+                        .toArray(Object[][]::new);
+    }
+
+    private TableQueryMetrics.PerTable.QueryPlanMetrics queryPlanMetrics()
+    {
+        TableQueryMetrics metrics = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics();
+        return metrics.perTableMetrics.get(TableQueryMetrics.QueryKind.ALL).queryPlanMetrics;
+    }
+
+    private long indexQueries(String indexName)
+    {
+        return getIndexContext(indexName).getIndexMetrics().orElseThrow().queriesCount.getCount();
+    }
+
+    private static InvokePointBuilder orderedRowRead()
+    {
+        return newInvokePoint().onClass(StorageAttachedIndexSearcher.ScoreOrderedResultRetriever.class)
+                               .onMethod("readAndValidatePartition");
+    }
+
+    @Test
+    public void testSortThenFilterFallsBackToFilterThenSort() throws Throwable
+    {
+        insertCorrelatedRows();
+        Injections.Counter reads = Injections.newCounter("reads").add(orderedRowRead()).build();
+        Injections.inject(reads);
+
+        // the planner sorts then filters, which finds the three rows that sort first and drops them when it falls
+        // back after reading the rows of 1024 keys, its least budget
+        String query = "SELECT pk, ck FROM %s WHERE r < 150 ORDER BY o_corr ASC LIMIT " + LIMIT;
+        Object[][] expected = lowestRows(i -> i % PARTITION_ROWS < 150, FilterThenSortBoundsTest::correlated);
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = queryPlanMetrics();
+        long sortThenFilter = metrics.sortThenFilterQueriesCompleted.getCount();
+        long filterThenSort = metrics.filterThenSortQueriesCompleted.getCount();
+        long rQueries = indexQueries(rIndex);
+        long oCorrQueries = indexQueries(oCorrIndex);
+        assertRows(execute(query), expected);
+        assertThat(reads.get()).isEqualTo(1024);
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter);
+        assertThat(metrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort + 1);
+        assertThat(indexQueries(rIndex)).isEqualTo(rQueries + 1);
+        assertThat(indexQueries(oCorrIndex)).isEqualTo(oCorrQueries + 1);
+        assertRowsNet(executeNetWithPaging(query, 3), expected);
+
+        // the fallback keeps the intersection clause limit
+        reads.reset();
+        rQueries = indexQueries(rIndex);
+        long oQueries = indexQueries(oIndex);
+        assertRows(execute("SELECT pk, ck FROM %s WHERE r < 150 AND o >= 0 ORDER BY o_corr ASC LIMIT " + LIMIT +
+                           " WITH optimizer_options = {'intersection_clause_limit': '1'}"), expected);
+        assertThat(reads.get()).isEqualTo(1024);
+        assertThat(indexQueries(rIndex)).isEqualTo(rQueries + 1);
+        assertThat(indexQueries(oIndex)).isEqualTo(oQueries);
+
+        // a forced sort-then-filter has no budget
+        reads.reset();
+        sortThenFilter = metrics.sortThenFilterQueriesCompleted.getCount();
+        assertRows(execute(query + SORT_THEN_FILTER), expected);
+        assertThat(reads.get()).isGreaterThan(2 * (PARTITION_ROWS - 150));
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter + 1);
+
+        // only the keys of the queried partition count
+        reads.reset();
+        String partitionQuery = "SELECT pk, ck FROM %s WHERE pk = 1 AND r < 150 ORDER BY o_corr ASC LIMIT " + LIMIT;
+        Object[][] partitionExpected = lowestRows(i -> i / PARTITION_ROWS == 1 && i % PARTITION_ROWS < 150, FilterThenSortBoundsTest::correlated);
+        assertRows(execute(partitionQuery), partitionExpected);
+        assertThat(reads.get()).isEqualTo(1024);
+        assertRowsNet(executeNetWithPaging(partitionQuery, 3), partitionExpected);
+    }
+
+    @Test
+    public void testSortThenFilterWithinBudget() throws Throwable
+    {
+        insertCorrelatedRows();
+        Injections.Counter reads = Injections.newCounter("reads").add(orderedRowRead()).build();
+        Injections.inject(reads);
+
+        String query = "SELECT pk, ck FROM %s WHERE r < 150 ORDER BY o ASC LIMIT " + LIMIT;
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = queryPlanMetrics();
+        long sortThenFilter = metrics.sortThenFilterQueriesCompleted.getCount();
+        long filterThenSort = metrics.filterThenSortQueriesCompleted.getCount();
+        assertRows(execute(query), lowestRows(i -> i % PARTITION_ROWS < 150, FilterThenSortBoundsTest::uncorrelated));
+        assertThat(reads.get()).isBetween((long) LIMIT, 1023L);
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter + 1);
+        assertThat(metrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort);
+    }
+
+    @Test
+    public void testSortThenFilterBudgetCoversFilterThenSort() throws Throwable
+    {
+        // in the order of o and of ot, no row matches before row 1500; s = 1 matches every other row from there on,
+        // and t = 1 every other row from row 5000
+        int rows = 8000;
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, s int, t int, o int, ot text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ot) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (pk, s, t, o, ot) VALUES (?, ?, ?, ?, ?)",
+                    i, i >= 1500 && i % 2 == 0 ? 1 : 0, i >= 5000 && i % 2 == 0 ? 1 : 0, i, String.format("%05d", i));
+        flush();
+        Injections.Counter reads = Injections.newCounter("reads").add(orderedRowRead()).build();
+        Injections.inject(reads);
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = queryPlanMetrics();
+        Object[][] sRows = IntStream.range(0, LIMIT).mapToObj(i -> row(1500 + 2 * i)).toArray(Object[][]::new);
+
+        // ordered by text, the filter-then-sort reads the row of each of the 3250 keys matching s = 1, more than the
+        // sort-then-filter reads
+        long sortThenFilter = metrics.sortThenFilterQueriesCompleted.getCount();
+        assertRows(execute("SELECT pk FROM %s WHERE s = 1 ORDER BY ot ASC LIMIT " + LIMIT), sRows);
+        assertThat(reads.get()).isGreaterThan(1500);
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter + 1);
+
+        // the 1500 keys matching t = 1 are fewer than the sort-then-filter needs
+        reads.reset();
+        long filterThenSort = metrics.filterThenSortQueriesCompleted.getCount();
+        assertRows(execute("SELECT pk FROM %s WHERE t = 1 ORDER BY ot ASC LIMIT " + LIMIT),
+                   IntStream.range(0, LIMIT).mapToObj(i -> row(5000 + 2 * i)).toArray(Object[][]::new));
+        assertThat(reads.get()).isBetween(1025L, 1500L);
+        assertThat(metrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort + 1);
+
+        // ordered by int, the filter-then-sort skips the keys of s = 1 outside a range of o, so the sort-then-filter
+        // falls back at its least budget
+        reads.reset();
+        filterThenSort = metrics.filterThenSortQueriesCompleted.getCount();
+        assertRows(execute("SELECT pk FROM %s WHERE s = 1 ORDER BY o ASC LIMIT " + LIMIT), sRows);
+        assertThat(reads.get()).isEqualTo(1024);
+        assertThat(metrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort + 1);
+    }
+
+    @Test
+    public void testSortThenFilterWithStaticWhereColumnHasNoBudget() throws Throwable
+    {
+        // 350 partitions of 40 rows, o increasing with the primary key; s = 1 from partition 50 on
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, o int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(o) USING 'StorageAttachedIndex'");
+        for (int pk = 0; pk < 350; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk >= 50 ? 1 : 0);
+            for (int ck = 0; ck < 40; ck++)
+                execute("INSERT INTO %s (pk, ck, o) VALUES (?, ?, ?)", pk, ck, pk * 40 + ck);
+        }
+        flush();
+        Injections.Counter reads = Injections.newCounter("reads").add(orderedRowRead()).build();
+        Injections.inject(reads);
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = queryPlanMetrics();
+
+        // each key of s = 1 stands for 40 rows, so the sort-then-filter reads on past 1024 rows
+        long sortThenFilter = metrics.sortThenFilterQueriesCompleted.getCount();
+        assertRows(execute("SELECT pk, ck FROM %s WHERE s = 1 ORDER BY o ASC LIMIT 1"), row(50, 0));
+        assertThat(reads.get()).isEqualTo(2001);
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter + 1);
     }
 
     @Test

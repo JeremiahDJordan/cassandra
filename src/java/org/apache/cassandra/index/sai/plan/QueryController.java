@@ -131,6 +131,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private static final boolean FORCE_FILTER_THEN_SORT = CassandraRelevantProperties.SAI_TEST_FORCE_FILTER_THEN_SORT.getBoolean();
 
+    /** The least keys, and the multiple of its expected keys, a planned sort-then-filter reads before a fallback. */
+    private static final long MIN_SORT_THEN_FILTER_KEYS = 1024;
+    private static final double SORT_THEN_FILTER_KEYS_FACTOR = 8;
+
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
@@ -158,6 +162,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
+
+    /**
+     * The {@link #whereKeysPlan} with no more intersected clauses than the optimized plan, which a filter-then-sort
+     * that replaces the ordered scan sorts.
+     */
+    private Plan.KeysIteration limitedWhereKeysPlan;
+
+    /** The plan built by {@link #buildPlan()} before optimization. */
+    private Plan.RowsIteration originalPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -440,8 +453,17 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private void updateIndexMetricsQueriesCount(Plan plan)
     {
+        updateIndexMetricsQueriesCount(plan, Set.of());
+    }
+
+    /**
+     * Counts a query for each index of the plan, except those already counted for the query.
+     */
+    private void updateIndexMetricsQueriesCount(Plan plan, Set<IndexContext> counted)
+    {
         HashSet<IndexContext> queriedIndexesContexts = new HashSet<>();
         plan.visitIndexesRecursive(queriedIndexesContexts::add);
+        queriedIndexesContexts.removeAll(counted);
         queriedIndexesContexts.forEach(indexContext ->
                                        indexContext.getIndexMetrics()
                                                    .ifPresent(m -> m.queriesCount.inc()));
@@ -464,18 +486,21 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // The limit here is higher than the final limit, so that the optimizer has a bit more freedom
         // in which predicates it leaves in the plan and the probability of accidentally removing a good branch
         // here is even lower.
-        Plan.RowsIteration origPlan = rowsIteration.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit() * 3);
+        int intersectionClauseLimit = optimizerOptions.intersectionClauseLimit();
+        Plan.RowsIteration origPlan = rowsIteration.limitIntersectedClauses(intersectionClauseLimit * 3);
         Plan.RowsIteration plan = origPlan;
 
         if (optimizerOptions.queryOptimizationLevel() > 0)
             plan = origPlan.optimize();
 
-        plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+        plan = plan.limitIntersectedClauses(intersectionClauseLimit);
+        limitedWhereKeysPlan = whereKeysPlan.limitIntersectedClauses(intersectionClauseLimit);
 
         // Apply the hybrid sort-order override AFTER optimization, so the optimizer cannot undo it.
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         queryContext.recordQueryPlan(origPlan, plan);
+        originalPlan = origPlan;
         updateIndexMetricsQueriesCount(plan);
 
         if (logger.isTraceEnabled())
@@ -486,7 +511,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (optimizerOptions != OptimizerOptions.NONE)
                 Tracing.trace("Per-query SAI options: opt_level={}, intersection_clause_limit={}, use_term_statistics={}, hybrid_sort_order={}",
                               optimizerOptions.queryOptimizationLevel(),
-                              optimizerOptions.intersectionClauseLimit(),
+                              intersectionClauseLimit,
                               optimizerOptions.useTermStatistics(),
                               optimizerOptions.hybridSortOrder());
 
@@ -593,23 +618,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
             case FILTER_THEN_SORT:
             {
-                // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized
-                // plan may intersect.
-                Plan.Leaf orderedScan = null;
-                for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
-                {
-                    if (isOrderedScan(leaf))
-                    {
-                        orderedScan = leaf;
-                        break;
-                    }
-                }
-                if (orderedScan == null)
+                Plan.RowsIteration overridden = withFilterThenSort(plan);
+                if (overridden == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeys, orderer);
-                Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
             }
@@ -618,10 +629,77 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
     }
 
+    /**
+     * Replaces the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic ORDER BY) with a
+     * KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized plan may intersect.
+     *
+     * @return the new plan, or null if the plan has no ordered scan
+     */
+    @Nullable
+    private Plan.RowsIteration withFilterThenSort(Plan plan)
+    {
+        Plan.Leaf orderedScan = orderedScan(plan);
+        if (orderedScan == null)
+            return null;
+        Plan.KeysSort keysSort = planFactory.sortForced(limitedWhereKeysPlan, orderer);
+        return (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
+    }
+
+    @Nullable
+    private static Plan.Leaf orderedScan(Plan plan)
+    {
+        for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
+        {
+            if (isOrderedScan(leaf))
+                return leaf;
+        }
+        return null;
+    }
+
     private static boolean isOrderedScan(Plan.Leaf leaf)
     {
         return leaf instanceof Plan.ScoredIndexScan
                || (leaf instanceof Plan.IndexScan && ((Plan.IndexScan) leaf).ordering != null);
+    }
+
+    /**
+     * Returns how many keys in the queried ranges a sort-then-filter plan reads the rows of before the query falls back
+     * to filter-then-sort: at least 1024, 8 times the keys the plan expects, and the keys whose cost equals the planned
+     * filter-then-sort. Keys outside the queried partitions and clusterings don't count. There is no limit for ANN and
+     * BM25 ordering, a forced plan, a WHERE clause that only restricts the ordering column, or one on a static column.
+     */
+    long sortThenFilterKeyBudget(Plan plan)
+    {
+        if (optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.AUTO
+            || orderer.isBM25()
+            || !sortsRows()
+            || !originalPlan.isSearchThenOrderHybrid())
+            return Long.MAX_VALUE;
+        Plan.Leaf orderedScan = orderedScan(plan);
+        if (orderedScan == null)
+            return Long.MAX_VALUE;
+        List<IndexContext> whereIndexes = new ArrayList<>();
+        limitedWhereKeysPlan.visitIndexesRecursive(whereIndexes::add);
+        if (whereIndexes.stream().anyMatch(context -> context.getDefinition().isStatic()))
+            return Long.MAX_VALUE;
+        Plan.Fetch fetch = plan.firstNodeOfType(Plan.Fetch.class);
+        double filterThenSortKeys = withFilterThenSort(plan).fullCost() / fetch.costPerRow();
+        double keys = Math.max(SORT_THEN_FILTER_KEYS_FACTOR * fetch.expectedRows(), filterThenSortKeys);
+        return max(MIN_SORT_THEN_FILTER_KEYS, (long) Math.ceil(keys));
+    }
+
+    /**
+     * Returns the given sort-then-filter plan with its ordered scan replaced by a filter-then-sort, records it as the
+     * plan of the query, and counts the query for the indexes that only the new plan uses.
+     */
+    Plan fallBackToFilterThenSort(Plan plan)
+    {
+        Plan.RowsIteration filterThenSort = withFilterThenSort(plan);
+        queryContext.recordQueryPlan(originalPlan, filterThenSort);
+        HashSet<IndexContext> counted = new HashSet<>();
+        plan.visitIndexesRecursive(counted::add);
+        updateIndexMetricsQueriesCount(filterThenSort, counted);
+        return filterThenSort;
     }
 
     public Iterator<? extends PrimaryKey> buildIterator(Plan plan)
