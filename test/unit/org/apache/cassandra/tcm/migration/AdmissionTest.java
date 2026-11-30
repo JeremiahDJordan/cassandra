@@ -55,6 +55,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
@@ -154,15 +156,37 @@ public class AdmissionTest
         .isInstanceOf(StartupException.class)
         .hasMessageContaining("Nodes of an earlier release are in the cluster: [" + peer + " (release 5.0.4, stored)]")
         .hasMessageContaining("-D" + CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey() + "=true")
-        .hasMessageContaining("This start wrote commit log segments in the NONE format; start the node once in HCD_2 " +
-                              "(it replays and then removes them) and drain it before starting the source release");
+        .hasMessageContaining("This start wrote commit log segments in the NONE format and may have flushed tables in that format; " +
+                              "start the node once in HCD_2 (it replays and then removes the segments), run nodetool upgradesstables -a");
         assertTrue(Admission.skippedOlderPeers().isEmpty());
+
+        // a node that upgrades from Apache Cassandra can't go back to it
+        assertThatThrownBy(() -> Admission.admit(admission(NONE, false), booted(CASSANDRA_5)))
+        .isInstanceOf(StartupException.class)
+        .hasMessageContaining("may have flushed tables in that format, which Apache Cassandra 5.0 can't read, so this node can't " +
+                              "go back to that release; replace it with the replacement procedure")
+        .hasMessageContaining("Start it, for this start only, with -D" + CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey())
+        .hasMessageNotContaining("mode of the release the cluster upgrades from")
+        .hasMessageNotContaining("start the node once in");
+
+        // started in another source mode: one of a later major version than the Apache Cassandra release, or not
+        DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_5);
+        assertThat(Admission.refusal(admission(CASSANDRA_5, false).decide(booted(CASSANDRA_4), evidence()), booted(CASSANDRA_4)))
+        .hasMessageContaining("This node upgrades from CASSANDRA_4; start it in UPGRADING or NONE")
+        .hasMessageContaining("which Apache Cassandra 4.x can't read, so this node can't go back to that release; replace it");
+        DatabaseDescriptor.setStorageCompatibilityMode(HCD_2);
+        assertThat(Admission.refusal(admission(HCD_2, false).decide(booted(CASSANDRA_5), evidence()), booted(CASSANDRA_5)))
+        .hasMessageContaining("start the node once in CASSANDRA_5")
+        .hasMessageNotContaining("can't go back");
+        DatabaseDescriptor.setStorageCompatibilityMode(NONE);
 
         // without a record, the refusal names the modes the node may have upgraded from
         assertThat(Admission.refusal(admission(NONE, false).decide(booted(null), evidence()), booted(null)))
         .hasMessageContaining("start it once in the mode of the release it upgraded from")
         .hasMessageContaining("remove and replace this node")
-        .hasMessageContaining("start the node once in the mode this node upgraded from (HCD_2 from DataStax 5.0, HCD_1 from DataStax 4.0");
+        .hasMessageContaining("HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release")
+        .hasMessageContaining("a start in the mode of the release the node upgraded from replays and then removes the segments")
+        .hasMessageNotContaining("start the node once in");
     }
 
     @Test
@@ -185,7 +209,8 @@ public class AdmissionTest
         // the replay restores an earlier release version of the stored peer
         storePeer("5.0.4");
         assertThatThrownBy(() -> Admission.reclassify(admission, booted(HCD_2), admitted)).isInstanceOf(StartupException.class)
-                                                                                          .hasMessageContaining("Nodes of an earlier release");
+                                                                                          .hasMessageContaining("Nodes of an earlier release")
+                                                                                          .hasMessageContaining("run nodetool upgradesstables -a");
     }
 
     @Test

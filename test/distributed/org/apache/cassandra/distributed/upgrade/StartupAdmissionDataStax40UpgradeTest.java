@@ -46,7 +46,8 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
             node.setVersion(CURRENT_VERSION);
             assertStartupRefused(node, "This node has no record of the release it upgrades from",
                                  "HCD_1 from DataStax 4.0",
-                                 "This start wrote commit log segments in the NONE format; start the node once in the mode this node upgraded from");
+                                 "This start wrote commit log segments in the NONE format and may have flushed tables in that format; a start in the " +
+                                 "mode of the release the node upgraded from replays and then removes the segments");
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
             assertThat(StartupAdmissionDataStaxUpgradeTest.record(node)).isEqualTo("HCD_1");
@@ -57,6 +58,7 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
             assertStartupRefused(node, OLDER_PEERS, "/127.0.0.1:7012");
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
+            node.nodetoolResult("upgradesstables", "-a").asserts().success();
             node.nodetoolResult("drain").asserts().success();
             restart(cluster, 2, earlier, earlierMode(earlier));
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 1"), ALL), row(1, 1));

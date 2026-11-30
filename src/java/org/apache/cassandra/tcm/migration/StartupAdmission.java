@@ -38,6 +38,8 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
@@ -270,14 +272,16 @@ public class StartupAdmission
                                         "This node has no record of the release it upgrades from and no cluster metadata log, so it " +
                                         "can't start with storage_compatibility_mode: %s. If the cluster metadata service isn't " +
                                         "initialized, start it once in the mode of the release it upgraded from (HCD_2 from DataStax 5.0, " +
-                                        "HCD_1 from DataStax 4.0, CASSANDRA_5 from Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.0). " +
-                                        "If it was initialized while this node was ignored (nodetool cms initialize --ignore), remove and " +
+                                        "HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release " +
+                                        "after this start: replace it with the replacement procedure. " +
+                                        "If the service was initialized while this node was ignored (nodetool cms initialize --ignore), remove and " +
                                         "replace this node, or wipe its data and bootstrap it as a new node",
                                         mode);
             if (local.sourceMode != null && isSourceMode(mode) && local.sourceMode != mode)
                 return Decision.refused(Refusal.OTHER_SOURCE_MODE,
-                                        "This node upgrades from %s; start it in %s, UPGRADING or NONE",
-                                        local.sourceMode, local.sourceMode);
+                                        "This node upgrades from %s; start it in %sUPGRADING or NONE",
+                                        local.sourceMode,
+                                        isApacheSource(local) && mode.major > local.sourceMode.major ? "" : local.sourceMode + ", ");
         }
         return null;
     }
@@ -375,12 +379,18 @@ public class StartupAdmission
             return new Decision(Outcome.REFUSED,
                                 Refusal.OLDER_PEERS,
                                 String.format("Nodes of an earlier release are in the cluster: %s; this node can't start with " +
-                                              "storage_compatibility_mode: %s until they are upgraded. Start it in the mode of the release " +
-                                              "the cluster upgrades from, or, for this start only, with -D%s=true",
-                                              older, mode, CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey()),
+                                              "storage_compatibility_mode: %s until they are upgraded. Start it%s for this start only, " +
+                                              "with -D%s=true",
+                                              older, mode, isApacheSource(local) ? "," : " in the mode of the release the cluster upgrades from, or,",
+                                              CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey()),
                                 Collections.emptyList(),
                                 fromStoredPeers || storedOlder.size() == older.size());
         return new Decision(outcome, null, null, older, fromStoredPeers);
+    }
+
+    private static boolean isApacheSource(LocalState local)
+    {
+        return local.sourceMode == CASSANDRA_4 || local.sourceMode == CASSANDRA_5;
     }
 
     private static Decision unknown(Map<InetAddressAndPort, EndpointState> unknown)

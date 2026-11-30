@@ -74,12 +74,14 @@ public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
                 int segments = commitLogSegments(node);
                 assertStartupRefused(node, OLDER_PEERS, "/127.0.0.1:7012", "/127.0.0.2:7012",
                                      "-D" + SKIP_OLDER_PEERS_CHECK.getKey() + "=true",
-                                     "This start wrote commit log segments in the " + mode + " format; start the node once in HCD_2");
+                                     "This start wrote commit log segments in the " + mode + " format and may have flushed tables in that format; start the node once in HCD_2");
                 assertThat(commitLogSegments(node)).isGreaterThan(segments);
             }
 
-            // the recovery the refusal names: one start in the mode the node upgrades from, a drain, then the release
+            // the recovery the refusal names: one start in the mode the node upgrades from, a rewrite of the sstables, a
+            // drain, then the release
             restart(cluster, 3, CURRENT_VERSION, "HCD_2");
+            node.nodetoolResult("upgradesstables", "-a").asserts().success();
             node.nodetoolResult("drain").asserts().success();
             restart(cluster, 3, earlier, earlierMode(earlier));
             assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 1"), ALL), row(1, 1));

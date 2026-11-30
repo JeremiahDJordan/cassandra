@@ -273,24 +273,33 @@ public final class Admission
     static StartupException refusal(StartupAdmission.Decision decision, StartupAdmission.LocalState local)
     {
         String message = decision.message;
-        if (local.bootedBefore() && WRONG_MODE.contains(decision.refusal))
-            message += String.format(". This start wrote commit log segments in the %s format; start the node once in %s " +
-                                     "(it replays and then removes them) and drain it before starting the source release",
-                                     DatabaseDescriptor.getStorageCompatibilityMode(), admittedMode(decision, local));
+        @Nullable StorageCompatibilityMode source = local.sourceMode;
+        boolean wrongMode = local.bootedBefore() && WRONG_MODE.contains(decision.refusal);
+        // a node next to a metadata log or service starts in NONE instead
+        boolean rollback = wrongMode
+                           && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG
+                           && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS;
+        // the formats of a later major version, which the Apache Cassandra release and its mode don't read
+        if (rollback && (source == StorageCompatibilityMode.CASSANDRA_4 || source == StorageCompatibilityMode.CASSANDRA_5)
+            && DatabaseDescriptor.getStorageCompatibilityMode().major > source.major)
+            message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
+                                     "format, which Apache Cassandra %s can't read, so this node can't go back to that release; replace " +
+                                     "it with the replacement procedure",
+                                     DatabaseDescriptor.getStorageCompatibilityMode(), source == StorageCompatibilityMode.CASSANDRA_4 ? "4.x" : "5.0");
+        else if (rollback && source == null)
+            message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
+                                     "format; a start in the mode of the release the node upgraded from replays and then removes " +
+                                     "the segments: in it, run nodetool upgradesstables -a (it rewrites the sstables in that mode's " +
+                                     "formats) and drain the node before starting that release",
+                                     DatabaseDescriptor.getStorageCompatibilityMode());
+        else if (wrongMode)
+            message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
+                                     "format; start the node once in %s (it replays and then removes the segments), run nodetool " +
+                                     "upgradesstables -a (it rewrites the sstables in that mode's formats) and drain it before " +
+                                     "starting the source release",
+                                     DatabaseDescriptor.getStorageCompatibilityMode(), rollback ? source : StorageCompatibilityMode.NONE);
         return new StartupException(WRONG_MODE.contains(decision.refusal) ? StartupException.ERR_WRONG_CONFIG : StartupException.ERR_WRONG_MACHINE_STATE,
                                     message);
-    }
-
-    /** The mode in which the node refused for being started in the wrong mode starts. */
-    private static String admittedMode(StartupAdmission.Decision decision, StartupAdmission.LocalState local)
-    {
-        if (decision.refusal == StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG || decision.refusal == StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS)
-            return StorageCompatibilityMode.NONE.name();
-        @Nullable StorageCompatibilityMode source = local.sourceMode;
-        if (source != null)
-            return source.name();
-        return "the mode this node upgraded from (HCD_2 from DataStax 5.0, HCD_1 from DataStax 4.0, CASSANDRA_5 from " +
-               "Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.0)";
     }
 
     @VisibleForTesting
