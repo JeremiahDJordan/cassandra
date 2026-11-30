@@ -48,6 +48,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -387,6 +388,14 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         assert !isReleased();
 
         return searchableIndex.orderResultsBy(context, keys, orderer, limit, totalRows);
+    }
+
+    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
+    {
+        context.checkpoint();
+        assert !isReleased();
+
+        return searchableIndex.collectResultsBy(context, orderer, limit, totalRows);
     }
 
     public String toString()

@@ -58,4 +58,12 @@ public interface SegmentOrdering
      * Primary Key range.
      */
     CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException;
+
+    /**
+     * Returns a collector that orders the keys it is given by score. Only ANN supports it.
+     */
+    default OrderingCollector collectResultsBy(SSTableReader reader, QueryContext context, Orderer orderer, int limit)
+    {
+        throw new UnsupportedOperationException();
+    }
 }

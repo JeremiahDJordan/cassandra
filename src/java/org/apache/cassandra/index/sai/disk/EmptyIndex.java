@@ -31,6 +31,7 @@ import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -142,6 +143,12 @@ public class EmptyIndex implements SearchableIndex
 
     @Override
     public List<CloseableIterator<PrimaryKeyWithSortKey>> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit, long totalRows) throws IOException
+    {
+        return List.of();
+    }
+
+    @Override
+    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
     {
         return List.of();
     }

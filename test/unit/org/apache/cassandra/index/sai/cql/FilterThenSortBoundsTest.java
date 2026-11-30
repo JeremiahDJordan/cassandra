@@ -17,26 +17,32 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import org.junit.After;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
-import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -54,7 +60,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that an ORDER BY query executed as filter-then-sort returns the same rows as sort-then-filter, that ANN
- * switches to sort-then-filter above the key cap, and that each way of sorting stops at the query timeout.
+ * returns the closest matching rows whatever the number of matching keys, and that each way of sorting stops at the
+ * query timeout.
  */
 public class FilterThenSortBoundsTest extends SAITester
 {
@@ -65,10 +72,14 @@ public class FilterThenSortBoundsTest extends SAITester
 
     private static volatile boolean deadlinePassed;
 
+    private final int globalBruteForceRows = V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS;
+    private final int memtableBruteForceRows = VectorMemtableIndex.GLOBAL_BRUTE_FORCE_ROWS;
+
     @After
     public void restoreDefaults()
     {
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.reset();
+        V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS = globalBruteForceRows;
+        VectorMemtableIndex.GLOBAL_BRUTE_FORCE_ROWS = memtableBruteForceRows;
         SAIUtil.resetCurrentVersion();
     }
 
@@ -114,16 +125,15 @@ public class FilterThenSortBoundsTest extends SAITester
      * Four partitions of 50 rows; {@code val = 0} matches the even clustering keys, and the vectors are closer to
      * {@code [0, 1]} the lower the partition and clustering keys.
      */
-    private String insertVectorRows()
+    private void insertVectorRows()
     {
         createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
-        String valIndex = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
         for (int pk = 0; pk < 4; pk++)
             for (int ck = 0; ck < 50; ck++)
                 execute("INSERT INTO %s (pk, ck, val, vec) VALUES (?, ?, ?, ?)", pk, ck, ck % 2, vector((float) (pk * 50 + ck), 1f));
         flush();
-        return valIndex;
     }
 
     /**
@@ -279,84 +289,159 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
-    public void testAnnSwitchAboveKeyLimit() throws Throwable
+    public void testAnnFilterThenSortResults()
     {
-        insertVectorRows();
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(20);
-        Injections.Counter switches = Injections.newCounter("switches")
-                                                .add(newInvokePoint().onClass(QueryController.class).onMethod("switchToSortThenFilter"))
-                                                .build();
-        Injections.inject(switches);
-        TableQueryMetrics.PerTable.QueryPlanMetrics planMetrics = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore())
-                                                                                           .queryMetrics()
-                                                                                           .perTableMetrics.get(TableQueryMetrics.QueryKind.ALL)
-                                                                                           .queryPlanMetrics;
-        long sortThenFilter = planMetrics.sortThenFilterQueriesCompleted.getCount();
-        long filterThenSort = planMetrics.filterThenSortQueriesCompleted.getCount();
-
-        // 100 matching keys
-        assertRows(execute("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT),
-                   row(0, 0), row(0, 2), row(0, 4));
-        assertThat(switches.get()).isEqualTo(1);
-        // the query plan metrics count a switched query as sort-then-filter
-        assertThat(planMetrics.sortThenFilterQueriesCompleted.getCount()).isEqualTo(sortThenFilter + 1);
-        assertThat(planMetrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort);
-
-        // 25 matching keys in the partition
-        assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 2 AND val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT),
-                   row(2, 0), row(2, 2), row(2, 4));
-        assertThat(switches.get()).isEqualTo(2);
-
-        // at the cap
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(25);
-        assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 2 AND val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT),
-                   row(2, 0), row(2, 2), row(2, 4));
-        assertThat(switches.get()).isEqualTo(2);
-    }
-
-    @Test
-    public void testAnnSwitchKeepsExplicitRerankK() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 2>)");
+        // 30 partitions of 100 rows over four sstables, val a permutation of the row numbers
+        int rows = 3000;
+        createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
-        for (int pk = 0; pk < 200; pk++)
-            execute("INSERT INTO %s (pk, val, vec) VALUES (?, ?, ?)", pk, pk % 4, vector((float) pk, 1f));
-        Injections.Counter switches = Injections.newCounter("switches")
-                                                .add(newInvokePoint().onClass(QueryController.class).onMethod("switchToSortThenFilter"))
-                                                .build();
-        Injections.inject(switches);
-        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT +
-                       " AND ann_options = {'rerank_k': 3}";
+        disableCompaction();
+        float[] position = new float[rows];
+        int[] value = new int[rows];
+        boolean[] deleted = new boolean[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            position[i] = i;
+            value[i] = (i * 7) % rows;
+            execute("INSERT INTO %s (pk, ck, val, vec) VALUES (?, ?, ?, ?)", i / 100, i % 100, value[i], vector(position[i], 1f));
+            if (i == 999 || i == 1999 || i == 2499)
+                flush();
+        }
+        flush();
+        // move some vectors into a newer sstable and others into the memtable, then delete rows and change values
+        for (int i = 0; i < rows; i += 11)
+        {
+            position[i] = rows - i + 0.25f;
+            execute("UPDATE %s SET vec = ? WHERE pk = ? AND ck = ?", vector(position[i], 1f), i / 100, i % 100);
+        }
+        flush();
+        for (int i = 7; i < rows; i += 23)
+        {
+            position[i] = rows - i + 0.5f;
+            execute("UPDATE %s SET vec = ? WHERE pk = ? AND ck = ?", vector(position[i], 1f), i / 100, i % 100);
+        }
+        for (int i = 5; i < rows; i += 13)
+        {
+            deleted[i] = true;
+            execute("DELETE FROM %s WHERE pk = ? AND ck = ?", i / 100, i % 100);
+        }
+        for (int i = 3; i < rows; i += 17)
+        {
+            value[i] = rows + i;
+            execute("UPDATE %s SET val = ? WHERE pk = ? AND ck = ?", value[i], i / 100, i % 100);
+        }
 
-        // 50 matching keys
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(200);
-        assertRows(execute(query), row(0), row(4), row(8));
-        assertThat(switches.get()).isEqualTo(0);
+        float x = 1500.1f;
+        Function<String, String> query = restriction -> "SELECT pk, ck FROM %s WHERE " + restriction + "val < ? ORDER BY vec ANN OF [" + x + ", 1] LIMIT " + LIMIT + FILTER_THEN_SORT;
+        long minToken = Math.min(tokenOf(5), tokenOf(20));
+        long maxToken = Math.max(tokenOf(5), tokenOf(20));
+        String tokenRange = String.format("token(pk) > %d AND token(pk) <= %d AND ", minToken, maxToken);
 
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(20);
-        assertRows(execute(query), row(0), row(4), row(8));
-        assertThat(switches.get()).isEqualTo(1);
+        // brute force where it is cheaper, and the graph search only
+        for (int bruteForceRows : new int[]{ Integer.MAX_VALUE, 0 })
+        {
+            V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS = bruteForceRows;
+            VectorMemtableIndex.GLOBAL_BRUTE_FORCE_ROWS = bruteForceRows;
+            for (int matching : new int[]{ 1, 10, 100, 1000, rows })
+            {
+                IntPredicate matches = i -> !deleted[i] && value[i] < matching;
+                assertRows(execute(query.apply(""), matching),
+                           closestRows(rows, matches, position, x));
+                assertRows(execute(query.apply("pk = 12 AND "), matching),
+                           closestRows(rows, i -> i / 100 == 12 && matches.test(i), position, x));
+                assertRows(execute(query.apply("pk = 12 AND ck < 50 AND "), matching),
+                           closestRows(rows, i -> i / 100 == 12 && i % 100 < 50 && matches.test(i), position, x));
+                assertRows(execute(query.apply(tokenRange), matching),
+                           closestRows(rows, i -> tokenOf(i / 100) > minToken && tokenOf(i / 100) <= maxToken && matches.test(i), position, x));
+            }
+        }
     }
 
     @Test
-    public void testFailedAnnSwitchReleasesIndexesOnce() throws Throwable
+    public void testAnnStaticKeyMatchesVectorRowOfItsPartition()
     {
-        String valIndex = insertVectorRows();
-        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(20);
-        Injection failingSwitch = Injections.newCustom("failing_switch")
-                                            .add(newInvokePoint().onClass(QueryController.class).onMethod("switchToSortThenFilter"))
-                                            .add(newActionBuilder().actions().doThrow(Expression.newInstance(AbortedOperationException.class).args()))
-                                            .build();
-        Injections.inject(failingSwitch);
+        for (Version version : new Version[]{ Version.EC, Version.GA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (pk int, ck int, s int static, v vector<float, 2>, PRIMARY KEY (pk, ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+            disableCompaction();
+            // the only vector row of the partition in one sstable, its static column in another
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, [1, 1])");
+            flush();
+            execute("UPDATE %s SET s = 1 WHERE pk = 0");
+            flush();
+            assertRows(execute("SELECT pk, ck FROM %s WHERE s = 1 ORDER BY v ANN OF [1, 1] LIMIT " + LIMIT + FILTER_THEN_SORT),
+                       row(0, 0));
+        }
+    }
 
-        String query = "SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT;
-        assertTimesOut(query);
-        for (SSTableIndex index : getIndexContext(valIndex).getView())
-            assertThat(index.isReleased()).isFalse();
+    @Test
+    public void testAnnFilterThenSortOverSegments()
+    {
+        // 10 partitions of 100 rows in one sstable, val a permutation of the row numbers; the vector index, built over
+        // the existing data, has five segments
+        int rows = 1000;
+        createTable("CREATE TABLE %s (pk int, ck int, val int, vec vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        float[] position = new float[rows];
+        int[] value = new int[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            position[i] = i;
+            value[i] = (i * 7) % rows;
+            execute("INSERT INTO %s (pk, ck, val, vec) VALUES (?, ?, ?, ?)", i / 100, i % 100, value[i], vector(position[i], 1f));
+        }
+        flush();
+        SegmentBuilder.updateLastValidSegmentRowId(199);
+        String vecIndex = createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        SegmentBuilder.updateLastValidSegmentRowId(-1);
+        assertThat(getIndexContext(vecIndex).getView().getIndexes().iterator().next().getSegments()).hasSize(5);
 
-        Injections.deleteAll();
-        assertRows(execute(query), row(0, 0), row(0, 2), row(0, 4));
+        float x = 500.1f;
+        // a rerank_k above the rows of a segment makes each segment score its matching rows by brute force
+        String query = "SELECT pk, ck FROM %s WHERE val < ? ORDER BY vec ANN OF [" + x + ", 1] LIMIT " + LIMIT +
+                       FILTER_THEN_SORT + " AND ann_options = {'rerank_k': 1000}";
+        for (int matching : new int[]{ 1, 10, 100, rows })
+        {
+            IntPredicate matches = i -> value[i] < matching;
+            assertRows(execute(query, matching), closestRows(rows, matches, position, x));
+
+            // a graph built over existing data can leave a node unreachable, so the graph search is only checked for
+            // returning matching rows by distance
+            V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS = 0;
+            UntypedResultSet result = execute(query, matching);
+            V2VectorIndexSearcher.GLOBAL_BRUTE_FORCE_ROWS = globalBruteForceRows;
+            assertThat(result.size()).isBetween(1, LIMIT);
+            float distance = 0;
+            for (UntypedResultSet.Row row : result)
+            {
+                int i = row.getInt("pk") * 100 + row.getInt("ck");
+                assertThat(matches.test(i)).isTrue();
+                assertThat(Math.abs(position[i] - x)).isGreaterThanOrEqualTo(distance);
+                distance = Math.abs(position[i] - x);
+            }
+        }
+    }
+
+    private static long tokenOf(int pk)
+    {
+        return Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(pk)).getLongValue();
+    }
+
+    private static Object[][] closestRows(int rows, IntPredicate matches, float[] position, float x)
+    {
+        return IntStream.range(0, rows)
+                        .filter(matches)
+                        .boxed()
+                        .sorted(Comparator.comparingDouble(i -> Math.abs(position[i] - x)))
+                        .limit(LIMIT)
+                        .map(i -> row(i / 100, i % 100))
+                        .toArray(Object[][]::new);
     }
 
     @Test
@@ -383,15 +468,27 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
-    public void testAnnKeyMappingStopsAtTimeout() throws Throwable
+    public void testAnnKeyMappingTimeoutReleasesIndexesOnce() throws Throwable
     {
-        insertVectorRows();
-        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(V2VectorIndexSearcher.class)
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 2>)");
+        String valIndex = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        String vecIndex = createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int i = 0; i < ROWS; i++)
+            execute("INSERT INTO %s (pk, val, vec) VALUES (?, 0, ?)", i, vector((float) i, 1f));
+        flush();
+        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(V2VectorIndexSearcher.class.getName() + "$ResultsCollector")
                                                                     .onMethod("flatmapPrimaryKeysToBitsAndRows")
                                                                     .at("INVOKE PrimaryKeyMap.exactRowIdOrInvertedCeiling"));
 
-        assertTimesOut("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
+        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT;
+        assertTimesOut(query);
         assertThat(reads.get()).isEqualTo(1);
+        for (String indexName : new String[]{ valIndex, vecIndex })
+            for (SSTableIndex index : getIndexContext(indexName).getView())
+                assertThat(index.isReleased()).isFalse();
+
+        Injections.deleteAll();
+        assertRows(execute(query), row(0), row(1), row(2));
     }
 
     @Test
@@ -492,5 +589,25 @@ public class FilterThenSortBoundsTest extends SAITester
 
         assertTimesOut("SELECT pk, ck FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
         assertThat(reads.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testAnnSegmentSearchesStopAtTimeout() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        disableCompaction();
+        for (int sstable = 0; sstable < 3; sstable++)
+        {
+            for (int i = sstable * 100; i < (sstable + 1) * 100; i++)
+                execute("INSERT INTO %s (pk, val, vec) VALUES (?, 0, ?)", i, vector((float) i, 1f));
+            flush();
+        }
+        Injections.Counter searches = timeOutAt(() -> newInvokePoint().onClass(V2VectorIndexSearcher.class.getName() + "$ResultsCollector")
+                                                                       .onMethod("orderResults"));
+
+        assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3" + FILTER_THEN_SORT);
+        assertThat(searches.get()).isEqualTo(1);
     }
 }

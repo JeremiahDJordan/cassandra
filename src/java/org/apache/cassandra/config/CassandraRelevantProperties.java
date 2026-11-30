@@ -876,13 +876,6 @@ public enum CassandraRelevantProperties
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
     SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
-    /**
-     * The maximum number of primary keys the WHERE clause of an ANN query executed as filter-then-sort may collect on
-     * a replica. A query that matches more keys runs the ordered ANN search with post-filtering instead, whose results
-     * can differ from the filtered or brute-force search used below the cap. Zero or a negative value removes the
-     * cap.
-     */
-    SAI_MAX_FILTER_THEN_SORT_KEYS("cassandra.sai.max_filter_then_sort_keys", "300000"),
     SAI_MAX_FROZEN_TERM_SIZE("cassandra.sai.max_frozen_term_size_kb", "8"),
     SAI_MAX_STRING_TERM_SIZE("cassandra.sai.max_string_term_size_kb", "8"),
     SAI_MAX_VECTOR_TERM_SIZE("cassandra.sai.max_vector_term_size_kb", "16"),

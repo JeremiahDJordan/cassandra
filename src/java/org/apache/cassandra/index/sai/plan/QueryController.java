@@ -30,7 +30,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.IntUnaryOperator;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -93,6 +93,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowWithSource;
@@ -120,8 +121,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     public static final String INDEX_VERSION_DOES_NOT_SUPPORT_BM25 = "%s does not support BM25 scoring until it is rebuilt";
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
 
-    /** How often the query timeout is checked while materializing the keys to sort. Must be a power of two. */
+    /**
+     * How often the query timeout is checked while reading the keys matching the WHERE clause. Must be a power of two.
+     */
     private static final int KEYS_PER_CHECKPOINT = 1024;
+
+    /** How many keys an ANN filter-then-sort query passes to the ordering index at a time. */
+    private static final int KEYS_PER_BATCH = 16384;
 
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
@@ -150,13 +156,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
-
-    /**
-     * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if an ANN
-     * filter-then-sort switches to sort-then-filter as it is executed.
-     */
-    private Plan.RowsIteration originalPlan;
-    private Plan.RowsIteration optimizedPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -476,8 +475,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         queryContext.recordQueryPlan(origPlan, plan);
-        originalPlan = origPlan;
-        optimizedPlan = plan;
         updateIndexMetricsQueriesCount(plan);
 
         if (logger.isTraceEnabled())
@@ -502,15 +499,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                           origIndexScans.size());
         }
         return plan;
-    }
-
-    /**
-     * Returns the plan built by {@link #buildPlan()}, with the filter-then-sort replaced by the ordered ANN search if
-     * the query has switched to sort-then-filter.
-     */
-    Plan optimizedPlan()
-    {
-        return optimizedPlan;
     }
 
     private Plan.KeysIteration buildKeysIterationPlan()
@@ -867,84 +855,203 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Use the configured {@link Orderer} to sort the rows from the given source iterator.
-     * @param sortThenFilterSoftLimit gives the soft limit of the ANN search over the whole table from the key cap, if
-     * there are too many keys to sort
      */
-    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit, IntUnaryOperator sortThenFilterSoftLimit)
+    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit)
     {
-        List<PrimaryKey> primaryKeys;
         try
         {
-            primaryKeys = materializeKeys(source);
-            if (primaryKeys != null && !primaryKeys.isEmpty())
+            CloseableIterator<PrimaryKeyWithSortKey> result;
+            if (orderer.isANN())
             {
-                var result = getTopKRows(primaryKeys, softLimit);
-                // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
-                // that might not be needed until a deeper search into the ordering index, which happens after
-                // we exit this block.
-                return CloseableIterator.withOnClose(result, source);
+                result = collectTopKRows(source, softLimit);
             }
+            else
+            {
+                var primaryKeys = materializeKeys(source);
+                if (primaryKeys.isEmpty())
+                {
+                    FileUtils.closeQuietly(source);
+                    return CloseableIterator.emptyIterator();
+                }
+                result = getTopKRows(primaryKeys, softLimit);
+            }
+            // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
+            // that might not be needed until a deeper search into the ordering index, which happens after
+            // we exit this block.
+            return CloseableIterator.withOnClose(result, source);
         }
         catch (Throwable t)
         {
             FileUtils.closeQuietly(source);
             throw t;
         }
-
-        // The source is closed here, outside the try, so that a failing switch doesn't close it again.
-        FileUtils.closeQuietly(source);
-        return primaryKeys == null ? switchToSortThenFilter(sortThenFilterSoftLimit) : CloseableIterator.emptyIterator();
     }
 
     /**
      * Materialize the keys from the given source iterator. If there is a meaningful {@link #mergeRange}, the keys
      * are filtered to only include those within the range. Note: does not close the source iterator.
-     * For ANN, no more than {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} keys are materialized.
      * @param source The source iterator to materialize keys from.
-     * @return The list of materialized keys within the {@link #mergeRange}, or null if there are more than
-     * {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} of them.
+     * @return The list of materialized keys within the {@link #mergeRange}.
      */
-    @Nullable
     private List<PrimaryKey> materializeKeys(KeyRangeIterator source)
+    {
+        List<PrimaryKey> primaryKeys = new ArrayList<>();
+        forEachKeyInRange(source, primaryKeys::add);
+        return primaryKeys;
+    }
+
+    /**
+     * Passes the keys from the given source iterator within the {@link #mergeRange} to the consumer, in order, until
+     * the consumer returns false. Note: does not close the source iterator.
+     * @return the number of keys passed to the consumer
+     */
+    private long forEachKeyInRange(KeyRangeIterator source, Predicate<PrimaryKey> consumer)
     {
         // Skip to the first key (which is really just a token) in the range if it is not the minimum token
         if (!mergeRange.left.isMinimum())
             source.skipTo(firstPrimaryKey);
 
         if (!source.hasNext())
-            return List.of();
+            return 0;
 
         var maxToken = primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
         var hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
-        int maxKeys = orderer.isANN() ? CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt() : 0;
-        List<PrimaryKey> primaryKeys = new ArrayList<>();
+        long keys = 0;
         while (source.hasNext())
         {
             var next = source.next();
             if (hasLimitingMaxToken && next.compareTo(maxToken) > 0)
                 break;
-            if (maxKeys > 0 && primaryKeys.size() >= maxKeys)
-                return null;
-            primaryKeys.add(next);
-            if ((primaryKeys.size() & (KEYS_PER_CHECKPOINT - 1)) == 0)
+            keys++;
+            if (!consumer.test(next))
+                break;
+            if ((keys & (KEYS_PER_CHECKPOINT - 1)) == 0)
                 queryContext.checkpoint();
         }
-        return primaryKeys;
+        return keys;
     }
 
     /**
-     * Runs the ordered ANN search instead of sorting the keys produced by the WHERE clause, when these are too many
-     * to be kept in memory. The rows are post-filtered with the whole WHERE clause.
+     * Sorts the keys from the given source iterator by passing them, in batches of {@link #KEYS_PER_BATCH}, to a
+     * collector of every sstable segment and memtable index of the ordering column, which keeps what it needs to order
+     * the keys that it has.
      */
-    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(IntUnaryOperator softLimit)
+    private CloseableIterator<PrimaryKeyWithSortKey> collectTopKRows(KeyRangeIterator source, int softLimit)
     {
-        int maxKeys = CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt();
-        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter", maxKeys);
-        Plan.KeysSort keysSort = optimizedPlan.firstNodeOfType(Plan.KeysSort.class);
-        optimizedPlan = (Plan.RowsIteration) optimizedPlan.replaceNode(keysSort.id, keysSort.sortThenFilterScan());
-        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
-        queryContext.checkpoint();
-        return getTopKRows((Expression) null, softLimit.applyAsInt(maxKeys));
+        List<CollectorSource> sources = new ArrayList<>();
+        List<CloseableIterator<PrimaryKeyWithSortKey>> results = new ArrayList<>();
+        try
+        {
+            QueryView view = getQueryView(orderer.context);
+            for (MemtableIndex index : view.memtableIndexes)
+                sources.add(new CollectorSource(null, index.collectResultsBy(queryContext, orderer, softLimit)));
+            long totalRows = view.getTotalSStableRows();
+            for (SSTableIndex index : view.sstableIndexes)
+                for (OrderingCollector collector : index.collectResultsBy(queryContext, orderer, softLimit, totalRows))
+                    sources.add(new CollectorSource(index, collector));
+
+            List<CollectorSource> remaining = new ArrayList<>(sources);
+            List<PrimaryKey> batch = new ArrayList<>();
+            long keys = forEachKeyInRange(source, key -> {
+                batch.add(key);
+                if (batch.size() < KEYS_PER_BATCH)
+                    return true;
+                addBatch(remaining, batch);
+                return !remaining.isEmpty();
+            });
+            if (!batch.isEmpty())
+                addBatch(remaining, batch);
+            Tracing.logAndTrace(logger, "SAI predicates produced {} keys", keys);
+            if (keys == 0)
+                return CloseableIterator.emptyIterator();
+
+            Set<SSTableIndex> sstablesHit = new HashSet<>();
+            for (CollectorSource collectorSource : sources)
+            {
+                if (collectorSource.sstableIndex != null && collectorSource.collector.hasKeys())
+                    sstablesHit.add(collectorSource.sstableIndex);
+            }
+            queryContext.addSstablesHit(sstablesHit.size());
+
+            for (CollectorSource collectorSource : sources)
+            {
+                queryContext.checkpoint();
+                try
+                {
+                    results.add(collectorSource.collector.orderResults());
+                }
+                catch (Throwable t)
+                {
+                    collectorSource.logFailure(t);
+                    throw t;
+                }
+            }
+            return MergeIterator.getNonReducingCloseable(results, orderer.getComparator());
+        }
+        catch (QueryView.Builder.MissingIndexException e)
+        {
+            throw missingOrderingIndex(e);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(results);
+            throw Throwables.throwAsUncheckedException(t);
+        }
+    }
+
+    /**
+     * Passes the batch of keys to the remaining collectors, drops those that can't take later keys, and clears it.
+     */
+    private static void addBatch(List<CollectorSource> remaining, List<PrimaryKey> batch)
+    {
+        for (int i = remaining.size() - 1; i >= 0; i--)
+        {
+            CollectorSource collectorSource = remaining.get(i);
+            boolean takesLaterKeys;
+            try
+            {
+                takesLaterKeys = collectorSource.collector.add(batch);
+            }
+            catch (Throwable t)
+            {
+                collectorSource.logFailure(t);
+                throw t;
+            }
+            if (!takesLaterKeys)
+                remaining.remove(i);
+        }
+        batch.clear();
+    }
+
+    /**
+     * A collector and the sstable index it belongs to, or null for a memtable index.
+     */
+    private static class CollectorSource
+    {
+        @Nullable
+        final SSTableIndex sstableIndex;
+        final OrderingCollector collector;
+
+        CollectorSource(@Nullable SSTableIndex sstableIndex, OrderingCollector collector)
+        {
+            this.sstableIndex = sstableIndex;
+            this.collector = collector;
+        }
+
+        void logFailure(Throwable t)
+        {
+            if (sstableIndex != null)
+                logFailedSearch(sstableIndex, t);
+        }
+    }
+
+    private static void logFailedSearch(SSTableIndex index, Throwable t)
+    {
+        if (logger.isDebugEnabled() && !(t instanceof AbortedOperationException))
+        {
+            var msg = String.format("Failed search on index %s, aborting query.", index.getSSTable());
+            logger.debug(index.getIndexContext().logMessage(msg), t);
+        }
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
@@ -981,10 +1088,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (orderer.context.isDropped())
-                throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
-            else
-                throw new IllegalStateException("Index not found but hasn't been dropped", e);
+            throw missingOrderingIndex(e);
         }
         catch (Throwable t)
         {
@@ -992,6 +1096,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 FileUtils.closeQuietly(memtableResults);
             throw t;
         }
+    }
+
+    private RuntimeException missingOrderingIndex(QueryView.Builder.MissingIndexException e)
+    {
+        if (orderer.context.isDropped())
+            return invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+        else
+            return new IllegalStateException("Index not found but hasn't been dropped", e);
     }
 
     @FunctionalInterface
@@ -1025,11 +1137,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             {
                 // Close any iterators that were successfully opened before the exception
                 FileUtils.closeQuietly(results);
-                if (logger.isDebugEnabled() && !(ex instanceof AbortedOperationException))
-                {
-                    var msg = String.format("Failed search on index %s, aborting query.", index.getSSTable());
-                    logger.debug(index.getIndexContext().logMessage(msg), ex);
-                }
+                logFailedSearch(index, ex);
                 throw Throwables.cleaned(ex);
             }
         }

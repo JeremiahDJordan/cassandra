@@ -39,6 +39,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.OrderingCollector;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyListUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -272,6 +273,18 @@ public class V1SearchableIndex implements SearchableIndex
             FileUtils.closeQuietly(results);
             throw t;
         }
+    }
+
+    @Override
+    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
+    {
+        var collectors = new ArrayList<OrderingCollector>(segments.size());
+        for (Segment segment : segments)
+        {
+            var segmentLimit = segment.proportionalAnnLimit(limit, totalRows);
+            collectors.add(segment.collectResultsBy(context, orderer, segmentLimit));
+        }
+        return collectors;
     }
 
     @Override

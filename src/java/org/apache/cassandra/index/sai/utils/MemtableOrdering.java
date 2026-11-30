@@ -56,4 +56,12 @@ public interface MemtableOrdering
      * Assumes that the given  spans the same rows as the implementing index's segment.
      */
     CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit);
+
+    /**
+     * Returns a collector that orders the keys it is given by score. Only ANN supports it.
+     */
+    default OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    {
+        throw new UnsupportedOperationException();
+    }
 }
