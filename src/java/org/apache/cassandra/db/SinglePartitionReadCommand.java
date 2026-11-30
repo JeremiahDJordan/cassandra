@@ -1246,6 +1246,10 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         for (ColumnMetadata column : requestedColumns)
         {
+            // Synthetic columns, such as the score of an ordered SAI query, are computed after the read
+            if (column.isSynthetic())
+                continue;
+
             Cell<?> cell = row.getCell(column);
 
             if (cell == null || cell.timestamp() <= sstableTimestamp)
