@@ -418,6 +418,22 @@ abstract public class Plan
                 bestPlanSoFar = candidate;
         }
 
+        // For BM25, removing the leaves one at a time can stop at a filter-then-sort plan whose leaves each cost more
+        // on their own than together, so compare it with sort-then-filter as well, unless that would skip a preferred
+        // index
+        boolean usesIncludedIndex = leaves.stream().anyMatch(Leaf::usesIncludedIndex);
+        if (!usesIncludedIndex)
+        {
+            for (KeysSort ks : nodesOfType(KeysSort.class))
+            {
+                if (!ks.ordering.isBM25())
+                    continue;
+                Plan candidate = removeRestriction(ks.id);
+                if (candidate.fullCost() < bestPlanSoFar.fullCost())
+                    bestPlanSoFar = candidate;
+            }
+        }
+
         if (logger.isTraceEnabled())
             logger.trace("Optimized plan:\n{}", bestPlanSoFar.toStringRecursive(Redaction.REDACT));
         return bestPlanSoFar;
@@ -1512,11 +1528,9 @@ abstract public class Plan
 
             int termCount = ordering.getQueryTerms().size();
             // all of the cost for BM25 is up front since the index doesn't give us the information we need
-            // to return results in order, in isolation.  The big cost is reading the indexed cells out of
-            // the sstables.
-            // VSTODO if we had stats on cell size _per column_ we could usefully include ROW_BYTE_COST
+            // to return results in order, in isolation. The row of every key is read and scored.
             double initCost = source.fullCost()
-                              + source.expectedKeys() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+                              + source.expectedKeys() * hrs(ROW_COST)
                               + termCount * BM25_SCORE_COST;
             return new KeysIterationCost(expectedKeys, initCost, 0);
         }
@@ -1710,11 +1724,13 @@ abstract public class Plan
         @Override
         protected KeysIterationCost estimateCost()
         {
-            double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
-            int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
+            double matchingKeys = factory.tableMetrics.rows * selectivity();
+            double expectedKeys = access.expectedAccessCount(matchingKeys);
 
             int termCount = ordering.getQueryTerms().size();
-            double initCost = expectedKeysInt * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+            // the postings of every matching row are read and scored before the first key is returned, each costed as
+            // a cell read
+            double initCost = Math.max(1, Math.ceil(matchingKeys)) * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
 
             return new KeysIterationCost(expectedKeys, initCost, 0);

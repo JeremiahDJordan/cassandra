@@ -114,6 +114,31 @@ public class IndexInputReader extends IndexInput
     }
 
     /**
+     * Using {@link RandomAccessReader#read(int[], int, int)} directly is faster than {@link DataInput#readInts} which
+     * calls {@link DataInput#readInt()} one by one
+     */
+    @Override
+    public void readInts(int[] dst, int offset, int length) throws IOException
+    {
+        // the bulk read doesn't stop at the end of the file, so read past it one int at a time, which throws
+        if (input.bytesRemaining() < (long) length * Integer.BYTES)
+        {
+            for (int i = 0; i < length; i++)
+                dst[offset + i] = readInt();
+            return;
+        }
+
+        try
+        {
+            input.read(dst, offset, length);
+        }
+        catch (CorruptBlockException ex)
+        {
+            throw new CorruptIndexException(input.getFile().toString(), "Corrupted block", ex);
+        }
+    }
+
+    /**
      * Using {@link RandomAccessReader#readLong()} directly is faster than {@link DataInput#readLong()} which
      * calls {@link DataInput#readByte()} one by one
      */

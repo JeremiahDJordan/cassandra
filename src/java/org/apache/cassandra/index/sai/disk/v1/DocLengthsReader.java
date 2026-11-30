@@ -36,8 +36,8 @@ import org.apache.cassandra.io.util.FileUtils;
 @NotThreadSafe
 public class DocLengthsReader implements Closeable
 {
-    /** How often {@link #sum} checks the query timeout. Must be a power of two. */
-    private static final int ROWS_PER_CHECKPOINT = 1024;
+    /** How many document lengths {@link #sum} reads at a time. It checks the query timeout once per block. */
+    private static final int ROWS_PER_BLOCK = 1024;
 
     private final IndexInputReader input;
     private final long offset;
@@ -68,13 +68,17 @@ public class DocLengthsReader implements Closeable
      */
     public long sum(int maxRowID, QueryContext context) throws IOException
     {
+        long rows = Math.min(maxRowID + 1L, (upperBound - offset + Integer.BYTES - 1) / Integer.BYTES);
+        int[] block = new int[(int) Math.max(0, Math.min(ROWS_PER_BLOCK, rows))];
         long sum = 0;
         input.seek(offset);
-        for (int rowID = 0; rowID <= maxRowID && offset + (long) rowID * Integer.BYTES < upperBound; rowID++)
+        for (long read = 0; read < rows; read += block.length)
         {
-            if ((rowID & (ROWS_PER_CHECKPOINT - 1)) == 0)
-                context.checkpoint();
-            sum += input.readInt();
+            context.checkpoint();
+            int count = (int) Math.min(block.length, rows - read);
+            input.readInts(block, 0, count);
+            for (int i = 0; i < count; i++)
+                sum += block[i];
         }
         return sum;
     }

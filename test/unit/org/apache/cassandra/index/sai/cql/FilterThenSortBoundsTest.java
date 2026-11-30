@@ -1019,11 +1019,39 @@ public class FilterThenSortBoundsTest extends SAITester
         insertManyDocumentRows(Version.EC);
         Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(DocLengthsReader.class)
                                                                     .onMethod("sum")
-                                                                    .at("INVOKE IndexInputReader.readInt"));
+                                                                    .at("INVOKE IndexInputReader.readInts"));
 
-        // the document lengths are summed with a timeout check every 1024 rows
+        // the document lengths are read in blocks of 1024 rows, with a timeout check per block
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT " + LIMIT + FILTER_THEN_SORT);
-        assertThat(reads.get()).isEqualTo(1024);
+        assertThat(reads.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testBm25TermCountKeepsSummedSegments() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.EC);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, doc text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < ROWS; i++)
+            execute("INSERT INTO %s (pk, val, doc) VALUES (?, ?, ?)", i, i % 2, "apple " + i);
+        flush();
+        SegmentBuilder.updateLastValidSegmentRowId(ROWS / 2 - 1);
+        String docIndex = createIndex("CREATE CUSTOM INDEX ON %s(doc) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        SegmentBuilder.updateLastValidSegmentRowId(-1);
+        assertThat(getIndexContext(docIndex).getView().getIndexes().iterator().next().getSegments()).hasSize(2);
+
+        // the first query times out once the first segment is summed
+        timeOutAt(() -> newInvokePoint().onClass(DocLengthsReader.class).onMethod("sum").atExit());
+        String query = "SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT " + LIMIT + FILTER_THEN_SORT;
+        assertTimesOut(query);
+
+        Injections.deleteAll();
+        Injections.Counter sums = Injections.newCounter("sums")
+                                            .add(newInvokePoint().onClass(DocLengthsReader.class).onMethod("sum"))
+                                            .build();
+        Injections.inject(sums);
+        assertThat(execute(query)).hasSize(LIMIT);
+        assertThat(sums.get()).isEqualTo(1);
     }
 
     @Test

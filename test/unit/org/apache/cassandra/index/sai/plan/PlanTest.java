@@ -459,9 +459,48 @@ public class PlanTest
         Assertions.assertThat(planHigh.fullCost()).isGreaterThan(planLow.fullCost());
     }
 
+    @Test
+    public void bm25SortOrScanByMatchingKeys()
+    {
+        // Every row contains the query term. Filter-then-sort reads the row of each matching key, and the ordered
+        // scan reads the postings of every row.
+        Plan.Factory factory = bm25Factory(table10M, 1.0);
+        assertTrue(bm25Plan(factory, 10_000).contains(p -> p instanceof Plan.KeysSort));
+        assertTrue(bm25Plan(factory, 100_000).contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertTrue(bm25Plan(factory, 1_000_000).contains(p -> p instanceof Plan.Bm25IndexScan));
+    }
+
+    @Test
+    public void bm25ScanOverIntersection()
+    {
+        // Each clause alone matches more keys than their intersection, which is still too many to read
+        Plan.Factory factory = bm25Factory(0.1);
+        Plan.KeysIteration intersection = factory.intersection(Lists.newArrayList(factory.indexScan(saiPred1, (long) (0.5 * factory.tableMetrics.rows)),
+                                                                                  factory.indexScan(saiPred2, (long) (0.5 * factory.tableMetrics.rows))));
+        Plan.KeysIteration sort = factory.sort(intersection, bm25Orderer);
+        Plan.RowsIteration postFilter = factory.recheckFilter(rowFilter12, factory.fetch(sort));
+        Plan plan = factory.limit(postFilter, 10).optimize();
+        assertTrue(plan.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertFalse(plan.contains(p -> p instanceof Plan.KeysSort));
+    }
+
+    private static Plan bm25Plan(Plan.Factory factory, long matchingKeys)
+    {
+        Plan.KeysIteration indexScan = factory.indexScan(saiPred1, matchingKeys);
+        Plan.KeysIteration sort = factory.sort(indexScan, bm25Orderer);
+        Plan.RowsIteration fetch = factory.fetch(sort);
+        Plan.RowsIteration postFilter = factory.recheckFilter(rowFilter1, fetch);
+        return factory.limit(postFilter, 10).optimize();
+    }
+
     private Plan.Factory bm25Factory(double selectivity)
     {
-        Plan.CostEstimator estimator = new CostEstimator(table1M)
+        return bm25Factory(table1M, selectivity);
+    }
+
+    private Plan.Factory bm25Factory(Plan.TableMetrics table, double selectivity)
+    {
+        Plan.CostEstimator estimator = new CostEstimator(table)
         {
             @Override
             public double estimateBM25Selectivity(Orderer ordering)
@@ -469,7 +508,7 @@ public class PlanTest
                 return selectivity;
             }
         };
-        return new Plan.Factory(KEYSPACE, table1M, estimator, IndexHints.NONE);
+        return new Plan.Factory(KEYSPACE, table, estimator, IndexHints.NONE);
     }
 
     @Test
