@@ -26,13 +26,12 @@ import java.util.regex.Pattern;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
-import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.Epoch;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
 import static org.junit.Assert.assertEquals;
@@ -99,31 +98,21 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                     cluster.get(3).shutdown().get();
                     cluster.filters().reset();
                     cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
-                    // node 3 joins the initialized cluster with the settings of the other nodes, in NONE, after a
-                    // first start in the mode of its upgrade, which records the release it upgrades from
+                    // node 3, ignored at the initialization, can't come back with the settings of the other nodes
                     for (String setting : new String[]{ "storage_compatibility_mode", "sstable" })
                     {
                         if (cluster.get(1).config().get(setting) != null)
                             cluster.get(3).config().set(setting, cluster.get(1).config().get(setting));
                     }
-                    useUpgradeMode(cluster.get(3).config(), v41);
-                    cluster.get(3).startup();
-                    cluster.get(3).shutdown().get();
-                    cluster.get(3).config().set("storage_compatibility_mode", cluster.get(1).config().get("storage_compatibility_mode"));
-                    cluster.get(3).startup();
-                    assertEquals(storageCompatibilityMode(cluster.get(1)), storageCompatibilityMode(cluster.get(3)));
-                    cluster.schemaChange(withKeyspace("ALTER TABLE " + KEYSPACE + ".tbl with comment = 'test'"));
-                    ((IInvokableInstance)cluster.get(3)).runOnInstance(() -> {
-                        Epoch current = ClusterMetadata.current().epoch;
-                        if (current.isBefore(Epoch.FIRST))
-                            throw new AssertionError("Epoch was not incremented as expected, still at " + current);
-                    });
+                    assertStartupRefused(cluster.get(3), "If it was initialized while this node was ignored (nodetool cms initialize --ignore), " +
+                                                         "remove and replace this node, or wipe its data and bootstrap it as a new node");
+                    cluster.coordinator(1).execute(withKeyspace("ALTER TABLE " + KEYSPACE + ".tbl with comment = 'test'"), ConsistencyLevel.ONE);
 
                     // Verify that CMS identifier has propagated across the nodes as this asserts that the DOWN node
                     // did not affect the common serialization version for metadata.
                     Set<Long> identifiers = new HashSet<>();
                     Pattern p = Pattern.compile(".*CMS Identifier\\: ([\\d]*).*", Pattern.DOTALL);
-                    cluster.forEach(i -> {
+                    cluster.stream().filter(i -> i.config().num() != 3).forEach(i -> {
                         Matcher m = p.matcher(i.nodetoolResult("cms").getStdout());
                         assertTrue(m.matches());
                         identifiers.add(Long.parseLong(m.group(1)));
