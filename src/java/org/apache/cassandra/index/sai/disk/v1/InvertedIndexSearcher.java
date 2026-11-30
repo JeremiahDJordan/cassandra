@@ -22,12 +22,13 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 import com.google.common.base.MoreObjects;
+import io.github.jbellis.jvector.util.BoundedLongHeap;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,7 +36,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
-import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -65,7 +65,6 @@ import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
-import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -242,83 +241,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                                                                       indexContext.getIndexName()));
         }
 
-        // find documents that match each term
-        var queryTerms = orderer.getQueryTerms();
-        var postingLists = new HashMap<ByteBuffer, PostingList>();
-        IntersectingPostingList merged = null;
-        PrimaryKeyMap pkm = null;
-        DocLengthsReader docLengthsReader;
-        try
-        {
-            for (ByteBuffer term : queryTerms)
-            {
-                var encodedTerm = version.onDiskFormat().encodeForTrie(term, indexContext.getValidator());
-                var listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
-                var postings = reader.exactMatch(encodedTerm, listener, queryContext);
-                postingLists.put(term, postings == null ? PostingList.EMPTY : postings);
-            }
-            merged = IntersectingPostingList.intersect(postingLists);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
-            docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, version);
-        }
-        catch (Throwable t)
-        {
-            // the intersection closes the posting lists
-            FileUtils.closeQuietly(merged != null ? List.of(merged) : postingLists.values());
-            FileUtils.closeQuietly(pkm);
-            throw t;
-        }
-
-        return BM25Utils.computeScores(queryContext,
-                                       documents(merged, pkm, docLengthsReader, queryContext),
-                                       queryTerms,
-                                       orderer.bm25stats,
-                                       indexContext,
-                                       sstable.descriptor.id);
-    }
-
-    /**
-     * Returns an iterator over the documents of the given postings that closes the given resources when it is closed.
-     */
-    private CloseableIterator<BM25Utils.DocTF> documents(IntersectingPostingList merged,
-                                                         PrimaryKeyMap pkm,
-                                                         DocLengthsReader docLengthsReader,
-                                                         QueryContext queryContext)
-    {
-        return new AbstractIterator<>()
-        {
-            private boolean closed;
-
-            @Override
-            protected BM25Utils.DocTF computeNext()
-            {
-                queryContext.checkpoint();
-                try
-                {
-                    int rowId = merged.nextPosting();
-                    if (rowId == PostingList.END_OF_STREAM)
-                        return endOfData();
-                    // Reads from disk.
-                    int docLength = docLengthsReader.get(rowId); // segment-local rowid
-                    // We defer creating the primary key because it reads the token from disk, which is only needed
-                    // for the top rows just before they are materialized from disk, so we wait until after scoring
-                    // and sorting to read the token.
-                    return new LazyDocTF(pkm, segmentRowIdOffset + rowId, docLength, merged.frequencies());
-                }
-                catch (IOException e)
-                {
-                    throw new UncheckedIOException(e);
-                }
-            }
-
-            @Override
-            public void close()
-            {
-                if (closed) return;
-                closed = true;
-                FileUtils.closeQuietly(pkm, merged, docLengthsReader);
-            }
-        };
+        return new ScoredDocuments(orderer, queryContext, limit);
     }
 
     @Override
@@ -411,49 +334,139 @@ public class InvertedIndexSearcher extends IndexSearcher
     }
 
     /**
-     * A {@link BM25Utils.DocTF} that is lazy in that it does not create the {@link PrimaryKey} until it is required.
+     * The documents of the segment that contain every query term, by descending BM25 score and then by ascending row
+     * id. The documents are scored as the postings are read and only the best of them are kept. Once those are
+     * returned, the postings are read again for the next ones after the last returned score and row id.
      */
-    private static class LazyDocTF implements BM25Utils.DocTF
+    private class ScoredDocuments extends AbstractIterator<PrimaryKeyWithSortKey>
     {
+        private static final int MIN_KEPT_DOCUMENTS = 1024;
+        /** How often the query timeout is checked while reading postings or kept documents. Must be a power of two. */
+        private static final int DOCUMENTS_PER_CHECKPOINT = 1024;
+
+        private final List<ByteBuffer> queryTerms;
+        private final QueryContext queryContext;
+        private final double[] idf;
+        private final double avgDocLength;
         private final PrimaryKeyMap pkm;
-        private final long sstableRowId;
-        private final int docLength;
-        private final Map<ByteBuffer, Integer> frequencies;
 
-        LazyDocTF(PrimaryKeyMap pkm, long sstableRowId, int docLength, Map<ByteBuffer, Integer> frequencies)
+        private long maxKept;
+        // the kept documents, encoded by BM25Utils.encode in ascending order, returned from the end
+        private long[] kept;
+        private int keptCount;
+        private long lastReturned = Long.MAX_VALUE;
+        private int notKept;
+
+        ScoredDocuments(Orderer orderer, QueryContext queryContext, int limit) throws IOException
         {
-            this.pkm = pkm;
-            this.sstableRowId = sstableRowId;
-            this.docLength = docLength;
-            this.frequencies = frequencies;
+            this.queryTerms = orderer.getQueryTerms();
+            this.queryContext = queryContext;
+            this.idf = BM25Utils.idf(orderer.bm25stats, queryTerms);
+            this.avgDocLength = orderer.bm25stats.getAvgDocLength();
+            this.maxKept = Math.max(4L * limit, MIN_KEPT_DOCUMENTS);
+            this.pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            try
+            {
+                scan();
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(pkm);
+                throw t;
+            }
         }
 
         @Override
-        public int getTermFrequency(ByteBuffer term)
+        protected PrimaryKeyWithSortKey computeNext()
         {
-            return frequencies.getOrDefault(term, 0);
-        }
+            try
+            {
+                if (keptCount == 0 && notKept > 0)
+                    scan();
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+            if (keptCount == 0)
+                return endOfData();
 
-        @Override
-        public int termCount()
-        {
-            return docLength;
-        }
-
-        @Override
-        public PrimaryKeyWithSortKey primaryKey(IndexContext context, Memtable source, float score)
-        {
-            // Only sstables use this class, so this should never be called
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public PrimaryKeyWithSortKey primaryKey(IndexContext context, SSTableId<?> source, float score)
-        {
-            // We can eagerly get the token now, even though it might not technically be required until we know
-            // we have the best score. (Perhaps this should be lazy too?)
+            lastReturned = kept[--keptCount];
+            long sstableRowId = segmentRowIdOffset + BM25Utils.decodeOrdinal(lastReturned);
             // BM25 scores are exact.
-            return new PrimaryKeyWithScore(context, source, pkm.primaryKeyFromRowId(sstableRowId), score, false);
+            return new PrimaryKeyWithScore(indexContext, sstable.descriptor.id, pkm.primaryKeyFromRowId(sstableRowId), BM25Utils.decodeScore(lastReturned), false);
+        }
+
+        /**
+         * Keeps the best documents after the last returned one.
+         */
+        private void scan() throws IOException
+        {
+            if (notKept > 0)
+                maxKept = Math.min(4 * maxKept, notKept);
+            int count = 0;
+            int read = 0;
+            PostingList[] termPostings = new PostingList[queryTerms.size()];
+            int[] termFrequencies = new int[queryTerms.size()];
+            BoundedLongHeap heap;
+            try (var merged = intersect(termPostings);
+                 var docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, version))
+            {
+                heap = new BoundedLongHeap((int) Math.min(maxKept, Math.max(1, merged.size())));
+                int rowId;
+                while ((rowId = merged.nextPosting()) != PostingList.END_OF_STREAM)
+                {
+                    if ((read++ & (DOCUMENTS_PER_CHECKPOINT - 1)) == 0)
+                        queryContext.checkpoint();
+                    for (int i = 0; i < termPostings.length; i++)
+                        termFrequencies[i] = termPostings[i].frequency();
+                    float score = BM25Utils.score(termFrequencies, docLengthsReader.get(rowId), idf, avgDocLength);
+                    long encoded = BM25Utils.encode(score, rowId);
+                    if (encoded < lastReturned)
+                    {
+                        count++;
+                        heap.push(encoded);
+                    }
+                }
+            }
+            keptCount = heap.size();
+            notKept = count - keptCount;
+            kept = new long[keptCount];
+            for (int i = 0; i < keptCount; i++)
+            {
+                if ((i & (DOCUMENTS_PER_CHECKPOINT - 1)) == 0)
+                    queryContext.checkpoint();
+                kept[i] = heap.pop();
+            }
+        }
+
+        /**
+         * @param termPostings filled with the postings of each query term, in the order of the query terms
+         */
+        private IntersectingPostingList intersect(PostingList[] termPostings) throws IOException
+        {
+            QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+            try
+            {
+                for (int i = 0; i < termPostings.length; i++)
+                {
+                    var encodedTerm = version.onDiskFormat().encodeForTrie(queryTerms.get(i), indexContext.getValidator());
+                    var postings = reader.exactMatch(encodedTerm, listener, queryContext);
+                    termPostings[i] = postings == null ? PostingList.EMPTY : postings;
+                }
+                return IntersectingPostingList.intersect(Arrays.asList(termPostings));
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(Arrays.asList(termPostings));
+                throw t;
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(pkm);
         }
     }
 }

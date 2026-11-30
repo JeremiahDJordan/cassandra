@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
+import org.apache.cassandra.index.sai.disk.v1.InvertedIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
@@ -194,12 +195,12 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     /**
-     * {@link #ROWS} rows in one sstable with an index written in version EC, which doesn't store the term count of
-     * its segments; {@code val = 0} matches the even pks.
+     * {@link #ROWS} rows in one sstable with an index written in the given version; {@code val = 0} matches the even
+     * pks.
      */
-    private void insertOldDocumentRows()
+    private void insertManyDocumentRows(Version version)
     {
-        SAIUtil.setCurrentVersion(Version.EC);
+        SAIUtil.setCurrentVersion(version);
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, doc text)");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(doc) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1014,7 +1015,8 @@ public class FilterThenSortBoundsTest extends SAITester
     @Test
     public void testBm25TermCountStopsAtTimeout() throws Throwable
     {
-        insertOldDocumentRows();
+        // version EC doesn't store the term count of its segments
+        insertManyDocumentRows(Version.EC);
         Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(DocLengthsReader.class)
                                                                     .onMethod("sum")
                                                                     .at("INVOKE IndexInputReader.readInt"));
@@ -1106,21 +1108,35 @@ public class FilterThenSortBoundsTest extends SAITester
     @Test
     public void testBm25OrderedScanStopsAtTimeout() throws Throwable
     {
-        insertDocumentRows();
+        insertManyDocumentRows(Version.ED);
         Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(DocLengthsReader.class).onMethod("get"));
 
+        // the postings are read with a timeout check every 1024 documents
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT " + LIMIT + SORT_THEN_FILTER);
-        assertThat(reads.get()).isEqualTo(1);
+        assertThat(reads.get()).isEqualTo(1024);
     }
 
     @Test
     public void testBm25ScoringStopsAtTimeout() throws Throwable
     {
-        insertDocumentRows();
-        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(BM25Utils.class).onMethod("scoreDoc"));
+        insertManyDocumentRows(Version.ED);
+        Injections.Counter reads = timeOutAt(() -> newInvokePoint().onClass(BM25Utils.class).onMethod("score", "int[]", "int", "double[]", "double"));
 
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT " + LIMIT + SORT_THEN_FILTER);
-        assertThat(reads.get()).isEqualTo(1);
+        assertThat(reads.get()).isEqualTo(1024);
+    }
+
+    @Test
+    public void testBm25KeptDocumentsStopAtTimeout() throws Throwable
+    {
+        insertManyDocumentRows(Version.ED);
+        Injections.Counter pops = timeOutAt(() -> newInvokePoint().onClass(InvertedIndexSearcher.class.getName() + "$ScoredDocuments")
+                                                                   .onMethod("scan")
+                                                                   .at("INVOKE pop"));
+
+        // a limit of 1000 keeps every document, which are taken from the heap with a timeout check every 1024
+        assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT 1000" + SORT_THEN_FILTER);
+        assertThat(pops.get()).isEqualTo(1024);
     }
 
     @Test

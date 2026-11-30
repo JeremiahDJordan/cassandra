@@ -1306,6 +1306,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        double[] idf = BM25Utils.idf(orderer.bm25stats, queryTerms);
         AbstractAnalyzer analyzer = orderer.context.getAnalyzerFactory().create();
         return row ->
         {
@@ -1313,7 +1314,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             if (cell == null || !cell.isLive(nowInSec))
                 return null;
             BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(null, cell, analyzer, queryTerms);
-            return doc == null ? null : BM25Utils.score(doc, orderer.bm25stats, queryTerms);
+            return doc == null ? null : BM25Utils.score(doc, idf, orderer.bm25stats.getAvgDocLength(), queryTerms);
         };
     }
 

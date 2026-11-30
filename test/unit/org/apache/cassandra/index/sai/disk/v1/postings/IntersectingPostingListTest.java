@@ -19,11 +19,8 @@
 package org.apache.cassandra.index.sai.disk.v1.postings;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
@@ -32,68 +29,57 @@ import org.junit.Test;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
-import org.apache.cassandra.utils.ByteBufferUtil;
 
 public class IntersectingPostingListTest extends SaiRandomizedTest
 {
-    private Map<ByteBuffer, PostingList> createPostingMap(PostingList... lists)
-    {
-        Map<ByteBuffer, PostingList> map = new HashMap<>();
-        for (int i = 0; i < lists.length; i++)
-        {
-            map.put(ByteBufferUtil.bytes(String.valueOf((char) ('A' + i))), lists[i]);
-        }
-        return map;
-    }
-
     @Test
     public void shouldIntersectOverlappingPostingLists() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 4, 6, 8 }),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 4, 6, 8 }),
                                    new IntArrayPostingList(new int[]{ 2, 4, 6, 9 }),
                                    new IntArrayPostingList(new int[]{ 4, 6, 7 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         assertPostingListEquals(new IntArrayPostingList(new int[]{ 4, 6 }), intersected);
     }
 
     @Test
     public void shouldIntersectDisjointPostingLists() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 3, 5 }),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 3, 5 }),
                                    new IntArrayPostingList(new int[]{ 2, 4, 6 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         assertPostingListEquals(new IntArrayPostingList(new int[]{}), intersected);
     }
 
     @Test
     public void shouldIntersectSinglePostingList() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 4, 6 }));
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 4, 6 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         assertPostingListEquals(new IntArrayPostingList(new int[]{ 1, 4, 6 }), intersected);
     }
 
     @Test
     public void shouldIntersectIdenticalPostingLists() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 2, 3 }),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 2, 3 }),
                                    new IntArrayPostingList(new int[]{ 1, 2, 3 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         assertPostingListEquals(new IntArrayPostingList(new int[]{ 1, 2, 3 }), intersected);
     }
 
     @Test
     public void shouldAdvanceAllIntersectedLists() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }),
                                    new IntArrayPostingList(new int[]{ 2, 3, 5, 7, 8 }),
                                    new IntArrayPostingList(new int[]{ 3, 5, 7, 10 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         final PostingList expected = new IntArrayPostingList(new int[]{ 3, 5, 7 });
 
         assertEquals(expected.advance(5), intersected.advance(5));
@@ -103,21 +89,21 @@ public class IntersectingPostingListTest extends SaiRandomizedTest
     @Test
     public void shouldHandleEmptyList() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{}),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{}),
                                    new IntArrayPostingList(new int[]{ 1, 2, 3 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
         assertEquals(PostingList.END_OF_STREAM, intersected.advance(1));
     }
 
     @Test
     public void shouldInterleaveNextAndAdvance() throws IOException
     {
-        var map = createPostingMap(new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }),
+        var lists = List.<PostingList>of(new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }),
                                    new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }),
                                    new IntArrayPostingList(new int[]{ 1, 3, 5, 7, 9 }));
 
-        final PostingList intersected = IntersectingPostingList.intersect(map);
+        final PostingList intersected = IntersectingPostingList.intersect(lists);
 
         assertEquals(1, intersected.nextPosting());
         assertEquals(5, intersected.advance(5));
@@ -158,7 +144,7 @@ public class IntersectingPostingListTest extends SaiRandomizedTest
             splitPostingLists.add(new IntArrayPostingList(combined));
         }
 
-        final PostingList intersected = IntersectingPostingList.intersect(createPostingMap(splitPostingLists.toArray(new PostingList[0])));
+        final PostingList intersected = IntersectingPostingList.intersect(splitPostingLists);
         final PostingList expected = new IntArrayPostingList(commonPostings);
 
         final List<PostingListAdvance> actions = new ArrayList<>();
