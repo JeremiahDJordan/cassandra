@@ -171,6 +171,37 @@ public final class IncompleteLocalLog
     }
 
     /**
+     * Whether the steps of {@link #refusal} still work while the log's entries are also in commit log segments that a
+     * refused start kept: only the discard of a lone {@code PRE_INITIALIZE_CMS} entry naming this node, which runs before
+     * the replay. Moving the log's sstables aside leaves the segments to restore the log at the next start.
+     */
+    public static boolean recoverableWithKeptSegments(Contents contents)
+    {
+        return contents.lonePreInitialize && FBUtilities.getBroadcastAddressAndPort().equals(contents.initiator);
+    }
+
+    /**
+     * The startup error for an incomplete log that the commit log replay restored, whose segments the refused start
+     * keeps: the steps that work while every start replays them.
+     */
+    public static String refusalAfterReplay(Contents contents)
+    {
+        if (recoverableWithKeptSegments(contents))
+            return refusal(contents, true);
+        StringBuilder message = describe(contents);
+        message.append("Its entries are in the commit log segments that this start kept, which every start replays. ");
+        boolean member = contents.initializedMembers == null || contents.initializedMembers.contains(FBUtilities.getBroadcastAddressAndPort());
+        if (contents.lonePreInitialize || !member)
+            return message.append("The initialization committed, since this node received it: replace this node with the ordinary " +
+                                  "procedure.")
+                          .toString();
+        return message.append("If another node has a cluster metadata log (`nodetool cms describe` shows an epoch after 1), replace " +
+                              "this node with the ordinary procedure; if no node has one, keep this node down with its files intact " +
+                              "for recovery with assistance.")
+                      .toString();
+    }
+
+    /**
      * The startup error for an incomplete log: what the log holds and the steps for this node's role.
      */
     public static String refusal(Contents contents, boolean bootedBefore)
@@ -178,15 +209,7 @@ public final class IncompleteLocalLog
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         String discard = CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION.getKey();
         String unsafeBoot = CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.getKey();
-        StringBuilder message = new StringBuilder();
-        message.append("The local cluster metadata log holds an incomplete initialization of the cluster metadata service: ");
-        if (contents.lonePreInitialize)
-            message.append("only its first entry, PRE_INITIALIZE_CMS, ")
-                   .append(contents.initiator == null ? "which names no node" : "started by " + contents.initiator);
-        else
-            message.append("entries after epoch 1 without epoch 1");
-        message.append(". This node can't tell from its own files whether the initialization committed, so it doesn't start, " +
-                       "and nothing was deleted. ");
+        StringBuilder message = describe(contents);
 
         String moveAside = "move this node's local_metadata_log and metadata_snapshots sstables (system keyspace) aside";
         String otherNode = String.format("The initialization committed, since this node received it: %s and start it, and it catches " +
@@ -226,6 +249,19 @@ public final class IncompleteLocalLog
                           .append(otherNode)
                           .toString();
         return message.append(contents.initializedMembers.contains(self) ? initiator : otherNode).toString();
+    }
+
+    private static StringBuilder describe(Contents contents)
+    {
+        StringBuilder message = new StringBuilder();
+        message.append("The local cluster metadata log holds an incomplete initialization of the cluster metadata service: ");
+        if (contents.lonePreInitialize)
+            message.append("only its first entry, PRE_INITIALIZE_CMS, ")
+                   .append(contents.initiator == null ? "which names no node" : "started by " + contents.initiator);
+        else
+            message.append("entries after epoch 1 without epoch 1");
+        return message.append(". This node can't tell from its own files whether the initialization committed, so it doesn't start, " +
+                              "and nothing was deleted. ");
     }
 
     /**

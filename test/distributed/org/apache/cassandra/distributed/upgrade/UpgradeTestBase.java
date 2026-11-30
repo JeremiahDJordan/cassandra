@@ -19,9 +19,14 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -29,11 +34,16 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.google.common.base.Throwables;
+import com.google.common.hash.Hashing;
+import com.google.common.io.MoreFiles;
 import com.vdurmont.semver4j.Semver;
 import com.vdurmont.semver4j.Semver.SemverType;
 
@@ -615,13 +625,18 @@ public class UpgradeTestBase extends DistributedTestBase
 
     /**
      * Starts the stopped node, which must refuse to start with an error containing each of {@code messages}, and stops
-     * what the refused start left running. The node's config must set
+     * what the refused start left running. The refused start must leave the node's files as they were, so that the
+     * release the node upgrades from can start from them, other than its commit log segments and, for a refusal after
+     * the commit log replay restored a local metadata log, that log's tables. The node's config must set
      * {@link org.apache.cassandra.distributed.Constants#KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN} to false.
      */
     protected static void assertStartupRefused(IUpgradeableInstance node, String... messages) throws Exception
     {
+        Map<String, String> files = files(node);
         Throwable refusal = null;
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DTEST_AVOID_SYSTEM_EXIT, true))
+        // the start flushes the system tables as outside tests
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DTEST_AVOID_SYSTEM_EXIT, true)
+                                                             .set(CassandraRelevantProperties.UNSAFE_SYSTEM, false))
         {
             node.startup();
         }
@@ -649,6 +664,53 @@ public class UpgradeTestBase extends DistributedTestBase
             if (!trace.contains(message))
                 throw new AssertionError("Node " + node.config().num() + " refused to start without '" + message + "'", refusal);
         }
+        boolean logRestored = trace.contains("Startup.checkLocalLogAfterReplay");
+        Map<String, String> after = files(node);
+        Map<String, String> changed = new TreeMap<>(after);
+        changed.entrySet().removeIf(file -> file.getValue().equals(files.get(file.getKey())) || (logRestored && isLocalMetadataLog(file.getKey())));
+        Set<String> removed = new TreeSet<>(files.keySet());
+        removed.removeAll(after.keySet());
+        if (!changed.isEmpty() || !removed.isEmpty())
+            throw new AssertionError("The refused start of node " + node.config().num() + " wrote " + changed.keySet() + " and removed " + removed, refusal);
+    }
+
+    /** Whether the file is of the local metadata log's tables, which the releases a node upgrades from don't have. */
+    private static boolean isLocalMetadataLog(String path)
+    {
+        return path.contains("/system/local_metadata_log-") || path.contains("/system/metadata_snapshots-");
+    }
+
+    /**
+     * The content digests of the files in the node's data, metadata, hints, saved caches and CDC directories, by path.
+     */
+    private static Map<String, String> files(IUpgradeableInstance node)
+    {
+        List<File> directories = new ArrayList<>();
+        Object data = node.config().get("data_file_directories");
+        if (data instanceof String[])
+            for (String directory : (String[]) data)
+                directories.add(new File(directory));
+        for (String setting : new String[]{ "metadata_directory", "hints_directory", "saved_caches_directory", "cdc_raw_directory" })
+        {
+            if (node.config().get(setting) != null)
+                directories.add(new File(node.config().getString(setting)));
+        }
+        Map<String, String> files = new HashMap<>();
+        for (File directory : directories)
+        {
+            if (!directory.exists())
+                continue;
+            try (Stream<Path> paths = Files.walk(directory.toPath()))
+            {
+                for (Path path : paths.filter(Files::isRegularFile).collect(Collectors.toList()))
+                    files.put(path.toString(), MoreFiles.asByteSource(path).hash(Hashing.sha256()).toString());
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return files;
     }
 
     /** The storage compatibility mode the given running node of this release runs in. */

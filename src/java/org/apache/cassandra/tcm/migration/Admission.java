@@ -38,6 +38,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.CC4UpgradeNodesPersistence;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.tcm.discovery.Discovery;
 import org.apache.cassandra.utils.FBUtilities;
@@ -74,6 +75,8 @@ public final class Admission
                                                                                StartupAdmission.Refusal.OLDER_PEERS);
 
     private static volatile List<String> skippedOlderPeers = Collections.emptyList();
+    private static boolean flushesDeferred;
+    private static final Set<String> deferredFlushes = new HashSet<>();
 
     /** What admission saw: the decision, the shadow round's answers and the stored peers it was decided on. */
     public static class Admitted
@@ -101,6 +104,44 @@ public final class Admission
     public static List<String> skippedOlderPeers()
     {
         return skippedOlderPeers;
+    }
+
+    /**
+     * Defers the system table flushes that {@link SystemKeyspace#forceBlockingFlush} asks for until the node is
+     * admitted: what they would flush is in the commit log, and an sstable this start wrote in its mode's formats could
+     * keep the release the node upgrades from from starting after a refused start.
+     */
+    public static synchronized void deferSystemFlushes()
+    {
+        flushesDeferred = true;
+    }
+
+    /**
+     * @return whether the flush of the system table waits for the node's admission, after which the table is flushed
+     */
+    public static synchronized boolean deferFlush(String table)
+    {
+        if (!flushesDeferred)
+            return false;
+        deferredFlushes.add(table);
+        return true;
+    }
+
+    /**
+     * Ends the deferral of the system table flushes, flushing the tables whose flushes waited, and archives the
+     * DataStax 4.0 nodes directory if this start's mode asked for it.
+     */
+    public static void admitted()
+    {
+        String[] tables;
+        synchronized (Admission.class)
+        {
+            tables = deferredFlushes.toArray(new String[0]);
+            deferredFlushes.clear();
+            flushesDeferred = false;
+        }
+        SystemKeyspace.forceBlockingFlush(tables);
+        CC4UpgradeNodesPersistence.archiveIfDue();
     }
 
     public static StartupAdmission admission()
@@ -155,6 +196,14 @@ public final class Admission
      */
     public static Admitted admit(StartupAdmission admission, StartupAdmission.LocalState local) throws StartupException
     {
+        return admit(admission, local, false);
+    }
+
+    /**
+     * @param afterReplay whether the commit log replay has run, which may have flushed tables in this start's formats
+     */
+    public static Admitted admit(StartupAdmission admission, StartupAdmission.LocalState local, boolean afterReplay) throws StartupException
+    {
         boolean discovery = !local.bootedBefore() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
         Set<InetAddressAndPort> seeds = new HashSet<>(DatabaseDescriptor.getSeeds());
         seeds.remove(FBUtilities.getBroadcastAddressAndPort());
@@ -184,7 +233,7 @@ public final class Admission
         StartupAdmission.Decision decision = admission.decide(local, evidence(round, seeds, cmsAnswers, stored));
         logger.info("Admission decided {} on the gossip states of {}, answers from {}, discovery answers {}, stored peers {}",
                     decision, round.states.keySet(), round.answered, cmsAnswers, describe(stored));
-        return admitted(decision, local, round, cmsAnswers);
+        return admitted(decision, local, round, cmsAnswers, afterReplay);
     }
 
     /**
@@ -202,7 +251,7 @@ public final class Admission
                                                                            true);
         StartupAdmission.Decision decision = admission.decide(local, evidence);
         logger.info("Admission decided {} again after the commit log replay, stored peers {}", decision, describe(evidence.storedPeers));
-        return admitted(decision, local, admitted.round, admitted.cmsAnswers);
+        return admitted(decision, local, admitted.round, admitted.cmsAnswers, true);
     }
 
     private static List<String> describe(Collection<StartupAdmission.StoredPeer> stored)
@@ -213,10 +262,11 @@ public final class Admission
     private static Admitted admitted(StartupAdmission.Decision decision,
                                      StartupAdmission.LocalState local,
                                      NewGossiper.ShadowRound round,
-                                     Set<InetAddressAndPort> cmsAnswers) throws StartupException
+                                     Set<InetAddressAndPort> cmsAnswers,
+                                     boolean afterReplay) throws StartupException
     {
         if (decision.outcome == StartupAdmission.Outcome.REFUSED && isSwitchedOn(decision))
-            throw refusal(decision, local);
+            throw refusal(decision, local, afterReplay);
         if (!decision.skippedOlderPeers.isEmpty())
         {
             logger.warn("Starting with -D{}=true although nodes of an earlier release are in the cluster: {}; this node can't " +
@@ -272,8 +322,24 @@ public final class Admission
     @VisibleForTesting
     static StartupException refusal(StartupAdmission.Decision decision, StartupAdmission.LocalState local)
     {
+        return refusal(decision, local, false);
+    }
+
+    /**
+     * @param afterReplay whether the commit log replay has run: a flush that memory pressure forced during it may have
+     *                    written tables in this start's formats
+     */
+    @VisibleForTesting
+    static StartupException refusal(StartupAdmission.Decision decision, StartupAdmission.LocalState local, boolean afterReplay)
+    {
         String message = decision.message;
-        if (local.bootedBefore() && WRONG_MODE.contains(decision.refusal))
+        if (local.bootedBefore() && WRONG_MODE.contains(decision.refusal) && afterReplay)
+            message += String.format(". This start wrote commit log segments in the %s format, and its commit log replay may have " +
+                                     "flushed tables in that format; start the node once in %s (it replays and then removes the " +
+                                     "segments), run nodetool upgradesstables -a (it rewrites the sstables in that mode's formats) " +
+                                     "and drain it before starting the source release",
+                                     DatabaseDescriptor.getStorageCompatibilityMode(), admittedMode(decision, local));
+        else if (local.bootedBefore() && WRONG_MODE.contains(decision.refusal))
             message += String.format(". This start wrote commit log segments in the %s format; start the node once in %s " +
                                      "(it replays and then removes them) and drain it before starting the source release",
                                      DatabaseDescriptor.getStorageCompatibilityMode(), admittedMode(decision, local));

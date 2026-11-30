@@ -232,6 +232,17 @@ public class CommitLog implements CommitLogMBean
      */
     public Map<Keyspace, Integer> recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason flushReason) throws IOException
     {
+        return recoverSegmentsOnDiskWithArchive(flushReason, () -> {});
+    }
+
+    /**
+     * As {@link #recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason)}, running {@code beforeFlush} once the
+     * mutations are applied, before the replayed tables are flushed and the segments are removed. If it throws, the
+     * replay's flush doesn't run and no segment is removed, so the next start replays the segments again; flushes that
+     * memory pressure started during the replay, or that {@code beforeFlush} ran, may have written sstables.
+     */
+    public Map<Keyspace, Integer> recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush) throws IOException
+    {
         for (File file : getFilteredFiles(Optional.empty()))
         {
             archiver.maybeArchive(file.path(), file.name());
@@ -242,7 +253,7 @@ public class CommitLog implements CommitLogMBean
         archiver.maybeRestoreArchive();
 
         // List the files again as archiver may have added segments.
-        return recoverSegmentsOnDiskNoArchive(flushReason, getFilteredFiles(Optional.empty()));
+        return recoverSegmentsOnDiskNoArchive(flushReason, beforeFlush, getFilteredFiles(Optional.empty()));
     }
 
     /**
@@ -259,17 +270,23 @@ public class CommitLog implements CommitLogMBean
      */
     public Map<Keyspace, Integer> recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason flushReason, File[] files) throws IOException
     {
+        return recoverSegmentsOnDiskNoArchive(flushReason, () -> {}, files);
+    }
+
+    private Map<Keyspace, Integer> recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush, File[] files) throws IOException
+    {
         Map<Keyspace, Integer> replayedKeyspaces = Collections.emptyMap();
         if (files.length == 0)
         {
             logger.info("No commitlog files found; skipping replay");
+            beforeFlush.run();
         }
         else
         {
             Arrays.sort(files, new CommitLogSegment.CommitLogSegmentFileComparator());
             logger.info("Replaying {}", StringUtils.join(files, ", "));
             long startTime = nanoTime();
-            replayedKeyspaces = recoverFiles(flushReason, files);
+            replayedKeyspaces = recoverFiles(flushReason, beforeFlush, files);
             long endTime = nanoTime();
             logger.info("Log replay complete, {} replayed mutations in {} ms",
                         replayedKeyspaces.values().stream().reduce(Integer::sum).orElse(0),
@@ -295,10 +312,15 @@ public class CommitLog implements CommitLogMBean
     @VisibleForTesting
     public Map<Keyspace, Integer> recoverFiles(ColumnFamilyStore.FlushReason flushReason, File... clogs) throws IOException
     {
+        return recoverFiles(flushReason, () -> {}, clogs);
+    }
+
+    private Map<Keyspace, Integer> recoverFiles(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush, File... clogs) throws IOException
+    {
         CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostIds());
         replayer.replayFiles(clogs);
 
-        Map<Keyspace, Integer> res = replayer.blockForWrites(flushReason);
+        Map<Keyspace, Integer> res = replayer.blockForWrites(flushReason, beforeFlush);
         segmentsWithFailedMutations = replayer.getSegmentWithFailedMutations();
         segmentsWithInvalidMutations = replayer.getSegmentWithInvalidMutations();
         return res;

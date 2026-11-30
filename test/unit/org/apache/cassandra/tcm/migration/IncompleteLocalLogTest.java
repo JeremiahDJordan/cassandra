@@ -164,6 +164,30 @@ public class IncompleteLocalLogTest
     }
 
     @Test
+    public void testRefusalAfterReplay()
+    {
+        // the discard runs before the replay, so it still recovers this node's lone entry
+        insertPreInitialize(self);
+        assertTrue(IncompleteLocalLog.recoverableWithKeptSegments(IncompleteLocalLog.read()));
+        assertThat(IncompleteLocalLog.refusalAfterReplay(IncompleteLocalLog.read())).contains("-Dcassandra.discard_incomplete_cms_initialization=true");
+
+        // moving the sstables aside leaves the kept segments to restore the log
+        cleanUp();
+        insertPreInitialize(other);
+        assertFalse(IncompleteLocalLog.recoverableWithKeptSegments(IncompleteLocalLog.read()));
+        assertThat(IncompleteLocalLog.refusalAfterReplay(IncompleteLocalLog.read())).contains("started by " + other)
+                                                                                    .contains("replace this node with the ordinary procedure")
+                                                                                    .doesNotContain("aside");
+
+        cleanUp();
+        insertInitialize(self);
+        assertThat(IncompleteLocalLog.refusalAfterReplay(IncompleteLocalLog.read())).contains("entries after epoch 1 without epoch 1")
+                                                                                    .contains("replace this node with the ordinary procedure")
+                                                                                    .contains("keep this node down")
+                                                                                    .doesNotContain("aside");
+    }
+
+    @Test
     public void testDiscard() throws Exception
     {
         insertPreInitialize(self);

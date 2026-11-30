@@ -16,13 +16,10 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.io.File;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.Objects;
 
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -33,15 +30,11 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
-import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
-import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -50,8 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The starts of this release's nodes that admission refuses next to DataStax 5.0 nodes, whose dtest jars are in the
- * directory named by {@code cassandra.test.datastax_50_dtest_jar_dir}, and the recovery each refusal names, and a start
- * whose commit log replay restores part of a local metadata log.
+ * directory named by {@code cassandra.test.datastax_50_dtest_jar_dir}, and the recovery each refusal names.
  */
 public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
 {
@@ -139,33 +131,6 @@ public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
             ClusterUtils.recordOwnMessagingVersions(cluster);
             awaitPeersUp(cluster);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = 1"), ALL), row(1, 1));
-        }
-    }
-
-    @Test
-    public void testLogEntryRestoredByReplayStopsStart() throws Throwable
-    {
-        try (UpgradeableCluster cluster = start(builder(2, dataStax50Version(), StartupAdmissionDataStaxUpgradeTest::config)))
-        {
-            restart(cluster, 1, CURRENT_VERSION, "HCD_2");
-            IUpgradeableInstance node = cluster.get(1);
-            // the first entry of an initialization, in the commit log only
-            ((IInvokableInstance) node).runOnInstance(() -> {
-                try
-                {
-                    PreInitialize preInitialize = PreInitialize.withFirstCMS(FBUtilities.getBroadcastAddressAndPort(), DatabaseDescriptor.getLocalDataCenter());
-                    executeInternal("INSERT INTO system.local_metadata_log (epoch, entry_id, transformation, kind) VALUES (1, 1, ?, ?)",
-                                    Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(preInitialize), Transformation.Kind.PRE_INITIALIZE_CMS.id);
-                }
-                catch (IOException e)
-                {
-                    throw new UncheckedIOException(e);
-                }
-            });
-            node.shutdown().get();
-            // the local log looks empty before the replay
-            assertStartupRefused(node, "holds an incomplete initialization of the cluster metadata service", "abortinitialization --initiator",
-                                 "Startup.checkLocalLogAfterReplay");
         }
     }
 

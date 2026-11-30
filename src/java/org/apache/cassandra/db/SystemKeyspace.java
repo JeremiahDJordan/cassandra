@@ -130,6 +130,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -993,6 +994,8 @@ public final class SystemKeyspace
 
             for (String cfname : cfnames)
             {
+                if (Admission.deferFlush(cfname))
+                    continue;
                 futures.add(Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME)
                                     .getColumnFamilyStore(cfname)
                                     .forceFlush(ColumnFamilyStore.FlushReason.INTERNALLY_FORCED));

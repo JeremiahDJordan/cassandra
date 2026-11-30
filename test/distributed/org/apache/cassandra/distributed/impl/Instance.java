@@ -168,6 +168,7 @@ import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
@@ -803,6 +804,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         if (config.has(JMX))
             setupMbeanWrapper();
         DatabaseDescriptor.daemonInitialization();
+        // as CassandraDaemon#setup
+        Admission.deferSystemFlushes();
         if (config.has(JMX))
             startJmx();
         LoggingSupportFactory.getLoggingSupport().onStartup();

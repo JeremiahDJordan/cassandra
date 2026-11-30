@@ -43,6 +43,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.BootStrapper;
@@ -57,7 +58,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.nodes.CC4UpgradeNodesPersistence;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -122,7 +122,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupMode mode = StartupMode.get(seeds);
         // the other modes are admitted once their peers are seen
         if (mode != StartupMode.VOTE && mode != StartupMode.UPGRADE)
-            CC4UpgradeNodesPersistence.archiveIfDue();
+            Admission.admitted();
         switch (mode)
         {
             case FIRST_CMS:
@@ -185,7 +185,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         try
                         {
                             Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE));
-                            CC4UpgradeNodesPersistence.archiveIfDue();
+                            Admission.admitted();
                         }
                         catch (StartupException e)
                         {
@@ -532,8 +532,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     /**
      * This should only be called during startup. The schema tables keep the rows of the release the node upgrades
      * from, those of the distributed system keyspaces included, so that the schema digest agrees with the nodes of that
-     * release. The node is admitted on what its peers show before the commit log replay, and again after it, on the
-     * stored peers it restored; the peers keep the gossip states they showed.
+     * release. The node is admitted on what its peers show before the commit log replay, and again on the stored peers
+     * the replay restored before the replay flushes them; only then does it write its record and gossip generation. The
+     * peers keep the gossip states they showed.
      */
     public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
     {
@@ -557,30 +558,43 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupAdmission admission = Admission.admission();
         StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
         Set<InetAddressAndPort> storedPeers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
-        Admission.Admitted admitted = Admission.admit(admission, local);
-        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
-            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
-        int generation = SystemKeyspace.incrementAndGetGeneration();
+        Admission.Admitted[] admitted = { Admission.admit(admission, local) };
+        // checked again on what the replay restored, before it flushes in this mode's formats or removes the segments
         try
         {
-            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP, () -> {
+                try
+                {
+                    checkLocalLogAfterReplay();
+                    // the replay may have changed the node information, whose peers the shadow round contacts
+                    Nodes.getInstance().reload();
+                    if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
+                        admitted[0] = Admission.reclassify(admission, local, admitted[0]);
+                    else
+                        admitted[0] = Admission.admit(admission, local, true);
+                    Admission.admitted();
+                }
+                catch (StartupException e)
+                {
+                    throw new StartupRefusal(e);
+                }
+            });
+        }
+        catch (StartupRefusal e)
+        {
+            throw (StartupException) e.getCause();
         }
         catch (IOException e)
         {
             throw new RuntimeException(e);
         }
-        checkLocalLogAfterReplay();
-        // the replay may have changed the node information, whose peers the shadow round contacts
-        Nodes.getInstance().reload();
-        if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
-            admitted = Admission.reclassify(admission, local, admitted);
-        else
-            admitted = Admission.admit(admission, local);
-        CC4UpgradeNodesPersistence.archiveIfDue();
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
+            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
+        int generation = SystemKeyspace.incrementAndGetGeneration();
 
-        Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
+        Map<InetAddressAndPort, EndpointState> epStates = admitted[0].decision.fromStoredPeers
                                                           ? GossipHelper.storedEpstate(generation)
-                                                          : new HashMap<>(admitted.round.states);
+                                                          : new HashMap<>(admitted[0].round.states);
         InetAddressAndPort switchIp = null;
         if (!epStates.containsKey(getBroadcastAddressAndPort()))
         {
@@ -680,17 +694,27 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
     /**
      * Stops a start without a local metadata log if the commit log replay restored entries of one, as from an
-     * initialization of the metadata service whose first entry wasn't flushed.
+     * initialization of the metadata service whose first entry wasn't flushed. A complete log, or an incomplete one that
+     * the discard start recovers, is flushed first, so that the next start reads it before its replay; the release the
+     * node upgrades from has no such tables. Any other log stays in the kept segments only, so every start is refused
+     * here with the same steps.
      */
     private static void checkLocalLogAfterReplay() throws StartupException
     {
         IncompleteLocalLog.Contents replayed = IncompleteLocalLog.read();
-        if (replayed.log == StartupAdmission.LocalLog.INCOMPLETE)
-            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE, IncompleteLocalLog.refusal(replayed, true));
-        if (replayed.log == StartupAdmission.LocalLog.COMPLETE)
-            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
-                                       "The commit log replay restored the local cluster metadata log, which the start read without it; " +
-                                       "start the node again");
+        if (replayed.log == StartupAdmission.LocalLog.NONE)
+            return;
+        boolean incomplete = replayed.log == StartupAdmission.LocalLog.INCOMPLETE;
+        if (!incomplete || IncompleteLocalLog.recoverableWithKeptSegments(replayed))
+        {
+            for (String table : new String[]{ SystemKeyspace.METADATA_LOG, SystemKeyspace.SNAPSHOT_TABLE_NAME })
+                Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(table).forceBlockingFlush(ColumnFamilyStore.FlushReason.STARTUP);
+        }
+        if (incomplete)
+            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE, IncompleteLocalLog.refusalAfterReplay(replayed));
+        throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                   "The commit log replay restored the local cluster metadata log, which this start read without it; " +
+                                   "start the node again, and it starts from the restored log");
     }
 
     public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws IOException, StartupException

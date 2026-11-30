@@ -185,7 +185,8 @@ public class AdmissionTest
         // the replay restores an earlier release version of the stored peer
         storePeer("5.0.4");
         assertThatThrownBy(() -> Admission.reclassify(admission, booted(HCD_2), admitted)).isInstanceOf(StartupException.class)
-                                                                                          .hasMessageContaining("Nodes of an earlier release");
+                                                                                          .hasMessageContaining("Nodes of an earlier release")
+                                                                                          .hasMessageContaining("run nodetool upgradesstables -a");
     }
 
     @Test

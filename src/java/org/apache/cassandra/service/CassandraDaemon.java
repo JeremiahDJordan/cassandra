@@ -98,6 +98,7 @@ import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.JMXServerUtils;
@@ -242,6 +243,8 @@ public class CassandraDaemon
      */
     protected void setup()
     {
+        // a start that admission refuses leaves the system tables as they were, other than in the commit log
+        Admission.deferSystemFlushes();
         DiskErrorsHandlerService.configure();
 
         // Since CASSANDRA-14793 the local system keyspaces data are not dispatched across the data directories
