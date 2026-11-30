@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.metrics.ClearableHistogram;
 
 import static java.util.Arrays.asList;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -67,6 +68,8 @@ public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<Sing
                                                                         .onMethod("onlySSTableInTimestampOrder"))
                                                    .build();
         Injections.inject(onlySSTable);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ((ClearableHistogram) cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
 
         String names = "SELECT c, s, v FROM %s WHERE k = 0 AND c IN (1, 4, 5, 7, 8, 12, 13, 25)";
         Object[][] forward = { row(1, 1, 1), row(4, 1, 4), row(8, 1, 8), row(13, 1, 13) };
@@ -77,6 +80,32 @@ public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<Sing
         assertRows(execute("SELECT s FROM %s WHERE k = 0 AND c IN (5, 6, 8)"), row(1));
         assertEmpty(execute("SELECT c, v FROM %s WHERE k = 0 AND c IN (5, 6, 12)"));
         assertThat(onlySSTable.get()).isEqualTo(4);
+        assertThat(cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount()).isEqualTo(4);
+
+        // a partition of the sstable without any of the selected rows or tombstones
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 5, 5)");
+        flush();
+        ((ClearableHistogram) cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
+        assertEmpty(execute("SELECT c, v FROM %s WHERE k = 1 AND c IN (2, 4)"));
+        assertThat(onlySSTable.get()).isEqualTo(5);
+        assertThat(cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount()).isEqualTo(1);
+    }
+
+    @Test
+    public void testNamesReadOfSeveralSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 1, 1)");
+        flush();
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 2, 2)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ((ClearableHistogram) cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
+
+        assertRows(execute("SELECT c, v FROM %s WHERE k = 0 AND c IN (1, 2)"), row(1, 1), row(2, 2));
+        assertEmpty(execute("SELECT c, v FROM %s WHERE k = 0 AND c IN (3, 4)"));
+        assertThat(cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount()).isEqualTo(2);
     }
 
     @Test
