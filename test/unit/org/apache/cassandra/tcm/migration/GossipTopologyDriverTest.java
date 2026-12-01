@@ -1,0 +1,295 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.tcm.migration;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.collect.ImmutableMap;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.ReplicaLayout;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Commit;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+public class GossipTopologyDriverTest
+{
+    private static final KeyspaceMetadata KEYSPACE = KeyspaceMetadata.create("ks", KeyspaceParams.simple(2));
+    private static VersionedValue.VersionedValueFactory vvf;
+    private static InetAddressAndPort self;
+    private static InetAddressAndPort peer1;
+    private static InetAddressAndPort peer2;
+    private static InetAddressAndPort joiner;
+
+    @BeforeClass
+    public static void setUpClass() throws Exception
+    {
+        ServerTestUtils.daemonInitialization();
+        StorageService.instance.setPartitionerUnsafe(Murmur3Partitioner.instance);
+        ServerTestUtils.prepareServerNoRegister();
+        vvf = new VersionedValue.VersionedValueFactory(Murmur3Partitioner.instance);
+        self = FBUtilities.getBroadcastAddressAndPort();
+        peer1 = InetAddressAndPort.getByName("127.0.0.2");
+        peer2 = InetAddressAndPort.getByName("127.0.0.3");
+        joiner = InetAddressAndPort.getByName("127.0.0.5");
+    }
+
+    @Before
+    public void setUp()
+    {
+        annul();
+        put(self, normal(1, new UUID(0, 1), 100));
+        put(peer1, normal(1, new UUID(0, 2), 200));
+        put(peer2, normal(1, new UUID(0, 3), 300));
+        setUpMetadata(Keyspaces.of(KEYSPACE));
+    }
+
+    @After
+    public void tearDown()
+    {
+        annul();
+    }
+
+    @Test
+    public void testAdmissionPublishesStatus()
+    {
+        GossipTopologyDriver.admit(GossipMetadataPublisher.instance,
+                                   metadata -> metadata,
+                                   metadata -> Gossiper.instance.addLocalApplicationState(ApplicationState.STATUS_WITH_PORT,
+                                                                                         vvf.leaving(Collections.singleton(t(100)))));
+        // published by the time the operation goes on, with the replica gaining the leaving node's range pending
+        assertEquals(NodeState.LEAVING, ClusterMetadata.current().myNodeState());
+        assertEquals(Collections.singleton(peer2), ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), KEYSPACE, t(50)).pending().endpoints());
+    }
+
+    @Test
+    public void testAdmissionChecksCurrentGossip()
+    {
+        // gossip shows a peer leaving that no derivation has published yet
+        put(peer1, withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer1), vvf.leaving(Collections.singleton(t(200)))));
+        List<String> announced = new ArrayList<>();
+        assertThatThrownBy(() -> GossipTopologyDriver.admit(GossipMetadataPublisher.instance,
+                                                            metadata -> {
+                                                                GossipTopologyDriver.checkNoOtherRingChange(metadata, metadata.myNodeId());
+                                                                return metadata;
+                                                            },
+                                                            metadata -> announced.add("LEAVING")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining(peer1 + " LEAVING");
+        assertTrue(announced.isEmpty());
+        assertEquals(NodeState.JOINED, ClusterMetadata.current().myNodeState());
+    }
+
+    @Test
+    public void testFencedAdmissionRefused() throws Exception
+    {
+        GossipMetadataPublisher fenced = new GossipMetadataPublisher(() -> ClusterMetadataService.instance().log(),
+                                                                     () -> Gossiper.instance.getEndpointStates(),
+                                                                     endpoint -> false,
+                                                                     () -> true);
+        try
+        {
+            List<String> announced = new ArrayList<>();
+            assertThatThrownBy(() -> GossipTopologyDriver.admit(fenced, metadata -> metadata, metadata -> announced.add("LEAVING")))
+            .isInstanceOf(GossipMetadataPublisher.FencedException.class);
+            assertTrue(announced.isEmpty());
+        }
+        finally
+        {
+            fenced.shutdownAndWait(1, TimeUnit.MINUTES);
+        }
+    }
+
+    @Test
+    public void testTransientKeyspaceRefused()
+    {
+        boolean enabled = DatabaseDescriptor.isTransientReplicationEnabled();
+        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
+        try
+        {
+            KeyspaceMetadata transientKeyspace = KeyspaceMetadata.create("tr", KeyspaceParams.create(true, ImmutableMap.of("class", "SimpleStrategy", "replication_factor", "3/1")));
+            setUpMetadata(Keyspaces.of(KEYSPACE, transientKeyspace));
+            assertThatThrownBy(() -> GossipTopologyDriver.checkNoTransientReplication(ClusterMetadata.current()))
+            .isInstanceOf(UnsupportedOperationException.class)
+            .hasMessageContaining("transient replication: tr");
+        }
+        finally
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(enabled);
+        }
+        setUpMetadata(Keyspaces.of(KEYSPACE));
+        GossipTopologyDriver.checkNoTransientReplication(ClusterMetadata.current());
+    }
+
+    @Test
+    public void testOtherRingChangesRefused()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        GossipTopologyDriver.checkNoOtherRingChange(metadata, metadata.myNodeId());
+        GossipTopologyDriver.checkJoinRangeMovement(metadata, metadata.myNodeId(), true, false);
+
+        put(joiner, withStatus(normal(2, new UUID(0, 5), 150), vvf.bootstrapping(Collections.singleton(t(150)))));
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+        ClusterMetadata withJoiner = ClusterMetadata.current();
+        assertThatThrownBy(() -> GossipTopologyDriver.checkNoOtherRingChange(withJoiner, withJoiner.myNodeId()))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining(joiner + " BOOTSTRAPPING");
+        // a joiner follows DataStax 5.0's consistent range movement rule
+        assertThatThrownBy(() -> GossipTopologyDriver.checkJoinRangeMovement(withJoiner, withJoiner.myNodeId(), true, false))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("cassandra.consistent.rangemovement");
+        GossipTopologyDriver.checkJoinRangeMovement(withJoiner, withJoiner.myNodeId(), false, false);
+        GossipTopologyDriver.checkJoinRangeMovement(withJoiner, withJoiner.myNodeId(), true, true);
+        // the joiner's own state isn't another ring change
+        GossipTopologyDriver.checkJoinRangeMovement(withJoiner, withJoiner.directory.peerId(joiner), true, false);
+    }
+
+    @Test
+    public void testDecommissionReplicationChecked()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        GossipTopologyDriver.checkReplicationForDecommission(metadata, metadata.myNodeId(), false);
+
+        setUpMetadata(Keyspaces.of(KeyspaceMetadata.create("ks3", KeyspaceParams.simple(3))));
+        ClusterMetadata rf3 = ClusterMetadata.current();
+        assertThatThrownBy(() -> GossipTopologyDriver.checkReplicationForDecommission(rf3, rf3.myNodeId(), false))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("Not enough live nodes to maintain replication factor in keyspace ks3 (RF = 3, N = 3)");
+        GossipTopologyDriver.checkReplicationForDecommission(rf3, rf3.myNodeId(), true);
+
+        // a node leaving doesn't count, as in DataStax 5.0
+        annul();
+        put(self, normal(1, new UUID(0, 1), 100));
+        put(peer1, withStatus(normal(1, new UUID(0, 2), 200), vvf.leaving(Collections.singleton(t(200)))));
+        setUpMetadata(Keyspaces.of(KEYSPACE));
+        ClusterMetadata alone = ClusterMetadata.current();
+        assertThatThrownBy(() -> GossipTopologyDriver.checkReplicationForDecommission(alone, alone.myNodeId(), true))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("no other normal nodes in the ring");
+    }
+
+    @Test
+    public void testMoveChecked()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        GossipTopologyDriver.checkMove(metadata, metadata.myNodeId(), t(250));
+        assertThatThrownBy(() -> GossipTopologyDriver.checkMove(metadata, metadata.myNodeId(), t(200)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("already owned by another node");
+
+        put(self, normal(1, new UUID(0, 1), 100, 400));
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+        ClusterMetadata vnodes = ClusterMetadata.current();
+        assertThatThrownBy(() -> GossipTopologyDriver.checkMove(vnodes, vnodes.myNodeId(), t(250)))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("more than one token");
+    }
+
+    private static void setUpMetadata(Keyspaces keyspaces)
+    {
+        LocalLog log = LocalLog.logSpec()
+                               .withInitialState(new ClusterMetadata(Murmur3Partitioner.instance).forceEpoch(Epoch.UPGRADE_STARTUP))
+                               .createLog();
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(new ClusterMetadataService(new UniformRangePlacement(),
+                                                                      MetadataSnapshots.NO_OP,
+                                                                      log,
+                                                                      new AtomicLongBackedProcessor(log, true),
+                                                                      Commit.Replicator.NO_OP,
+                                                                      false));
+        log.readyUnchecked();
+        ClusterMetadataService.instance().setFromGossip(GossipHelper.fromEndpointStates(Gossiper.instance.getEndpointStates(),
+                                                                                        Murmur3Partitioner.instance,
+                                                                                        new DistributedSchema(keyspaces)));
+    }
+
+    private static void annul()
+    {
+        Gossiper.runInGossipStageBlocking(() -> {
+            for (InetAddressAndPort endpoint : new InetAddressAndPort[]{ self, peer1, peer2, joiner })
+                Gossiper.instance.unsafeAnnulEndpoint(endpoint);
+        });
+    }
+
+    private static void put(InetAddressAndPort endpoint, EndpointState state)
+    {
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.put(endpoint, state));
+    }
+
+    private static EndpointState normal(int generation, UUID hostId, long... tokenValues)
+    {
+        List<Token> tokens = new ArrayList<>();
+        for (long token : tokenValues)
+            tokens.add(t(token));
+        EndpointState state = new EndpointState(new HeartBeatState(generation, 0));
+        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
+        state.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));
+        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
+        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion("6.0.0.0"));
+        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(MessagingService.current_version));
+        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(tokens));
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(tokens));
+        return state;
+    }
+
+    private static EndpointState withStatus(EndpointState state, VersionedValue status)
+    {
+        EndpointState copy = new EndpointState(state);
+        copy.addApplicationState(ApplicationState.STATUS_WITH_PORT, status);
+        return copy;
+    }
+
+    private static Token t(long token)
+    {
+        return new Murmur3Partitioner.LongToken(token);
+    }
+}

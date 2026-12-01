@@ -86,7 +86,7 @@ public class UnbootstrapStreams implements LeaveStreams
         }
     }
 
-    private static MovementMap movementMap(EndpointLookup endpointLookup, NodeId leavingNode, PlacementDeltas startDelta, PlacementDeltas finishDelta)
+    public static MovementMap movementMap(EndpointLookup endpointLookup, NodeId leavingNode, PlacementDeltas startDelta, PlacementDeltas finishDelta)
     {
         InetAddressAndPort leaving = endpointLookup.endpoint(leavingNode);
         MovementMap.Builder allMovements = MovementMap.builder();
@@ -117,7 +117,7 @@ public class UnbootstrapStreams implements LeaveStreams
         return allMovements.build();
     }
 
-    private static void unbootstrap(Keyspaces keyspaces, MovementMap movements) throws ExecutionException, InterruptedException
+    public static void unbootstrap(Keyspaces keyspaces, MovementMap movements) throws ExecutionException, InterruptedException
     {
         Supplier<Future<StreamState>> startStreaming = prepareUnbootstrapStreaming(keyspaces, movements);
 
