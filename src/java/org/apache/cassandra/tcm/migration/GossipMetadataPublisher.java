@@ -34,6 +34,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ExecutionFailure;
 import org.apache.cassandra.concurrent.SequentialExecutorPlus;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.gms.ApplicationState;
@@ -54,6 +55,7 @@ import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -136,21 +138,46 @@ public class GossipMetadataPublisher
             executor.execute(this::deriveFromGossip);
     }
 
+    /**
+     * Queues the task. A task that fails because it is fenced isn't reported as an execution failure: its caller
+     * waits and submits it again.
+     */
     public <T> Future<T> submit(Task<T> task)
     {
-        return executor.submit(() -> task.run(this));
+        return submit(task, true);
+    }
+
+    private <T> Future<T> submit(Task<T> task, boolean reportFailure)
+    {
+        AsyncPromise<T> result = new AsyncPromise<>();
+        executor.execute(() -> {
+            try
+            {
+                result.trySuccess(task.run(this));
+            }
+            catch (Throwable t)
+            {
+                if (reportFailure && !(t instanceof FencedException))
+                    ExecutionFailure.handle(t);
+                result.tryFailure(t);
+            }
+        });
+        return result;
     }
 
     /**
-     * Runs the task and waits for it; not from the gossip stage, whose callbacks only queue, nor from a task.
+     * Runs the task and waits for it, rethrowing its failure; not from the gossip stage, whose callbacks only queue, nor
+     * from a task, nor while holding a lock a publication takes.
      */
     public <T> T runBlocking(Task<T> task)
     {
-        if (Stage.GOSSIP.executor().inExecutor() || executor.inExecutor())
+        if (Stage.GOSSIP.executor().inExecutor() || executor.inExecutor()
+            || Gossiper.isTaskLockHeldByCurrentThread() || (log.get() != null && log.get().isProcessingByCurrentThread()))
             throw new IllegalStateException("Can't wait for a gossip-mode metadata publication on this thread");
         try
         {
-            return submit(task).get();
+            // the caller gets the failure
+            return submit(task, false).get();
         }
         catch (InterruptedException e)
         {

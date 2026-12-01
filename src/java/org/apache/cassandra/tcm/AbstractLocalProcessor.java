@@ -29,6 +29,7 @@ import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.log.LogState;
+import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -79,6 +80,10 @@ public abstract class AbstractLocalProcessor implements Processor
                     break;
 
                 previous = log.waitForHighestConsecutive();
+                // between the two entries of the metadata service's initialization only the second commits
+                if (previous.epoch.is(Epoch.FIRST) && transform.kind() != Transformation.Kind.INITIALIZE_CMS && Election.instance.isMigrating())
+                    return Commit.Result.rejected(INVALID, "Can't commit " + transformStr + " while the metadata service is being initialized; retry once it is",
+                                                  LogState.EMPTY);
                 if (!acceptCommit(previous))
                 {
                     String msg = String.format("Node %s is not a CMS member in epoch %s; members=%s",

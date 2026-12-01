@@ -18,25 +18,14 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.util.HashSet;
-import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Constants;
-import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
-import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertTrue;
 
 public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
 {
@@ -94,32 +83,10 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
                             node.startup();
                         }
                     }, 1, 2);
-                    cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
-                    cluster.get(3).shutdown().get();
-                    cluster.filters().reset();
-                    cluster.get(3).setVersion(Versions.find().getLatest(CURRENT));
-                    // node 3, ignored at the initialization, can't come back with the settings of the other nodes
-                    for (String setting : new String[]{ "storage_compatibility_mode", "sstable" })
-                    {
-                        if (cluster.get(1).config().get(setting) != null)
-                            cluster.get(3).config().set(setting, cluster.get(1).config().get(setting));
-                    }
-                    assertStartupRefused(cluster.get(3), "If it was initialized while this node was ignored (nodetool cms initialize --ignore), " +
-                                                         "remove and replace this node, or wipe its data and bootstrap it as a new node");
-                    cluster.coordinator(1).execute(withKeyspace("ALTER TABLE " + KEYSPACE + ".tbl with comment = 'test'"), ConsistencyLevel.ONE);
-
-                    // Verify that CMS identifier has propagated across the nodes as this asserts that the DOWN node
-                    // did not affect the common serialization version for metadata.
-                    Set<Long> identifiers = new HashSet<>();
-                    Pattern p = Pattern.compile(".*CMS Identifier\\: ([\\d]*).*", Pattern.DOTALL);
-                    cluster.stream().filter(i -> i.config().num() != 3).forEach(i -> {
-                        Matcher m = p.matcher(i.nodetoolResult("cms").getStdout());
-                        assertTrue(m.matches());
-                        identifiers.add(Long.parseLong(m.group(1)));
-                    });
-                    assertEquals(1, identifiers.size());
-                    assertNotEquals(ClusterMetadata.EMPTY_METADATA_IDENTIFIER, (long) identifiers.iterator().next());
-                    cluster.get(1).nodetoolResult("cms", "reconfigure", "2").asserts().success();
+                    // a node started with the override can't initialize the metadata service, and without it the nodes
+                    // in NONE can't start while node 3 runs the earlier release
+                    cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().failure()
+                           .errorContains("which was started with " + SKIP_OLDER_PEERS_CHECK.getKey() + "=true");
                 }).run();
     }
 }

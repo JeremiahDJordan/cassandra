@@ -336,6 +336,14 @@ public abstract class LocalLog implements Closeable
     }
 
     /**
+     * Whether this thread enacts log entries or publishes gossip-mode metadata now.
+     */
+    public boolean isProcessingByCurrentThread()
+    {
+        return processingLock.isHeldByCurrentThread();
+    }
+
+    /**
      * Publishes the cluster metadata of a node in gossip mode, derived from gossip by
      * {@link org.apache.cassandra.tcm.migration.GossipMetadataPublisher}. {@code derive} gets the committed metadata;
      * if it returns other metadata, {@code beforePublish} runs, then the pre-commit listeners that follow gossip mode,

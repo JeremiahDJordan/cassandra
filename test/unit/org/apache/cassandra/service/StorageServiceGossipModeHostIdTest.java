@@ -272,9 +272,9 @@ public class StorageServiceGossipModeHostIdTest
             assertEquals(PEER_HOST_ID, QueryProcessor.executeInternal("SELECT host_id FROM system_views.peers WHERE peer = ? AND peer_port = ?", peer.getAddress(), peer.getPort()).one().getUUID("host_id"));
             assertEquals(LOCAL_HOST_ID, QueryProcessor.executeInternal("SELECT host_id FROM system_views.local").one().getUUID("host_id"));
 
-            // the metadata service initialization rewrites the rows with the node ids
-            ClusterMetadata metadata = ClusterMetadata.current();
-            new LegacyStateListener().notifyPostCommit(metadata, metadata.forceEpoch(Epoch.FIRST), true);
+            // the second entry of the metadata service initialization rewrites the rows with the node ids
+            ClusterMetadata first = ClusterMetadata.current().forceEpoch(Epoch.FIRST);
+            new LegacyStateListener().notifyPostCommit(first, first.forceEpoch(Epoch.FIRST.nextEpoch()), true);
             Util.spinAssertEquals(peerId.toUUID(), () -> peerRow(peer, true).getUUID("host_id"), 10);
             Util.spinAssertEquals(peerId.toUUID(), () -> peerRow(peer, false).getUUID("host_id"), 10);
         }
