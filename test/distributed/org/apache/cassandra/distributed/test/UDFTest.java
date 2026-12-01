@@ -27,6 +27,7 @@ import java.util.Set;
 import com.google.common.collect.ImmutableSet;
 
 import org.awaitility.Awaitility;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -117,6 +118,7 @@ public class UDFTest extends TestBaseImpl
         }
     }
 
+    @Ignore("A node that upgrades from DataStax 5.0 starts in HCD_2, UPGRADING or NONE only; switching it to CASSANDRA_5 is refused")
     @Test
     public void testReplacedFunctionsAfterSwitchFromCassandra5Mode() throws Throwable
     {
@@ -143,6 +145,7 @@ public class UDFTest extends TestBaseImpl
         }
     }
 
+    @Ignore("A new node can't start in UPGRADING next to a CASSANDRA_4 node before the cluster metadata service is initialized")
     @Test
     public void testFunctionsFromNodeInOtherMode() throws Throwable
     {

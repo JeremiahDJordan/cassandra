@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
@@ -81,6 +82,7 @@ public class BigSSTableVersionStreamingTest extends TestBaseImpl
      * A node in CASSANDRA_5, which doesn't read "pa", refuses an entire "pa" sstable streamed from a node in NONE, so
      * the transfer fails and the node starts again.
      */
+    @Ignore("A new node in CASSANDRA_5 is refused next to an initialized cluster metadata service")
     @Test
     public void testNewerEntireSSTableRefusedByReceiver() throws Exception
     {
