@@ -476,6 +476,11 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
      */
     public void applyPushed(InetAddressAndPort from, Collection<Mutation> mutations)
     {
+        if (!exchangesSchemaWith(from))
+        {
+            logger.info("Ignoring the schema pushed by {}, a node this node exchanges no schema with", from);
+            return;
+        }
         if (isResetRequested())
             return;
         try
@@ -787,13 +792,14 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether this node exchanges schema with {@code endpoint}: a node of a DataStax release, whose schema tables have
-     * the layout of this node's until the first epoch.
+     * Whether this node exchanges schema with {@code endpoint}: a node of a DataStax release from 5.0 on, whose schema
+     * tables have the layout of this node's until the first epoch. A DataStax 4.0 node has no column_masks table and
+     * can't read schema mutations that change it; DataStax 5.0 exchanges no schema with it either.
      */
-    private static boolean exchangesSchemaWith(InetAddressAndPort endpoint)
+    public static boolean exchangesSchemaWith(InetAddressAndPort endpoint)
     {
         MessagingService messaging = MessagingService.instance();
-        return messaging.versions.knows(endpoint) && MessagingService.isDataStax(messaging.versions.getRaw(endpoint));
+        return messaging.versions.knows(endpoint) && MessagingService.isDataStax50OrLater(messaging.versions.getRaw(endpoint));
     }
 
     /**
