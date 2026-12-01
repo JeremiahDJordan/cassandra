@@ -121,6 +121,9 @@ public class Startup implements Transformation
     {
         Directory directory = ClusterMetadata.current().directory;
         checkApacheMetadataVersions(directory);
+        // before the first epoch the node's addresses and version reach the cluster metadata through its gossip states
+        if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+            return;
 
         if (!Objects.equals(directory.addresses.get(localNodeId), NodeAddresses.current()) ||
             !Objects.equals(directory.versions.get(localNodeId), NodeVersion.CURRENT))
