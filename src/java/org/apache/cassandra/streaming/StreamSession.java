@@ -65,7 +65,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.StreamingMetrics;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.async.StreamingMultiplexedChannel;
@@ -491,7 +495,8 @@ public class StreamSession
             throw new RuntimeException(String.format("Stream %s is finished with state %s", planId(), state().name()));
     }
 
-    private Collection<ColumnFamilyStore> getColumnFamilyStores(String keyspace, Collection<String> columnFamilies)
+    @VisibleForTesting
+    Collection<ColumnFamilyStore> getColumnFamilyStores(String keyspace, Collection<String> columnFamilies)
     {
         Collection<ColumnFamilyStore> stores = new HashSet<>();
         // if columnfamilies are not specified, we add all cf under the keyspace
@@ -504,7 +509,22 @@ public class StreamSession
             for (String cf : columnFamilies)
                 stores.add(Keyspace.open(keyspace).getColumnFamilyStore(cf));
         }
+        // a follower has the version the peer streams with; the known version of a reused address can be stale
+        Integer version = negotiatedMessagingVersion();
+        if (version == null)
+            version = MessagingService.instance().versions.getRawIfKnown(peer);
+        if (version != null && !MessagingService.isVersion60OrLater(version))
+            stores.removeIf(store -> isMissingBefore60(store.metadata()));
         return stores;
+    }
+
+    /**
+     * Whether the nodes before 6.0 lack the table, and so fail a session that streams it to them.
+     */
+    private static boolean isMissingBefore60(TableMetadata table)
+    {
+        return table.keyspace.equals(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME)
+               && table.name.equals(SystemDistributedKeyspace.COMPRESSION_DICTIONARIES);
     }
 
     @VisibleForTesting
