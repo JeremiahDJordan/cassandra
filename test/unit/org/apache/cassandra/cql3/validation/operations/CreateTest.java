@@ -882,25 +882,19 @@ public class CreateTest extends CQLTester
     }
 
     @Test
-    public void testDictionaryCompressionBeforeSixZero() throws Throwable
+    public void testDictionaryCompressionOverrideBeforeSixZero()
     {
         // the versions these modes roll back to have no dictionary compressor
-        String dictionary = " WITH compression = {'class': 'ZstdDictionaryCompressor', 'training_min_frequency': '1d'}";
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         try
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-            String source = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)" + dictionary);
             for (StorageCompatibilityMode beforeSix : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4,
                                                                                       StorageCompatibilityMode.HCD_1,
                                                                                       StorageCompatibilityMode.CASSANDRA_5,
                                                                                       StorageCompatibilityMode.HCD_2 })
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(beforeSix);
-                String message = "ZstdDictionaryCompressor is not supported while storage_compatibility_mode is " + beforeSix +
-                                 "; set storage_compatibility_mode to UPGRADING or NONE";
-                assertThrowsConfigurationException(message, "CREATE TABLE %s (k int PRIMARY KEY)" + dictionary);
-                String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
                 try
                 {
                     getCurrentColumnFamilyStore().setCompressionParameters(Map.of("class", "ZstdDictionaryCompressor"));
@@ -908,17 +902,14 @@ public class CreateTest extends CQLTester
                 }
                 catch (IllegalArgumentException e)
                 {
-                    assertEquals(message, e.getMessage());
+                    assertEquals("ZstdDictionaryCompressor is not supported while storage_compatibility_mode is " + beforeSix +
+                                 "; set storage_compatibility_mode to UPGRADING or NONE", e.getMessage());
                 }
-                assertInvalidThrowMessage(message, ConfigurationException.class, "ALTER TABLE %s" + dictionary);
-                assertInvalidThrowMessage(message, ConfigurationException.class, String.format("CREATE TABLE %s.%s LIKE %s.%s", KEYSPACE, createTableName(), KEYSPACE, source));
-                assertInvalidThrowMessage(message, ConfigurationException.class, String.format("CREATE TABLE %s.%s LIKE %s.%s", KEYSPACE, createTableName(), KEYSPACE, table) + dictionary);
-                assertInvalidThrowMessage(message, ConfigurationException.class, String.format("CREATE MATERIALIZED VIEW %s.%s AS SELECT k, v FROM %s.%s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)", KEYSPACE, createViewName(), KEYSPACE, table) + dictionary);
             }
 
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
-            createTable("CREATE TABLE %s (k int PRIMARY KEY)" + dictionary);
-            schemaChange(String.format("CREATE TABLE %s.%s LIKE %s.%s", KEYSPACE, createTableName(), KEYSPACE, source));
+            getCurrentColumnFamilyStore().setCompressionParameters(Map.of("class", "ZstdDictionaryCompressor"));
+            assertTrue(getCurrentColumnFamilyStore().metadataRef().getLocal().params.compression.isDictionaryCompressionEnabled());
         }
         finally
         {

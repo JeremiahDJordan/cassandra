@@ -62,7 +62,7 @@ public class DictionaryCompressionStreamingTest extends TestBaseImpl
 
     private static void testRepair(boolean streamEntireSSTables, boolean subrange) throws Exception
     {
-        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        // dictionary compression is refused before the metadata service is initialized, as in HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(2)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK)
                                                                        .set("storage_compatibility_mode", "NONE")

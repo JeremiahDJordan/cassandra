@@ -232,32 +232,6 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         assertFalse(createView.cql(), createView.cql().contains("memtable = {"));
     }
 
-    /** An ignored compression option is removed before the storage compatibility mode refuses a dictionary compressor. */
-    @Test
-    public void testIgnoredDictionaryCompression() throws Throwable
-    {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
-        try
-        {
-            guardrails().setTablePropertiesDisallowed(Collections.emptySet());
-            guardrails().setTablePropertiesIgnored("compression");
-            String dictionary = "compression = {'class': 'ZstdDictionaryCompressor', 'training_min_frequency': '1d'}";
-
-            AtomicReference<String> table = new AtomicReference<>();
-            assertWarns(() -> table.set(createTableWithProperties("WITH " + dictionary)), "[compression]");
-            assertFalse(getCurrentColumnFamilyStore().metadata().params.compression.isDictionaryCompressionEnabled());
-            assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH %s", keyspace(), table.get(), dictionary)), "[compression]");
-
-            assertWarns(() -> createViewWithProperties("WITH " + dictionary), "[compression]");
-            assertWarns(() -> alterViewWithProperties(dictionary), "[compression]");
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-        }
-    }
-
     @Test
     public void testIgnoredOptionsNotReplayed() throws Throwable
     {

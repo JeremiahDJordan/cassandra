@@ -61,7 +61,7 @@ public class CompressionDictionaryStreamingTest extends TestBaseImpl
     @Test
     public void partialSSTable() throws Throwable
     {
-        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        // dictionary compression is refused before the metadata service is initialized, as in HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(2)
                                            .withConfig(c -> c.with(NETWORK, GOSSIP)
                                                              .set("storage_compatibility_mode", "NONE")

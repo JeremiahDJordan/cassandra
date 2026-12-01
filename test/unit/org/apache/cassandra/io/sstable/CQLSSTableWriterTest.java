@@ -111,7 +111,6 @@ import org.apache.cassandra.utils.CompressionDictionaryHelper;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaDriverUtils;
 import org.apache.cassandra.utils.OutputHandler;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_INDEX_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
@@ -1892,51 +1891,41 @@ public abstract class CQLSSTableWriterTest
     @Test
     public void testWritingWithZstdDictionary() throws Exception
     {
-        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-        try
+        final String schema = "CREATE TABLE " + qualifiedTable + " ("
+                              + "  k int,"
+                              + "  v1 text,"
+                              + "  PRIMARY KEY (k)"
+                              + ") WITH compression = {'class': 'ZstdDictionaryCompressor'}";
+
+        CompressionDictionary dictionary = CompressionDictionaryHelper.INSTANCE.trainDictionary(keyspace, table);
+
+        CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                  .inDirectory(dataDir)
+                                                  .forTable(schema)
+                                                  .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
+                                                  .withCompressionDictionary(dictionary)
+                                                  .build();
+
+        for (int i = 0; i < 500; i++)
         {
-            final String schema = "CREATE TABLE " + qualifiedTable + " ("
-                                  + "  k int,"
-                                  + "  v1 text,"
-                                  + "  PRIMARY KEY (k)"
-                                  + ") WITH compression = {'class': 'ZstdDictionaryCompressor'}";
+            writer.addRow(i, CompressionDictionaryHelper.INSTANCE.getRandomSample());
+        }
 
-            CompressionDictionary dictionary = CompressionDictionaryHelper.INSTANCE.trainDictionary(keyspace, table);
+        writer.close();
 
-            CQLSSTableWriter writer = CQLSSTableWriter.builder()
-                                                      .inDirectory(dataDir)
-                                                      .forTable(schema)
-                                                      .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
-                                                      .withCompressionDictionary(dictionary)
-                                                      .build();
+        loadSSTables(dataDir, keyspace, table);
 
+        if (verifyDataAfterLoading)
+        {
+            UntypedResultSet resultSet = QueryProcessor.executeInternal("SELECT * FROM " + qualifiedTable);
+            assertNotNull(resultSet);
+            Iterator<UntypedResultSet.Row> iter = resultSet.iterator();
             for (int i = 0; i < 500; i++)
             {
-                writer.addRow(i, CompressionDictionaryHelper.INSTANCE.getRandomSample());
+                UntypedResultSet.Row row = iter.next();
+                assertEquals(i, row.getInt("k"));
+                assertNotNull(row.getString("v1"));
             }
-
-            writer.close();
-
-            loadSSTables(dataDir, keyspace, table);
-
-            if (verifyDataAfterLoading)
-            {
-                UntypedResultSet resultSet = QueryProcessor.executeInternal("SELECT * FROM " + qualifiedTable);
-                assertNotNull(resultSet);
-                Iterator<UntypedResultSet.Row> iter = resultSet.iterator();
-                for (int i = 0; i < 500; i++)
-                {
-                    UntypedResultSet.Row row = iter.next();
-                    assertEquals(i, row.getInt("k"));
-                    assertNotNull(row.getString("v1"));
-                }
-            }
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
 

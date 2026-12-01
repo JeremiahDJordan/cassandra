@@ -449,9 +449,9 @@ public final class CompressionParams
     }
 
     /**
-     * Refuses dictionary compression in the storage compatibility modes whose rollback targets, Cassandra 4.x and 5.0
-     * and the DataStax 4.0 and 5.0 lines, have no dictionary compressor. Only done where a change is submitted, never
-     * where a committed one is applied.
+     * Refuses dictionary compression as a local override in the storage compatibility modes whose rollback targets,
+     * Cassandra 4.x and 5.0 and the DataStax 4.0 and 5.0 lines, have no dictionary compressor. Schema changes that use
+     * it are refused until the metadata service is initialized, in every mode.
      */
     public void validateStorageCompatibility()
     {

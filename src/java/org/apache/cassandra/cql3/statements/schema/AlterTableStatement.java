@@ -694,7 +694,6 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             validateDefaultTimeToLive(paramsForValidation);
             validateZstdCompressionLevel(paramsForValidation);
             validateMinimumTrainingFrequencyForDictionaryCompressor(paramsForValidation);
-            attrs.validateCompressionStorageCompatibility();
         }
 
         private TableParams validateAndUpdateTransactionalMigration(boolean isCounter, TableParams prev, TableParams next)

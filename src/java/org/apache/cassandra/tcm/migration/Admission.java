@@ -49,22 +49,11 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 /**
  * Admits a starting node: the decisions of {@link StartupAdmission} on the local state, then on the answers of the
  * shadow round, of the discovery for a new node in {@code NONE} and on the stored peers.
- * <p>
- * Until the gossip-era topology changes and the founding of a gossip-mode ring are switched on, the outcomes that lead
- * to them, and the refusals of pre-6.0 modes next to a cluster metadata service and of a new cluster in
- * {@code UPGRADING}, start the node as it started before: in gossip mode if it booted before, otherwise through the
- * vote for the first metadata service.
  */
 public final class Admission
 {
     private static final Logger logger = LoggerFactory.getLogger(Admission.class);
 
-    /** The outcomes that start the node as before until they are switched on: founding a new gossip-mode ring. */
-    private static final Set<StartupAdmission.Outcome> NOT_SWITCHED_ON = EnumSet.of(StartupAdmission.Outcome.GOSSIP_FOUND);
-    private static final Set<StartupAdmission.Refusal> REFUSALS_NOT_SWITCHED_ON = EnumSet.of(StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG,
-                                                                                             StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS,
-                                                                                             StartupAdmission.Refusal.FRESH_UPGRADING_CLUSTER,
-                                                                                             StartupAdmission.Refusal.NO_SEEDS);
     /** The refusals of a node started in a mode it can't start in, after which its commit log needs a start in another. */
     private static final Set<StartupAdmission.Refusal> WRONG_MODE = EnumSet.of(StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG,
                                                                                StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS,
@@ -155,7 +144,7 @@ public final class Admission
     public static void checkLocal(StartupAdmission admission, StartupAdmission.LocalState local) throws StartupException
     {
         StartupAdmission.Decision decision = admission.checkLocal(local);
-        if (decision != null && decision.outcome == StartupAdmission.Outcome.REFUSED && isSwitchedOn(decision))
+        if (decision != null && decision.outcome == StartupAdmission.Outcome.REFUSED)
             throw refusal(decision, local);
     }
 
@@ -225,7 +214,7 @@ public final class Admission
                                      NewGossiper.ShadowRound round,
                                      Set<InetAddressAndPort> cmsAnswers) throws StartupException
     {
-        if (decision.outcome == StartupAdmission.Outcome.REFUSED && isSwitchedOn(decision))
+        if (decision.outcome == StartupAdmission.Outcome.REFUSED)
             throw refusal(decision, local);
         if (!decision.skippedOlderPeers.isEmpty())
         {
@@ -251,10 +240,9 @@ public final class Admission
     }
 
     /**
-     * Whether the evidence decides the start: the classifier decides, or for a new node whose seeds have all answered,
-     * the decision once the retry runs out would start it as before. A decision on the stored peers, a start or a
-     * refusal, waits for every peer the shadow round contacts, not only the seeds, until the retry runs out: a seed that
-     * restarts alone has no other seed to wait for.
+     * Whether the evidence decides the start. A decision on the stored peers, a start or a refusal, waits for every peer
+     * the shadow round contacts, not only the seeds, until the retry runs out: a seed that restarts alone has no other
+     * seed to wait for.
      */
     @VisibleForTesting
     static boolean isDecided(StartupAdmission admission, StartupAdmission.LocalState local, StartupAdmission.Evidence evidence, boolean allAnswered)
@@ -262,33 +250,18 @@ public final class Admission
         StartupAdmission.Decision decision = admission.decide(local, evidence);
         if (decision.fromStoredPeers)
             return allAnswered || evidence.exhausted;
-        if (decision.outcome != StartupAdmission.Outcome.WAIT)
-            return true;
-        StartupAdmission.Evidence exhausted = new StartupAdmission.Evidence(evidence.states, evidence.seeds, evidence.answeredSeeds,
-                                                                            evidence.cmsAnswers, evidence.storedPeers, true);
-        return !local.bootedBefore() && evidence.covered() && !isSwitchedOn(admission.decide(local, exhausted));
-    }
-
-    /**
-     * Whether the decision applies now, or the node starts as it started before the decision's row is switched on.
-     */
-    public static boolean isSwitchedOn(StartupAdmission.Decision decision)
-    {
-        if (decision.outcome == StartupAdmission.Outcome.REFUSED)
-            return !REFUSALS_NOT_SWITCHED_ON.contains(decision.refusal);
-        return !NOT_SWITCHED_ON.contains(decision.outcome);
+        return decision.outcome != StartupAdmission.Outcome.WAIT;
     }
 
     @VisibleForTesting
     static StartupException refusal(StartupAdmission.Decision decision, StartupAdmission.LocalState local)
     {
         String message = decision.message;
-        @Nullable StorageCompatibilityMode source = local.sourceMode;
-        boolean wrongMode = local.bootedBefore() && WRONG_MODE.contains(decision.refusal);
-        // a node next to a metadata log or service starts in NONE instead
-        boolean rollback = wrongMode
+        // a node next to a metadata log or service can't roll back, and its start in NONE replays this start's segments
+        boolean rollback = local.bootedBefore() && WRONG_MODE.contains(decision.refusal)
                            && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG
                            && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS;
+        @Nullable StorageCompatibilityMode source = local.sourceMode;
         // the formats of a later major version, which the Apache Cassandra release and its mode don't read
         if (rollback && (source == StorageCompatibilityMode.CASSANDRA_4 || source == StorageCompatibilityMode.CASSANDRA_5)
             && DatabaseDescriptor.getStorageCompatibilityMode().major > source.major)
@@ -302,12 +275,12 @@ public final class Admission
                                      "the segments: in it, run nodetool upgradesstables -a (it rewrites the sstables in that mode's " +
                                      "formats) and drain the node before starting that release",
                                      DatabaseDescriptor.getStorageCompatibilityMode());
-        else if (wrongMode)
+        else if (rollback)
             message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
                                      "format; start the node once in %s (it replays and then removes the segments), run nodetool " +
                                      "upgradesstables -a (it rewrites the sstables in that mode's formats) and drain it before " +
                                      "starting the source release",
-                                     DatabaseDescriptor.getStorageCompatibilityMode(), rollback ? source : StorageCompatibilityMode.NONE);
+                                     DatabaseDescriptor.getStorageCompatibilityMode(), source);
         return new StartupException(WRONG_MODE.contains(decision.refusal) ? StartupException.ERR_WRONG_CONFIG : StartupException.ERR_WRONG_MACHINE_STATE,
                                     message);
     }

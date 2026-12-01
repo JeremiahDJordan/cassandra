@@ -63,7 +63,7 @@ public class CompressionDictionaryRestoreTest extends TestBaseImpl
         // The cache of compressors is shared by all tables of a node and holds compression_dictionary_cache_size
         // compressors, 10 by default. Holding one stands for a node with more tables compressed with a dictionary than
         // the cache holds.
-        // dictionary compression is refused in the modes before 6.0, such as HCD_2, the test default
+        // dictionary compression is refused before the metadata service is initialized, as in HCD_2, the test default
         try (Cluster cluster = init(Cluster.build(1)
                                            .withDataDirCount(1)
                                            .withConfig(c -> c.set("compression_dictionary_cache_size", 1)

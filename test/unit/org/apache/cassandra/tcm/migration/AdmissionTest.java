@@ -219,10 +219,18 @@ public class AdmissionTest
         StartupAdmission.Evidence silent = evidence();
         StartupAdmission.Evidence covered = new StartupAdmission.Evidence(Collections.emptyMap(), Collections.singleton(seed), Collections.singleton(seed),
                                                                           Collections.emptySet(), Collections.emptyList(), false);
-        // a new node in a source mode starts as before through the vote once every seed has answered, as the answers
-        // can still show what it is refused next to
-        assertTrue(Admission.isDecided(admission(HCD_2, false), fresh(), covered, true));
+        StartupAdmission.Evidence exhausted = new StartupAdmission.Evidence(Collections.emptyMap(), Collections.singleton(seed), Collections.emptySet(),
+                                                                            Collections.emptySet(), Collections.emptyList(), true);
+        // a new node in a source mode that isn't a seed waits for a seed until the retry runs out, then is refused
+        assertFalse(Admission.isDecided(admission(HCD_2, false), fresh(), covered, true));
         assertFalse(Admission.isDecided(admission(HCD_2, false), fresh(), silent, false));
+        assertTrue(Admission.isDecided(admission(HCD_2, false), fresh(), exhausted, false));
+        assertEquals(StartupAdmission.Refusal.NO_SEEDS, admission(HCD_2, false).decide(fresh(), exhausted).refusal);
+        // a seed founds a ring once every other seed has answered
+        assertFalse(Admission.isDecided(seedAdmission(HCD_2), fresh(), silent, false));
+        assertTrue(Admission.isDecided(seedAdmission(HCD_2), fresh(), covered, true));
+        assertEquals(StartupAdmission.Outcome.GOSSIP_FOUND, seedAdmission(HCD_2).decide(fresh(), covered).outcome);
+        assertEquals(StartupAdmission.Refusal.FRESH_UPGRADING_CLUSTER, admission(UPGRADING, false).decide(fresh(), covered).refusal);
         assertFalse(Admission.isDecided(admission(UPGRADING, false), fresh(), silent, false));
         // a new node in NONE waits for every seed
         assertTrue(Admission.isDecided(admission(NONE, false), fresh(), covered, true));
@@ -233,18 +241,33 @@ public class AdmissionTest
         assertFalse(Admission.isDecided(admission(HCD_2, false), booted(null), covered, false));
         assertTrue(Admission.isDecided(admission(HCD_2, false), booted(null), covered, true));
 
-        assertFalse(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), new StartupAdmission.Evidence(Collections.emptyMap(),
-                                                                                                                    Collections.singleton(seed),
-                                                                                                                    Collections.emptySet(),
-                                                                                                                    Collections.emptySet(),
-                                                                                                                    Collections.emptyList(),
-                                                                                                                    true))));
         StartupAdmission.Evidence ring = new StartupAdmission.Evidence(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)),
                                                                        Collections.singleton(seed), Collections.singleton(seed),
                                                                        Collections.emptySet(), Collections.emptyList(), false);
         assertEquals(StartupAdmission.Outcome.GOSSIP_JOIN, admission(HCD_2, false).decide(fresh(), ring).outcome);
-        assertTrue(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), ring)));
-        assertTrue(Admission.isSwitchedOn(admission(NONE, false).decide(fresh(), ring)));
+        assertTrue(Admission.isDecided(admission(HCD_2, false), fresh(), ring, true));
+    }
+
+    @Test
+    public void testRefusedNextToTheMetadataService()
+    {
+        EndpointState cms = ring("6.0.0", MessagingService.VERSION_DS_30);
+        cms.addApplicationState(ApplicationState.SCHEMA, vvf.schema(new UUID(0, Epoch.FIRST.getEpoch() + 1)));
+        StartupAdmission.Evidence evidence = new StartupAdmission.Evidence(Collections.singletonMap(peer, cms),
+                                                                           Collections.singleton(seed), Collections.singleton(seed),
+                                                                           Collections.emptySet(), Collections.emptyList(), false);
+        for (StartupAdmission.LocalState local : new StartupAdmission.LocalState[]{ fresh(), booted(HCD_2) })
+        {
+            StartupAdmission.Decision decision = admission(HCD_2, false).decide(local, evidence);
+            assertThat(Admission.refusal(decision, local)).hasMessageContaining("The cluster metadata service is initialized (seen on [" + peer + "])")
+                                                          .hasMessageEndingWith("set it to NONE");
+            assertThat(Admission.refusal(decision, local)).hasMessageEndingWith("set it to NONE");
+        }
+        StartupAdmission.LocalState withLog = new StartupAdmission.LocalState(StartupAdmission.LocalLog.COMPLETE, LOCAL_HOST_ID, false, null);
+        assertThatThrownBy(() -> Admission.checkLocal(admission(HCD_2, false), withLog)).isInstanceOf(StartupException.class)
+                                                                                         .hasMessageContaining("This node has a cluster metadata log")
+                                                                                         .hasMessageEndingWith("set it to NONE");
+        assertEquals(StartupAdmission.Outcome.CATCH_UP, admission(UPGRADING, false).decide(booted(HCD_2), evidence).outcome);
     }
 
     @Test
@@ -331,6 +354,11 @@ public class AdmissionTest
     private static StartupAdmission admission(StorageCompatibilityMode mode, boolean skipOlderPeersCheck)
     {
         return new StartupAdmission(mode, FBUtilities.getBroadcastAddressAndPort(), false, false, skipOlderPeersCheck);
+    }
+
+    private static StartupAdmission seedAdmission(StorageCompatibilityMode mode)
+    {
+        return new StartupAdmission(mode, FBUtilities.getBroadcastAddressAndPort(), true, false, false);
     }
 
     private static StartupAdmission.LocalState booted(StorageCompatibilityMode sourceMode)

@@ -389,6 +389,11 @@ New features
 
 Upgrading
 ---------
+    - A new cluster whose nodes start in HCD_1 or HCD_2 forms a ring through gossip, without the cluster metadata
+      service, as an HCD 1 or HCD 2 cluster does, until `nodetool cms initialize`; a new cluster can't start in
+      UPGRADING. If the only seed of a new cluster is refused at a restart with "Unable to contact any seeds ...; a
+      node whose bootstrap isn't complete starts only when a seed answers" (it stopped during its first start), clear
+      its data, commit log and saved caches directories, and start it again.
     - storage_compatibility_mode CASSANDRA_4 is for upgrades from Apache Cassandra 4.x: an Apache Cassandra 5.0 or 6.0
       cluster finishes its own upgrade (storage_compatibility_mode NONE) before it is upgraded to this version.
     - With storage_compatibility_mode NONE, `sai_options.non_strict_replica_filtering_enabled` defaults to true, as
