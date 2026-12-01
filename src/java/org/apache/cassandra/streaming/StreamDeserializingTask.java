@@ -30,6 +30,7 @@ import org.apache.cassandra.streaming.messages.IncomingStreamMessage;
 import org.apache.cassandra.streaming.messages.KeepAliveMessage;
 import org.apache.cassandra.streaming.messages.StreamMessage;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 
 import static org.apache.cassandra.streaming.StreamSession.createLogTag;
 
@@ -78,18 +79,19 @@ public class StreamDeserializingTask implements Runnable
                     try
                     {
                         Guardrails.bulkLoadEnabled.ensureEnabled(null);
-                        receiveMessage(message);
                     }
                     catch (GuardrailViolatedException ex)
                     {
                         logger.warn("{} Aborting {}. Bulk load of SSTables is not allowed.", createLogTag(session, channel), message);
+                        // the refused stream was read already, and no receiver takes it
+                        Throwable failure = message instanceof IncomingStreamMessage ? ((IncomingStreamMessage) message).stream.abort(null) : null;
+                        message = null;
                         session.abort();
+                        Throwables.maybeFail(failure);
+                        continue;
                     }
                 }
-                else
-                {
-                    receiveMessage(message);
-                }
+                receiveMessage(message);
                 // a delivered stream belongs to its receiver
                 message = null;
             }

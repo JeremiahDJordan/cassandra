@@ -22,6 +22,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import net.bytebuddy.implementation.bind.annotation.This;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.AfterClass;
@@ -31,7 +41,10 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.streaming.CassandraIncomingFile;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.io.sstable.SSTableMultiWriter;
+import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tools.BulkLoader;
@@ -39,6 +52,8 @@ import org.apache.cassandra.tools.ToolRunner;
 
 import static com.google.common.collect.Lists.transform;
 import static java.util.stream.Collectors.toList;
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
@@ -46,6 +61,9 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.test.ExecUtil.rethrow;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -74,7 +92,10 @@ public class GuardrailBulkLoadEnabledTest extends GuardrailTester
     public static void setupCluster() throws Exception
     {
         tempDir = tempDir();
-        cluster = init(Cluster.build(1).withConfig(c -> c.with(NATIVE_PROTOCOL, NETWORK, GOSSIP)).start());
+        cluster = init(Cluster.build(1)
+                              .withInstanceInitializer(BBHelper::install)
+                              .withConfig(c -> c.with(NATIVE_PROTOCOL, NETWORK, GOSSIP))
+                              .start());
         nodes = cluster.get(1).config().broadcastAddress().getHostString();
         nativePort = cluster.get(1).callOnInstance(DatabaseDescriptor::getNativeTransportPort);
         storagePort = cluster.get(1).callOnInstance(DatabaseDescriptor::getStoragePort);
@@ -121,6 +142,32 @@ public class GuardrailBulkLoadEnabledTest extends GuardrailTester
         tool.assertOnCleanExit();
         assertTrue(tool.getStdout().contains("Summary statistics"));
         assertRows(cluster.get(1).executeInternal("SELECT count(*) FROM bulk_load_tables.test"), row(22L));
+    }
+
+    @Test
+    public void testDisabledAfterFileRead() throws Throwable
+    {
+        File sstablesToUpload = prepareSstablesForUpload();
+        cluster.get(1).runOnInstance(() -> BBHelper.disableAfterRead = true);
+        try
+        {
+            ToolRunner.ToolResult tool = loadData(sstablesToUpload);
+            tool.asserts().failure().errorContains("Stream failed");
+            cluster.get(1).runOnInstance(() -> {
+                assertNotNull(BBHelper.refused);
+                await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertThat(BBHelper.aborted).contains(BBHelper.refused));
+            });
+            assertRows(cluster.get(1).executeInternal("SELECT * FROM bulk_load_tables.test"), EMPTY_ROWS);
+        }
+        finally
+        {
+            cluster.get(1).runOnInstance(() -> {
+                BBHelper.disableAfterRead = false;
+                Guardrails.instance.setBulkLoadEnabled(true);
+            });
+            for (File f : sstablesToUpload.tryList())
+                f.tryDelete();
+        }
     }
 
     private static ToolRunner.ToolResult loadData(File sstablesToUpload)
@@ -175,5 +222,50 @@ public class GuardrailBulkLoadEnabledTest extends GuardrailTester
     private static void truncateGeneratedTables()
     {
         cluster.get(1).executeInternal("TRUNCATE bulk_load_tables.test");
+    }
+
+    public static class BBHelper
+    {
+        static volatile boolean disableAfterRead;
+        static volatile SSTableMultiWriter refused;
+        static final Set<SSTableMultiWriter> aborted = ConcurrentHashMap.newKeySet();
+
+        static void install(ClassLoader classLoader, Integer node)
+        {
+            new ByteBuddy().rebase(CassandraIncomingFile.class)
+                           .method(named("read").and(takesArguments(2)))
+                           .intercept(MethodDelegation.to(BBHelper.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+            new ByteBuddy().rebase(SSTableTxnSingleStreamWriter.class)
+                           .method(named("abort").and(takesArguments(1)))
+                           .intercept(MethodDelegation.to(WriterAbortHelper.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        // CassandraIncomingFile.read: the guardrail is disabled once the first file has been read, before its delivery
+        @SuppressWarnings("unused")
+        public static void read(@This CassandraIncomingFile file, @SuperCall Callable<Void> zuper) throws Exception
+        {
+            zuper.call();
+            if (disableAfterRead && refused == null)
+            {
+                refused = file.getSSTable();
+                Guardrails.instance.setBulkLoadEnabled(false);
+            }
+        }
+    }
+
+    public static class WriterAbortHelper
+    {
+        // SSTableTxnSingleStreamWriter.abort
+        @SuppressWarnings("unused")
+        public static Throwable abort(Throwable accumulate, @This SSTableMultiWriter writer, @SuperCall Callable<Throwable> zuper) throws Exception
+        {
+            Throwable result = zuper.call();
+            BBHelper.aborted.add(writer);
+            return result;
+        }
     }
 }
