@@ -43,9 +43,8 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.io.sstable.RangeAwareSSTableWriter;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
-import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
+import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.streaming.StreamSession;
@@ -141,6 +140,9 @@ public class StreamFileReadAfterSessionFailedTest extends TestBaseImpl
                 await().atMost(1, TimeUnit.MINUTES).until(() -> BBHelper.finishedDone.count() == 0
                                                                 && BBHelper.failedReadDone.count() == 0);
                 assertThat(BBHelper.timedOut).isFalse();
+                // aborting a file its session received does nothing, so its files stay either way
+                assertThat(BBHelper.receivedFile).isNotNull();
+                assertThat(BBHelper.aborted).doesNotContain(BBHelper.receivedFile);
                 ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl1");
                 assertThat(cfs.getLiveSSTables()).isNotEmpty();
                 for (SSTableReader sstable : cfs.getLiveSSTables())
@@ -155,6 +157,7 @@ public class StreamFileReadAfterSessionFailedTest extends TestBaseImpl
         static volatile boolean failNextRead;
         static volatile boolean timedOut;
         static volatile SSTableMultiWriter failedFile;
+        static volatile SSTableMultiWriter receivedFile;
         static volatile boolean failedFileIsEntireSSTable;
         static volatile Thread tbl1ReadThread;
         static final AtomicBoolean sessionFailed = new AtomicBoolean();
@@ -195,12 +198,7 @@ public class StreamFileReadAfterSessionFailedTest extends TestBaseImpl
                            .intercept(MethodDelegation.to(SessionErrorHelper.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            new ByteBuddy().rebase(RangeAwareSSTableWriter.class)
-                           .method(named("abort").and(takesArguments(1)))
-                           .intercept(MethodDelegation.to(WriterAbortHelper.class))
-                           .make()
-                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            new ByteBuddy().rebase(SSTableZeroCopyWriter.class)
+            new ByteBuddy().rebase(SSTableTxnSingleStreamWriter.class)
                            .method(named("abort").and(takesArguments(1)))
                            .intercept(MethodDelegation.to(WriterAbortHelper.class))
                            .make()
@@ -225,7 +223,10 @@ public class StreamFileReadAfterSessionFailedTest extends TestBaseImpl
 
             zuper.call();
             if (cfs.name.equals("tbl1"))
+            {
                 BBHelper.tbl1ReadThread = Thread.currentThread();
+                BBHelper.receivedFile = file.getSSTable();
+            }
             if (BBHelper.failAfterRead && BBHelper.sessionFailed.compareAndSet(false, true))
             {
                 BBHelper.failedFile = file.getSSTable();
@@ -291,7 +292,7 @@ public class StreamFileReadAfterSessionFailedTest extends TestBaseImpl
 
     public static class WriterAbortHelper
     {
-        // RangeAwareSSTableWriter.abort, SSTableZeroCopyWriter.abort
+        // SSTableTxnSingleStreamWriter.abort
         @SuppressWarnings("unused")
         public static Throwable abort(Throwable accumulate, @This SSTableMultiWriter writer, @SuperCall Callable<Throwable> zuper) throws Exception
         {
