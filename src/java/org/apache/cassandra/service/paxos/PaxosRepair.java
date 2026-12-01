@@ -45,7 +45,6 @@ import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -60,7 +59,6 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.repair.SharedContext;
-import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -650,15 +648,8 @@ public class PaxosRepair extends AbstractPaxosRepair
      * in the cluster and per dc. If paxos_topology_repair_no_dc_checks is true, we only check the live nodes in the cluster,
      * and do not do any per-dc checks.
      */
-    public static boolean hasSufficientLiveNodesForTopologyChange(Keyspace keyspace, Range<Token> range, Collection<InetAddressAndPort> liveEndpoints)
+    public static boolean hasSufficientLiveNodesForTopologyChange(ClusterMetadata metadata, Collection<InetAddressAndPort> allEndpoints, Collection<InetAddressAndPort> liveEndpoints)
     {
-        ReplicationParams replication = keyspace.getMetadata().params.replication;
-        // Special case meta keyspace as it uses a custom partitioner/tokens, but the paxos table and repairs
-        // are based on the system partitioner
-        ClusterMetadata metadata = ClusterMetadata.current();
-        Collection<InetAddressAndPort> allEndpoints = replication.isMeta()
-                                                      ? metadata.fullCMSMembers()
-                                                      : metadata.placement(replication).reads.forRange(range).endpoints();
         return hasSufficientLiveNodesForTopologyChange(allEndpoints,
                                                        liveEndpoints,
                                                        ep -> metadata.locator.location(ep).datacenter,

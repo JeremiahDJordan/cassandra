@@ -423,7 +423,8 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
 
         Retry retry = Retry.withNoTimeLimit(TCMMetrics.instance.repairPaxosTopologyRetries);
         List<Supplier<Future<?>>> remaining = Lists.newArrayList(ActiveRepairService.instance()
-                                                                                    .repairPaxosForTopologyChangeAsync(SchemaConstants.METADATA_KEYSPACE_NAME,
+                                                                                    .repairPaxosForTopologyChangeAsync(ClusterMetadata.current(),
+                                                                                                                       SchemaConstants.METADATA_KEYSPACE_NAME,
                                                                                                                        Collections.singletonList(entireRange),
                                                                                                                        "CMS reconfiguration"));
 

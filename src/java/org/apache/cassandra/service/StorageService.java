@@ -3559,17 +3559,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         List<Future<?>> futures = new ArrayList<>();
 
-        Keyspaces keyspaces = Schema.instance.distributedKeyspaces();
-        for (String ksName : keyspaces.names())
+        ClusterMetadata metadata = ClusterMetadata.current();
+        for (KeyspaceMetadata keyspace : metadata.schema.getKeyspaces())
         {
+            String ksName = keyspace.name;
             if (SchemaConstants.REPLICATED_SYSTEM_KEYSPACE_NAMES.contains(ksName))
                 continue;
 
             if (DatabaseDescriptor.skipPaxosRepairOnTopologyChangeKeyspaces().contains(ksName))
                 continue;
 
-            Collection<Range<Token>> ranges = getLocalAndPendingRanges(ksName);
-            futures.add(ActiveRepairService.instance().repairPaxosForTopologyChange(ksName, ranges, reason));
+            Collection<Range<Token>> ranges = metadata.localWriteRanges(keyspace).ranges();
+            futures.add(ActiveRepairService.instance().repairPaxosForTopologyChange(metadata, ksName, ranges, reason));
         }
 
         return FutureCombiner.allOf(futures);

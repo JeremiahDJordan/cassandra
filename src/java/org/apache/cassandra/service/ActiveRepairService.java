@@ -102,6 +102,7 @@ import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.CoordinatorState;
 import org.apache.cassandra.repair.state.ParticipateState;
 import org.apache.cassandra.repair.state.ValidationState;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -1188,9 +1189,9 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         return sessions.size();
     }
 
-    public Future<?> repairPaxosForTopologyChange(String ksName, Collection<Range<Token>> ranges, String reason)
+    public Future<?> repairPaxosForTopologyChange(ClusterMetadata metadata, String ksName, Collection<Range<Token>> ranges, String reason)
     {
-        List<Supplier<Future<?>>> work = repairPaxosForTopologyChangeAsync(ksName,ranges, reason);
+        List<Supplier<Future<?>>> work = repairPaxosForTopologyChangeAsync(metadata, ksName, ranges, reason);
         List<Future<?>> futures = new ArrayList<>();
 
         for (Supplier<Future<?>> futureSupplier : work)
@@ -1199,7 +1200,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         return FutureCombiner.allOf(futures);
     }
 
-    public List<Supplier<Future<?>>> repairPaxosForTopologyChangeAsync(String ksName, Collection<Range<Token>> ranges, String reason)
+    public List<Supplier<Future<?>>> repairPaxosForTopologyChangeAsync(ClusterMetadata metadata, String ksName, Collection<Range<Token>> ranges, String reason)
     {
         if (!paxosRepairEnabled())
         {
@@ -1212,25 +1213,24 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             logger.warn("Not running paxos repair for topology change because there are no ranges to repair");
             return Collections.emptyList();
         }
-        ClusterMetadata metadata = ClusterMetadata.current();
-        List<TableMetadata> tables = Lists.newArrayList(metadata.schema.getKeyspaces().getNullable(ksName).tables);
+        KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(ksName);
+        List<TableMetadata> tables = Lists.newArrayList(keyspace.tables);
         List<Supplier<Future<?>>> futures = new ArrayList<>(ranges.size() * tables.size());
-        Keyspace keyspace = Keyspace.open(ksName);
 
         for (Range<Token> range: ranges)
         {
             for (TableMetadata table : tables)
             {
 
-                ReplicationParams replication = keyspace.getMetadata().params.replication;
+                ReplicationParams replication = keyspace.params.replication;
                 // Special case meta keyspace as it uses a custom partitioner/tokens, but the paxos table and repairs
                 // are based on the system partitioner
                 EndpointsForRange endpoints = replication.isMeta()
-                                              ? ClusterMetadata.current().fullCMSMembersAsReplicas()
-                                              : ClusterMetadata.current().placement(replication).reads.forRange(range).get();
+                                              ? metadata.fullCMSMembersAsReplicas()
+                                              : readReplicasForTopologyChange(metadata, replication, ksName, range);
 
                 Set<InetAddressAndPort> liveEndpoints = endpoints.filter(FailureDetector.isReplicaAlive).endpoints();
-                if (!PaxosRepair.hasSufficientLiveNodesForTopologyChange(keyspace, range, liveEndpoints))
+                if (!PaxosRepair.hasSufficientLiveNodesForTopologyChange(metadata, endpoints.endpoints(), liveEndpoints))
                 {
                     Set<InetAddressAndPort> downEndpoints = endpoints.filter(e -> !liveEndpoints.contains(e.endpoint())).endpoints();
 
@@ -1247,11 +1247,11 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                                                              range, ksName, reason, downEndpoints, SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE.getKey(), SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE_KEYSPACES.getKey()));
                 }
                 // todo: can probably be removed with TrM
-                if (ClusterMetadata.current().hasPendingRangesFor(keyspace.getMetadata(), range.right) && PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getBoolean())
+                if (metadata.hasPendingRangesFor(keyspace, range.right) && PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getBoolean())
                 {
                     throw new RuntimeException(String.format("Cannot begin paxos auto repair for %s in %s.%s, multiple pending endpoints exist for range (metadata = %s). " +
                                                              "Set -D%s=true to skip this check",
-                                                             range, table.keyspace, table.name, ClusterMetadata.current(), PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getKey()));
+                                                             range, table.keyspace, table.name, metadata, PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getKey()));
 
                 }
                 futures.add(() -> PaxosCleanup.cleanup(ctx, liveEndpoints, table, Collections.singleton(range), false, repairCommandExecutor()));
@@ -1259,6 +1259,18 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         }
 
         return futures;
+    }
+
+    /**
+     * The replicas of the read range that holds the given local or pending range: before the metadata service is
+     * initialized the read placements aren't split at the tokens of a node that joins or moves.
+     */
+    private static EndpointsForRange readReplicasForTopologyChange(ClusterMetadata metadata, ReplicationParams replication, String ksName, Range<Token> range)
+    {
+        EndpointsForRange endpoints = metadata.placement(replication).reads.forRange(range.right).get();
+        if (!endpoints.range().contains(range) || endpoints.isEmpty())
+            throw new IllegalStateException(String.format("Cannot repair paxos for %s in %s: no read replicas hold it at epoch %s", range, ksName, metadata.epoch));
+        return endpoints;
     }
 
     public int getPaxosRepairParallelism()
