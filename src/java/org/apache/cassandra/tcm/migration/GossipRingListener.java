@@ -29,6 +29,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
@@ -123,8 +124,9 @@ public class GossipRingListener extends GossipCMSListener
     {
         // a replacement that failed, as DataStax 5.0 forgets it when it leaves gossip
         replacing.remove(endpoint);
+        // after the gossip stage's current task, which removes the endpoint's state after notifying this
         if (isGossipMode())
-            ringChanged();
+            Stage.GOSSIP.executor().execute(GossipRingListener::ringChanged);
     }
 
     /**
