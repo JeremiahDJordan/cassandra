@@ -40,6 +40,7 @@ import junit.framework.AssertionFailedError; // checkstyle: permit this import
 
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_HEAD_CHARS;
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_TAIL_CHARS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_SUITENAME;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -82,6 +83,21 @@ public class CassandraXMLJUnitResultFormatterTest
         formatter.setOutput(out);
         JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
         formatter.startTestSuite(suite);
+    }
+
+    /**
+     * A JVM that runs several suites, such as the in-JVM dtest targets, logs each suite under its own name.
+     */
+    @Test
+    public void testSuiteNameOfEachSuite()
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_CASSANDRA_SUITENAME, "testsfile=/tmp/junittestcases1.properties"))
+        {
+            formatter.startTestSuite(new JUnitTest("org.apache.cassandra.FirstTest"));
+            assertEquals("org.apache.cassandra.FirstTest", TEST_CASSANDRA_SUITENAME.getString());
+            formatter.startTestSuite(new JUnitTest("org.apache.cassandra.SecondTest"));
+            assertEquals("org.apache.cassandra.SecondTest", TEST_CASSANDRA_SUITENAME.getString());
+        }
     }
 
     /**
