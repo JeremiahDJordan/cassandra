@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import org.junit.After;
 import org.junit.Before;
@@ -61,6 +62,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class GossipTopologyDriverTest
@@ -237,6 +239,57 @@ public class GossipTopologyDriverTest
     }
 
     @Test
+    public void testRemovalChecked()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        assertEquals(peer2, GossipTopologyDriver.checkRemoval(metadata, new UUID(0, 3)));
+        assertThatThrownBy(() -> GossipTopologyDriver.checkRemoval(metadata, new UUID(0, 9)))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Host ID not found.");
+        assertThatThrownBy(() -> GossipTopologyDriver.checkRemoval(metadata, new UUID(0, 1)))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Cannot remove self");
+
+        put(joiner, withStatus(normal(2, new UUID(0, 5), 150), vvf.bootstrapping(Collections.singleton(t(150)))));
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+        assertThatThrownBy(() -> GossipTopologyDriver.checkRemoval(ClusterMetadata.current(), new UUID(0, 5)))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Node to be removed is not a member of the token ring");
+    }
+
+    @Test
+    public void testRemovalWaitsForGainingNodes()
+    {
+        KeyspaceMetadata single = KeyspaceMetadata.create("ks1", KeyspaceParams.simple(1));
+        setUpMetadata(Keyspaces.of(single));
+        ClusterMetadata metadata = ClusterMetadata.current();
+        // a single replica's data is lost, there is nothing to wait for
+        assertTrue(GossipTopologyDriver.replicatingNodes(metadata, metadata.directory.peerId(peer2)).isEmpty());
+
+        setUpMetadata(Keyspaces.of(KEYSPACE, single));
+        ClusterMetadata rf2 = ClusterMetadata.current();
+        // without peer2 at 300, this node gains (100, 200] and peer1 gains (200, 300]
+        assertEquals(ImmutableSet.of(self, peer1), GossipTopologyDriver.replicatingNodes(rf2, rf2.directory.peerId(peer2)));
+        // a gaining node that is down isn't waited for
+        Gossiper.instance.getEndpointStateForEndpoint(peer1).markDead();
+        assertEquals(Collections.singleton(self), GossipTopologyDriver.replicatingNodes(rf2, rf2.directory.peerId(peer2)));
+    }
+
+    @Test
+    public void testRemovingAnnounced()
+    {
+        int generation = Gossiper.instance.getEndpointStateForEndpoint(peer2).getHeartBeatState().getGeneration();
+        GossipTopologyDriver.admit(GossipMetadataPublisher.instance,
+                                   metadata -> metadata,
+                                   metadata -> Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.advertiseRemoving(peer2, new UUID(0, 3), new UUID(0, 1))));
+        EndpointState removing = Gossiper.instance.getEndpointStateForEndpoint(peer2);
+        assertTrue(removing.getHeartBeatState().getGeneration() > generation);
+        assertEquals(VersionedValue.REMOVING_TOKEN, removing.getStatus());
+        assertEquals(vvf.removalCoordinator(new UUID(0, 1)).value, removing.getApplicationState(ApplicationState.REMOVAL_COORDINATOR).value);
+        assertEquals(NodeState.LEAVING, ClusterMetadata.current().directory.peerState(peer2));
+    }
+
+    @Test
     public void testRingChangeDuringRingDelayAbandoned()
     {
         StorageService.instance.unsafeSetInitialized();
@@ -267,6 +320,39 @@ public class GossipTopologyDriverTest
             StorageService.instance.clearTransientMode();
             StorageService.instance.unsafeSetUninitialized();
         }
+    }
+
+    @Test
+    public void testAssassinationFenced() throws Exception
+    {
+        GossipMetadataPublisher fenced = new GossipMetadataPublisher(() -> ClusterMetadataService.instance().log(),
+                                                                     () -> Gossiper.instance.getEndpointStates(),
+                                                                     endpoint -> false,
+                                                                     () -> true);
+        try
+        {
+            assertThatThrownBy(() -> GossipTopologyDriver.assassinate(fenced, joiner))
+            .isInstanceOf(GossipMetadataPublisher.FencedException.class);
+            assertNull(Gossiper.instance.getEndpointStateForEndpoint(joiner));
+        }
+        finally
+        {
+            fenced.shutdownAndWait(1, TimeUnit.MINUTES);
+        }
+        GossipTopologyDriver.assassinate(GossipMetadataPublisher.instance, joiner);
+        assertEquals(VersionedValue.STATUS_LEFT, Gossiper.instance.getEndpointStateForEndpoint(joiner).getStatus());
+    }
+
+    @Test
+    public void testRemovalHostIdParsed()
+    {
+        assertEquals(new UUID(0, 3), GossipTopologyDriver.removalHostId(new UUID(0, 3).toString()));
+        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("force"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("removenode --force <host id>");
+        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("3"))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Host ID not found.");
     }
 
     private static void setUpMetadata(Keyspaces keyspaces)

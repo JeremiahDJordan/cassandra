@@ -213,6 +213,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipRingListener;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.MovementMap;
 import org.apache.cassandra.tcm.ownership.TokenMap;
@@ -4070,6 +4071,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     private String getRemovalStatus(boolean withPort)
     {
+        if (GossipTopologyDriver.routes())
+            return GossipTopologyDriver.removalStatus(withPort);
         ClusterMetadata metadata = ClusterMetadata.current();
         StringBuilder sb = new StringBuilder();
         boolean found = false;
@@ -4099,6 +4102,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     public void forceRemoveCompletion()
     {
+        if (GossipTopologyDriver.routes())
+        {
+            GossipTopologyDriver.forceRemoveCompletion();
+            return;
+        }
         throw new IllegalStateException("Can't force remove completion, abort the remove operation and retry.");
     }
 
@@ -4118,6 +4126,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void removeNode(String hostIdString, boolean force)
     {
+        if (GossipTopologyDriver.routes())
+        {
+            GossipTopologyDriver.removeNode(GossipTopologyDriver.removalHostId(hostIdString), force);
+            return;
+        }
         NodeId toRemove = NodeId.fromString(hostIdString);
         SingleNodeSequences.removeNode(toRemove, force);
     }
@@ -4138,6 +4151,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         {
             throw new RuntimeException("Could not assassinate an unresolvable endpoint");
         }
+    }
+
+    /**
+     * The nodes that a removal this node coordinates before the metadata service is initialized waits for.
+     */
+    public Set<InetAddressAndPort> replicatingNodes()
+    {
+        return replicatingNodes;
     }
 
     public void confirmReplication(InetAddressAndPort node)
