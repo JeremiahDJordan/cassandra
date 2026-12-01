@@ -246,6 +246,8 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
 
     private volatile AsyncPromise<Void> requestedReset;
 
+    private static volatile GossipSchemaCoordinator started;
+
     @VisibleForTesting
     public GossipSchemaCoordinator(MessageDelivery messaging, Supplier<GossipMetadataPublisher> publisher, int maxOutstandingVersionRequests)
     {
@@ -284,7 +286,41 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         periodicPullTask.updateAndGet(task -> task == null
                                               ? ScheduledExecutors.scheduledTasks.scheduleWithFixedDelay(this::checkPeers, interval, interval, TimeUnit.MILLISECONDS)
                                               : task);
+        started = this;
         reset();
+    }
+
+    /**
+     * Stops the coordinator that was started, once this node has enacted the initialization of the metadata service.
+     */
+    public static void stopStarted()
+    {
+        GossipSchemaCoordinator coordinator = started;
+        if (coordinator != null)
+        {
+            started = null;
+            coordinator.stop();
+        }
+    }
+
+    private synchronized void stop()
+    {
+        logger.info("Stopping the gossip-mode schema coordinator, as the metadata service is initialized");
+        Gossiper.instance.unregister(this);
+        ScheduledFuture<?> task = periodicPullTask.getAndSet(null);
+        if (task != null)
+            task.cancel(false);
+        versionInfo.clear();
+        endpointVersions.clear();
+        rejectedVersions.clear();
+        fullPushes.clear();
+        lastPullFailures.clear();
+    }
+
+    @VisibleForTesting
+    boolean isFollowing()
+    {
+        return periodicPullTask.get() != null;
     }
 
     /*

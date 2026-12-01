@@ -34,6 +34,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.migration.Election;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.CassandraVersion;
 
@@ -62,6 +63,7 @@ public class UpgradeMigrationListener implements ChangeListener
                               && next.epoch.isAfter(Epoch.FIRST);
         if (initialized)
         {
+            GossipSchemaCoordinator.stopStarted();
             if (DatabaseDescriptor.getMetadataDirectory() != null)
                 ScheduledExecutors.optionalTasks.execute(() -> {
                     if (UpgradeSourceRecord.read() != null)

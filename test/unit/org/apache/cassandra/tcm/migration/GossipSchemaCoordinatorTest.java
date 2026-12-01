@@ -102,6 +102,7 @@ import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.PlacementsChangeListener;
 import org.apache.cassandra.tcm.listeners.SchemaListener;
+import org.apache.cassandra.tcm.listeners.UpgradeMigrationListener;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
@@ -953,6 +954,20 @@ public class GossipSchemaCoordinatorTest
         // once followed, its version changes are reported by gossip, not again when it comes alive
         following.onAlive(datastax60, state);
         assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    public void testStoppedOnceInitializationEnacted()
+    {
+        GossipSchemaCoordinator following = new GossipSchemaCoordinator(MessagingService.instance(), () -> publisher, 3);
+        following.start();
+        assertTrue(following.isFollowing());
+        ClusterMetadata gossip = new ClusterMetadata(Murmur3Partitioner.instance).forceEpoch(Epoch.UPGRADE_GOSSIP);
+        UpgradeMigrationListener listener = new UpgradeMigrationListener();
+        listener.notifyPostCommit(gossip, gossip.forceEpoch(Epoch.FIRST), false);
+        assertTrue(following.isFollowing());
+        listener.notifyPostCommit(gossip.forceEpoch(Epoch.FIRST), gossip.forceEpoch(Epoch.FIRST.nextEpoch()), false);
+        assertFalse(following.isFollowing());
     }
 
     @Test
