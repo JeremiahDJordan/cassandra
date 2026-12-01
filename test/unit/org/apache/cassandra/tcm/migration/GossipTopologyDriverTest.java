@@ -59,6 +59,7 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.FBUtilities;
@@ -68,6 +69,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class GossipTopologyDriverTest
@@ -106,6 +108,17 @@ public class GossipTopologyDriverTest
     public void tearDown()
     {
         annul();
+    }
+
+    @Test
+    public void testNoStartupCommitBeforeInitialization()
+    {
+        ClusterMetadata before = ClusterMetadata.current();
+        // node ids follow the host ids before the first epoch: the one this node registered with can name a peer after
+        // a join
+        NodeId stale = before.directory.peerId(peer1);
+        org.apache.cassandra.tcm.transformations.Startup.maybeExecuteStartupTransformation(stale);
+        assertSame(before, ClusterMetadata.current());
     }
 
     @Test
