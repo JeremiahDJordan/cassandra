@@ -148,6 +148,40 @@ public class FastByteOperationsTest
         }
     }
 
+    @Test
+    public void testFastByteOperationsOnRangePastLimit()
+    {
+        byte[] bytes = new byte[128];
+        rand.nextBytes(bytes);
+        for (FastByteOperations.ByteOperations ops : new FastByteOperations.ByteOperations[]{ PJO, UO })
+        {
+            for (boolean srcDirect : new boolean[]{ true, false })
+            {
+                ByteBuffer src = wrap1(bytes, srcDirect);
+                int srcPosition = src.position();
+                src.limit(0);
+                assert ops.compare(src, srcPosition, bytes.length, bytes, 0, bytes.length) == 0;
+                byte[] result = new byte[bytes.length];
+                ops.copy(src, srcPosition, result, 0, bytes.length);
+                assert firstdiff(bytes, result) < 0;
+
+                for (boolean trgDirect : new boolean[]{ true, false })
+                {
+                    ByteBuffer trg = wrap2(new byte[bytes.length], trgDirect);
+                    int trgPosition = trg.position();
+                    trg.limit(0);
+                    ops.copy(src, srcPosition, trg, trgPosition, bytes.length);
+                    assert ops.compare(trg, trgPosition, bytes.length, bytes, 0, bytes.length) == 0;
+
+                    trg = wrap2(new byte[bytes.length], trgDirect);
+                    trg.limit(0);
+                    ops.copy(bytes, 0, trg, trgPosition, bytes.length);
+                    assert ops.compare(trg, trgPosition, bytes.length, bytes, 0, bytes.length) == 0;
+                }
+            }
+        }
+    }
+
     private void testComparisons(byte[] bytes1, byte[] bytes2)
     {
         testComparison(bytes1, bytes2);

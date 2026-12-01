@@ -24,15 +24,23 @@ import java.util.List;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.tools.ant.taskdefs.optional.junit.JUnitTest;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 import junit.framework.AssertionFailedError; // checkstyle: permit this import
 
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.utils.concurrent.Ref;
+
+import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_HEAD_CHARS;
+import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_TAIL_CHARS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -166,6 +174,106 @@ public class CassandraXMLJUnitResultFormatterTest
         assertEquals(0, failures.getLength());
         assertEquals(0, errors.getLength());
         assertEquals(0, skipped.getLength());
+    }
+
+    @Test
+    public void testLongOutputKeepsHeadAndTail() throws Exception
+    {
+        String head = StringUtils.repeat('h', OUTPUT_HEAD_CHARS);
+        String tail = StringUtils.repeat('t', OUTPUT_TAIL_CHARS);
+        formatter.setSystemOutput(head + StringUtils.repeat('o', 1000) + tail);
+        formatter.setSystemError(head + StringUtils.repeat('e', 10) + tail);
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(0, 0, 1, 0);
+        formatter.endTestSuite(suite);
+
+        Document doc = parseOutput();
+        assertEquals(head + "\n--- 1000 characters of output omitted, logger output is in the test's log files under build/test/logs ---\n" + tail,
+                     doc.getElementsByTagName("system-out").item(0).getTextContent());
+        assertEquals(head + "\n--- 10 characters of output omitted, logger output is in the test's log files under build/test/logs ---\n" + tail,
+                     doc.getElementsByTagName("system-err").item(0).getTextContent());
+    }
+
+    @Test
+    public void testOutputUpToLimitIsUnchanged() throws Exception
+    {
+        String output = StringUtils.repeat('o', OUTPUT_HEAD_CHARS + OUTPUT_TAIL_CHARS);
+        formatter.setSystemOutput(output);
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(0, 0, 1, 0);
+        formatter.endTestSuite(suite);
+
+        assertEquals(output, parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testPassingSuiteHasNoSystemOut() throws Exception
+    {
+        FakeTest test = new FakeTest("org.apache.cassandra.SomeTest", "someTestMethod");
+
+        formatter.startTest(test);
+        formatter.endTest(test);
+        formatter.setSystemOutput("some output");
+        formatter.setSystemError("some error output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 0, 0, 0);
+        formatter.endTestSuite(suite);
+
+        Document doc = parseOutput();
+        assertEquals(0, doc.getElementsByTagName("system-out").getLength());
+        assertEquals("some error output", doc.getElementsByTagName("system-err").item(0).getTextContent());
+    }
+
+    @Test
+    public void testFailingSuiteKeepsSystemOut() throws Exception
+    {
+        FakeTest test = new FakeTest("org.apache.cassandra.SomeTest", "someTestMethod");
+
+        formatter.startTest(test);
+        formatter.addFailure(test, new AssertionFailedError("only failure"));
+        formatter.endTest(test);
+        formatter.setSystemOutput("some output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 1, 0, 0);
+        formatter.endTestSuite(suite);
+
+        assertEquals("some output", parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testSuiteErrorOutsideTestsKeepsSystemOut() throws Exception
+    {
+        formatter.addError(null, new RuntimeException("suite error"));
+        formatter.setSystemOutput("some output");
+
+        JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+        suite.setCounts(1, 0, 1, 0);
+        formatter.endTestSuite(suite);
+
+        assertEquals("some output", parseOutput().getElementsByTagName("system-out").item(0).getTextContent());
+    }
+
+    @Test
+    public void testSuiteFailingOnForbiddenLogEntryKeepsSystemOut() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES, true))
+        {
+            formatter.startTestSuite(new JUnitTest("org.apache.cassandra.SomeTest"));
+            LoggerFactory.getLogger(Ref.class).error("forbidden entry");
+            formatter.setSystemOutput("some output");
+
+            JUnitTest suite = new JUnitTest("org.apache.cassandra.SomeTest");
+            suite.setCounts(0, 0, 0, 0);
+            formatter.endTestSuite(suite);
+        }
+
+        Document doc = parseOutput();
+        assertEquals("Forbidden entries detected", ((Element) doc.getElementsByTagName("failure").item(0)).getAttribute("message"));
+        assertEquals("some output", doc.getElementsByTagName("system-out").item(0).getTextContent());
     }
 
     private Document parseOutput() throws Exception

@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -68,8 +67,7 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         {
             ByteSource byteSource = TypeUtil.termBytes(byteComparable);
             byte[] indexedValue = ByteSourceInverse.readBytes(byteSource);
-            byte[] liveValue = ByteBufferUtil.getArray(value);
-            return Arrays.compare(indexedValue, liveValue) == 0;
+            return ByteBufferUtil.compare(indexedValue, value) == 0;
         }
         else
         {

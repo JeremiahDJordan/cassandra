@@ -17,9 +17,9 @@
  */
 package org.apache.cassandra.service;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.apache.cassandra.concurrent.ExecutorLocals;
@@ -105,23 +105,29 @@ public class ClientWarn extends ExecutorLocals.Impl
     {
         private boolean collecting = true;
         // This must be a thread-safe list. Even though it's wrapped in a ThreadLocal, it's propagated to each thread
-        // from shared state, so multiple threads can reference the same State.
+        // from shared state, so multiple threads can reference the same State. Most requests have no warnings, so
+        // the collections are created on the first one.
         private volatile List<String> warnings;
-        private final Set<Object> keysAdded = new HashSet<>();
+        private volatile Set<Object> keysAdded;
 
         private void add(String warning, Object key)
         {
             if (warnings == null)
-                synchronized (this) {
-                    if (warnings == null) {
-                        warnings = new CopyOnWriteArrayList<>();
-                    }
-                }
+                createCollections();
             if (collecting && warnings.size() < FBUtilities.MAX_UNSIGNED_SHORT)
             {
                 if (key != null && !keysAdded.add(key))
                     return;
                 warnings.add(maybeTruncate(warning));
+            }
+        }
+
+        private synchronized void createCollections()
+        {
+            if (warnings == null)
+            {
+                keysAdded = ConcurrentHashMap.newKeySet();
+                warnings = new CopyOnWriteArrayList<>();
             }
         }
 
