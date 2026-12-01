@@ -111,6 +111,7 @@ import org.apache.cassandra.distributed.shared.Metrics;
 import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.test.log.TestProcessor;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.hints.DTestSerializer;
@@ -170,6 +171,9 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
+import org.apache.cassandra.tcm.migration.GossipRingListener;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tools.NodeTool;
@@ -892,7 +896,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
         StorageService.instance.registerDaemon(CassandraDaemon.getInstanceForTesting());
 
-        awaitTurnToRegister(config.num());
+        boolean gossipMode = ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP;
+        if (!gossipMode)
+            awaitTurnToRegister(config.num());
 
         if (config.has(GOSSIP))
         {
@@ -909,6 +915,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 throw e;
             }
             JVMStabilityInspector.removeShutdownHooks();
+        }
+        else if (gossipMode)
+        {
+            startInGossipModeWithoutGossip(cluster);
         }
         else
         {
@@ -959,7 +969,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             FBUtilities.getBroadcastAddressAndPort().getPort() != broadcastAddress().getPort())
             throw new IllegalStateException(String.format("%s != %s", FBUtilities.getBroadcastAddressAndPort(), broadcastAddress()));
 
-        ClusterMetadataService.instance().processor().fetchLogAndWait();
+        if (!gossipMode)
+            ClusterMetadataService.instance().processor().fetchLogAndWait();
 
 
         ActiveRepairService.instance().start();
@@ -967,6 +978,38 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         PaxosState.startAutoRepairs();
         StorageService.instance.doAutoRepairSetup();
         CassandraDaemon.getInstanceForTesting().completeSetup();
+    }
+
+    /**
+     * Joins a gossip-mode ring without a running gossiper: registers and joins without streaming as a node started with
+     * gossip does, then exchanges gossip states with the other started instances, from which every instance derives
+     * the ring. Schema changes reach the live peers through the gossip-mode schema coordinator's push.
+     */
+    private void startInGossipModeWithoutGossip(ICluster<?> cluster)
+    {
+        Schema.instance.saveSystemKeyspace();
+        Gossiper.instance.register(new GossipRingListener());
+        Gossiper.instance.register(StorageService.instance);
+        GossipSchemaCoordinator.instance().start();
+        StorageService.instance.notifyPeersFromStartup();
+        Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, StorageService.instance.valueFactory.networkVersion());
+
+        NodeId self = Register.maybeRegister();
+        RegistrationStatus.instance.onRegistration();
+        if (!AccordService.isSetupOrStarting())
+            AccordService.localStartup(self);
+        AccordService.distributedStartup();
+
+        boolean joinRing = config.get(Constants.KEY_DTEST_JOIN_RING) == null || (boolean) config.get(Constants.KEY_DTEST_JOIN_RING);
+        if (joinRing)
+            GossipTopologyDriver.startup(true, false, false);
+        synchronized (cluster)
+        {
+            GossipHelper.exchangeGossipStates(this, cluster.stream().filter(IInstance::isValid).map(peer -> (IInvokableInstance) peer));
+        }
+        if (config.has(BLANK_GOSSIP))
+            cluster.stream().filter(IInstance::isValid).forEach(peer -> GossipHelper.statusToBlank((IInvokableInstance) peer).accept(this));
+        StorageService.instance.unsafeSetInitialized();
     }
 
     /**

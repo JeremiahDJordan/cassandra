@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.FixedValue;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
@@ -43,14 +44,17 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
+import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -61,6 +65,22 @@ import static org.junit.Assert.assertEquals;
 
 public class GossipModeClusterTest extends TestBaseImpl
 {
+    @Test
+    public void testWithoutGossip() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.set("storage_compatibility_mode", "HCD_2")).start()))
+        {
+            awaitGossipModeRing(cluster);
+            assertSchemaChangeAndData(cluster);
+
+            // a restarted node starts from what its peers show
+            cluster.get(2).shutdown().get();
+            cluster.get(2).startup();
+            awaitGossipModeRing(cluster);
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1));
+        }
+    }
+
     @Test
     public void testFoundedThroughGossipThenInitialized() throws Throwable
     {
@@ -107,6 +127,54 @@ public class GossipModeClusterTest extends TestBaseImpl
             assertEquals(Arrays.asList("system_auth", "system_distributed", "system_traces"),
                          cluster.get(1).callOnInstance(() -> FoundingRows.atAnnouncement));
         }
+    }
+
+    /**
+     * The cluster's start fails when a node started to join the ring stays out of it, here after a failed bootstrap.
+     */
+    @Test
+    public void testStartupFailsWhenANodeDoesNotJoin() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withInstanceInitializer(GossipModeClusterTest::failBootstrapOfNode2)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                        .set("storage_compatibility_mode", "HCD_2")
+                                                        .set("auto_bootstrap", true))
+                                      .createWithoutStarting())
+        {
+            assertThatThrownBy(cluster::startup).hasMessageContaining("doesn't see")
+                                                .hasMessageContaining("127.0.0.2:7012");
+        }
+    }
+
+    /**
+     * A node of a cluster without gossip that is started not to join the ring doesn't hold up the cluster's startup.
+     */
+    @Test
+    public void testStartupWithANodeNotJoining() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withConfig(c -> {
+                                          c.set("storage_compatibility_mode", "HCD_2");
+                                          if (c.num() == 2)
+                                              c.set(Constants.KEY_DTEST_JOIN_RING, false);
+                                      })
+                                      .start())
+        {
+            assertEquals("GOSSIP", cluster.get(1).callOnInstance(() -> ClusterMetadataService.state().name()));
+            assertEquals(false, cluster.get(2).callOnInstance(() -> StorageService.instance.isJoined()));
+        }
+    }
+
+    public static void failBootstrapOfNode2(ClassLoader cl, int node)
+    {
+        if (node != 2)
+            return;
+        new ByteBuddy().rebase(BootstrapAndJoin.class)
+                       .method(named("bootstrap").and(takesArguments(6)))
+                       .intercept(FixedValue.value(false))
+                       .make()
+                       .load(cl, ClassLoadingStrategy.Default.INJECTION);
     }
 
     /**

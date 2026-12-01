@@ -44,7 +44,9 @@ public class GossipDigestSynVerbHandler extends GossipVerbHandler<GossipDigestSy
     {
         InetAddressAndPort from = message.from();
         logger.trace("Received a GossipDigestSynMessage from {}", from);
-        if (!Gossiper.instance.isEnabled() && !NewGossiper.instance.answersShadowRounds())
+        if (!Gossiper.instance.isEnabled()
+            && !NewGossiper.instance.answersShadowRounds()
+            && !NewGossiper.instance.answersShadowRoundsWithStates())
         {
             logger.trace("Ignoring GossipDigestSynMessage because gossip is disabled");
             return;
