@@ -971,6 +971,41 @@ public class GossipSchemaCoordinatorTest
     }
 
     @Test
+    public void testNoSchemaExchangeWithDataStax40Peer() throws Exception
+    {
+        // alive and in gossip, but not part of the ring the publisher derives
+        InetAddressAndPort datastax40 = InetAddressAndPort.getByName("127.0.0.6");
+        Gossiper.instance.initializeNodeUnsafe(datastax40, new UUID(0, 9), MessagingService.VERSION_DS_10, 1);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.realMarkAlive(datastax40, Gossiper.instance.getEndpointStateForEndpoint(datastax40)));
+        MessagingService.instance().versions.set(datastax40, MessagingService.VERSION_DS_10);
+        MessagingService.instance().versions.set(datastax50, MessagingService.VERSION_DS_20);
+        try
+        {
+            assertFalse(GossipSchemaCoordinator.exchangesSchemaWith(datastax40));
+            assertTrue(GossipSchemaCoordinator.exchangesSchemaWith(datastax50));
+
+            MockMessagingSpy toDataStax40 = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax40))).dontReply();
+            MockMessagingSpy toDataStax50 = MockMessagingService.when(all(verb(SCHEMA_PUSH_REQ), to(datastax50))).dontReply();
+            TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "not_to_datastax40").build();
+            submit(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table)));
+            toDataStax50.captureMessageOut().get(10, TimeUnit.SECONDS);
+            assertThat(toDataStax40.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+
+            // a push from it changes nothing
+            ClusterMetadata before = ClusterMetadata.current();
+            TableMetadata pushed = SchemaLoader.standardCFMD(KEYSPACE, "from_datastax40").build();
+            coordinator.applyPushed(datastax40, peerChange(before, pushed, before.schema.getTableMetadata(KEYSPACE, TABLE)));
+            publisher.runBlocking(p -> null);
+            assertNull(ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).tables.getNullable("from_datastax40"));
+        }
+        finally
+        {
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(datastax40));
+            MessagingService.instance().versions.reset(datastax40);
+        }
+    }
+
+    @Test
     public void testRouting()
     {
         ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance);

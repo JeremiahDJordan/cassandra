@@ -43,7 +43,12 @@ public final class SchemaPullVerbHandler implements IVerbHandler<NoPayload>
     public void doVerb(Message<NoPayload> message)
     {
         if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
-            MessagingService.instance().send(message.responseWith(GossipSchemaCoordinator.instance().schemaMutations()), message.from());
+        {
+            if (GossipSchemaCoordinator.exchangesSchemaWith(message.from()))
+                MessagingService.instance().send(message.responseWith(GossipSchemaCoordinator.instance().schemaMutations()), message.from());
+            else
+                logger.info("Ignoring schema pull request from {}, a node this node exchanges no schema with", message.from());
+        }
         else
             logger.warn("Schema pull request from {} ignored - please upgrade", message.from());
     }
