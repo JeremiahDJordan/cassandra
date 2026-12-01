@@ -109,7 +109,6 @@ import static org.apache.cassandra.tcm.ClusterMetadataService.State.REMOTE;
 import static org.apache.cassandra.tcm.ClusterMetadataService.State.RESET;
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.emptyWithSchemaFromSystemTables;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
-import static org.apache.cassandra.utils.Collectors3.toImmutableSet;
 
 public class ClusterMetadataService
 {
@@ -470,12 +469,6 @@ public class ClusterMetadataService
             InetAddressAndPort ep = metadata.directory.getNodeAddresses(entry.getKey()).broadcastAddress;
             if (ignored.contains(ep))
             {
-                // todo; what do we do if an endpoint has a mismatching gossip-clustermetadata?
-                //       - we could add the node to --ignore and force this CM to it?
-                //       - require operator to bounce/manually fix the CM on that node
-                //       for now just requiring that any ignored host is also down
-//                if (FailureDetector.instance.isAlive(ep))
-//                    throw new IllegalStateException("Can't ignore " + ep + " during CMS migration - it is not down");
                 logger.info("Endpoint {} running {} is ignored", ep, version);
                 continue;
             }
@@ -494,15 +487,7 @@ public class ClusterMetadataService
         if (existingMembers.isEmpty())
         {
             logger.info("First CMS node");
-            Set<InetAddressAndPort> candidates = metadata
-                                                 .directory
-                                                 .allJoinedEndpoints()
-                                                 .stream()
-                                                 .filter(ep -> !FBUtilities.getBroadcastAddressAndPort().equals(ep) &&
-                                                               !ignored.contains(ep))
-                                                 .collect(toImmutableSet());
-
-            Election.instance.nominateSelf(candidates, ignored, metadata, true);
+            Election.instance.initializeFromGossip(ignored);
             ClusterMetadataService.instance().triggerSnapshot();
         }
         else
@@ -901,7 +886,7 @@ public class ClusterMetadataService
     public ClusterMetadata fetchLogFromCMS(Epoch awaitAtLeast)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        if (awaitAtLeast.isBefore(Epoch.FIRST))
+        if (awaitAtLeast.isEqualOrBefore(Epoch.FIRST))
             return metadata;
 
         Epoch ourEpoch = metadata.epoch;
@@ -945,7 +930,7 @@ public class ClusterMetadataService
         ClusterMetadata current = ClusterMetadata.current();
         if (FBUtilities.getBroadcastAddressAndPort().equals(from) ||
             current.epoch.isEqualOrAfter(awaitAtLeast) ||
-            awaitAtLeast.isBefore(Epoch.FIRST))
+            awaitAtLeast.isEqualOrBefore(Epoch.FIRST))
             return ImmediateFuture.success(current);
 
         if (log.isPaused())
@@ -975,7 +960,7 @@ public class ClusterMetadataService
      */
     private ClusterMetadata fetchLogFromPeer(ClusterMetadata metadata, InetAddressAndPort from, Epoch awaitAtLeast)
     {
-        if (awaitAtLeast.isBefore(Epoch.FIRST) || FBUtilities.getBroadcastAddressAndPort().equals(from))
+        if (awaitAtLeast.isEqualOrBefore(Epoch.FIRST) || FBUtilities.getBroadcastAddressAndPort().equals(from))
             return ClusterMetadata.current();
         Epoch before = metadata.epoch;
         if (before.isEqualOrAfter(awaitAtLeast))
@@ -1011,7 +996,8 @@ public class ClusterMetadataService
     public boolean maybeFetchLogFromPeerOrCMSAsync(MessageDelivery messaging, Message<?> message, Runnable onFetchSuccess)
     {
         ClusterMetadata metadata = metadata();
-        if (metadata.epoch.isEqualOrAfter(message.epoch()))
+        // the first entry of the metadata service's initialization is only enacted together with the second
+        if (metadata.epoch.isEqualOrAfter(message.epoch()) || message.epoch().isEqualOrBefore(Epoch.FIRST))
             return false;
         Future<ClusterMetadata> f = fetchLogFromPeerOrCMSAsync(metadata, message.from(), message.epoch());
         f.addCallback((success, failure) -> {
@@ -1039,7 +1025,7 @@ public class ClusterMetadataService
      */
     public ClusterMetadata fetchLogFromPeerOrCMS(ClusterMetadata metadata, InetAddressAndPort from, Epoch awaitAtLeast)
     {
-        if (awaitAtLeast.isBefore(Epoch.FIRST) || FBUtilities.getBroadcastAddressAndPort().equals(from))
+        if (awaitAtLeast.isEqualOrBefore(Epoch.FIRST) || FBUtilities.getBroadcastAddressAndPort().equals(from))
             return metadata;
 
         if (log.isPaused())

@@ -24,6 +24,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.repair.autorepair.AutoRepair;
@@ -33,6 +34,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.migration.Election;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.CassandraVersion;
 
 /**
@@ -55,12 +57,21 @@ public class UpgradeMigrationListener implements ChangeListener
             Election.instance.migrated();
         }
 
-        // the initialization commits after Epoch.FIRST, and a node in gossip mode may apply it from a snapshot; system.local
-        // gets the node id only if it holds the node's pre-upgrade host id, not when the log is replayed at startup or a
-        // new node catches up, as the node at the broadcast address may be another one
-        if ((ClusterMetadataService.state(prev) == ClusterMetadataService.State.GOSSIP || prev.epoch.is(Epoch.FIRST))
-            && next.epoch.isAfter(Epoch.FIRST)
-            && !next.directory.isEmpty())
+        // the initialization commits after Epoch.FIRST, and a node in gossip mode may apply it from a snapshot
+        boolean initialized = (ClusterMetadataService.state(prev) == ClusterMetadataService.State.GOSSIP || prev.epoch.is(Epoch.FIRST))
+                              && next.epoch.isAfter(Epoch.FIRST);
+        if (initialized)
+        {
+            if (DatabaseDescriptor.getMetadataDirectory() != null)
+                ScheduledExecutors.optionalTasks.execute(() -> {
+                    if (UpgradeSourceRecord.read() != null)
+                        UpgradeSourceRecord.removeAfterInitialization();
+                });
+        }
+
+        // system.local gets the node id only if it holds the node's pre-upgrade host id, not when the log is replayed at
+        // startup or a new node catches up, as the node at the broadcast address may be another one
+        if (initialized && !next.directory.isEmpty())
         {
             NodeId localId = next.myNodeId();
             if (localId != NodeId.UNREGISTERED && Objects.equals(SystemKeyspace.getLocalHostId(), next.directory.hostId(localId)))

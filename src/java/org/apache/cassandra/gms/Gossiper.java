@@ -2235,6 +2235,14 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         Uninterruptibles.sleepUninterruptibly(SHUTDOWN_ANNOUNCE_DELAY_IN_MS.getInt(), TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Whether this thread runs a gossip task now.
+     */
+    public static boolean isTaskLockHeldByCurrentThread()
+    {
+        return taskLock.isHeldByCurrentThread();
+    }
+
     public boolean isEnabled()
     {
         ScheduledFuture<?> scheduledGossipTask = this.scheduledGossipTask;

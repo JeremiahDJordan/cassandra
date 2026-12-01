@@ -64,6 +64,11 @@ public class LegacyStateListener implements ChangeListener
     @Override
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
+        // a node in gossip mode keeps its gossip until the initialization of the metadata service is enacted: a node
+        // left at the first entry is restarted, and its peers' gossip must still show its host id then
+        if (next.epoch.is(Epoch.FIRST) && prev.epoch.isBefore(Epoch.EMPTY))
+            return;
+
         if (!fromSnapshot &&
             next.directory.lastModified().equals(prev.directory.lastModified()) &&
             next.tokenMap.lastModified().equals(prev.tokenMap.lastModified()))
