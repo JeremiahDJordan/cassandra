@@ -260,6 +260,33 @@ public class GossipRingListenerTest
     }
 
     @Test
+    public void testEvictedJoinerForgotten() throws Exception
+    {
+        put(joiner, withStatus(normal(1000, new UUID(0, 5), 150), vvf.bootstrapping(Collections.singleton(t(150)))));
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        assertEquals(NodeState.BOOTSTRAPPING, ClusterMetadata.current().directory.peerState(joiner));
+
+        // as a fat client's eviction: the listeners hear of the removal before the state goes, in one gossip task,
+        // and a derivation queued then runs before the state goes
+        Gossiper.runInGossipStageBlocking(() -> {
+            listener.onRemove(joiner);
+            try
+            {
+                GossipMetadataPublisher.instance.submit(publisher -> null).get();
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+            Gossiper.instance.unsafeAnnulEndpoint(joiner);
+        });
+        Gossiper.runInGossipStageBlocking(() -> {});
+        GossipMetadataPublisher.instance.runBlocking(publisher -> null);
+        assertNull(ClusterMetadata.current().directory.peerId(joiner));
+        assertTrue(ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), KEYSPACE, t(150)).pending().isEmpty());
+    }
+
+    @Test
     public void testRestartBeforeStatus()
     {
         // a new generation announces the node's own states first, its status later
