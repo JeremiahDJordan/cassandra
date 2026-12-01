@@ -631,7 +631,7 @@ public final class GossipTopologyDriver
                 throw new IllegalStateException("Tried to replace same address, but node does not seem to be registered");
             hostId = replacedHostId;
         }
-        else if (present)
+        else if (present && !(metadata.directory.peerState(id) == NodeState.BOOTSTRAPPING && StorageService.instance.shouldBootstrap()))
         {
             throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", self));
         }
@@ -663,18 +663,27 @@ public final class GossipTopologyDriver
         return registered;
     }
 
+    // a new node is refused at the address of a node the ring has states for, unless that node left or was removed, or
+    // its bootstrap failed and this node bootstraps, as in DataStax 5.0, which also lets a bootstrapping node take the
+    // address of a moving, leaving or replacing node; a hibernating node is a replacement that was attempted
+    private static boolean isAddressTaken(EndpointState previous)
+    {
+        if (Gossiper.isHibernate(previous))
+            return true;
+        if (previous.getApplicationState(ApplicationState.HOST_ID) == null || Gossiper.instance.isDeadState(previous))
+            return false;
+        return !(VersionedValue.STATUS_BOOTSTRAPPING.equals(previous.getStatus()) && StorageService.instance.shouldBootstrap());
+    }
+
     /**
      * Gives a new node that joins a gossip-mode ring the cluster metadata derived from the gossip states its shadow
      * round got, and gossip these states, instead of the vote for a metadata service.
      */
     public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> states)
     {
-        // refused at the address of a node the ring has states for, unless that node left or was removed, or this node
-        // replaces it; a hibernating node is a replacement that was attempted
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         EndpointState previous = states.get(self);
-        if (previous != null && !StorageService.isReplacingSameAddress()
-            && (Gossiper.isHibernate(previous) || (previous.getApplicationState(ApplicationState.HOST_ID) != null && !Gossiper.instance.isDeadState(previous))))
+        if (previous != null && !StorageService.isReplacingSameAddress() && isAddressTaken(previous))
             throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", self));
         ClusterMetadata schemaOnly = GossipHelper.emptyWithSchemaFromSystemTables().forceEpoch(Epoch.UPGRADE_GOSSIP);
         ClusterMetadata initial = GossipHelper.fromEndpointStates(schemaOnly.schema, states);

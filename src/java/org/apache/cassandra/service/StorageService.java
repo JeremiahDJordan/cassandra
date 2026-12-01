@@ -994,7 +994,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return joinRing;
     }
 
-    private boolean shouldBootstrap()
+    public boolean shouldBootstrap()
     {
         return DatabaseDescriptor.isAutoBootstrap() && !SystemKeyspace.bootstrapComplete() && !isSeed();
     }
