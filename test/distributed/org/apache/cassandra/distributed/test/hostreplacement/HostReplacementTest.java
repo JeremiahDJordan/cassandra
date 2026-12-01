@@ -30,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.assertj.core.api.Assertions;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -75,13 +77,21 @@ public class HostReplacementTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(HostReplacementTest.class);
 
-    static
+    @BeforeClass
+    public static void setQuarantine()
     {
         // Gossip has a notiion of quarantine, which is used to remove "fat clients" and "gossip only members"
         // from the ring if not updated recently (recently is defined by this config).
         // The reason for setting to 0 is to make sure even under such an aggressive environment, we do NOT remove
-        // nodes from the peers table
+        // nodes from the peers table. Only for this class: the classes that use its helpers start nodes through
+        // gossip, which without a quarantine removes a node from gossip as a fat client while it joins
         GOSSIPER_QUARANTINE_DELAY.setInt(0);
+    }
+
+    @AfterClass
+    public static void resetQuarantine()
+    {
+        GOSSIPER_QUARANTINE_DELAY.reset();
     }
 
     /**

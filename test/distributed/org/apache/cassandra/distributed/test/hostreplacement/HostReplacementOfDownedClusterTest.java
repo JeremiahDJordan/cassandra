@@ -28,6 +28,8 @@ import java.util.concurrent.TimeUnit;
 import com.google.monitoring.runtime.instrumentation.common.util.concurrent.Uninterruptibles;
 
 import org.assertj.core.api.Assertions;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,12 +40,15 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_QUARANTINE_DELAY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.addInstance;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertNotInRing;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertRingIs;
@@ -60,13 +65,25 @@ public class HostReplacementOfDownedClusterTest extends TestBaseImpl
 {
     private static final Logger logger = LoggerFactory.getLogger(HostReplacementOfDownedClusterTest.class);
 
-    static
+    private static WithProperties quarantine;
+
+    @BeforeClass
+    public static void setQuarantine()
     {
         // Gossip has a notion of quarantine, which is used to remove "fat clients" and "gossip only members"
         // from the ring if not updated recently (recently is defined by this config).
         // The reason for setting to 0 is to make sure even under such an aggressive environment, we do NOT remove
-        // nodes from the peers table
-        GOSSIPER_QUARANTINE_DELAY.setInt(0);
+        // nodes from the peers table. Only with the cluster metadata service: in gossip mode a node that joins without
+        // a quarantine is removed from gossip as a fat client while it joins
+        if (TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class) == StorageCompatibilityMode.NONE)
+            quarantine = new WithProperties().set(GOSSIPER_QUARANTINE_DELAY, 0);
+    }
+
+    @AfterClass
+    public static void resetQuarantine()
+    {
+        if (quarantine != null)
+            quarantine.close();
     }
 
     /**

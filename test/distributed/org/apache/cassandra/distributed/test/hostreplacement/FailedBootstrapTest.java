@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.test.hostreplacement;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
@@ -50,6 +51,7 @@ import org.apache.cassandra.streaming.StreamException;
 import org.apache.cassandra.streaming.StreamResultFuture;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.RESET_BOOTSTRAP_PROGRESS;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.addInstance;
@@ -135,7 +137,13 @@ public class FailedBootstrapTest extends TestBaseImpl
             startHostReplacement(nodeToRemove, added, (a_, b_) -> {});
             added.logs().watchFor("Node is not yet bootstrapped completely");
 
-            added.nodetoolResult("bootstrap", "resume").asserts().success();
+            // as the replacement's process keeps the replace address it started with, which resuming a replacement needs
+            // before the cluster metadata service is initialized
+            InetSocketAddress replaced = nodeToRemove.config().broadcastAddress();
+            try (WithProperties replace = new WithProperties().set(REPLACE_ADDRESS_FIRST_BOOT, replaced.getAddress().getHostAddress() + ':' + replaced.getPort()))
+            {
+                added.nodetoolResult("bootstrap", "resume").asserts().success();
+            }
             awaitRingJoin(seed, added);
             awaitRingJoin(added, seed);
             assertRingIs(seed, seed, cluster.get(3), added);

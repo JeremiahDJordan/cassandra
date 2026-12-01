@@ -74,6 +74,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.execution.AccordCache;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -295,6 +296,12 @@ public class TestBaseImpl extends DistributedTestBase
         config.set("auto_bootstrap", true);
         IInvokableInstance newInstance = cluster.bootstrap(config);
         RESET_BOOTSTRAP_PROGRESS.setBoolean(false);
+        // before the cluster metadata service is initialized a new node bootstraps as it starts, as DataStax 5.0 nodes do
+        if (cluster.get(1).callOnInstance(() -> ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP))
+        {
+            newInstance.startup(cluster);
+            return newInstance;
+        }
         withProperty(JOIN_RING, false,
                      () -> newInstance.startup(cluster));
         newInstance.nodetoolResult("join").asserts().success();
