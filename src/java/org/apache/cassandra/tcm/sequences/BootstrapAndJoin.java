@@ -359,8 +359,17 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
     @VisibleForTesting
     public Pair<MovementMap, MovementMap> getMovementMaps(ClusterMetadata metadata)
     {
-        MovementMap movementMap = movementMap(metadata.directory, metadata.directory.endpoint(startJoin.nodeId()), metadata.placements(), startJoin.delta());
-        MovementMap strictMovementMap = toStrict(metadata.directory, movementMap, finishJoin.delta());
+        return getMovementMaps(metadata.directory, metadata.directory.endpoint(startJoin.nodeId()), metadata.placements(), startJoin.delta(), finishJoin.delta());
+    }
+
+    /**
+     * The movements of a join, from every replica of a range and from the replica losing it, given the placements once
+     * the ranges are split at the joining node's tokens and it is added to the writes.
+     */
+    public static Pair<MovementMap, MovementMap> getMovementMaps(EndpointLookup endpointLookup, InetAddressAndPort joining, DataPlacements placements, PlacementDeltas startDelta, PlacementDeltas finishDelta)
+    {
+        MovementMap movementMap = movementMap(endpointLookup, joining, placements, startDelta);
+        MovementMap strictMovementMap = toStrict(endpointLookup, movementMap, finishDelta);
         return Pair.create(movementMap, strictMovementMap);
     }
 

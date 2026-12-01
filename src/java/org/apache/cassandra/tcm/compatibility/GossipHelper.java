@@ -145,20 +145,14 @@ public class GossipHelper
             case BOOTSTRAPPING:
                 sequence = metadata.inProgressSequences.get(nodeId);
                 if (!(sequence instanceof BootstrapAndJoin))
-                {
-                    logger.error(String.format("Cannot construct gossip state. Node is in %s state, but the sequence is %s", NodeState.BOOTSTRAPPING, sequence));
-                    return null;
-                }
+                    return withoutSequence(metadata, NodeState.BOOTSTRAPPING, sequence);
                 Collection<Token> bootstrapTokens = getTokensFromOperation(sequence);
                 status = valueFactory.bootstrapping(bootstrapTokens);
                 break;
             case BOOT_REPLACING:
                 sequence = metadata.inProgressSequences.get(nodeId);
                 if (!(sequence instanceof BootstrapAndReplace))
-                {
-                    logger.error(String.format("Cannot construct gossip state. Node is in %s state, but the sequence is %s", NodeState.BOOT_REPLACING, sequence));
-                    return null;
-                }
+                    return withoutSequence(metadata, NodeState.BOOT_REPLACING, sequence);
 
                 NodeId replaced = ((BootstrapAndReplace)sequence).startReplace.replaced();
                 if (metadata.directory.versions.values().stream().allMatch(NodeVersion::isUpgraded))
@@ -172,10 +166,7 @@ public class GossipHelper
             case MOVING:
                 sequence = metadata.inProgressSequences.get(nodeId);
                 if (!(sequence instanceof Move))
-                {
-                    logger.error(String.format("Cannot construct gossip state. Node is in %s state, but sequence the is %s", NodeState.MOVING, sequence));
-                    return null;
-                }
+                    return withoutSequence(metadata, NodeState.MOVING, sequence);
                 Collection<Token> moveTokens = getTokensFromOperation(sequence);
                 if (!moveTokens.isEmpty())
                 {
@@ -189,6 +180,14 @@ public class GossipHelper
                 throw new RuntimeException("Bad NodeState " + nodeState);
         }
         return status;
+    }
+
+    // before the metadata service is initialized, a node in a transitional state has no sequence and announces its own status
+    private static VersionedValue withoutSequence(ClusterMetadata metadata, NodeState nodeState, MultiStepOperation<?> sequence)
+    {
+        if (!metadata.epoch.isBefore(Epoch.EMPTY))
+            logger.error(String.format("Cannot construct gossip state. Node is in %s state, but the sequence is %s", nodeState, sequence));
+        return null;
     }
 
     public static Collection<Token> getTokensFromOperation(NodeId nodeId, ClusterMetadata metadata)

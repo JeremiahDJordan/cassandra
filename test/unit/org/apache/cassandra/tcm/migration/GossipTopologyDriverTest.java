@@ -17,7 +17,9 @@ package org.apache.cassandra.tcm.migration;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -31,6 +33,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
@@ -57,9 +60,11 @@ import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -149,6 +154,27 @@ public class GossipTopologyDriverTest
         {
             fenced.shutdownAndWait(1, TimeUnit.MINUTES);
         }
+    }
+
+    @Test
+    public void testAssassinationFenced() throws Exception
+    {
+        GossipMetadataPublisher fenced = new GossipMetadataPublisher(() -> ClusterMetadataService.instance().log(),
+                                                                     () -> Gossiper.instance.getEndpointStates(),
+                                                                     endpoint -> false,
+                                                                     () -> true);
+        try
+        {
+            assertThatThrownBy(() -> GossipTopologyDriver.assassinate(fenced, joiner))
+            .isInstanceOf(GossipMetadataPublisher.FencedException.class);
+            assertNull(Gossiper.instance.getEndpointStateForEndpoint(joiner));
+        }
+        finally
+        {
+            fenced.shutdownAndWait(1, TimeUnit.MINUTES);
+        }
+        GossipTopologyDriver.assassinate(GossipMetadataPublisher.instance, joiner);
+        assertEquals(VersionedValue.STATUS_LEFT, Gossiper.instance.getEndpointStateForEndpoint(joiner).getStatus());
     }
 
     @Test
@@ -256,6 +282,18 @@ public class GossipTopologyDriverTest
     }
 
     @Test
+    public void testRemovalHostIdParsed()
+    {
+        assertEquals(new UUID(0, 3), GossipTopologyDriver.removalHostId(new UUID(0, 3).toString()));
+        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("force"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("removenode --force <host id>");
+        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("3"))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Host ID not found.");
+    }
+
+    @Test
     public void testRemovalWaitsForGainingNodes()
     {
         KeyspaceMetadata single = KeyspaceMetadata.create("ks1", KeyspaceParams.simple(1));
@@ -288,36 +326,71 @@ public class GossipTopologyDriverTest
     }
 
     @Test
-    public void testAssassinationFenced() throws Exception
+    public void testRegistrationThroughGossip()
     {
-        GossipMetadataPublisher fenced = new GossipMetadataPublisher(() -> ClusterMetadataService.instance().log(),
-                                                                     () -> Gossiper.instance.getEndpointStates(),
-                                                                     endpoint -> false,
-                                                                     () -> true);
+        // a booted member keeps its node
+        ClusterMetadata metadata = ClusterMetadata.current();
+        UUID hostId = SystemKeyspace.getLocalHostId();
+        SystemKeyspace.setLocalHostId(new UUID(0, 1));
         try
         {
-            assertThatThrownBy(() -> GossipTopologyDriver.assassinate(fenced, joiner))
-            .isInstanceOf(GossipMetadataPublisher.FencedException.class);
-            assertNull(Gossiper.instance.getEndpointStateForEndpoint(joiner));
+            assertEquals(metadata.myNodeId(), GossipTopologyDriver.register());
+
+            // a new node at the address of another node is refused
+            SystemKeyspace.setLocalHostId(new UUID(0, 9));
+            assertThatThrownBy(GossipTopologyDriver::register)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("A node with address " + self + " already exists");
+
+            // a new node registers with its host id and location in gossip, without a status
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(self));
+            put(self, new EndpointState(new HeartBeatState(1, 0)));
+            GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+            assertEquals(null, ClusterMetadata.current().directory.peerId(self));
+            GossipTopologyDriver.register();
+            ClusterMetadata registered = ClusterMetadata.current();
+            assertEquals(NodeState.REGISTERED, registered.myNodeState());
+            assertEquals(new UUID(0, 9), registered.directory.hostId(registered.myNodeId()));
+            assertEquals(new UUID(0, 9).toString(), Gossiper.instance.getEndpointStateForEndpoint(self).getApplicationState(ApplicationState.HOST_ID).value);
+            assertTrue(registered.tokenMap.tokens(registered.myNodeId()).isEmpty());
         }
         finally
         {
-            fenced.shutdownAndWait(1, TimeUnit.MINUTES);
+            SystemKeyspace.setLocalHostId(hostId);
         }
-        GossipTopologyDriver.assassinate(GossipMetadataPublisher.instance, joiner);
-        assertEquals(VersionedValue.STATUS_LEFT, Gossiper.instance.getEndpointStateForEndpoint(joiner).getStatus());
     }
 
     @Test
-    public void testRemovalHostIdParsed()
+    public void testReplacingStatusAsDataStax50()
     {
-        assertEquals(new UUID(0, 3), GossipTopologyDriver.removalHostId(new UUID(0, 3).toString()));
-        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("force"))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("removenode --force <host id>");
-        assertThatThrownBy(() -> GossipTopologyDriver.removalHostId("3"))
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessage("Host ID not found.");
+        Map<ApplicationState, String> states = new EnumMap<>(ApplicationState.class);
+        for (Pair<ApplicationState, VersionedValue> state : GossipTopologyDriver.replacingStatus(peer2))
+            states.put(state.left, state.right.value);
+        assertEquals(vvf.bootReplacingWithPort(peer2).value, states.get(ApplicationState.STATUS_WITH_PORT));
+        assertEquals(vvf.bootReplacing(peer2.getAddress()).value, states.get(ApplicationState.STATUS));
+    }
+
+    @Test
+    public void testWriteSurveyRefused()
+    {
+        // a new node with its host id, without a status
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(self));
+        EndpointState registered = new EndpointState(new HeartBeatState(2, 0));
+        for (ApplicationState state : new ApplicationState[]{ ApplicationState.HOST_ID, ApplicationState.DC, ApplicationState.RACK, ApplicationState.RELEASE_VERSION, ApplicationState.NET_VERSION })
+            registered.addApplicationState(state, normal(2, new UUID(0, 9), 100).getApplicationState(state));
+        put(self, registered);
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+        assertEquals(NodeState.REGISTERED, ClusterMetadata.current().myNodeState());
+        assertThatThrownBy(() -> GossipTopologyDriver.startup(false, true, false))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Write survey mode is not supported before the cluster metadata service is initialized");
+    }
+
+    @Test
+    public void testMemberHasNothingToJoin()
+    {
+        assertEquals(NodeState.JOINED, ClusterMetadata.current().myNodeState());
+        assertFalse(GossipTopologyDriver.startup(true, true, false));
     }
 
     private static void setUpMetadata(Keyspaces keyspaces)

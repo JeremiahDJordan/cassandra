@@ -58,10 +58,12 @@ public final class Admission
 {
     private static final Logger logger = LoggerFactory.getLogger(Admission.class);
 
-    /** The outcomes that start the node as before until they are switched on. */
-    private static final Set<StartupAdmission.Outcome> NOT_SWITCHED_ON = EnumSet.of(StartupAdmission.Outcome.GOSSIP_JOIN,
-                                                                                     StartupAdmission.Outcome.GOSSIP_FOUND,
-                                                                                     StartupAdmission.Outcome.RESUME_BOOTSTRAP);
+    /** The outcomes that start the node as before until they are switched on; the gossip joins with the topology driver. */
+    private static final Set<StartupAdmission.Outcome> NOT_SWITCHED_ON = GossipTopologyDriver.ACTIVE
+                                                                         ? EnumSet.of(StartupAdmission.Outcome.GOSSIP_FOUND)
+                                                                         : EnumSet.of(StartupAdmission.Outcome.GOSSIP_JOIN,
+                                                                                      StartupAdmission.Outcome.GOSSIP_FOUND,
+                                                                                      StartupAdmission.Outcome.RESUME_BOOTSTRAP);
     private static final Set<StartupAdmission.Refusal> REFUSALS_NOT_SWITCHED_ON = EnumSet.of(StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG,
                                                                                              StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS,
                                                                                              StartupAdmission.Refusal.FRESH_UPGRADING_CLUSTER,

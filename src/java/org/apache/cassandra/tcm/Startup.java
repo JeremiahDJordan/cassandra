@@ -79,6 +79,7 @@ import org.apache.cassandra.tcm.migration.Admission;
 import org.apache.cassandra.tcm.migration.CMSInitializationException;
 import org.apache.cassandra.tcm.migration.CMSInitializationRequest;
 import org.apache.cassandra.tcm.migration.Election;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.migration.IncompleteLocalLog;
 import org.apache.cassandra.tcm.migration.StartupAdmission;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
@@ -182,20 +183,31 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 {
                     initializeForDiscovery(() -> {
                         initMessaging.run();
+                        Admission.Admitted admitted;
                         try
                         {
-                            Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE));
+                            admitted = Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE));
                             CC4UpgradeNodesPersistence.archiveIfDue();
                         }
                         catch (StartupException e)
                         {
                             throw new StartupRefusal(e);
                         }
+                        if (Admission.isSwitchedOn(admitted.decision)
+                            && (admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_JOIN || admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_FOUND))
+                            throw new GossipStart(admitted);
                     });
                 }
                 catch (StartupRefusal e)
                 {
                     throw (StartupException) e.getCause();
+                }
+                catch (GossipStart start)
+                {
+                    if (start.admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_FOUND)
+                        GossipTopologyDriver.initializeForGossipFound();
+                    else
+                        GossipTopologyDriver.initializeForGossipJoin(start.admitted.round.states);
                 }
                 finally
                 {
@@ -577,6 +589,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         else
             admitted = Admission.admit(admission, local);
         CC4UpgradeNodesPersistence.archiveIfDue();
+        if (admitted.decision.fromStoredPeers)
+            GossipTopologyDriver.checkStartFromStoredPeers();
 
         Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
                                                           ? GossipHelper.storedEpstate(generation)
@@ -622,8 +636,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * completed a member's state from. Endpoints with the states of a node that the metadata leaves out, as replaced or
      * stale nodes, are quarantined, and so is this node's old address.
      */
-    @VisibleForTesting
-    static void populateGossip(ClusterMetadata initial, Map<InetAddressAndPort, EndpointState> epStates, @Nullable InetAddressAndPort switchIp)
+    public static void populateGossip(ClusterMetadata initial, Map<InetAddressAndPort, EndpointState> epStates, @Nullable InetAddressAndPort switchIp)
     {
         Map<InetAddressAndPort, IPeerInfo> stored = new HashMap<>();
         Nodes.peers().get().forEach(peer -> stored.put(peer.getPeerAddressAndPort(), peer));
@@ -759,6 +772,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      */
     public static void startup(Supplier<Transformation> initialTransformation, boolean finishJoiningRing, boolean shouldBootstrap, boolean isReplacing)
     {
+        if (GossipTopologyDriver.routes() && GossipTopologyDriver.startup(finishJoiningRing, shouldBootstrap, isReplacing))
+            return;
         ClusterMetadata metadata = ClusterMetadata.current();
         NodeId self = metadata.myNodeId();
 
@@ -881,6 +896,19 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupRefusal(StartupException cause)
         {
             super(cause);
+        }
+    }
+
+    /**
+     * Ends the vote of a new node that joins a gossip-mode ring, or starts one, instead.
+     */
+    private static class GossipStart extends RuntimeException
+    {
+        final Admission.Admitted admitted;
+
+        GossipStart(Admission.Admitted admitted)
+        {
+            this.admitted = admitted;
         }
     }
 
