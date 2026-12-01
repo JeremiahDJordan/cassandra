@@ -887,6 +887,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         Gossiper.waitToSettle();
 
         Startup.checkApacheMetadataVersions(ClusterMetadata.current().directory);
+        if (!joinRing && GossipTopologyDriver.routes() && SystemKeyspace.getLocalHostId() == null)
+            throw new ConfigurationException("A new node can't start with -D" + JOIN_RING.getKey() + "=false before the cluster metadata service is initialized");
         NodeId self = Register.maybeRegister();
         if (!AccordService.isSetupOrStarting())
             AccordService.localStartup(self);
@@ -1055,6 +1057,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public synchronized void joinRing() throws IOException
     {
+        if (!joinRing && isStarting() && GossipTopologyDriver.routes())
+            throw new IllegalStateException("A node can't join the ring with nodetool join before the cluster metadata service is initialized; join it once the service is initialized");
         if (isStarting())
         {
             // Node was started with -Dcassandra.join_ring=false before joining, so it has never
@@ -1127,14 +1131,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resumeBootstrapSequence()
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
-        NodeId id = metadata.myNodeId();
-        MultiStepOperation<?> sequence = metadata.inProgressSequences.get(id);
+        if (GossipTopologyDriver.routes())
+        {
+            clearOngoingBootstrap();
+            GossipTopologyDriver.resumeBootstrap();
+        }
+        else
+        {
+            ClusterMetadata metadata = ClusterMetadata.current();
+            NodeId id = metadata.myNodeId();
+            MultiStepOperation<?> sequence = metadata.inProgressSequences.get(id);
 
-        if (!(sequence instanceof BootstrapAndJoin) && !(sequence instanceof BootstrapAndReplace))
-            throw new IllegalStateException("Can not resume bootstrap as join sequence has not been started");
-        clearOngoingBootstrap();
-        InProgressSequences.finishInProgressSequences(id);
+            if (!(sequence instanceof BootstrapAndJoin) && !(sequence instanceof BootstrapAndReplace))
+                throw new IllegalStateException("Can not resume bootstrap as join sequence has not been started");
+            clearOngoingBootstrap();
+            InProgressSequences.finishInProgressSequences(id);
+        }
         // only start transports and report that we're done if the resumed bootstrap completed successfully
         // See CASSANDRA-16491
         if (ongoingBootstrap.get() == null)
@@ -1747,6 +1759,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public boolean resumeBootstrap()
     {
+        // such a replacement gossips hibernate, not a bootstrap, which a restart resumes
+        if (GossipTopologyDriver.routes() && isReplacingSameAddress() && SystemKeyspace.bootstrapInProgress())
+            throw new IllegalStateException("A replacement of the node at this node's address resumes when the node is restarted, " +
+                                            "before the cluster metadata service is initialized");
         if (isBootstrapMode() && SystemKeyspace.bootstrapInProgress())
         {
             logger.info("Resuming bootstrap...");

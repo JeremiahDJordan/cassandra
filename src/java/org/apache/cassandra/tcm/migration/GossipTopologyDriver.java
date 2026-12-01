@@ -35,12 +35,17 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
@@ -53,34 +58,54 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.MessageDelivery;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTransformations;
+import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.Startup;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.discovery.Discovery;
+import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.MovementMap;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.ownership.PlacementTransitionPlan;
+import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
+import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.Move;
+import org.apache.cassandra.tcm.sequences.ReplaceSameAddress;
 import org.apache.cassandra.tcm.sequences.UnbootstrapStreams;
+import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSIONED;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.MOVE_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Drives the ring changes of this node before the metadata service is initialized, with DataStax 5.0's gossip
@@ -107,12 +132,19 @@ public final class GossipTopologyDriver
      */
     public static final boolean ACTIVE = false;
 
+    // as DataStax 5.0 waits for the schema by default
+    private static final long SCHEMA_DELAY_MILLIS = 30_000;
+
     // the operation this node drives, one at a time
     private static final AtomicReference<String> running = new AtomicReference<>();
     // the node this node removes as the removal coordinator
     private static volatile InetAddressAndPort removing;
     private static volatile UUID removingHostId;
     private static volatile Collection<Token> removingTokens;
+    // whether this node starts a new gossip-mode ring
+    private static volatile boolean founding;
+    // the host id of the node a replacement at its address replaces, as the ring showed it when this node started
+    private static volatile UUID replacedHostId;
 
     private GossipTopologyDriver()
     {
@@ -584,6 +616,442 @@ public final class GossipTopologyDriver
     }
 
     /**
+     * Registers this node without a commit: its host id, location, addresses and release in its gossip state make it a
+     * node of the gossip-mode directory, without a status until it joins. A node that has a host id keeps it, a
+     * replacement of a node at the same address takes that node's host id, as DataStax 5.0 does, so that it gets that
+     * node's hints, and a new node gets a random one.
+     *
+     * @return this node's id in the cluster metadata the registration publishes
+     */
+    public static NodeId register()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        UUID hostId = SystemKeyspace.getLocalHostId();
+        NodeId id = metadata.directory.peerId(self);
+        boolean present = id != null && metadata.directory.peerState(id) != NodeState.LEFT;
+        if (present && metadata.directory.hostId(id).equals(hostId))
+            return id;
+
+        if (StorageService.isReplacingSameAddress())
+        {
+            if (replacedHostId == null)
+                throw new IllegalStateException("Tried to replace same address, but node does not seem to be registered");
+            hostId = replacedHostId;
+        }
+        else if (present)
+        {
+            throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", self));
+        }
+        else if (hostId == null)
+        {
+            hostId = UUID.randomUUID();
+        }
+        SystemKeyspace.setLocalHostId(hostId);
+
+        VersionedValue.VersionedValueFactory valueFactory = StorageService.instance.valueFactory;
+        NodeAddresses addresses = NodeAddresses.current();
+        Location location = DatabaseDescriptor.getLocator().local();
+        List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+        states.add(Pair.create(ApplicationState.HOST_ID, valueFactory.hostId(hostId)));
+        states.add(Pair.create(ApplicationState.DC, valueFactory.datacenter(location.datacenter)));
+        states.add(Pair.create(ApplicationState.RACK, valueFactory.rack(location.rack)));
+        states.add(Pair.create(ApplicationState.RELEASE_VERSION, valueFactory.releaseVersion()));
+        states.add(Pair.create(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(addresses.nativeAddress.getAddress())));
+        states.add(Pair.create(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(addresses.nativeAddress)));
+        states.add(Pair.create(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(addresses.localAddress)));
+        states.add(Pair.create(ApplicationState.SCHEMA, valueFactory.schema(metadata.schema.getVersion())));
+        Gossiper.instance.addLocalApplicationStates(states);
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+
+        NodeId registered = ClusterMetadata.current().directory.peerId(self);
+        if (registered == null)
+            throw new IllegalStateException("Could not register " + self + " in the gossip-mode cluster metadata");
+        logger.info("Registered with endpoint {}, host id {}, through gossip", self, hostId);
+        return registered;
+    }
+
+    /**
+     * Gives a new node that joins a gossip-mode ring the cluster metadata derived from the gossip states its shadow
+     * round got, and gossip these states, instead of the vote for a metadata service.
+     */
+    public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> states)
+    {
+        ClusterMetadata schemaOnly = GossipHelper.emptyWithSchemaFromSystemTables().forceEpoch(Epoch.UPGRADE_GOSSIP);
+        ClusterMetadata initial = GossipHelper.fromEndpointStates(schemaOnly.schema, states);
+        logger.info("Created initial ClusterMetadata {} to join the ring through gossip", initial.conciseToString());
+        LocalLog log = ClusterMetadataService.instance().log();
+        ClusterMetadata empty = log.metadata();
+        // the listeners get the schema alone, as the log's ready() gives it to them on a node that booted before, then
+        // the ring is set without notifying them, as the gossip states it comes from are already in gossip
+        log.unsafeSetCommittedFromGossip(schemaOnly);
+        log.notifyListeners(empty);
+        log.unsafeSetCommittedFromGossip(initial);
+        NodeId replaced = initial.directory.peerId(FBUtilities.getBroadcastAddressAndPort());
+        if (StorageService.isReplacingSameAddress() && replaced != null)
+            replacedHostId = initial.directory.hostId(replaced);
+        // the new node keeps the layout of the release the cluster upgrades from, as the nodes that upgraded from it
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
+            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
+        Startup.populateGossip(initial, states, null);
+        Gossiper.instance.maybeInitializeLocalState(SystemKeyspace.incrementAndGetGeneration());
+    }
+
+    /**
+     * Refuses a start from the stored peers, as no seed answered, of a node whose bootstrap isn't complete: the stored
+     * state would make it a member of the ring with the tokens it saved before streaming. DataStax 5.0 refuses it too.
+     */
+    public static void checkStartFromStoredPeers() throws StartupException
+    {
+        if (routes() && !SystemKeyspace.bootstrapComplete())
+            throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                       "Unable to contact any seeds: " + DatabaseDescriptor.getSeeds() + "; a node whose bootstrap isn't " +
+                                       "complete starts only when a seed answers");
+    }
+
+    /**
+     * Starts a new gossip-mode ring on a seed that found no other node, as a DataStax 5.0 seed starts alone; the seed
+     * joins without streaming and writes the definitions of the replicated system keyspaces in its schema layout.
+     */
+    public static void initializeForGossipFound()
+    {
+        founding = true;
+        initializeForGossipJoin(Collections.emptyMap());
+    }
+
+    /**
+     * Joins the ring through gossip on the node's first boot, or resumes its bootstrap: a new node bootstraps, or joins
+     * without streaming if it is a seed or doesn't bootstrap; a replacement streams the replaced node's ranges and takes
+     * its tokens. Write survey mode isn't supported before the metadata service is initialized.
+     *
+     * @return false if this node has nothing to join or resume, as a member of the ring that isn't moving
+     */
+    public static boolean startup(boolean finishJoiningRing, boolean shouldBootstrap, boolean isReplacing)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeState state = metadata.directory.peerState(metadata.myNodeId());
+        boolean resuming = state == NodeState.BOOTSTRAPPING || state == NodeState.BOOT_REPLACING;
+        boolean replacingSameAddress = isReplacing && StorageService.isReplacingSameAddress() && state == NodeState.JOINED;
+        if (state == NodeState.MOVING)
+        {
+            // the ring keeps the move this node announced, which the same move completes
+            logger.info("This node was moving when it stopped; run the same nodetool move again to complete it");
+            StorageService.instance.markMoveFailed();
+            return true;
+        }
+        if (state != NodeState.REGISTERED && !resuming && !replacingSameAddress)
+            return false;
+        if (!finishJoiningRing)
+            throw new IllegalStateException("Write survey mode is not supported before the cluster metadata service is initialized; " +
+                                            "start the node without -D" + CassandraRelevantProperties.TEST_WRITE_SURVEY.getKey());
+        start("bootstrap");
+        try
+        {
+            if (isReplacing)
+                replace(shouldBootstrap, replacingSameAddress);
+            else
+                join(shouldBootstrap || (resuming && SystemKeyspace.bootstrapInProgress()));
+        }
+        finally
+        {
+            running.set(null);
+        }
+        return true;
+    }
+
+    /**
+     * Resumes a bootstrap that failed, as {@code nodetool bootstrap resume} asks.
+     */
+    public static void resumeBootstrap()
+    {
+        start("bootstrap");
+        try
+        {
+            if (DatabaseDescriptor.getReplaceAddress() != null && !SystemKeyspace.bootstrapComplete())
+                replace(true, StorageService.isReplacingSameAddress());
+            else
+                join(true);
+        }
+        finally
+        {
+            running.set(null);
+        }
+    }
+
+    private static void join(boolean bootstrap)
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        if (bootstrap)
+        {
+            if (SystemKeyspace.bootstrapInProgress())
+                logger.warn("Detected previous bootstrap failure; retrying");
+            else
+                SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
+            logger.info("JOINING: waiting for ring information");
+            awaitSchemaAgreement();
+            logger.info("JOINING: schema complete, ready to bootstrap");
+        }
+        Collection<Token> saved = SystemKeyspace.getSavedTokens();
+        Collection<Token> tokens = saved.isEmpty() ? BootStrapper.getBootstrapTokens(ClusterMetadata.current(), self) : saved;
+        if (!saved.isEmpty() && saved.size() != DatabaseDescriptor.getNumTokens())
+            throw new ConfigurationException("Cannot change the number of tokens from " + saved.size() + " to " + DatabaseDescriptor.getNumTokens());
+
+        Pair<ClusterMetadata, PlacementTransitionPlan> admitted = admit(GossipMetadataPublisher.instance, metadata -> {
+            NodeId node = metadata.myNodeId();
+            checkNoTransientReplication(metadata);
+            checkJoinRangeMovement(metadata, node, StorageService.useStrictConsistency, allowSimultaneousMoves());
+            NodeState state = metadata.directory.peerState(node);
+            if (state != NodeState.REGISTERED && state != NodeState.BOOTSTRAPPING)
+                throw new UnsupportedOperationException("This node is already a member of the token ring; bootstrap aborted. (If replacing a dead node, remove the old one from the ring first.)");
+            for (Token token : tokens)
+            {
+                NodeId owner = metadata.tokenMap.owner(token);
+                if (owner != null && !owner.equals(node))
+                    throw new ConfigurationException("Bootstrapping to existing token " + token + " is not allowed (decommission/removenode the old node first).");
+            }
+            return Pair.create(metadata, bootstrap ? placementProvider().planForJoin(metadata, node, new HashSet<>(tokens), nonLocalKeyspaces(metadata)) : null);
+        }, planned -> {
+            if (bootstrap)
+            {
+                List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+                states.add(Pair.create(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens)));
+                states.addAll(status(StorageService.instance.valueFactory.bootstrapping(tokens)));
+                Gossiper.instance.addLocalApplicationStates(states);
+            }
+        });
+
+        if (bootstrap)
+        {
+            logger.info("JOINING: sleeping {} ms for pending range setup", StorageService.RING_DELAY_MILLIS);
+            Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, MILLISECONDS);
+            checkSeenAnySeed();
+            ClusterMetadata metadata = admitted.left;
+            PlacementTransitionPlan plan = admitted.right;
+            Pair<MovementMap, MovementMap> movements = BootstrapAndJoin.getMovementMaps(metadata.directory, self, startPlacements(metadata, plan),
+                                                                                        plan.addToWrites(), plan.removeFromWrites());
+            if (!BootstrapAndJoin.bootstrap(tokens, StorageService.INDEFINITE, metadata, null, movements.left, movements.right))
+            {
+                StorageService.instance.markBootstrapFailed();
+                logger.warn("Some data streaming failed. Use nodetool to check bootstrap state and resume. For more, see `nodetool help bootstrap`. {}", SystemKeyspace.getBootstrapState());
+                return;
+            }
+        }
+        finishJoiningRing(tokens, bootstrap, null);
+        if (founding)
+            writeReplicatedSystemKeyspaces();
+    }
+
+    // through the gossip-mode schema coordinator, as the other nodes that start alone and then meet write the same rows
+    private static void writeReplicatedSystemKeyspaces()
+    {
+        List<Pair<KeyspaceMetadata, Long>> keyspaces = new ArrayList<>();
+        keyspaces.add(Pair.create(TraceKeyspace.metadata(), TraceKeyspace.GENERATION));
+        keyspaces.add(Pair.create(SystemDistributedKeyspace.metadata(), SystemDistributedKeyspace.GENERATION));
+        keyspaces.add(Pair.create(AuthKeyspace.metadata(), AuthKeyspace.GENERATION));
+        for (Pair<KeyspaceMetadata, Long> keyspace : keyspaces)
+        {
+            GossipSchemaCoordinator.instance().submit(SchemaTransformations.updateSystemKeyspace(keyspace.left, keyspace.right), transformation -> {
+                throw new IllegalStateException("The cluster metadata service was initialized before " + keyspace.left.name + " was created");
+            });
+        }
+        founding = false;
+    }
+
+    private static void replace(boolean shouldBootstrap, boolean sameAddress)
+    {
+        BootstrapAndReplace.checkUnsafeReplace(shouldBootstrap);
+        InetAddressAndPort replaced = DatabaseDescriptor.getReplaceAddress();
+        if (SystemKeyspace.bootstrapInProgress())
+            logger.warn("Detected previous bootstrap failure; retrying");
+        else
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
+        awaitSchemaAgreement();
+        long sleep = sameAddress ? StorageService.RING_DELAY_MILLIS : Math.max(CassandraRelevantProperties.BROADCAST_INTERVAL_MS.getInt(), StorageService.RING_DELAY_MILLIS * 2L);
+        logger.info("Sleeping for {}ms waiting to make sure no new gossip updates happen for {}", sleep, replaced);
+        Uninterruptibles.sleepUninterruptibly(sleep, MILLISECONDS);
+
+        Pair<ClusterMetadata, PlacementTransitionPlan> admitted = admit(GossipMetadataPublisher.instance, metadata -> {
+            NodeId self = metadata.myNodeId();
+            NodeId replacedId = sameAddress ? self : metadata.directory.peerId(replaced);
+            checkNoTransientReplication(metadata);
+            checkJoinRangeMovement(metadata, self, StorageService.useStrictConsistency, allowSimultaneousMoves());
+            if (replacedId == null || (!sameAddress && metadata.directory.peerState(replacedId) != NodeState.JOINED))
+                throw new UnsupportedOperationException(String.format("Cannot replace node %s which is not currently joined", replaced));
+            if (!sameAddress)
+                checkReplacedIsDead(replaced);
+            return Pair.create(metadata, sameAddress ? null : placementProvider().planForReplacement(metadata, replacedId, self, nonLocalKeyspaces(metadata)));
+        }, planned -> {
+            NodeId replacedId = sameAddress ? planned.left.myNodeId() : planned.left.directory.peerId(replaced);
+            Collection<Token> tokens = planned.left.tokenMap.tokens(replacedId);
+            List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+            states.add(Pair.create(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens)));
+            // with the same address, writes aren't sent to the replacement until it is normal, as in DataStax 5.0
+            states.addAll(sameAddress ? status(StorageService.instance.valueFactory.hibernate(true)) : replacingStatus(replaced));
+            Gossiper.instance.addLocalApplicationStates(states);
+        });
+
+        ClusterMetadata metadata = admitted.left;
+        NodeId self = metadata.myNodeId();
+        NodeId replacedId = sameAddress ? self : metadata.directory.peerId(replaced);
+        Collection<Token> tokens = metadata.tokenMap.tokens(replacedId);
+        if (sameAddress)
+        {
+            logger.warn("Writes will not be forwarded to this node during replacement because it has the same address as " +
+                        "the node to be replaced ({}). If the previous node has been down for longer than max_hint_window, " +
+                        "repair must be run after the replacement process in order to make this node consistent.", replaced);
+        }
+        else
+        {
+            logger.info("JOINING: sleeping {} ms for pending range setup", StorageService.RING_DELAY_MILLIS);
+            Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, MILLISECONDS);
+        }
+        checkSeenAnySeed();
+        logger.info("JOINING: Replacing a node with token(s): {}", tokens);
+        if (shouldBootstrap)
+        {
+            MovementMap movements = sameAddress
+                                    ? ReplaceSameAddress.movementMap(self, metadata.placements(), metadata.directory)
+                                    : BootstrapAndReplace.movementMap(replacedId, admitted.right.addToWrites(), startPlacements(metadata, admitted.right), metadata.directory);
+            if (!BootstrapAndJoin.bootstrap(tokens, StorageService.INDEFINITE, metadata, replaced, movements, null))
+            {
+                StorageService.instance.markBootstrapFailed();
+                if (sameAddress)
+                    logger.warn("Some data streaming failed. Restart the node to resume the replacement. {}", SystemKeyspace.getBootstrapState());
+                else
+                    logger.warn("Some data streaming failed. Use nodetool to check bootstrap state and resume. For more, see `nodetool help bootstrap`. {}", SystemKeyspace.getBootstrapState());
+                return;
+            }
+        }
+        else
+        {
+            SystemKeyspace.updateLocalTokens(tokens);
+        }
+        finishJoiningRing(tokens, shouldBootstrap, sameAddress ? null : replaced);
+    }
+
+    /**
+     * Joins the ring with the given tokens, unless the metadata service has been initialized meanwhile: this node,
+     * which isn't a member of it, then joins through it after a restart.
+     */
+    private static void finishJoiningRing(Collection<Token> tokens, boolean didBootstrap, InetAddressAndPort replaced)
+    {
+        logger.info("JOINING: Finish joining ring");
+        if (didBootstrap)
+        {
+            for (ColumnFamilyStore cfs : ColumnFamilyStore.all())
+            {
+                if (Schema.instance.getUserKeyspaces().names().contains(cfs.keyspace.getName()))
+                    cfs.indexManager.executePreJoinTasksBlocking(true);
+            }
+        }
+        // before the bootstrap is complete, forgetting the streamed ranges on a refusal, so that the node streams
+        // again when restarted as the refusal asks
+        try
+        {
+            checkNoMetadataService();
+        }
+        catch (IllegalStateException e)
+        {
+            SystemKeyspace.resetAvailableStreamedRanges();
+            throw e;
+        }
+        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
+        SystemKeyspace.updateLocalTokens(tokens);
+        List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+        states.add(Pair.create(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens)));
+        states.addAll(status(StorageService.instance.valueFactory.normal(tokens)));
+        Gossiper.instance.addLocalApplicationStates(states);
+        publishAnnouncement();
+        if (replaced != null && !FailureDetector.instance.isAlive(replaced))
+            GossipHelper.removeAndEvict(replaced);
+        StorageService.instance.clearTransientMode();
+        if (didBootstrap)
+            AutoRepairUtils.runRepairOnNewlyBootstrappedNodeIfEnabled();
+        logger.info("NORMAL");
+    }
+
+    /**
+     * Refuses to join the ring through gossip once a peer answers that the metadata service is initialized. An
+     * initialization committed after this check, before the peers learn that this node is normal, isn't seen.
+     */
+    @VisibleForTesting
+    static void checkNoMetadataService()
+    {
+        // a node of an earlier release has no metadata service, and drops the connection a discovery request comes on
+        Set<InetAddressAndPort> peers = Gossiper.instance.getLiveMembers().stream()
+                                                .filter(peer -> !peer.equals(FBUtilities.getBroadcastAddressAndPort()) && isOfThisRelease(peer))
+                                                .collect(Collectors.toSet());
+        Collection<Pair<InetAddressAndPort, Discovery.DiscoveredNodes>> answers =
+            MessageDelivery.fanoutAndWait(MessagingService.instance(), peers, Verb.TCM_DISCOVER_REQ, NoPayload.noPayload,
+                                          DatabaseDescriptor.getRpcTimeout(MILLISECONDS), MILLISECONDS);
+        for (Pair<InetAddressAndPort, Discovery.DiscoveredNodes> answer : answers)
+        {
+            if (answer.right.kind() == Discovery.DiscoveredNodes.Kind.CMS_ONLY)
+                throw new IllegalStateException("The cluster metadata service was initialized while this node joined the ring; " +
+                                                "restart this node to join through the metadata service");
+        }
+    }
+
+    /**
+     * Waits until every live member of the ring gossips this node's schema version, as the gossip-mode schema
+     * coordinator gets it from them.
+     */
+    private static void awaitSchemaAgreement()
+    {
+        long timeout = CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS.getLong(SCHEMA_DELAY_MILLIS);
+        long deadline = nanoTime() + MILLISECONDS.toNanos(timeout);
+        while (true)
+        {
+            Set<InetAddressAndPort> disagreeing = schemaDisagreement();
+            if (disagreeing.isEmpty())
+                return;
+            if (nanoTime() > deadline)
+                throw new IllegalStateException(String.format("Could not achieve schema agreement in %d ms; the schema version differs on %s", timeout, disagreeing));
+            Uninterruptibles.sleepUninterruptibly(1, SECONDS);
+        }
+    }
+
+    private static Set<InetAddressAndPort> schemaDisagreement()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        UUID version = metadata.schema.getVersion();
+        Set<InetAddressAndPort> disagreeing = new HashSet<>();
+        for (InetAddressAndPort endpoint : metadata.directory.allJoinedEndpoints())
+        {
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !FailureDetector.instance.isAlive(endpoint))
+                continue;
+            EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+            VersionedValue schema = state == null ? null : state.getApplicationState(ApplicationState.SCHEMA);
+            if (schema == null || !UUID.fromString(schema.value).equals(version))
+                disagreeing.add(endpoint);
+        }
+        return disagreeing;
+    }
+
+    private static void checkSeenAnySeed()
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        Set<InetAddressAndPort> seeds = DatabaseDescriptor.getSeeds();
+        if (seeds.stream().noneMatch(seed -> seed.equals(self) || Gossiper.instance.getEndpointStateForEndpoint(seed) != null))
+            throw new IllegalStateException("Unable to contact any seeds: " + seeds);
+    }
+
+    // the replaced node gossiped nothing within the ring delay and is down, as DataStax 5.0 requires
+    private static void checkReplacedIsDead(InetAddressAndPort replaced)
+    {
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(replaced);
+        if (state == null)
+            return;
+        long allowedDelay = nanoTime() - MILLISECONDS.toNanos(StorageService.RING_DELAY_MILLIS);
+        if (state.getUpdateTimestamp() > allowedDelay || state.isAlive())
+        {
+            logger.error("Unable to replace node {}. The node is reporting as {}alive with updateTimestamp={}, allowedDelay={}",
+                         replaced, state.isAlive() ? "" : "not ", state.getUpdateTimestamp(), allowedDelay);
+            throw new UnsupportedOperationException("Cannot replace a live node... ");
+        }
+    }
+
+    /**
      * The streams of this node for the movements of a move, which name no tables: a DataStax 5.0 source sends the
      * tables it has.
      */
@@ -610,6 +1078,23 @@ public final class GossipTopologyDriver
             }
         }
         return plan;
+    }
+
+    /**
+     * Whether the peer gossips a messaging version of this release.
+     */
+    static boolean isOfThisRelease(InetAddressAndPort peer)
+    {
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(peer);
+        VersionedValue version = state == null ? null : state.getApplicationState(ApplicationState.NET_VERSION);
+        try
+        {
+            return version != null && MessagingService.isVersion60OrLater(Integer.parseInt(version.value));
+        }
+        catch (NumberFormatException e)
+        {
+            return false;
+        }
     }
 
     /**
@@ -692,6 +1177,19 @@ public final class GossipTopologyDriver
     private static void announce(VersionedValue status)
     {
         Gossiper.instance.addLocalApplicationStates(status(status));
+    }
+
+    /**
+     * The status of a replacement of another node, as DataStax 5.0 announces it: the legacy status names the replaced
+     * node's address without its port.
+     */
+    @VisibleForTesting
+    static List<Pair<ApplicationState, VersionedValue>> replacingStatus(InetAddressAndPort replaced)
+    {
+        List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+        states.add(Pair.create(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.bootReplacingWithPort(replaced)));
+        states.add(Pair.create(ApplicationState.STATUS, StorageService.instance.valueFactory.bootReplacing(replaced.getAddress())));
+        return states;
     }
 
     private static List<Pair<ApplicationState, VersionedValue>> status(VersionedValue status)

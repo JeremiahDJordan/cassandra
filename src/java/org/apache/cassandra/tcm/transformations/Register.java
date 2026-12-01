@@ -41,6 +41,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -105,6 +106,8 @@ public class Register implements Transformation
 
     public static NodeId maybeRegister()
     {
+        if (GossipTopologyDriver.routes())
+            return GossipTopologyDriver.register();
         if (isReplacingSameAddress())
         {
             NodeId self = ClusterMetadata.current().myNodeId();

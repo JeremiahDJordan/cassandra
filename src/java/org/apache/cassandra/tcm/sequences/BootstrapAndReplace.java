@@ -353,7 +353,7 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
      *
      * keys in the map are the ranges the replacement node needs to stream, values are the potential endpoints.
      */
-    private static MovementMap movementMap(NodeId beingReplaced, PlacementDeltas startDelta, DataPlacements placements, EndpointLookup endpointLookup)
+    public static MovementMap movementMap(NodeId beingReplaced, PlacementDeltas startDelta, DataPlacements placements, EndpointLookup endpointLookup)
     {
         MovementMap.Builder movementMapBuilder = MovementMap.builder();
         InetAddressAndPort beingReplacedEndpoint = endpointLookup.endpoint(beingReplaced);
