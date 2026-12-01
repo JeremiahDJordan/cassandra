@@ -33,6 +33,8 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.net.ConnectionCategory;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.OutboundConnectionSettings;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 
 import static org.apache.cassandra.auth.IInternodeAuthenticator.InternodeConnectionDirection.OUTBOUND_PRECONNECT;
 
@@ -75,11 +77,25 @@ public class ReconnectableSnitchHelper implements IEndpointStateChangeSubscriber
             return;
         }
 
-        if (locator.local().sameDatacenter(locator.location(publicAddress)))
+        if (locator.local().sameDatacenter(location(publicAddress, locator)))
         {
             MessagingService.instance().maybeReconnectWithNewIp(publicAddress, localAddress);
             logger.debug("Initiated reconnect to an Internal IP {} for the {}", localAddress, publicAddress);
         }
+    }
+
+    // until the metadata service is initialized, a peer's states reach gossip before the directory derived from them
+    // holds the peer, so its location is read from them, as DataStax 5.0 does
+    private static Location location(InetAddressAndPort endpoint, Locator locator)
+    {
+        Location location = locator.location(endpoint);
+        if (!location.equals(Location.UNKNOWN) || !GossipTopologyDriver.routes())
+            return location;
+
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        VersionedValue dc = state == null ? null : state.getApplicationState(ApplicationState.DC);
+        VersionedValue rack = state == null ? null : state.getApplicationState(ApplicationState.RACK);
+        return dc == null || rack == null ? location : new Location(dc.value, rack.value);
     }
 
     public void onJoin(InetAddressAndPort endpoint, EndpointState epState)

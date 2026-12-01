@@ -51,7 +51,6 @@ import static org.apache.cassandra.utils.Pair.create;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
-@RequiresClusterMetadataService
 public class ReconnectToInternalIPTest extends TestBaseImpl
 {
     @Test
