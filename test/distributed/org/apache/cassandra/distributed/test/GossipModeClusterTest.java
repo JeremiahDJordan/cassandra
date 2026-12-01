@@ -213,6 +213,22 @@ public class GossipModeClusterTest extends TestBaseImpl
         }
     }
 
+    /**
+     * A gossip-mode node that isn't normal refuses to decommission before the decommission starts.
+     */
+    @Test
+    public void testDecommissionOfDrainedNodeRefused() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2).withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2")).start())
+        {
+            IInvokableInstance node = cluster.get(2);
+            node.nodetoolResult("drain").asserts().success();
+            long mark = node.logs().mark();
+            node.nodetoolResult("decommission").asserts().failure().errorContains("Node in DRAINED state");
+            assertEquals(0, node.logs().grep(mark, "Error while decommissioning node|DECOMMISSIONING").getResult().size());
+        }
+    }
+
     private static String peerState(String address)
     {
         ClusterMetadata metadata = ClusterMetadata.current();

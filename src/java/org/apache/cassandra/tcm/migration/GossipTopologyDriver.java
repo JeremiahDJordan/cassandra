@@ -164,14 +164,14 @@ public final class GossipTopologyDriver
             logger.info("This node was already decommissioned. There is no point in decommissioning it again.");
             return;
         }
+        if (mode != StorageService.Mode.LEAVING && mode != NORMAL && mode != DECOMMISSION_FAILED)
+            throw new UnsupportedOperationException("Node in " + mode + " state; wait for status to become normal or restart");
         StorageService.instance.checkNoKeptBatches();
         start("decommission");
+        logger.debug("DECOMMISSIONING");
         boolean announced = false;
         try
         {
-            if (mode != StorageService.Mode.LEAVING && mode != NORMAL && mode != DECOMMISSION_FAILED)
-                throw new UnsupportedOperationException("Node in " + mode + " state; wait for status to become normal or restart");
-
             // a decommission that announced LEAVING and failed resumes without streaming again what it streamed
             boolean resuming = ClusterMetadata.current().myNodeState() == NodeState.LEAVING && mode != NORMAL;
             announced = resuming;
