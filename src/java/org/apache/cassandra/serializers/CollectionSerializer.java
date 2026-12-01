@@ -335,7 +335,7 @@ public abstract class CollectionSerializer<T> extends TypeSerializer<T>
                 offset += sizeOfValue(key, ByteBufferAccessor.instance);
             }
 
-            // read the value (a list from a bound value can hold null elements)
+            // read the value (a list DataStax 5.0 wrote from a bound value can hold null elements)
             ByteBuffer value = readValue(collection, ByteBufferAccessor.instance, offset);
             if (!getKeys && value != null && elementType.compare(value, element) == 0)
                 return true;

@@ -31,6 +31,7 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -1172,13 +1173,15 @@ public class FrozenCollectionsTest extends CQLTester
     }
 
     /**
-     * CONTAINS on a frozen list that holds a null element, which a bound list value can have.
+     * CONTAINS on a frozen list that holds a null element, as DataStax 5.0 writes from a bound list value.
      */
     @Test
     public void testContainsWithNullElement() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>)");
-        execute("INSERT INTO %s (k, l) VALUES (0, ?)", CollectionSerializer.pack(Arrays.asList(null, Int32Type.instance.decompose(1)), 2));
+        new RowUpdateBuilder(currentTableMetadata(), 0, 0).add("l", ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(null, Int32Type.instance.decompose(1))))
+                                                         .build()
+                                                         .apply();
 
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT k FROM %s WHERE l CONTAINS 1 ALLOW FILTERING"), row(0));
