@@ -387,7 +387,8 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         transformation.enterExecution();
         try
         {
-            after = withEpoch(before, transformation.apply(current), current.nextEpoch());
+            // the version a peer or a restart gives the tables it loads from the schema tables
+            after = withEpoch(before, transformation.apply(current), Epoch.EMPTY);
         }
         finally
         {

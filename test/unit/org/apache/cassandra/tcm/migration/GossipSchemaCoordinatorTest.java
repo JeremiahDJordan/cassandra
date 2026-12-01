@@ -220,9 +220,10 @@ public class GossipSchemaCoordinatorTest
         assertSame(published, ClusterMetadata.current());
         assertEquals(Epoch.UPGRADE_GOSSIP, published.epoch);
         assertEquals(SchemaKeyspace.calculateSchemaDigest(), published.schema.getVersion());
-        assertEquals(Epoch.UPGRADE_GOSSIP, published.schema.getTableMetadata(KEYSPACE, "created").epoch);
         assertNotNull(Keyspace.open(KEYSPACE).getColumnFamilyStore("created"));
-        assertNotNull(SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("created"));
+        // the version a peer and a restart give the table they load from the schema tables
+        TableMetadata loaded = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("created");
+        assertEquals(loaded.epoch, published.schema.getTableMetadata(KEYSPACE, "created").epoch);
 
         for (MockMessagingSpy pushes : new MockMessagingSpy[]{ toDataStax50, toDataStax60 })
         {
