@@ -665,17 +665,20 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     /**
      * A peer of an earlier release that comes back alive or restarts may have missed schema changes this node pushed:
      * its schema version is followed again as if newly reported, so that it is pulled from and, if it still differs,
-     * gets the whole schema pushed.
+     * gets the whole schema pushed. A peer of this release is reported if its version isn't followed yet, as for a
+     * peer that comes alive after this node started following, whose version gossip doesn't report as a change.
      */
     private void reportAgain(InetAddressAndPort endpoint, EndpointState state)
     {
-        if (!isGossipMode(ClusterMetadata.current()) || !isEarlierRelease(endpoint))
+        if (!isGossipMode(ClusterMetadata.current()))
             return;
         VersionedValue schema = state.getApplicationState(ApplicationState.SCHEMA);
         if (schema == null)
             return;
         synchronized (this)
         {
+            if (!isEarlierRelease(endpoint) && endpointVersions.containsKey(endpoint))
+                return;
             removeEndpointFromVersion(endpoint, endpointVersions.remove(endpoint));
             fullPushes.remove(endpoint);
         }

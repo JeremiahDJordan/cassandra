@@ -940,6 +940,22 @@ public class GossipSchemaCoordinatorTest
     }
 
     @Test
+    public void testPeerOfThisReleaseComingAliveIsPulledFrom() throws Exception
+    {
+        // a coordinator that started following before the peer was alive
+        GossipSchemaCoordinator following = new GossipSchemaCoordinator(MessagingService.instance(), () -> publisher, 3);
+        EndpointState state = new EndpointState(states.get(datastax60));
+        state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID()));
+        MockMessagingSpy pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).dontReply();
+        following.onAlive(datastax60, state);
+        pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
+
+        // once followed, its version changes are reported by gossip, not again when it comes alive
+        following.onAlive(datastax60, state);
+        assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
     public void testRouting()
     {
         ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance);
