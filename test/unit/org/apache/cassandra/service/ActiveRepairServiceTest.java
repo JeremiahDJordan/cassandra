@@ -774,6 +774,25 @@ public class ActiveRepairServiceTest
     }
 
     @Test
+    public void testPaxosRepairForTopologyChangeOfRangeNoReadRangeHolds()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Token token = metadata.tokenMap.tokens(metadata.myNodeId()).get(0);
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        // across the minimum token, the other node's
+        Range<Token> range = new Range<>(token, partitioner.midpoint(partitioner.getMinimumToken(), token));
+        try
+        {
+            ActiveRepairService.instance().repairPaxosForTopologyChangeAsync(metadata, KEYSPACE5, Collections.singleton(range), "test");
+            fail();
+        }
+        catch (IllegalStateException ex)
+        {
+            assertTrue(ex.getMessage(), ex.getMessage().contains("no read replicas hold it"));
+        }
+    }
+
+    @Test
     public void testCleanUpLiveAndDeadNodes()
     {
         TimeUUID parentRepairSession = TimeUUID.Generator.nextTimeUUID();
