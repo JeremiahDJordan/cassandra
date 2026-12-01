@@ -933,7 +933,8 @@ public final class GossipTopologyDriver
      * Joins the ring with the given tokens, unless the metadata service has been initialized meanwhile: this node,
      * which isn't a member of it, then joins through it after a restart.
      */
-    private static void finishJoiningRing(Collection<Token> tokens, boolean didBootstrap, InetAddressAndPort replaced)
+    @VisibleForTesting
+    static void finishJoiningRing(Collection<Token> tokens, boolean didBootstrap, InetAddressAndPort replaced)
     {
         logger.info("JOINING: Finish joining ring");
         if (didBootstrap)
@@ -955,13 +956,24 @@ public final class GossipTopologyDriver
             SystemKeyspace.resetAvailableStreamedRanges();
             throw e;
         }
-        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
-        SystemKeyspace.updateLocalTokens(tokens);
         List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
         states.add(Pair.create(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens)));
         states.addAll(status(StorageService.instance.valueFactory.normal(tokens)));
-        Gossiper.instance.addLocalApplicationStates(states);
-        publishAnnouncement();
+        Runnable announceNormal = () -> {
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
+            SystemKeyspace.updateLocalTokens(tokens);
+            Gossiper.instance.addLocalApplicationStates(states);
+        };
+        if (didBootstrap || replaced != null)
+        {
+            announceNormal.run();
+            publishAnnouncement();
+        }
+        else
+        {
+            // a join that announced no other status changes the ring only here, so this is its admission
+            admit(GossipMetadataPublisher.instance, metadata -> null, ignored -> announceNormal.run());
+        }
         if (replaced != null && !FailureDetector.instance.isAlive(replaced))
             GossipHelper.removeAndEvict(replaced);
         StorageService.instance.clearTransientMode();
