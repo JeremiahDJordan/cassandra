@@ -21,6 +21,7 @@ import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -88,6 +89,17 @@ public final class Admission
             this.decision = decision;
             this.round = round;
             this.cmsAnswers = cmsAnswers;
+        }
+
+        /** The peers whose gossip state or discovery answer showed an initialized metadata service. */
+        public Set<InetAddressAndPort> metadataServiceMembers()
+        {
+            Set<InetAddressAndPort> members = new TreeSet<>(cmsAnswers);
+            round.states.forEach((endpoint, state) -> {
+                if (StartupAdmission.classify(state) == StartupAdmission.PeerKind.CMS)
+                    members.add(endpoint);
+            });
+            return members;
         }
     }
 
