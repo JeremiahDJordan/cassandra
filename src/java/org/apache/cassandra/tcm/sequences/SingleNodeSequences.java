@@ -37,6 +37,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
@@ -65,6 +66,11 @@ public interface SingleNodeSequences
      */
     static void decommission(boolean shutdownNetworking, boolean force)
     {
+        if (GossipTopologyDriver.routes())
+        {
+            GossipTopologyDriver.decommission(shutdownNetworking, force);
+            return;
+        }
         if (ClusterMetadataService.instance().isMigrating() || ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
             throw new IllegalStateException("This cluster is migrating to cluster metadata, can't decommission until that is done.");
 
@@ -178,6 +184,11 @@ public interface SingleNodeSequences
      */
     static void move(Token newToken)
     {
+        if (GossipTopologyDriver.routes())
+        {
+            GossipTopologyDriver.move(newToken);
+            return;
+        }
         if (ClusterMetadataService.instance().isMigrating() || ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
             throw new IllegalStateException("This cluster is migrating to cluster metadata, can't move until that is done.");
 
