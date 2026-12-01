@@ -196,6 +196,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         if (Admission.isSwitchedOn(admitted.decision)
                             && (admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_JOIN || admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_FOUND))
                             throw new GossipStart(admitted);
+                        return admitted;
                     });
                 }
                 catch (StartupRefusal e)
@@ -489,14 +490,23 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * Node will attempt to discover other participants in the cluster by attempting to contact the seeds
      * it is aware of. After discovery, the node with a smallest ip address will move to propose itself as
      * a CMS initiator, and attempt to establish a CMS in via two-phase commit protocol.
+     *
+     * @param initMessagingAndAdmit starts messaging and admits the node
      */
-    public static void initializeForDiscovery(Runnable initMessaging)
+    public static void initializeForDiscovery(Supplier<Admission.Admitted> initMessagingAndAdmit)
     {
-        initMessaging.run();
+        Admission.Admitted admitted = initMessagingAndAdmit.get();
         logger.debug("Discovering other nodes in the system");
         Discovery.DiscoveredNodes candidates = Discovery.instance.discover();
         if (candidates.kind() == Discovery.DiscoveredNodes.Kind.KNOWN_PEERS)
         {
+            // the members of the metadata service its peers showed didn't answer: the vote would start another one
+            if (admitted.decision.outcome == StartupAdmission.Outcome.JOIN_CMS)
+                throw new StartupRefusal(new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                                              String.format("The cluster metadata service is initialized (seen on %s), but none of its " +
+                                                                            "members answered this node's discovery requests; check that this node can " +
+                                                                            "reach them, and start it again",
+                                                                            admitted.metadataServiceMembers())));
             logger.debug("Got candidates: " + candidates);
             Optional<InetAddressAndPort> option = candidates.nodes().stream().min(InetAddressAndPort::compareTo);
             InetAddressAndPort min;
