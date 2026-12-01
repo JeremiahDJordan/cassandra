@@ -41,6 +41,8 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -489,6 +491,18 @@ final class HintsDispatchExecutor
                 {
                     logger.debug("Cannot deliver handoff to endpoint {}: its version is unknown. This should be temporary.", address);
                     store.offerFirst(descriptor);
+                    return false;
+                }
+
+                // Before the metadata service is initialized, a DataStax 5.0 node without the schema check of
+                // HintVerbHandler acknowledges a hint for a table it doesn't know yet as one for a dropped table, so
+                // hints wait until the node has the schema of this node. Afterwards every node fails such a hint.
+                if (!isTransfer
+                    && ClusterMetadata.current().epoch.isBefore(Epoch.EMPTY)
+                    && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
+                {
+                    store.offerFirst(descriptor);
+                    logger.debug("Not delivering hints to endpoint {} until it has the schema version of this node", address);
                     return false;
                 }
 
