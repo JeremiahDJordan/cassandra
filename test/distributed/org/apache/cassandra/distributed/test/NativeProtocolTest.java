@@ -110,7 +110,8 @@ public class NativeProtocolTest extends TestBaseImpl
         try (Cluster cluster = builder().withNodes(originalNodeCount)
                                         .withTokenSupplier(evenlyDistributedTokens(expandedNodeCount, 1))
                                         .withNodeIdTopology(singleDcNetworkTopology(expandedNodeCount, "dc0", "rack0"))
-                                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL))
+                                        // a new node starts without joining the ring once the cluster metadata service is initialized
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL).set("storage_compatibility_mode", "NONE"))
                                         .start())
         {
             IInstanceConfig config = cluster.newInstanceConfig();

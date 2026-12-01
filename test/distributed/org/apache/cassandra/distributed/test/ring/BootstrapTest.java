@@ -138,7 +138,8 @@ public class BootstrapTest extends TestBaseImpl
         try (Cluster cluster = builder().withNodes(originalNodeCount)
                                         .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(expandedNodeCount))
                                         .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(expandedNodeCount, "dc0", "rack0"))
-                                        .withConfig(config -> config.with(NETWORK, GOSSIP))
+                                        // write survey mode needs the cluster metadata service
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP).set("storage_compatibility_mode", "NONE"))
                                         .start())
         {
             IInstanceConfig config = cluster.newInstanceConfig();

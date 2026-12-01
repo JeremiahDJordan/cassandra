@@ -40,7 +40,8 @@ public class DropColumnTest extends TestBaseImpl
     @Test
     public void dropTest() throws IOException, ExecutionException, InterruptedException
     {
-        try (Cluster cluster = init(Cluster.build(2).start()))
+        // before the cluster metadata service is initialized, the schema tables keep the drop time in milliseconds
+        try (Cluster cluster = init(Cluster.build(2).withConfig(config -> config.set("storage_compatibility_mode", "NONE")).start()))
         {
             cluster.schemaChange(withKeyspace("create table %s.tbl (id int primary key, a int, b int, c int)"));
             cluster.filters().allVerbs().messagesMatching((i, i1, iMessage) -> {
@@ -65,7 +66,8 @@ public class DropColumnTest extends TestBaseImpl
     @Test
     public void dropUsingTimestampTest() throws IOException, ExecutionException, InterruptedException
     {
-        try (Cluster cluster = init(Cluster.build(2).start()))
+        // before the cluster metadata service is initialized, the schema tables keep the drop time in milliseconds
+        try (Cluster cluster = init(Cluster.build(2).withConfig(config -> config.set("storage_compatibility_mode", "NONE")).start()))
         {
             cluster.schemaChange(withKeyspace("create table %s.tbl (id int primary key, a int, b int, c int)"));
             cluster.filters().allVerbs().messagesMatching((i, i1, iMessage) -> {

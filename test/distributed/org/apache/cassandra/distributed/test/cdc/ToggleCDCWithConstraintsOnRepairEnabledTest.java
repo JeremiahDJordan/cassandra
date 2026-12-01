@@ -21,7 +21,9 @@ package org.apache.cassandra.distributed.test.cdc;
 
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 
+@RequiresClusterMetadataService
 public class ToggleCDCWithConstraintsOnRepairEnabledTest extends ToggleCDCOnRepair
 {
     @Test
