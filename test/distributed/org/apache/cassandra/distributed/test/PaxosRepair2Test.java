@@ -193,7 +193,10 @@ public class PaxosRepair2Test extends TestBaseImpl
     public void paxosRepairPreventsStaleReproposal() throws Throwable
     {
         Ballot staleBallot = Paxos.newBallot(Ballot.none(), org.apache.cassandra.db.ConsistencyLevel.SERIAL);
+        // with the atomic long processor's in-memory metadata log, a restarted node starts as a new one, which is refused
+        // at its own address before the cluster metadata service is initialized
         try (Cluster cluster = init(Cluster.create(3, cfg -> cfg
+                                                             .set("storage_compatibility_mode", "NONE")
                                                              .set("paxos_variant", "v2")
                                                              .set("paxos_purge_grace_period", "0s")
                                                              .set("truncate_request_timeout_in_ms", 1000L)))

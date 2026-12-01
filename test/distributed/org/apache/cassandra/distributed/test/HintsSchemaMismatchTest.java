@@ -47,6 +47,7 @@ import static org.junit.Assert.assertTrue;
  * table's schema fails the hint itself. The wait for the receiver's schema version before initialization is tested
  * with DataStax 5.0 nodes in {@code HintsSchemaVersionDataStax50UpgradeTest}.
  */
+@RequiresClusterMetadataService
 public class HintsSchemaMismatchTest extends TestBaseImpl
 {
     @Test

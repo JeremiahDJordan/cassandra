@@ -48,6 +48,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_WRITE
 /**
  * Replaces python dtest bootstrap_test.py::TestBootstrap::test_bootstrap_binary_disabled
  */
+@RequiresClusterMetadataService
 public class BootstrapBinaryDisabledTest extends TestBaseImpl
 {
     static WithProperties properties;

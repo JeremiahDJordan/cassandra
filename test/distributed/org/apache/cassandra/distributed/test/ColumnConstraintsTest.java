@@ -33,6 +33,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@RequiresClusterMetadataService
 public class ColumnConstraintsTest extends TestBaseImpl
 {
     final static Map<String, String> RELATIONS_MAP = Map.of("st", "<",
