@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.tcm.migration;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -22,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -387,10 +389,48 @@ public class GossipTopologyDriverTest
     }
 
     @Test
+    public void testJoinWithoutStreamingFenced() throws Exception
+    {
+        // a new node admitted to join without streaming, as a seed does, that is fenced before it announces normal
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(self));
+        EndpointState registered = new EndpointState(new HeartBeatState(2, 0));
+        for (ApplicationState state : new ApplicationState[]{ ApplicationState.HOST_ID, ApplicationState.DC, ApplicationState.RACK, ApplicationState.RELEASE_VERSION, ApplicationState.NET_VERSION })
+            registered.addApplicationState(state, normal(2, new UUID(0, 9), 100).getApplicationState(state));
+        put(self, registered);
+        GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+        SystemKeyspace.BootstrapState bootstrapState = SystemKeyspace.getBootstrapState();
+        // fenced as a prepare of the metadata service's initialization fences it
+        AtomicReference<CMSInitializationRequest.Initiator> initiator = electionInitiator();
+        initiator.set(new CMSInitializationRequest.Initiator(peer1, UUID.randomUUID()));
+        GossipMetadataPublisher.instance.runBlocking(p -> { p.freeze(); return null; });
+        try
+        {
+            assertThatThrownBy(() -> GossipTopologyDriver.finishJoiningRing(Collections.singleton(t(150)), false, null))
+            .isInstanceOf(GossipMetadataPublisher.FencedException.class);
+            assertNull(Gossiper.instance.getEndpointStateForEndpoint(self).getApplicationState(ApplicationState.STATUS_WITH_PORT));
+            assertEquals(bootstrapState, SystemKeyspace.getBootstrapState());
+        }
+        finally
+        {
+            initiator.set(null);
+            GossipMetadataPublisher.instance.runBlocking(p -> { p.unfreeze(); return null; });
+        }
+        assertEquals(NodeState.REGISTERED, ClusterMetadata.current().myNodeState());
+    }
+
+    @Test
     public void testMemberHasNothingToJoin()
     {
         assertEquals(NodeState.JOINED, ClusterMetadata.current().myNodeState());
         assertFalse(GossipTopologyDriver.startup(true, true, false));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static AtomicReference<CMSInitializationRequest.Initiator> electionInitiator() throws Exception
+    {
+        Field field = Election.class.getDeclaredField("initiator");
+        field.setAccessible(true);
+        return (AtomicReference<CMSInitializationRequest.Initiator>) field.get(Election.instance);
     }
 
     private static void setUpMetadata(Keyspaces keyspaces)
