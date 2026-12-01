@@ -26,7 +26,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -60,11 +63,11 @@ import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Shared;
 import org.apache.cassandra.utils.TimeUUID;
-import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static java.util.concurrent.TimeUnit.DAYS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_AVOID_SYSTEM_EXIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
@@ -299,7 +302,8 @@ public class GossipTopologyDriveTest extends TopologyDriveTestBase
 
     private static void assertThatStartupFails(IUpgradeableInstance node, String message)
     {
-        try
+        // a refused start exits the JVM otherwise
+        try (WithProperties properties = new WithProperties().set(DTEST_AVOID_SYSTEM_EXIT, true))
         {
             node.startup();
         }
@@ -382,7 +386,7 @@ public class GossipTopologyDriveTest extends TopologyDriveTestBase
             refusedJoins.clear();
             streams.clear();
             held = null;
-            released = CountDownLatch.newCountDownLatch(1);
+            released = new CountDownLatch(1);
         }
 
         public static synchronized void failStreams(String address, int count)
@@ -402,7 +406,7 @@ public class GossipTopologyDriveTest extends TopologyDriveTestBase
 
         public static void release()
         {
-            released().decrement();
+            released().countDown();
         }
 
         public static synchronized int streams(String address)
@@ -479,7 +483,7 @@ public class GossipTopologyDriveTest extends TopologyDriveTestBase
                 // as the real method saves them before it streams
                 SystemKeyspace.updateLocalTokens(tokens);
                 if (Faults.isHeld(self))
-                    Faults.released().awaitUninterruptibly();
+                    Uninterruptibles.awaitUninterruptibly(Faults.released());
                 return false;
             }
             Faults.streamed(self);
