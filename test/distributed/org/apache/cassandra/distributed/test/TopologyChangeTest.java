@@ -154,6 +154,9 @@ public class TopologyChangeTest extends TestBaseImpl
              com.datastax.driver.core.Cluster cluster = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1").build();
              Session session = cluster.connect())
         {
+            // in gossip mode the contact node may derive the ring after the driver connected
+            await().atMost(30, TimeUnit.SECONDS)
+                   .untilAsserted(() -> Assert.assertEquals(3, cluster.getMetadata().getAllHosts().stream().filter(h -> h.isUp()).count()));
             EventStateListener eventStateListener = new EventStateListener();
             session.getCluster().register(eventStateListener);
 
@@ -161,10 +164,12 @@ public class TopologyChangeTest extends TestBaseImpl
             control.get(3).nodetoolResult("decommission", "-f").asserts().success();
             await().atMost(5, TimeUnit.SECONDS)
                    .untilAsserted(() -> Assert.assertEquals(2, cluster.getMetadata().getAllHosts().size()));
-            session.getCluster().unregister(eventStateListener);
             // DOWN UP can also be seen if the jvm is slow and connections are closed; to avoid this make sure to use
-            // containsSequence to check that down/remove happen in this order
-            assertThat(eventStateListener.events).containsSequence(new Event(Down, control.get(3)), new Event(Remove, control.get(3)));
+            // containsSequence to check that down/remove happen in this order. The driver calls the listeners after it
+            // changes its metadata.
+            await().atMost(5, TimeUnit.SECONDS)
+                   .untilAsserted(() -> assertThat(eventStateListener.events).containsSequence(new Event(Down, control.get(3)), new Event(Remove, control.get(3))));
+            session.getCluster().unregister(eventStateListener);
         }
     }
 
@@ -176,6 +181,9 @@ public class TopologyChangeTest extends TestBaseImpl
              com.datastax.driver.core.Cluster cluster = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1").build();
              Session session = cluster.connect())
         {
+            // in gossip mode the contact node may derive the ring after the driver connected
+            await().atMost(30, TimeUnit.SECONDS)
+                   .untilAsserted(() -> Assert.assertEquals(3, cluster.getMetadata().getAllHosts().stream().filter(h -> h.isUp()).count()));
             EventStateListener eventStateListener = new EventStateListener();
             session.getCluster().register(eventStateListener);
 

@@ -70,6 +70,7 @@ import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.harry.model.BytesPartitionState;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.ASTGenerators;
 import org.apache.cassandra.utils.AbstractTypeGenerators;
 import org.apache.cassandra.utils.AbstractTypeGenerators.TypeGenBuilder;
@@ -805,8 +806,10 @@ public class SingleNodeTableWalkTest extends StatefulASTBase
                 String name = "tbl_" + col.name;
 
                 Map<String, String> indexOptions = Collections.emptyMap();
-                // If indexer is of Kind SAI, randomize the shards option, which DataStax SAI accepts and ignores.
-                if (indexer.kind() == CreateIndexDDL.Indexer.Kind.sai )
+                // If indexer is of Kind SAI, randomize the shards option, which DataStax SAI accepts and ignores once
+                // the cluster metadata service is initialized.
+                if (indexer.kind() == CreateIndexDDL.Indexer.Kind.sai
+                    && cluster.get(1).callOnInstance(() -> ClusterMetadataService.state() != ClusterMetadataService.State.GOSSIP))
                     indexOptions = rs.pick(SHARD_OPTIONS);
 
                 CreateIndexDDL ddl = new CreateIndexDDL(rs.pick(CreateIndexDDL.Version.values()),

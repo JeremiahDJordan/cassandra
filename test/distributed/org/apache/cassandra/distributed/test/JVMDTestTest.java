@@ -37,11 +37,13 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.LogAction;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -179,10 +181,15 @@ public class JVMDTestTest extends TestBaseImpl
             cluster.schemaChangeIgnoringStoppedInstances("CREATE TABLE "+KEYSPACE+".tbl4 (id int primary key, i int)");
             assertRows(cluster.get(1).executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", KEYSPACE),
                        row("tbl1"), row("tbl2"), row("tbl3"), row("tbl4"));
-            // Restart the down node and check it catches up with the new schema
+            // Restart the down node and check it catches up with the new schema; in gossip mode it pulls the schema after
+            // its start, once gossip shows it the peer's schema version
             cluster.get(2).startup();
-            assertRows(cluster.get(2).executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", KEYSPACE),
-                       row("tbl1"), row("tbl2"), row("tbl3"), row("tbl4"));
+            Runnable caughtUp = () -> assertRows(cluster.get(2).executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", KEYSPACE),
+                                                 row("tbl1"), row("tbl2"), row("tbl3"), row("tbl4"));
+            if (cluster.get(2).callOnInstance(() -> ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP))
+                await().atMost(1, TimeUnit.MINUTES).untilAsserted(caughtUp::run);
+            else
+                caughtUp.run();
         }
     }
 }

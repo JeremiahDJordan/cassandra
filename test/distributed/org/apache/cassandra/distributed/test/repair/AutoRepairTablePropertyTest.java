@@ -106,16 +106,20 @@ public class AutoRepairTablePropertyTest extends TestBaseImpl
     @Test
     public void testStoredAutoRepairKeysInSeveralCases()
     {
-        cluster.schemaChange(withKeyspace("CREATE TABLE %s.stored_keys (k int PRIMARY KEY)"));
+        // a keyspace of its own: its schema rows no longer match the table this node holds, so a later schema change of
+        // the keyspace before the cluster metadata service is initialized would be refused
+        String keyspace = KEYSPACE + "_stored";
+        cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.schemaChange("CREATE TABLE " + keyspace + ".stored_keys (k int PRIMARY KEY)");
         cluster.get(1).runOnInstance(() -> {
             QueryProcessor.executeInternal("UPDATE system_schema.tables SET auto_repair = {'FULL_ENABLED': 'false', 'Incremental_Enabled': 'maybe', 'Priority': '7', " +
                                            "'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '2'} " +
-                                           "WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, "stored_keys");
+                                           "WHERE keyspace_name = ? AND table_name = ?", keyspace, "stored_keys");
             Map<String, String> expected = ImmutableMap.of("full_enabled", "true",
                                                            "incremental_enabled", "true",
                                                            "preview_repaired_enabled", "true",
                                                            "priority", "2");
-            TableMetadata table = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).tables.getNullable("stored_keys");
+            TableMetadata table = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(keyspace).tables.getNullable("stored_keys");
             assertEquals(expected, table.params.autoRepair.options());
 
             TableMetadata tables = Keyspace.open(SchemaConstants.SCHEMA_KEYSPACE_NAME).getColumnFamilyStore(SchemaKeyspaceTables.TABLES).metadata();
