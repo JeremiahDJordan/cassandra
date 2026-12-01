@@ -33,10 +33,10 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
-import junit.framework.AssertionFailedError; // checkstyle: permit this import
-
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.concurrent.Ref;
+
+import junit.framework.AssertionFailedError; // checkstyle: permit this import
 
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_HEAD_CHARS;
 import static org.apache.cassandra.CassandraXMLJUnitResultFormatter.OUTPUT_TAIL_CHARS;
